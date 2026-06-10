@@ -381,7 +381,7 @@ def test_convert_full_with_inspector_error(mocker):
             overwrite=True,
         )
     assert isinstance(excinfo.value.__cause__, ValueError)
-    assert "CRITICAL/ERROR" in str(excinfo.value.__cause__)
+    assert "block DANDI upload" in str(excinfo.value.__cause__)
 
     # The inspector report is still written (before the gate raises) and records
     # the critical issue.
