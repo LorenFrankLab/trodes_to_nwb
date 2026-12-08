@@ -465,3 +465,16 @@ def test_find_position_tracking_file_raises_on_other_tag_copy(tmp_path):
     )
     with pytest.raises(ValueError, match="r1b"):
         _find_position_tracking_file(session_df, epoch=1)
+
+
+def test_find_video_file_ignores_links_to_the_same_file(tmp_path):
+    # e.g. a DeepLabCut project folder of symlinks to the raw videos
+    video = tmp_path / "20250618_rat_01_r1.1.h264"
+    link = tmp_path / "dlc" / "videos" / video.name
+    link.parent.mkdir(parents=True)
+    video.touch()
+    link.symlink_to(video)
+
+    row = _find_video_file(get_file_info(tmp_path), video.name)
+
+    assert row.full_path == str(video)

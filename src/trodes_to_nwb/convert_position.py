@@ -939,11 +939,39 @@ VIDEO_FILE_EXTENSIONS = (".h264", ".mp4")
 
 
 def _single_row(rows: pd.DataFrame, description: str) -> pd.Series | None:
-    """Return the only row of `rows`, None if empty; raise if several.
+    """Return the only file in `rows`; None if empty, raise if several.
 
-    Several matching rows means copies of the same session file (e.g. an
+    Several distinct files means copies of the same session file (e.g. an
     aborted recording in a subfolder) and there is no right one to pick.
+    Symlinks to a file already in `rows` (e.g. a DeepLabCut project's video
+    folder) are the same file and are ignored in favor of the non-link path.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Candidate rows of a session file table, as returned by `get_file_info`.
+    description : str
+        What is being looked up, for the error message.
+
+    Returns
+    -------
+    pd.Series or None
+        The matching row, or None if `rows` is empty.
+
+    Raises
+    ------
+    ValueError
+        If `rows` holds more than one distinct file.
     """
+    rows = (
+        rows.assign(
+            _is_link=[Path(path).is_symlink() for path in rows.full_path],
+            _target=[str(Path(path).resolve()) for path in rows.full_path],
+        )
+        .sort_values("_is_link", kind="stable")
+        .drop_duplicates("_target")
+        .drop(columns=["_is_link", "_target"])
+    )
     if len(rows) > 1:
         raise ValueError(
             f"Found {len(rows)} files for {description}, expected one. "
@@ -1003,6 +1031,7 @@ def _find_camera_hwsync_file(
     session_df : pd.DataFrame
         Session files, as returned by `get_file_info`.
     epoch : int
+        Epoch number.
     camera_index : int
         Camera number, the `tag_index` of the file names.
 
@@ -1035,6 +1064,7 @@ def _find_position_tracking_file(
     session_df : pd.DataFrame
         Session files, as returned by `get_file_info`.
     epoch : int
+        Epoch number.
 
     Returns
     -------
