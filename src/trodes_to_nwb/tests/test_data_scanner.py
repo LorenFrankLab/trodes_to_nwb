@@ -2,8 +2,13 @@ from pathlib import Path
 
 import pytest
 
+import trodes_to_nwb.convert
 from trodes_to_nwb.convert import create_nwbs
-from trodes_to_nwb.data_scanner import check_for_duplicate_files, get_file_info
+from trodes_to_nwb.data_scanner import (
+    check_for_duplicate_files,
+    drop_same_file_duplicates,
+    get_file_info,
+)
 
 SESSION_FILES = [
     "20250618_rat_01_r1.rec",
@@ -80,3 +85,55 @@ def test_create_nwbs_raises_on_duplicate_files(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="aborted_attempt"):
         create_nwbs(tmp_path, output_dir=str(tmp_path / "out"))
+
+
+def test_links_to_the_same_file_are_not_duplicates(tmp_path):
+    # e.g. a DeepLabCut project folder of symlinks to the raw videos
+    _touch(tmp_path, SESSION_FILES)
+    link = tmp_path / "dlc" / "videos" / "20250618_rat_01_r1.1.h264"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(tmp_path / "20250618_rat_01_r1.1.h264")
+
+    file_info = drop_same_file_duplicates(get_file_info(tmp_path))
+
+    check_for_duplicate_files(file_info)
+    videos = file_info[file_info.file_extension == ".h264"].full_path
+    assert list(videos) == [str(tmp_path / "20250618_rat_01_r1.1.h264")]
+    assert len(file_info) == len(SESSION_FILES)
+
+
+class _SerialClient:
+    """Stands in for dask's Client: runs each task in-process, in order."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def map(self, func, items, **kwargs):
+        return [_Done(func, item) for item in items]
+
+
+class _Done:
+    def __init__(self, func, item):
+        self.func, self.item = func, item
+
+    def result(self):
+        return self.func(self.item)
+
+
+def test_create_nwbs_parallel_raises_on_duplicate_files(tmp_path, monkeypatch):
+    # with n_workers > 1, errors inside a session are only printed, so the
+    # check must run before the sessions are handed to the workers
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(trodes_to_nwb.convert, "Client", _SerialClient)
+    files = [name for name in SESSION_FILES if not name.endswith(".rec")]
+    _touch(tmp_path, files + ["20250618_rat_metadata.yml"])
+    _touch(tmp_path / "aborted_attempt", ["20250618_rat_01_r1.1.h264"])
+
+    with pytest.raises(ValueError, match="aborted_attempt"):
+        create_nwbs(tmp_path, output_dir=str(tmp_path / "out"), n_workers=2)

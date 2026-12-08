@@ -116,6 +116,36 @@ def get_file_info(path: Path) -> pd.DataFrame:
     )
 
 
+def drop_same_file_duplicates(file_info: pd.DataFrame) -> pd.DataFrame:
+    """Drop rows that are links to a file already listed.
+
+    A symlink to a session file (e.g. in a DeepLabCut project's video folder)
+    is found by the recursive scan under the same name as its target, but it
+    is the same data, not a conflicting copy. The non-link path is kept.
+
+    Parameters
+    ----------
+    file_info : pd.DataFrame
+        Output of `get_file_info`.
+
+    Returns
+    -------
+    pd.DataFrame
+        `file_info` with one row per distinct file, in the original order.
+    """
+    paths = [Path(path) for path in file_info.full_path]
+    seen = {str(path.resolve()) for path in paths if not path.is_symlink()}
+    keep = []
+    for path in paths:
+        if not path.is_symlink():
+            keep.append(True)
+            continue
+        target = str(path.resolve())
+        keep.append(target not in seen)
+        seen.add(target)
+    return file_info[keep]
+
+
 def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
     """Raise if more than one file maps to the same session file.
 
@@ -129,7 +159,7 @@ def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
     Parameters
     ----------
     file_info : pd.DataFrame
-        Output of `get_file_info`, possibly restricted to one session.
+        Output of `get_file_info`, possibly filtered (e.g. by `query_expression`).
 
     Raises
     ------
