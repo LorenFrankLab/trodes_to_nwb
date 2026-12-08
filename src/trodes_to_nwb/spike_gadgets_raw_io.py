@@ -1032,26 +1032,18 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """
         NANOSECONDS_PER_SECOND = 1e9
         # Get the raw uint32 Trodes timestamps for this slice. The counter wraps
-        # every 2**32 samples (~39.77 h at 30 kHz); unwrap to a globally
-        # monotonic axis anchored at the full recording's sample 0 so that split
-        # (partial) iterators -- which inherit the fitted slope/intercept and may
-        # read a post-wrap sub-range -- land on the same axis (see #169).
+        # every 2**32 samples (~39.77 h at 30 kHz); unwrap it so the fit and
+        # every split (partial) iterator -- which inherits the fitted
+        # slope/intercept and may read a post-wrap sub-range -- share one
+        # monotonic counter axis (see #169).
         trodestime = np.asarray(self.get_analogsignal_timestamps(i_start, i_stop))
-        global_start = int(getattr(self, "_global_sample_offset", 0)) + int(
-            i_start or 0
-        )
+        unwrapped = _unwrap_uint32(trodestime)
+        # row of this slice's first sample in the full recording; a partial's
+        # offset is a raw (non-interpolated) memmap row of the full file
+        global_start = self._global_sample_offset + i_start
         if not self.regressed_systime_parameters:
-            # Fitting call (the full recording, in the normal pipeline). Unwrap
-            # this slice and record the global sample index of every wrap so
-            # partial iterators can reconstruct the identical axis.
-            trodestime_index = _unwrap_uint32(trodestime).astype(np.float64)
-            wrap_sample_indices = (
-                np.flatnonzero(
-                    np.diff(trodestime.astype(np.int64)) < -(UINT32_WRAP // 2)
-                )
-                + 1
-                + global_start
-            )
+            # Fitting call (the full recording, in the normal pipeline).
+            trodestime_index = unwrapped.astype(np.float64)
             # get raw systime values
             systime_seconds = self.get_sys_clock(i_start, i_stop)
             # regress
@@ -1059,22 +1051,28 @@ class SpikeGadgetsRawIO(BaseRawIO):
             self.regressed_systime_parameters = {
                 "slope": slope,
                 "intercept": intercept,
-                "wrap_sample_indices": wrap_sample_indices,
+                # unwrapped counter minus row index at the start of the fit:
+                # the counter at any later row is about anchor + row
+                "anchor": int(unwrapped[0]) - global_start,
             }
         else:
             slope = self.regressed_systime_parameters["slope"]
             intercept = self.regressed_systime_parameters["intercept"]
-            wrap_sample_indices = self.regressed_systime_parameters.get(
-                "wrap_sample_indices", np.empty(0, dtype=np.int64)
+            # Count prior wraps from the counter value, not a row index: the
+            # full file's rows can include interpolated (inserted) packets,
+            # while a partial's offset is a raw row. The true unwrapped counter
+            # at this slice's first row is anchor + global_start + d, where d is
+            # the net number of counter ticks without a row (dropped packets
+            # and gaps, minus interpolated rows) before it. Rounding to the
+            # nearest multiple of 2**32 gives the exact number of prior wraps
+            # whenever |d| < 2**31 samples (~19.9 h at 30 kHz).
+            expected_first = self.regressed_systime_parameters["anchor"] + global_start
+            prior_wraps = (
+                expected_first - int(unwrapped[0]) + UINT32_WRAP // 2
+            ) // UINT32_WRAP
+            trodestime_index = (unwrapped + prior_wraps * UINT32_WRAP).astype(
+                np.float64
             )
-            # number of wraps before this slice's first global sample, plus any
-            # wrap occurring within the slice, recovers the global axis.
-            prior_wraps = int(
-                np.searchsorted(wrap_sample_indices, global_start, side="right")
-            )
-            trodestime_index = (
-                _unwrap_uint32(trodestime) + prior_wraps * UINT32_WRAP
-            ).astype(np.float64)
         adjusted_timestamps = intercept + slope * trodestime_index
         return (adjusted_timestamps) / NANOSECONDS_PER_SECOND
 
