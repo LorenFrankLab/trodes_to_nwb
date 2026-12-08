@@ -160,8 +160,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         # parse file until "</Configuration>"
         header_size = None
         with open(self.filename, mode="rb") as f:
-            while True:
-                line = f.readline()
+            while line := f.readline():
                 if b"</Configuration>" in line:
                     header_size = f.tell()
                     break
@@ -1228,8 +1227,7 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         # crop key information to range of interest
         header_size = None
         with open(self.filename, mode="rb") as f:
-            while True:
-                line = f.readline()
+            while line := f.readline():
                 if b"</Configuration>" in line:
                     header_size = f.tell()
                     break

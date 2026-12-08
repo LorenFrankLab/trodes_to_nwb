@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 
@@ -473,3 +476,29 @@ def test_produce_ephys_channel_ids():
     with pytest.raises(ValueError) as excinfo:
         SpikeGadgetsRawIO._produce_ephys_channel_ids(64, 63, 16, ["1", "2", "3"])
     assert "hw_channels_recorded must be provided" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"<Configuration>\n<GlobalConfiguration/>\n"],
+    ids=["empty", "truncated_header"],
+)
+def test_parse_header_without_configuration_end_raises(tmp_path, content):
+    rec_path = tmp_path / "20250618_rat_01_r1.rec"
+    rec_path.write_bytes(content)
+    # run in a subprocess so a regression (reading past EOF forever) fails the
+    # test instead of hanging the test run
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from trodes_to_nwb.spike_gadgets_raw_io import "
+            "SpikeGadgetsRawIO; SpikeGadgetsRawIO(filename=sys.argv[1]).parse_header()",
+            str(rec_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0
+    assert "does not contain '</Configuration>'" in result.stderr
