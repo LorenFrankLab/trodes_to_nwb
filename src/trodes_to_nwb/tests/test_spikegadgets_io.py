@@ -496,9 +496,11 @@ class _MockPartial:
         self.start_index = start_index
         self._sampling_rate = float(sampling_rate)
         self.system_time_at_creation = str(system_time_ms)
-        self.full_initial_trodestime = (
-            self._timestamps[0] - self.start_index
-        )  # First timestamp in this partial
+        # The FULL recording's first Trodes timestamp (one anchor shared by all
+        # partials), not this partial's own first sample. These gap-free tests
+        # step the counter by 1 per row from 0, so subtracting start_index
+        # recovers it; the dropped-packet test sets the anchor explicitly.
+        self.full_initial_trodestime = self._timestamps[0] - self.start_index
 
     def get_analogsignal_timestamps(self, i_start, i_stop):
         if i_stop is None:
