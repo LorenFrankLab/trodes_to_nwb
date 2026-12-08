@@ -121,7 +121,8 @@ def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
 
     Because the data directory is scanned recursively, a copy of a file in a
     subdirectory (e.g. an aborted recording attempt) is indistinguishable from
-    the original by name. The converters would then silently mix files from
+    the original by name, as are names that parse to the same values (e.g.
+    epoch ``1`` and ``01``). The converters would then silently mix files from
     both. Metadata ``.yml`` files are excluded; their names do not encode a
     unique key, and exactly one per session is required during conversion.
 
@@ -146,6 +147,9 @@ def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
         for _, group in duplicates.groupby(key)
     )
     raise ValueError(
-        "Found multiple files with the same name in different directories. "
-        "Move or remove the extra copies so each file is unique:\n" + groups
+        "Found multiple files that map to the same session file (same date, "
+        "animal, epoch, tag, tag index and extension). The data folder is "
+        "scanned recursively, including subfolders. Move or remove the extra "
+        "copies. If a copy is a video from an earlier conversion, set "
+        "`video_directory` to a folder outside the data folder.\n" + groups
     )

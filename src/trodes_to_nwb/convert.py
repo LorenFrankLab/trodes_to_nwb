@@ -242,6 +242,10 @@ def create_nwbs(
     if query_expression is not None:
         file_info = file_info.query(query_expression)
 
+    # before the serial/parallel split so it raises in the calling process,
+    # not only in a worker whose errors are printed
+    check_for_duplicate_files(file_info)
+
     if n_workers > 1:
 
         def pass_func(args):
@@ -307,11 +311,6 @@ def _create_nwb(
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
 
     logger.info(f"Creating NWB file for session: {session}")
-    try:
-        check_for_duplicate_files(session_df)
-    except ValueError:
-        logger.exception("ERROR:")
-        raise
     rec_filepaths = _get_file_paths(session_df, ".rec")
     logger.info(f"\trec_filepaths: {rec_filepaths}")
     check_file_timing(rec_filepaths, logger)

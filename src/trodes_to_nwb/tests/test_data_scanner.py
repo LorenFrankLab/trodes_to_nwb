@@ -34,11 +34,30 @@ def test_duplicate_files_in_subdirectory_raise(tmp_path):
     assert "h264" not in message
 
 
+def test_all_duplicate_groups_are_reported(tmp_path):
+    duplicated = ["20250618_rat_01_r1.rec", "20250618_rat_01_r1.1.h264"]
+    _touch(tmp_path / "a", duplicated)
+    _touch(tmp_path / "b", duplicated)
+
+    with pytest.raises(ValueError) as excinfo:
+        check_for_duplicate_files(get_file_info(tmp_path))
+
+    message = str(excinfo.value)
+    for folder in ["a", "b"]:
+        for name in duplicated:
+            assert str(tmp_path / folder / name) in message
+
+
 def test_unique_files_pass(tmp_path):
     _touch(tmp_path, SESSION_FILES)
-    # same epoch, different camera index; different epoch in a subdirectory
-    _touch(tmp_path, ["20250618_rat_01_r1.2.h264"])
-    _touch(tmp_path / "epoch2", ["20250618_rat_02_s1.rec"])
+    _touch(
+        tmp_path / "other",
+        [
+            "20250618_rat_02_r1.rec",  # same tag, different epoch
+            "20250618_rat_01_s1.rec",  # same epoch, different tag
+            "20250618_rat_01_r1.2.h264",  # same epoch and tag, different camera
+        ],
+    )
 
     check_for_duplicate_files(get_file_info(tmp_path))
 
@@ -53,7 +72,10 @@ def test_metadata_yml_files_are_not_checked(tmp_path):
 
 def test_create_nwbs_raises_on_duplicate_files(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # conversion writes its log to the cwd
-    _touch(tmp_path, SESSION_FILES + ["20250618_rat_metadata.yml"])
+    # no .rec: an empty one would make header parsing hang if the check
+    # were bypassed, instead of failing the test
+    files = [name for name in SESSION_FILES if not name.endswith(".rec")]
+    _touch(tmp_path, files + ["20250618_rat_metadata.yml"])
     _touch(tmp_path / "aborted_attempt", ["20250618_rat_01_r1.1.h264"])
 
     with pytest.raises(ValueError, match="aborted_attempt"):
