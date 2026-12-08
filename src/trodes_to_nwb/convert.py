@@ -7,6 +7,7 @@ and final NWB file writing and validation.
 
 import functools
 import logging
+import tempfile
 from pathlib import Path
 
 import nwbinspector
@@ -200,6 +201,7 @@ def create_nwbs(
     query_expression: str | None = None,
     disable_ptp: bool = False,
     behavior_only: bool = False,
+    overwrite: bool = False,
 ):
     """
     Convert SpikeGadgets data to NWB format.
@@ -231,9 +233,18 @@ def create_nwbs(
     behavior_only : bool, optional
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
+    overwrite : bool, optional
+        Replace existing output ``.nwb`` files, by default False.
 
     Raises
     ------
+    PermissionError
+        If ``output_dir`` cannot be written to. Checked before any session is
+        converted.
+    FileExistsError
+        If any session's output ``.nwb`` file already exists and ``overwrite``
+        is False. Checked before any session is converted; lists every
+        existing file.
     RuntimeError
         If any session fails to convert. Successful sessions are still written;
         the error summarizes every failed session (it does not abort on the
@@ -258,6 +269,27 @@ def create_nwbs(
 
     logger = logging.getLogger("convert")
     sessions = list(file_info.groupby(["date", "animal"]))
+
+    # Fail before a (possibly hours-long) conversion, not after it. mkdir alone
+    # succeeds on an existing read-only directory, so probe with a real file.
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.NamedTemporaryFile(dir=output_dir, prefix=".write_probe_"):
+            pass
+    except OSError as e:
+        raise PermissionError(f"Output directory is not writable: {output_dir}") from e
+
+    if not overwrite:
+        existing = [
+            output_path
+            for session, _ in sessions
+            if (output_path := _output_path(output_dir, session)).exists()
+        ]
+        if existing:
+            raise FileExistsError(
+                "Output file(s) already exist; pass overwrite=True to create_nwbs "
+                "to replace them:\n" + "\n".join(f"  - {p}" for p in existing)
+            )
     session_kwargs = dict(
         header_reconfig_path=header_reconfig_path,
         device_metadata_paths=device_metadata_paths,
@@ -323,6 +355,12 @@ def create_nwbs(
         # __cause__; every failure is listed in the message and logged with its
         # traceback.
         raise RuntimeError(message) from failures[0][1]
+
+
+def _output_path(output_dir: str, session: tuple) -> Path:
+    """Path of the NWB file written for a ``(date, animal)`` session."""
+    date, animal = session
+    return Path(output_dir) / f"{animal}{date}.nwb"
 
 
 def _convert_session(session_item, **kwargs):
@@ -490,7 +528,7 @@ def _create_nwb(
         )
 
     # write file
-    output_path = Path(f"{output_dir}/{session[1]}{session[0]}.nwb")
+    output_path = _output_path(output_dir, session)
     logger.info(f"WRITING: {output_path}")
     with NWBHDF5IO(output_path, "w") as io:
         io.write(nwb_file)

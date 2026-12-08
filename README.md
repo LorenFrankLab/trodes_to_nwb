@@ -107,6 +107,7 @@ Developers should install from source.
     + `probe_metadata_paths`: By default, several common probe device types configurations are included in the package. If you are using a probe that is not included, you can provide a path to a yaml file with the probe metadata. See this [example probe metadata yaml file](src/trodes_to_nwb/probe_metadata/128c-4s6mm6cm-15um-26um-sl.yml) for an example.
     + `convert_video`: Converts the .h264 video file to .mp4. This requires `ffmpeg` to be installed on your system.
     + `n_workers`: Number of workers to use for parallel processing. Defaults to 1.
+    + `overwrite`: Replace NWB files that already exist in `output_dir`. Defaults to `False`: if any session's output file exists, `create_nwbs` raises `FileExistsError` before converting anything.
     + `query_expression`: A query expression to select which files to convert. For example, if you have several animals in your folder, you could write `"animal == 'sample'"` to select only the sample animal. Defaults to `None` which converts all files in the directory.
 
     For complete example code of the conversion, see the [tutorial notebook](notebooks/conversion_tutorial.ipynb)

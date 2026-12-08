@@ -9,6 +9,7 @@
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
 - Fix `create_nwbs(n_workers>1)` failing to serialize its task; every failed session is now reported in one `RuntimeError` (chained to the first failure) after the others are written #141
+- `create_nwbs` creates `output_dir` and refuses to overwrite existing NWB files unless `overwrite=True`; both are checked before any conversion #183
 
 ### Optogenetics
 
