@@ -963,15 +963,11 @@ def _single_row(rows: pd.DataFrame, description: str) -> pd.Series | None:
     ValueError
         If `rows` holds more than one distinct file.
     """
-    rows = (
-        rows.assign(
-            _is_link=[Path(path).is_symlink() for path in rows.full_path],
-            _target=[str(Path(path).resolve()) for path in rows.full_path],
-        )
-        .sort_values("_is_link", kind="stable")
-        .drop_duplicates("_target")
-        .drop(columns=["_is_link", "_target"])
-    )
+    paths = [Path(path) for path in rows.full_path]
+    is_link = pd.Series([path.is_symlink() for path in paths], dtype=bool)
+    target = pd.Series([str(path.resolve()) for path in paths], dtype=object)
+    redundant = is_link & (target.isin(target[~is_link]) | target.duplicated())
+    rows = rows[~redundant.to_numpy()]
     if len(rows) > 1:
         raise ValueError(
             f"Found {len(rows)} files for {description}, expected one. "
@@ -1164,12 +1160,11 @@ def add_position(
 
     for epoch in session_df.epoch.unique():
         position_tracking = _find_position_tracking_file(session_df, epoch)
-        position_timestamps_filepath = (
-            None
-            if position_tracking is None
-            else _find_camera_hwsync_file(
-                session_df, epoch, position_tracking.tag_index
-            )
+        if position_tracking is None:
+            logging.warning(f"No position tracking data found for epoch {epoch}")
+            continue
+        position_timestamps_filepath = _find_camera_hwsync_file(
+            session_df, epoch, position_tracking.tag_index
         )
         if position_timestamps_filepath is None:
             logging.warning(f"No position tracking data found for epoch {epoch}")
@@ -1204,22 +1199,17 @@ def add_position(
         camera_id = epoch_to_camera_ids.loc[epoch].camera_id[0]
         meters_per_pixel = camera_id_to_meters_per_pixel[camera_id]
 
-        if position_tracking_filepath is not None:
-            for led_number, valid_keys in enumerate(LED_POS_NAMES):
-                key_set = [
-                    key for key in position_df.columns.tolist() if key in valid_keys
-                ]
-                if len(key_set) > 0:
-                    position.create_spatial_series(
-                        name=f"led_{led_number}_series_{epoch}",
-                        description=", ".join(["xloc", "yloc"]),
-                        data=np.asarray(position_df[key_set]),
-                        conversion=meters_per_pixel,
-                        reference_frame="Upper left corner of video frame",
-                        timestamps=np.asarray(position_df.index),
-                    )
-        else:
-            logging.warning(f"No position tracking data found for epoch {epoch}")
+        for led_number, valid_keys in enumerate(LED_POS_NAMES):
+            key_set = [key for key in position_df.columns.tolist() if key in valid_keys]
+            if len(key_set) > 0:
+                position.create_spatial_series(
+                    name=f"led_{led_number}_series_{epoch}",
+                    description=", ".join(["xloc", "yloc"]),
+                    data=np.asarray(position_df[key_set]),
+                    conversion=meters_per_pixel,
+                    reference_frame="Upper left corner of video frame",
+                    timestamps=np.asarray(position_df.index),
+                )
 
         # add the video frame index as a new processing module
         if "position_frame_index" not in nwb_file.processing:
