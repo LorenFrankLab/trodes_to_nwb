@@ -42,7 +42,7 @@ Developers should install from source.
 
 ## Usage
 
-1. Place your files in a folder. Subfolders are okay, but the folder is searched recursively, so each recording, video and position file name must be unique within it; `create_nwbs` lists any duplicates before converting. Keep `video_directory` outside the data folder so copied videos aren't picked up on a rerun. The files with the following extensions should be in your directory:
+1. Place your files in a folder. Subfolders are okay, but the folder is searched recursively, so each recording, video and position file name must be unique within it; `create_nwbs` lists any duplicates before converting. Keep `video_directory` outside the data folder so copied videos aren't picked up on a rerun. All `.rec` files with the same date, animal and epoch number are combined into one recording (for recordings split across files), so move an aborted or unrelated recording out of the data folder; renaming its tag does not exclude it. The files with the following extensions should be in your directory:
     + `.rec`: binary file containing the ephys recording, accelerometer, gyroscope, magnetometer, DIO data, header
     + `.videoPositionTracking`:  trodes tracked position (optional)
     + `.h264`: video file
