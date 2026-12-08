@@ -447,6 +447,8 @@ def test_find_position_tracking_file_uses_first_camera(tmp_path):
             "20250618_rat_01_r1.1.videoPositionTracking",
         ],
     )
+    # reversed so the choice does not depend on get_file_info's sort order
+    session_df = session_df.iloc[::-1]
     row = _find_position_tracking_file(session_df, epoch=1)
     assert row.full_path == str(tmp_path / "20250618_rat_01_r1.1.videoPositionTracking")
     assert row.tag_index == 1
