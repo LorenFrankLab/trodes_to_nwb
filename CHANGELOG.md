@@ -8,6 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Raise instead of hanging when a `.rec` file has no `</Configuration>` header end (empty or truncated) #207
 
 ### Optogenetics
 
