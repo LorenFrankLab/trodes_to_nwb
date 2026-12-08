@@ -3,7 +3,6 @@ into an NWB ElectricalSeries object. Includes a DataChunkIterator for efficient 
 """
 
 import logging
-from warnings import warn
 
 import numpy as np
 from hdmf.backends.hdf5 import H5DataIO
@@ -31,6 +30,24 @@ MAXIMUM_ITERATOR_SIZE = int(
 )  # 30 min of data at 30 kHz
 DEFAULT_CHUNK_TIME_DIM = 16384
 DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
+
+
+def _is_strictly_increasing(values: np.ndarray) -> bool:
+    """Return whether ``values`` is strictly increasing.
+
+    ``np.all(np.diff(values))`` only checks that no two neighbours are *equal*
+    (nonzero diff); it silently accepts a backward jump (negative diff), which is
+    exactly what a clock reset or an out-of-order file concatenation produces.
+
+    Parameters
+    ----------
+    values : np.ndarray, shape (n_time,)
+
+    Returns
+    -------
+    bool
+    """
+    return bool(np.all(np.diff(values) > 0))
 
 
 class RecFileDataChunkIterator(GenericDataChunkIterator):
@@ -216,15 +233,20 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             )
 
         logger.info("Reading timestamps COMPLETE")
-        # Must be strictly increasing. `np.all(np.diff(...))` only checks that no
-        # two timestamps are *equal* (nonzero diff); it silently accepts a
-        # backward jump (negative diff), which is exactly what a clock reset or
-        # an out-of-order file concatenation would produce. Check for > 0.
-        is_timestamps_sequential = bool(np.all(np.diff(self.timestamps) > 0))
+        # Must be strictly increasing: a backward jump or a repeated timestamp
+        # (clock reset, out-of-order files) would silently corrupt the time axis
+        # of every series written from these files.
+        is_timestamps_sequential = _is_strictly_increasing(self.timestamps)
         if not is_timestamps_sequential:
-            warn(
-                "Timestamps are not strictly increasing. This may cause problems with some software or data analysis.",
-                stacklevel=2,
+            first_bad = int(np.flatnonzero(np.diff(self.timestamps) <= 0)[0])
+            raise ValueError(
+                "Timestamps are not strictly increasing across rec file(s) "
+                f"{[str(file) for file in rec_file_path]}: timestamps[{first_bad}]="
+                f"{self.timestamps[first_bad]:.6f} is followed by "
+                f"timestamps[{first_bad + 1}]={self.timestamps[first_bad + 1]:.6f} "
+                "(indices into the timestamps of these files concatenated in the "
+                "order given). Check for a clock reset or rec files listed out of "
+                "order."
             )
 
         self.n_time = [

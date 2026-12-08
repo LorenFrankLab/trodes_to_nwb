@@ -2,9 +2,10 @@ import os
 
 import numpy as np
 import pynwb
+import pytest
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
-from trodes_to_nwb.convert_ephys import add_raw_ephys
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
 
@@ -250,3 +251,27 @@ def test_add_raw_ephys_two_epoch():
             )
 
     os.remove(filename)
+
+
+@pytest.mark.parametrize("corruption", ["backward_jump", "repeat"])
+def test_rec_iterator_rejects_non_increasing_timestamps(corruption):
+    """A backward jump or repeat in the timestamps must raise, naming the file.
+
+    ``np.all(np.diff(t))`` only rejects equal neighbours, so a backward jump
+    (e.g. a clock reset) would pass it silently.
+    """
+    rec_file = data_path / "20230622_sample_01_a1.rec"
+    timestamps = RecFileDataChunkIterator(
+        [rec_file], stream_id="trodes"
+    ).timestamps.copy()
+    mid = timestamps.size // 2
+    if corruption == "backward_jump":
+        timestamps[mid + 1 :] -= 1.0  # clock steps back by 1 s
+    else:
+        timestamps[mid + 1] = timestamps[mid]
+
+    with pytest.raises(ValueError, match="not strictly increasing") as excinfo:
+        RecFileDataChunkIterator([rec_file], stream_id="trodes", timestamps=timestamps)
+    message = str(excinfo.value)
+    assert str(rec_file) in message
+    assert f"timestamps[{mid}]=" in message
