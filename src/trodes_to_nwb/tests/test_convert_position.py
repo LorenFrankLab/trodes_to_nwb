@@ -8,6 +8,9 @@ from pynwb.behavior import Position
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import (
+    _find_camera_hwsync_file,
+    _find_position_tracking_file,
+    _find_video_file,
     add_position,
     convert_datafile_to_pandas,
     correct_timestamps_for_camera_to_mcu_lag,
@@ -357,3 +360,106 @@ def test_add_position_non_ptp():
                         validated = True
                         break
             assert validated, f"Could not find matching series for {series}"
+
+
+def _session_df(root, names):
+    for name in names:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    return get_file_info(root)
+
+
+def test_find_video_file_matches_exact_name(tmp_path):
+    session_df = _session_df(
+        tmp_path, ["20250618_rat_01_r1.1.h264", "20250618_rat_01_r1.10.h264"]
+    )
+    row = _find_video_file(session_df, "20250618_rat_01_r1.1.h264")
+    assert row.full_path == str(tmp_path / "20250618_rat_01_r1.1.h264")
+    assert row.tag_index == 1
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["20250618_rat_01_r1.10.h264"],  # name is a prefix of another camera
+        ["20250618_rat_01_r1.1_old/20250618_rat_02_r1.1.h264"],  # in a dir name
+    ],
+    ids=["other_camera", "directory_name"],
+)
+def test_find_video_file_does_not_match_substrings(tmp_path, names):
+    session_df = _session_df(tmp_path, names)
+    with pytest.raises(FileNotFoundError):
+        _find_video_file(session_df, "20250618_rat_01_r1.1.h264")
+
+
+def test_find_video_file_falls_back_to_other_video_extension(tmp_path):
+    session_df = _session_df(tmp_path, ["20250618_rat_01_r1.1.mp4"])
+    row = _find_video_file(session_df, "20250618_rat_01_r1.1.h264")
+    assert row.full_path == str(tmp_path / "20250618_rat_01_r1.1.mp4")
+
+    # the exact name wins over the other extension
+    session_df = _session_df(tmp_path, ["20250618_rat_01_r1.1.h264"])
+    row = _find_video_file(session_df, "20250618_rat_01_r1.1.h264")
+    assert row.full_path == str(tmp_path / "20250618_rat_01_r1.1.h264")
+
+
+def test_find_video_file_raises_on_multiple_matches(tmp_path):
+    session_df = _session_df(
+        tmp_path, ["20250618_rat_01_r1.1.h264", "copy/20250618_rat_01_r1.1.h264"]
+    )
+    with pytest.raises(ValueError, match="copy"):
+        _find_video_file(session_df, "20250618_rat_01_r1.1.h264")
+
+
+def test_find_camera_hwsync_file(tmp_path):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1.1.videoTimeStamps.cameraHWSync",
+            "20250618_rat_01_r1.2.videoTimeStamps.cameraHWSync",
+            "20250618_rat_02_r2.1.videoTimeStamps.cameraHWSync",
+        ],
+    )
+    assert _find_camera_hwsync_file(session_df, epoch=1, camera_index=2) == str(
+        tmp_path / "20250618_rat_01_r1.2.videoTimeStamps.cameraHWSync"
+    )
+    assert _find_camera_hwsync_file(session_df, epoch=1, camera_index=3) is None
+
+
+def test_find_camera_hwsync_file_raises_on_other_tag_copy(tmp_path):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1.1.videoTimeStamps.cameraHWSync",
+            "old/20250618_rat_01_r1b.1.videoTimeStamps.cameraHWSync",
+        ],
+    )
+    with pytest.raises(ValueError, match="r1b"):
+        _find_camera_hwsync_file(session_df, epoch=1, camera_index=1)
+
+
+def test_find_position_tracking_file_uses_first_camera(tmp_path):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1.2.videoPositionTracking",
+            "20250618_rat_01_r1.1.videoPositionTracking",
+        ],
+    )
+    row = _find_position_tracking_file(session_df, epoch=1)
+    assert row.full_path == str(tmp_path / "20250618_rat_01_r1.1.videoPositionTracking")
+    assert row.tag_index == 1
+    assert _find_position_tracking_file(session_df, epoch=2) is None
+
+
+def test_find_position_tracking_file_raises_on_other_tag_copy(tmp_path):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1.1.videoPositionTracking",
+            "old/20250618_rat_01_r1b.1.videoPositionTracking",
+        ],
+    )
+    with pytest.raises(ValueError, match="r1b"):
+        _find_position_tracking_file(session_df, epoch=1)
