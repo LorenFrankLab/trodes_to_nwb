@@ -1225,17 +1225,6 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self.regressed_systime_parameters = full_io.regressed_systime_parameters
 
         # crop key information to range of interest
-        header_size = None
-        with open(self.filename, mode="rb") as f:
-            while line := f.readline():
-                if b"</Configuration>" in line:
-                    header_size = f.tell()
-                    break
-
-            if header_size is None:
-                raise ValueError(
-                    "SpikeGadgets: the xml header does not contain '</Configuration>'"
-                )
         # Inherit the original memmap object from the full_io object to conserve virtual memory
         if isinstance(full_io._raw_memmap, InsertedMemmap):
             self._raw_memmap = full_io._raw_memmap._raw_memmap
