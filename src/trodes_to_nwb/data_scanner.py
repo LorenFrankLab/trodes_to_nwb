@@ -116,6 +116,11 @@ def get_file_info(path: Path) -> pd.DataFrame:
     )
 
 
+# columns that identify a session file; two files with the same values are
+# indistinguishable to the converters
+SESSION_FILE_KEY = ["date", "animal", "epoch", "tag", "tag_index", "file_extension"]
+
+
 def drop_same_file_duplicates(file_info: pd.DataFrame) -> pd.DataFrame:
     """Drop rows that are links to a file already listed.
 
@@ -133,17 +138,16 @@ def drop_same_file_duplicates(file_info: pd.DataFrame) -> pd.DataFrame:
     pd.DataFrame
         `file_info` with one row per distinct file, in the original order.
     """
-    paths = [Path(path) for path in file_info.full_path]
-    seen = {str(path.resolve()) for path in paths if not path.is_symlink()}
-    keep = []
-    for path in paths:
-        if not path.is_symlink():
-            keep.append(True)
-            continue
-        target = str(path.resolve())
-        keep.append(target not in seen)
-        seen.add(target)
-    return file_info[keep]
+    # only rows sharing a session-file key can be links to each other; checking
+    # just those avoids a filesystem lookup per file (slow on network storage)
+    candidates = file_info.duplicated(SESSION_FILE_KEY, keep=False).to_numpy()
+    paths = [Path(path) for path in file_info.full_path[candidates]]
+    is_link = pd.Series([path.is_symlink() for path in paths], dtype=bool)
+    target = pd.Series([str(path.resolve()) for path in paths], dtype=object)
+    redundant = is_link & (target.isin(target[~is_link]) | target.duplicated())
+    drop = candidates.copy()
+    drop[candidates] = redundant.to_numpy()
+    return file_info[~drop]
 
 
 def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
@@ -167,14 +171,13 @@ def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
         If two or more files share the same date, animal, epoch, tag,
         tag index and file extension. The message lists their paths.
     """
-    key = ["date", "animal", "epoch", "tag", "tag_index", "file_extension"]
     data_files = file_info[file_info.file_extension != ".yml"]
-    duplicates = data_files[data_files.duplicated(key, keep=False)]
+    duplicates = data_files[data_files.duplicated(SESSION_FILE_KEY, keep=False)]
     if duplicates.empty:
         return
     groups = "\n\n".join(
         "\n".join(f"  {path}" for path in group.full_path)
-        for _, group in duplicates.groupby(key)
+        for _, group in duplicates.groupby(SESSION_FILE_KEY)
     )
     raise ValueError(
         "Found multiple files that map to the same session file (same date, "

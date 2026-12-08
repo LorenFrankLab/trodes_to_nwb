@@ -75,8 +75,16 @@ def test_metadata_yml_files_are_not_checked(tmp_path):
     check_for_duplicate_files(get_file_info(tmp_path))
 
 
-def test_create_nwbs_raises_on_duplicate_files(tmp_path, monkeypatch):
+@pytest.mark.parametrize("n_workers", [1, 2])
+def test_create_nwbs_raises_on_duplicate_files(tmp_path, monkeypatch, n_workers):
     monkeypatch.chdir(tmp_path)  # conversion writes its log to the cwd
+    # with n_workers > 1, errors inside a session are only printed, so the
+    # check must run before any worker starts
+    monkeypatch.setattr(
+        trodes_to_nwb.convert,
+        "Client",
+        lambda **_: pytest.fail("workers started before the duplicate check"),
+    )
     # no .rec: an empty one would make header parsing hang if the check
     # were bypassed, instead of failing the test
     files = [name for name in SESSION_FILES if not name.endswith(".rec")]
@@ -84,7 +92,7 @@ def test_create_nwbs_raises_on_duplicate_files(tmp_path, monkeypatch):
     _touch(tmp_path / "aborted_attempt", ["20250618_rat_01_r1.1.h264"])
 
     with pytest.raises(ValueError, match="aborted_attempt"):
-        create_nwbs(tmp_path, output_dir=str(tmp_path / "out"))
+        create_nwbs(tmp_path, output_dir=str(tmp_path / "out"), n_workers=n_workers)
 
 
 def test_links_to_the_same_file_are_not_duplicates(tmp_path):
@@ -100,40 +108,3 @@ def test_links_to_the_same_file_are_not_duplicates(tmp_path):
     videos = file_info[file_info.file_extension == ".h264"].full_path
     assert list(videos) == [str(tmp_path / "20250618_rat_01_r1.1.h264")]
     assert len(file_info) == len(SESSION_FILES)
-
-
-class _SerialClient:
-    """Stands in for dask's Client: runs each task in-process, in order."""
-
-    def __init__(self, *args, **kwargs):
-        pass
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def map(self, func, items, **kwargs):
-        return [_Done(func, item) for item in items]
-
-
-class _Done:
-    def __init__(self, func, item):
-        self.func, self.item = func, item
-
-    def result(self):
-        return self.func(self.item)
-
-
-def test_create_nwbs_parallel_raises_on_duplicate_files(tmp_path, monkeypatch):
-    # with n_workers > 1, errors inside a session are only printed, so the
-    # check must run before the sessions are handed to the workers
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(trodes_to_nwb.convert, "Client", _SerialClient)
-    files = [name for name in SESSION_FILES if not name.endswith(".rec")]
-    _touch(tmp_path, files + ["20250618_rat_metadata.yml"])
-    _touch(tmp_path / "aborted_attempt", ["20250618_rat_01_r1.1.h264"])
-
-    with pytest.raises(ValueError, match="aborted_attempt"):
-        create_nwbs(tmp_path, output_dir=str(tmp_path / "out"), n_workers=2)
