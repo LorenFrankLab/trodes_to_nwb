@@ -8,7 +8,7 @@ from trodes_to_nwb.tests.utils import data_path
 
 # Define the expected path to the test file
 # Adjust filename if necessary based on your test_data content
-TEST_REC_FILE = data_path / "20230622_sample_01_a.rec"
+TEST_REC_FILE = data_path / "20230622_sample_01_a1.rec"
 
 
 @pytest.fixture(scope="module")
@@ -55,7 +55,7 @@ def test_parse_header_properties(raw_io):
     # These expected values depend on the specific TEST_REC_FILE header
     # You may need to adjust them after inspecting your test file's header
     expected_sampling_rate = 30000.0
-    expected_num_ephys_channels = 32  # Example from file
+    expected_num_ephys_channels = 128  # 32 tetrodes x 4 channels (header numChannels)
     expected_stream_ids = [
         "ECU_digital",
         "ECU_analog",
