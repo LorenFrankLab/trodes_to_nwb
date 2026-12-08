@@ -340,12 +340,6 @@ def _convert_session(session_item, **kwargs):
         _create_nwb(session, session_df, **kwargs)
         return None
     except Exception as e:
-        # logger.exception records the full traceback in the per-session log so a
-        # failure deep in the ephys/HDF5/metadata stack is debuggable; the
-        # returned repr (type + message) feeds the aggregated summary. The broad
-        # except is deliberate batch resilience -- one bad session must not abort
-        # the others -- so programming errors surface as failures too, but the
-        # logged traceback distinguishes them from data errors.
         logger.exception(f"Conversion FAILED for session {session}")
         return (session, repr(e))
 
