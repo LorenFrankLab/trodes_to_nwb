@@ -600,11 +600,14 @@ def get_video_timestamps(video_timestamps_filepath: Path) -> np.ndarray:
 
 
 def _get_position_timestamps_ptp(
-    video_timestamps: pd.DataFrame, logger: logging.Logger
+    video_timestamps: pd.DataFrame,
+    logger: logging.Logger,
+    position_timestamps_filepath: Path,
 ) -> pd.DataFrame:
     """
-    Processes video timestamps using PTP logic. Sets index to PTP time (seconds)
-    and removes initial frames before the timing pause.
+    Processes video timestamps using PTP logic. Sets index to PTP time (seconds),
+    removes initial frames before the timing pause, and trims leading/trailing
+    video frames that have no matching position tracking.
 
     Parameters
     ----------
@@ -613,6 +616,8 @@ def _get_position_timestamps_ptp(
         Index is typically Trodes time (sample count).
     logger : logging.Logger
         Logger instance.
+    position_timestamps_filepath : Path
+        Path to the camera timestamps file, used in error messages.
 
     Returns
     -------
@@ -623,6 +628,9 @@ def _get_position_timestamps_ptp(
     ------
     KeyError
         If 'HWTimestamp' column is missing from the input DataFrame.
+    ValueError
+        If no video frame matches any position-tracking row, or if the PTP
+        timestamps that would be written are not strictly increasing.
     """
     if "HWTimestamp" not in video_timestamps.columns:
         raise KeyError(
@@ -636,15 +644,6 @@ def _get_position_timestamps_ptp(
     if datetime.datetime.fromtimestamp(ptp_timestamps[0]).year < 2000:
         logger.warning(
             "PTP timestamps correspond to a time earlier than 2000. This may be due to a PTP clock reset."
-        )
-    # Downstream consumers (e.g. Spyglass) assume strictly increasing position
-    # timestamps; warn rather than silently writing a backward jump or a stalled
-    # (duplicate) timestamp. `is_monotonic_increasing` is non-strict, so check
-    # diffs > 0 to also catch duplicates, matching the ephys guard.
-    if ptp_timestamps.size > 1 and not np.all(np.diff(ptp_timestamps.values) > 0):
-        logger.warning(
-            "PTP timestamps are not strictly increasing. This may be due to a "
-            "PTP clock reset and can break downstream epoch/position handling."
         )
 
     video_timestamps = video_timestamps.drop(
@@ -682,30 +681,47 @@ def _get_position_timestamps_ptp(
             "Less than 2 timestamps remain after PTP pause removal; cannot estimate frame rate."
         )
 
-    # Video frames with no matching position tracking (the camera can keep
-    # running after online/offline tracking stops) arrive from the upstream
-    # left-merge as NaN for every position column. Drop ONLY those fully
-    # unmatched frames: rows where just one LED is missing, or interior
-    # single-frame dropouts, are preserved so trajectories are not silently
-    # elided. (The non-PTP path removes unmatched frames separately, by
-    # sample-count membership, not by NaN.)
+    # Video frames with no matching position tracking arrive from the upstream
+    # left-merge as NaN in every position column (tracking columns are integers,
+    # so NaN can only come from the merge). Tracking can start after or stop
+    # before the camera, so trim only the leading and trailing runs of unmatched
+    # frames. Interior unmatched frames (e.g. offline tracking skipping frames
+    # labeled bad) are kept as NaN rows, as in the non-PTP path.
     position_columns = [
         c for c in ("xloc", "yloc", "xloc2", "yloc2") if c in video_timestamps.columns
     ]
     if position_columns:
-        unmatched = video_timestamps[position_columns].isna().all(axis=1)
-        if unmatched.any():
-            dropped_frames = (
-                video_timestamps.loc[unmatched, "video_frame_ind"].tolist()
-                if "video_frame_ind" in video_timestamps.columns
-                else "unknown"
+        is_matched = ~video_timestamps[position_columns].isna().all(axis=1).to_numpy()
+        if not is_matched.any():
+            raise ValueError(
+                f"No video frame in {position_timestamps_filepath} (after "
+                "acquisition-pause removal) matches any row of its position "
+                "tracking file. Check that the tracking file belongs to this video."
             )
+        first_matched, last_matched = np.flatnonzero(is_matched)[[0, -1]]
+        n_leading = int(first_matched)
+        n_trailing = len(is_matched) - 1 - int(last_matched)
+        if n_leading or n_trailing:
             logger.warning(
-                f"Dropping {int(unmatched.sum())} PTP video frame(s) with no "
-                "matching position tracking (all position columns NaN); "
-                f"video_frame_ind={dropped_frames}."
+                f"Trimming {n_leading} leading and {n_trailing} trailing PTP video "
+                "frame(s) with no matching position tracking from "
+                f"{position_timestamps_filepath}."
             )
-            video_timestamps = video_timestamps[~unmatched]
+        video_timestamps = video_timestamps.iloc[first_matched : last_matched + 1]
+
+    # Downstream consumers (e.g. Spyglass) assume strictly increasing position
+    # timestamps, so check the timestamps that are actually written.
+    time_diff = np.diff(video_timestamps.index.to_numpy())
+    if not np.all(time_diff > 0):
+        first_bad = int(np.flatnonzero(time_diff <= 0)[0])
+        raise ValueError(
+            f"PTP timestamps in {position_timestamps_filepath} are not strictly "
+            f"increasing: time {video_timestamps.index[first_bad]:.6f} s (video "
+            f"frame {video_timestamps['video_frame_ind'].iloc[first_bad]}) is "
+            f"followed by {video_timestamps.index[first_bad + 1]:.6f} s (video "
+            f"frame {video_timestamps['video_frame_ind'].iloc[first_bad + 1]}). "
+            "This may be due to a PTP clock reset."
+        )
 
     return video_timestamps
 
@@ -913,7 +929,9 @@ def get_position_timestamps(
         pass
 
     if ptp_enabled:
-        return _get_position_timestamps_ptp(video_timestamps, logger)
+        return _get_position_timestamps_ptp(
+            video_timestamps, logger, position_timestamps_filepath
+        )
     else:
         return _get_position_timestamps_no_ptp(
             rec_dci_timestamps,
