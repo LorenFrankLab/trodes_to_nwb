@@ -111,6 +111,24 @@ def _get_file_paths(df: pd.DataFrame, file_extension: str) -> list[str]:
     return df.loc[df.file_extension == file_extension].full_path.to_list()
 
 
+def _warn_combined_rec_files(session_df: pd.DataFrame, logger: logging.Logger) -> None:
+    """Warn for each epoch whose recording combines several .rec files.
+
+    That is expected for a recording split across files, but it is also what
+    happens to a stray or aborted recording left in the data folder under a
+    different tag, so make it visible.
+    """
+    rec_files = session_df[session_df.file_extension == ".rec"]
+    for epoch, epoch_files in rec_files.groupby("epoch"):
+        if len(epoch_files) > 1:
+            logger.warning(
+                f"WARNING: epoch {epoch} combines {len(epoch_files)} .rec files "
+                "into one recording. This is expected only for a recording split "
+                "across files; move any other recording out of the data folder:\n"
+                + "\n".join(f"  {path}" for path in epoch_files.full_path)
+            )
+
+
 def check_file_timing(filepaths: list[str], logger: logging.Logger):
     """Check that the timing of the given files is consistent
 
@@ -318,6 +336,7 @@ def _create_nwb(
     logger.info(f"Creating NWB file for session: {session}")
     rec_filepaths = _get_file_paths(session_df, ".rec")
     logger.info(f"\trec_filepaths: {rec_filepaths}")
+    _warn_combined_rec_files(session_df, logger)
     check_file_timing(rec_filepaths, logger)
 
     logger.info("CREATING REC DATA ITERATORS")

@@ -96,6 +96,17 @@ Developers should install from source.
     )
     ```
 
+    Before converting, check which files will be used. The data folder is searched recursively, and every file whose name matches a session epoch is used for it; all `.rec` files of an epoch are combined into one recording (for a recording split across files). A stray or aborted recording left in a subfolder, even under a different tag, would be combined too. `describe_sessions` lists the files per epoch without converting, and notes epochs that combine several `.rec` files or draw files from several folders:
+
+    ```python
+    from trodes_to_nwb.session_report import describe_sessions
+
+    report = describe_sessions(path, query_expression=None)
+    print(report[report.notes != ""].to_string())  # epochs worth a look
+    ```
+
+    Move any recording that doesn't belong out of the data folder (renaming it doesn't exclude it). The conversion also prints a warning for each epoch that combines several `.rec` files.
+
     For the example directory structure above, the path would look like this:
 
     ```python
