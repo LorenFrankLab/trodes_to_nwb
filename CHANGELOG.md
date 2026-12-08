@@ -8,6 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Raise (naming the file) on non-increasing ephys or PTP position timestamps instead of warning; trim only leading/trailing PTP video frames with no position tracking; fix IndexError when no PTP acquisition pause is found #172
 
 ### Optogenetics
 
