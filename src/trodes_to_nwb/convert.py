@@ -38,7 +38,7 @@ from trodes_to_nwb.convert_yaml import (
     initialize_nwb,
     load_metadata,
 )
-from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.data_scanner import check_for_duplicate_files, get_file_info
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 NANOSECONDS_PER_SECOND = 1e9
@@ -307,6 +307,11 @@ def _create_nwb(
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
 
     logger.info(f"Creating NWB file for session: {session}")
+    try:
+        check_for_duplicate_files(session_df)
+    except ValueError:
+        logger.exception("ERROR:")
+        raise
     rec_filepaths = _get_file_paths(session_df, ".rec")
     logger.info(f"\trec_filepaths: {rec_filepaths}")
     check_file_timing(rec_filepaths, logger)

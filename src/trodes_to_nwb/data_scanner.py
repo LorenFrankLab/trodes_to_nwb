@@ -114,3 +114,38 @@ def get_file_info(path: Path) -> pd.DataFrame:
         .dropna(how="all")
         .astype({"date": int, "epoch": int, "tag_index": int})
     )
+
+
+def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
+    """Raise if more than one file maps to the same session file.
+
+    Because the data directory is scanned recursively, a copy of a file in a
+    subdirectory (e.g. an aborted recording attempt) is indistinguishable from
+    the original by name. The converters would then silently mix files from
+    both. Metadata ``.yml`` files are excluded; their names do not encode a
+    unique key, and exactly one per session is required during conversion.
+
+    Parameters
+    ----------
+    file_info : pd.DataFrame
+        Output of `get_file_info`, possibly restricted to one session.
+
+    Raises
+    ------
+    ValueError
+        If two or more files share the same date, animal, epoch, tag,
+        tag index and file extension. The message lists their paths.
+    """
+    key = ["date", "animal", "epoch", "tag", "tag_index", "file_extension"]
+    data_files = file_info[file_info.file_extension != ".yml"]
+    duplicates = data_files[data_files.duplicated(key, keep=False)]
+    if duplicates.empty:
+        return
+    groups = "\n\n".join(
+        "\n".join(f"  {path}" for path in group.full_path)
+        for _, group in duplicates.groupby(key)
+    )
+    raise ValueError(
+        "Found multiple files with the same name in different directories. "
+        "Move or remove the extra copies so each file is unique:\n" + groups
+    )

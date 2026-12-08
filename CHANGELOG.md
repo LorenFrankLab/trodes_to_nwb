@@ -8,6 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Raise an error when the same session file name exists in more than one subfolder, instead of silently using one of them #204
 
 ### Optogenetics
 

@@ -42,7 +42,7 @@ Developers should install from source.
 
 ## Usage
 
-1. Place your files in a folder. Subfolders are okay. The files with the following extensions should be in your directory:
+1. Place your files in a folder. Subfolders are okay, but each file name must be unique across them: if the same file name appears in more than one subfolder (e.g. a copy of an aborted recording attempt), conversion stops with an error listing the copies. Move the extra copies out of the folder before converting. The files with the following extensions should be in your directory:
     + `.rec`: binary file containing the ephys recording, accelerometer, gyroscope, magnetometer, DIO data, header
     + `.videoPositionTracking`:  trodes tracked position (optional)
     + `.h264`: video file
