@@ -8,6 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Pin `ndx-ophys-devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports
 
 ### Optogenetics
 
