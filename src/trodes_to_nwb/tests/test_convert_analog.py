@@ -176,6 +176,7 @@ def test_ecu_analog_iterator_default_channel_order_uses_header_ids():
     # The default channel order used to be np.arange(n_channel), which only works
     # for streams whose channel IDs are numeric strings. ECU_analog IDs are names
     # like "ECU_Ain1", so default construction should use the header IDs.
+    # Multi-sample slices keep this independent of the single-sample read fix.
     rec_file = data_path / "20230622_sample_01_a1.rec"
     rec_dci = RecFileDataChunkIterator(
         [rec_file],
@@ -183,11 +184,51 @@ def test_ecu_analog_iterator_default_channel_order_uses_header_ids():
         is_analog=True,
     )
 
-    assert rec_dci._get_data((slice(0, 1), slice(0, 1))).shape == (1, 1)
-    assert rec_dci._get_data((slice(0, 1), slice(0, rec_dci.n_channel))).shape == (
-        1,
+    assert rec_dci._get_data((slice(0, 2), slice(0, 1))).shape == (2, 1)
+    assert rec_dci._get_data((slice(0, 2), slice(0, rec_dci.n_channel))).shape == (
+        2,
         rec_dci.n_channel,
     )
+
+
+def _ecu_analog_reference(rec_dci, rec_file, rows):
+    """ECU_analog data read independently of the iterator's channel mapping.
+
+    The non-multiplexed columns are the header's ECU analog channels, in header
+    order, decoded straight from their byte offsets in the raw packets; the
+    multiplexed channels follow, in ``multiplexed_channel_xml`` order.
+
+    Parameters
+    ----------
+    rec_dci : RecFileDataChunkIterator
+        Single-file ECU_analog iterator (supplies the raw packets).
+    rec_file : Path
+        The .rec file the iterator was built from.
+    rows : np.ndarray, shape (n_rows,)
+        Packet indices to read.
+
+    Returns
+    -------
+    np.ndarray, shape (n_rows, n_ecu_analog + n_multiplexed)
+    """
+    hconf = convert_rec_header.read_header(rec_file).find("HardwareConfiguration")
+    ecu_start = 1  # each packet begins with a 0x55 sync byte
+    for device in hconf:
+        if device.attrib["name"] == "ECU":
+            ecu = device
+            break
+        ecu_start += int(device.attrib["numBytes"])
+    packets = np.asarray(rec_dci.neo_io[0]._raw_memmap[rows])
+    analog = []
+    for channel in ecu:
+        if channel.attrib["dataType"] != "analog":
+            continue
+        byte = ecu_start + int(channel.attrib["startByte"])
+        # each analog sample is a little-endian int16 at (byte, byte + 1)
+        sample_bytes = np.ascontiguousarray(packets[:, byte : byte + 2])
+        analog.append(sample_bytes.view("<i2")[:, 0])
+    multiplexed = rec_dci.neo_io[0].get_analogsignal_multiplexed()[rows]
+    return np.column_stack(analog + [multiplexed])
 
 
 def test_ecu_analog_iterator_open_ended_channel_slices():
@@ -197,40 +238,8 @@ def test_ecu_analog_iterator_open_ended_channel_slices():
         stream_id="ECU_analog",
         is_analog=True,
     )
+    assert rec_dci.conversion == 1.0
     total_time, total_channels = rec_dci._get_maxshape()
-
-    def expected_from_raw(time_slice, channel_slice):
-        start, stop, _ = time_slice.indices(total_time)
-        requested_channels = np.arange(total_channels)[channel_slice]
-        if stop <= start:
-            return np.empty((0, len(requested_channels)), dtype=np.int16)
-
-        physical_channels = requested_channels[requested_channels < rec_dci.n_channel]
-        channel_ids = [
-            str(channel)
-            for channel in np.asarray(rec_dci.nwb_hw_channel_order)[physical_channels]
-        ]
-        raw_data = rec_dci.neo_io[0].get_analogsignal_chunk(
-            block_index=rec_dci.block_index,
-            seg_index=rec_dci.seg_index,
-            i_start=start,
-            i_stop=stop,
-            stream_index=rec_dci.stream_index,
-            channel_ids=channel_ids,
-        )
-
-        physical_lookup = {
-            int(channel): index for index, channel in enumerate(physical_channels)
-        }
-        return_indices = [
-            (
-                physical_lookup[int(channel)]
-                if channel < rec_dci.n_channel
-                else len(physical_channels) + int(channel) - rec_dci.n_channel
-            )
-            for channel in requested_channels
-        ]
-        return (raw_data[:, return_indices] * rec_dci.conversion).astype("int16")
 
     channel_slices = [
         slice(None),
@@ -246,8 +255,10 @@ def test_ecu_analog_iterator_open_ended_channel_slices():
         slice(total_time, total_time),
     ]
     for time_slice in time_slices:
+        reference = _ecu_analog_reference(
+            rec_dci, rec_file, np.arange(total_time)[time_slice]
+        )
+        assert reference.shape[1] == total_channels
         for channel_slice in channel_slices:
             data = rec_dci._get_data((time_slice, channel_slice))
-            np.testing.assert_array_equal(
-                data, expected_from_raw(time_slice, channel_slice)
-            )
+            np.testing.assert_array_equal(data, reference[:, channel_slice])
