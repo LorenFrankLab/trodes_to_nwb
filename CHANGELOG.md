@@ -8,6 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- `get_file_info` raises, listing each file, when a Trodes file (`.rec`, `.h264`, position, sync, statescript, `.videoTimeStamps`) does not follow `{date}_{animal}_{epoch}_{tag}.{ext}` instead of skipping it or crashing; non-conforming `.yml`, `.trackgeometry` and `.mp4` files are skipped and logged #170
 
 ### Optogenetics
 

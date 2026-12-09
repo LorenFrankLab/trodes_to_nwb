@@ -1,13 +1,13 @@
 """Filename-parsing robustness tests for ``data_scanner``.
 
-Filename parsing uses a strict token split: animal names may not contain ``_``,
-and a file that *looks like* a botched session recording (a session-data
-extension and a leading ``YYYYMMDD`` date) aborts the scan loudly rather than
-being silently skipped, while genuine non-session files (auxiliary configs,
-un-dated fixtures) are ignored with a warning. These tests pin those
-behaviours, including that one stray/misnamed file does not crash the scan of
-the whole directory. The scanner only reads file *names*, so empty placeholder
-files are sufficient.
+Filename parsing uses a strict token split: animal names may not contain ``_``.
+A Trodes-written file (``.rec``, ``.h264``, position, sync, statescript,
+``.videoTimeStamps``) that does not follow the naming convention aborts the
+scan with an error listing every such file, rather than being silently
+skipped. Files of extensions shared with non-session files (``.yml`` probe and
+device configs, ``.trackgeometry``, ``.mp4`` from other tools) are skipped and
+logged instead. The scanner only reads file *names*, so empty placeholder files
+are sufficient.
 """
 
 import logging
@@ -20,20 +20,29 @@ from trodes_to_nwb.data_scanner import _process_path, get_file_info
 NONE_RESULT = (None, None, None, None, None, None, None)
 
 
-def test_one_misnamed_file_does_not_crash_the_scan(tmp_path):
-    # a valid session ...
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "notadate_sample_01_a1.rec",  # non-integer date
+        "2023O622_sample_01_a1.rec",  # letter O typed for a zero
+        "20260610sample_03_r2.rec",  # missing underscore after the date
+        "2026061sample_03_r2.rec",  # 7-digit date, missing underscore
+        "behavior_only.rec",  # no convention at all
+        "20230622_sample_xx_s1.1.h264",  # non-integer epoch
+        "20230622_sample_01_s1.x.videoTimeStamps",  # non-integer camera index
+        "camera.cameraHWSync",
+        "20230622_sample_01.stateScriptLog",  # missing tag
+    ],
+)
+def test_misnamed_trodes_file_raises(bad_name, tmp_path):
+    # A Trodes-written file that does not parse would be silently left out of
+    # the conversion, so the scan stops and names it.
     (tmp_path / "20230622_sample_01_a1.rec").touch()
     (tmp_path / "20230622_sample_metadata.yml").touch()
-    # ... plus a stray file that previously aborted get_file_info entirely
-    (tmp_path / "notadate_sample_01_a1.rec").touch()
-
-    df = get_file_info(tmp_path)  # must not raise
-
-    names = {Path(p).name for p in df.full_path}
-    assert names == {
-        "20230622_sample_01_a1.rec",
-        "20230622_sample_metadata.yml",
-    }
+    (tmp_path / bad_name).touch()
+    with pytest.raises(ValueError, match="naming convention") as excinfo:
+        get_file_info(tmp_path)
+    assert bad_name in str(excinfo.value)
 
 
 def test_underscore_animal_name_in_rec_raises(tmp_path):
@@ -87,29 +96,30 @@ def test_wrong_token_count_returns_none(bad_name, tmp_path):
     assert _process_path(p) == NONE_RESULT
 
 
-def test_date_prefixed_botched_session_file_raises(tmp_path):
-    # Looks like a session recording (data extension + leading YYYYMMDD date) but
-    # is malformed -- must abort rather than silently dropping the epoch.
+def test_nonconforming_mp4_is_skipped_not_raised(tmp_path, caplog):
+    # .mp4 is also written by other tools (e.g. DeepLabCut labeled videos) into
+    # the same folders, so a non-conforming one is skipped with a warning.
     (tmp_path / "20230622_sample_01_a1.rec").touch()
     (tmp_path / "20230622_sample_metadata.yml").touch()
-    (tmp_path / "20260610sample_03_r2.rec").touch()  # missing underscore after date
-    with pytest.raises(ValueError, match="naming convention"):
-        get_file_info(tmp_path)
-
-
-def test_non_dated_strict_file_is_skipped_not_raised(tmp_path, caplog):
-    # A session-data extension with no leading date is clearly not an attempted
-    # session file (e.g. the behavior_only.rec fixture) -- skip with a warning,
-    # do not abort.
-    (tmp_path / "20230622_sample_01_a1.rec").touch()
-    (tmp_path / "20230622_sample_metadata.yml").touch()
-    (tmp_path / "behavior_only.rec").touch()
+    (tmp_path / "small_robot_3_frame.mp4").touch()
+    (tmp_path / "20230622_sample_01_a1DLC_labeled.mp4").touch()
     with caplog.at_level(logging.WARNING, logger="convert"):
         df = get_file_info(tmp_path)  # must not raise
 
     names = {Path(p).name for p in df.full_path}
-    assert "behavior_only.rec" not in names
-    assert any("ignored" in r.message.lower() for r in caplog.records)
+    assert names == {"20230622_sample_01_a1.rec", "20230622_sample_metadata.yml"}
+    warnings = " ".join(r.message for r in caplog.records)
+    assert "small_robot_3_frame.mp4" in warnings
+    assert "20230622_sample_01_a1DLC_labeled.mp4" in warnings
+
+
+def test_directory_with_a_trodes_extension_is_ignored(tmp_path):
+    # Only files are scanned: a folder whose name ends in a valid extension is
+    # neither parsed nor reported.
+    (tmp_path / "20230622_sample_01_a1.rec").touch()
+    (tmp_path / "20230622_exports.rec").mkdir()
+    df = get_file_info(tmp_path)  # must not raise
+    assert {Path(p).name for p in df.full_path} == {"20230622_sample_01_a1.rec"}
 
 
 def test_auxiliary_and_botched_yaml_are_skipped_not_raised(tmp_path, caplog):
@@ -121,6 +131,7 @@ def test_auxiliary_and_botched_yaml_are_skipped_not_raised(tmp_path, caplog):
     (tmp_path / "20230622_sample_metadata.yml").touch()
     (tmp_path / "tetrode_12.5.yml").touch()  # probe config, not a session file
     (tmp_path / "20230622_metadata.yml").touch()  # date-prefixed but lenient ext
+    (tmp_path / "fsgui_geometry.trackgeometry").touch()  # fsgui track geometry
 
     with caplog.at_level(logging.WARNING, logger="convert"):
         df = get_file_info(tmp_path)  # must not raise
@@ -131,6 +142,7 @@ def test_auxiliary_and_botched_yaml_are_skipped_not_raised(tmp_path, caplog):
     warnings = " ".join(r.message for r in caplog.records)
     assert "tetrode_12.5.yml" in warnings
     assert "20230622_metadata.yml" in warnings
+    assert "fsgui_geometry.trackgeometry" in warnings
 
 
 def test_skipped_files_are_logged_individually(tmp_path, caplog):
@@ -139,13 +151,13 @@ def test_skipped_files_are_logged_individually(tmp_path, caplog):
     (tmp_path / "20230622_sample_01_a1.rec").touch()
     (tmp_path / "20230622_sample_metadata.yml").touch()
     (tmp_path / "tetrode_12.5.yml").touch()
-    (tmp_path / "behavior_only.rec").touch()
+    (tmp_path / "small_robot_3_frame.mp4").touch()
     with caplog.at_level(logging.INFO, logger="convert"):
         get_file_info(tmp_path)
 
     info_messages = [r.message for r in caplog.records if r.levelno == logging.INFO]
     assert any("tetrode_12.5.yml" in m for m in info_messages)
-    assert any("behavior_only.rec" in m for m in info_messages)
+    assert any("small_robot_3_frame.mp4" in m for m in info_messages)
 
 
 def test_empty_animal_name_is_rejected(tmp_path):
@@ -169,30 +181,22 @@ def test_empty_animal_name_is_rejected(tmp_path):
 
 
 def test_all_botched_session_files_are_listed_in_the_error(tmp_path):
-    # The abort collects *every* offending session file (count + sorted listing),
-    # not just the first one it hits.
+    # The abort collects *every* offending session file (count + listing), not
+    # just the first one it hits, and gives each one's full path.
     (tmp_path / "20230622_sample_01_a1.rec").touch()  # valid
     (tmp_path / "20260610sample_03_r2.rec").touch()  # missing separator after date
     (tmp_path / "20230622_my_rat_01_r1.rec").touch()  # underscore in animal name
+    (tmp_path / "behavior_only.rec").touch()  # no convention at all
     with pytest.raises(ValueError) as exc:
         get_file_info(tmp_path)
     message = str(exc.value)
-    assert "2 file(s)" in message
-    assert "20260610sample_03_r2.rec" in message
-    assert "20230622_my_rat_01_r1.rec" in message
-
-
-def test_seven_digit_prefix_botched_file_is_skipped_not_raised(tmp_path):
-    # The raise path requires an 8-digit date prefix; the same botched file with
-    # only 7 leading digits is not session-like, so it is skipped, not raised --
-    # bracketing the _looks_like_session_filename boundary against
-    # test_date_prefixed_botched_session_file_raises (which uses 8 digits).
-    (tmp_path / "20230622_sample_01_a1.rec").touch()
-    (tmp_path / "20230622_sample_metadata.yml").touch()
-    (tmp_path / "2026061sample_03_r2.rec").touch()  # 7-digit prefix
-    df = get_file_info(tmp_path)  # must not raise
-    names = {Path(p).name for p in df.full_path}
-    assert "2026061sample_03_r2.rec" not in names
+    assert "3 Trodes file(s)" in message
+    for name in [
+        "20260610sample_03_r2.rec",
+        "20230622_my_rat_01_r1.rec",
+        "behavior_only.rec",
+    ]:
+        assert str(tmp_path / name) in message
 
 
 def test_output_columns_are_integer_typed(tmp_path):

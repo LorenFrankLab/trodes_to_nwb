@@ -24,51 +24,16 @@ VALID_FILE_EXTENSIONS = [
 # user-facing error message describe the same thing.
 SESSION_FILENAME_CONVENTION = "{date}_{animal}_{epoch}_{tag}.{ext}"
 
-# Extensions produced only as per-session/per-epoch recordings: an unparseable
-# file with one of these and a leading YYYYMMDD date is a botched session file
-# that would silently drop an epoch's data, so the scan aborts loudly.
-SESSION_DATA_EXTENSIONS = {
-    "rec",
-    "videoPositionTracking",
-    "h264",
-    "mp4",
-    "cameraHWSync",
-    "stateScriptLog",
-    "videoTimeStamps",
-}
+# Extensions that other files share: probe and device metadata yamls, fsgui
+# track geometry, and .mp4 videos written by other tools (e.g. DeepLabCut).
+# Those files do not follow the session naming convention, so a non-conforming
+# file with one of these extensions is skipped and logged.
+SHARED_FILE_EXTENSIONS = {"yml", "trackgeometry", "mp4"}
 
-# The remaining valid extensions are shared with auxiliary/config files (probe &
-# device metadata yamls, fsgui track geometry) that legitimately do not follow
-# the convention, so unparseable files there are skipped with a warning. The
-# assert keeps the split exhaustive: adding an extension to VALID_FILE_EXTENSIONS
-# without classifying it here fails at import rather than silently downgrading a
-# botched session file from "abort" to "skip".
-AUXILIARY_FILE_EXTENSIONS = {"yml", "trackgeometry"}
-assert set(VALID_FILE_EXTENSIONS) == SESSION_DATA_EXTENSIONS | AUXILIARY_FILE_EXTENSIONS
-
-DATE_PREFIX_LENGTH = 8  # session names start with a YYYYMMDD date
-
-
-def _looks_like_session_filename(stem: str) -> bool:
-    """Return whether a filename stem looks like an attempted session file.
-
-    Session files are named ``{date}_{animal}_{epoch}_{tag}`` with ``date`` an
-    8-digit ``YYYYMMDD``. Only the leading 8 digits are required (not the
-    trailing underscore), so a missing separator -- e.g.
-    ``20260610sample_03_r2`` -- still counts as an attempted session file and is
-    flagged rather than silently dropped.
-
-    Parameters
-    ----------
-    stem : str
-        Filename stem (name without the final extension).
-
-    Returns
-    -------
-    bool
-        True if the stem starts with an 8-digit date.
-    """
-    return len(stem) >= DATE_PREFIX_LENGTH and stem[:DATE_PREFIX_LENGTH].isdigit()
+# Every other valid extension is written by Trodes for one session epoch. A
+# non-conforming file with one of these would silently drop that epoch's data,
+# so the scan raises. New extensions default to raising.
+TRODES_FILE_EXTENSIONS = set(VALID_FILE_EXTENSIONS) - SHARED_FILE_EXTENSIONS
 
 
 def _process_path(
@@ -160,10 +125,11 @@ def get_file_info(path: Path) -> pd.DataFrame:
     Raises
     ------
     ValueError
-        If a file looks like a session recording (a session-data extension and a
-        leading YYYYMMDD date) but does not match the naming convention.
-        Converting would silently drop that epoch's data, so the scan aborts and
-        lists every offending file.
+        If a file with a Trodes extension (``.rec``, ``.h264``, position, sync,
+        statescript, ``.videoTimeStamps``) does not match the naming
+        convention. Converting would silently drop that epoch's data, so the
+        scan stops and lists every such file. Non-conforming ``.yml``,
+        ``.trackgeometry`` and ``.mp4`` files are skipped and logged instead.
 
     """
     logger = logging.getLogger("convert")
@@ -180,18 +146,18 @@ def get_file_info(path: Path) -> pd.DataFrame:
     # Walk the tree once and keep files whose final extension is recognised,
     # rather than globbing the whole tree once per extension.
     valid_extensions = set(VALID_FILE_EXTENSIONS)
-    paths = [p for p in path.rglob("*") if p.suffix[1:] in valid_extensions]
+    paths = [
+        p for p in path.rglob("*") if p.suffix[1:] in valid_extensions and p.is_file()
+    ]
 
     parsed = []
-    misnamed = []  # botched session files -> abort (would silently drop data)
-    skipped = []  # auxiliary/non-session files -> warn and ignore
+    misnamed = []  # non-conforming Trodes files -> raise (would drop data)
+    skipped = []  # non-conforming files of shared extensions -> log and ignore
     for p in paths:
         row = _process_path(p)
         if row[0] is not None:
             parsed.append(row)
-        elif p.suffix[1:] in SESSION_DATA_EXTENSIONS and _looks_like_session_filename(
-            p.stem
-        ):
+        elif p.suffix[1:] in TRODES_FILE_EXTENSIONS:
             misnamed.append(p)
         else:
             # Log each skipped file individually (in addition to the summary
@@ -202,16 +168,13 @@ def get_file_info(path: Path) -> pd.DataFrame:
             skipped.append(p)
 
     if misnamed:
-        listing = "\n".join(
-            f"  - {p.name}" for p in sorted(misnamed, key=lambda x: x.name)
-        )
+        listing = "\n".join(f"  - {p}" for p in sorted(misnamed))
         raise ValueError(
-            f"{len(misnamed)} file(s) look like session recordings (a session-data "
-            "extension and a leading YYYYMMDD date) but do not match the required "
-            f"naming convention '{SESSION_FILENAME_CONVENTION}' (epoch an integer, "
-            "conventionally zero-padded). Converting would silently skip them and "
-            "drop that recording/video/position data. Rename them to the "
-            f"convention, or move them out of the data directory:\n{listing}"
+            f"{len(misnamed)} Trodes file(s) do not match the naming convention "
+            f"'{SESSION_FILENAME_CONVENTION}' (date YYYYMMDD, animal without '_', "
+            "epoch an integer). Converting would leave out their recording, "
+            "video or position data. Rename them to the convention, or move them "
+            f"out of {path}:\n{listing}"
         )
 
     if skipped:

@@ -15,13 +15,13 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, session_data_path
 
 MICROVOLTS_PER_VOLT = 1e6
 
 
 def test_get_file_info():
-    path_df = get_file_info(data_path)
+    path_df = get_file_info(session_data_path)
     path_df = path_df[
         path_df.animal == "sample"
     ]  # restrict to exclude truncated rec files
@@ -61,9 +61,11 @@ def test_convert_full():
     if not os.path.exists(video_directory):
         os.makedirs(video_directory)
 
-    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
+    exclude_reconfig_yaml = str(
+        session_data_path / "20230622_sample_metadataProbeReconfig.yml"
+    )
     create_nwbs(
-        path=data_path,
+        path=session_data_path,
         device_metadata_paths=device_metadata,
         output_dir=str(data_path),
         n_workers=1,
@@ -108,9 +110,11 @@ def test_convert_full_with_inspector_error(mocker):
     if not os.path.exists(video_directory):
         os.makedirs(video_directory)
 
-    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
+    exclude_reconfig_yaml = str(
+        session_data_path / "20230622_sample_metadataProbeReconfig.yml"
+    )
     create_nwbs(
-        path=data_path,
+        path=session_data_path,
         device_metadata_paths=device_metadata,
         output_dir=str(data_path),
         fs_gui_dir=data_path,

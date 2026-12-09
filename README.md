@@ -53,6 +53,8 @@ Developers should install from source.
 
     (_Note: By default, Trodes saves video-related files (`.h264`, `videoPositionTracking`, `cameraHWSync`) slightly different from this format as `{date}_{animal}_{epoch}_{tag}.{camera number}.{extension}`. This is accepted by this conversion package, and used to match camera to position tracking in epochs with mulitple cameras_)
 
+    The animal name may not contain `_`. If a Trodes file (`.rec`, `.h264`, `.videoPositionTracking`, `.cameraHWSync`, `.stateScriptLog`, `.videoTimeStamps`) in the data directory does not follow this format, conversion stops with an error listing it, so that its data is not silently left out. Rename it, or move it out of the directory. Other files that do not follow the format (probe `.yml` files, `.trackgeometry`, `.mp4` from other tools) are skipped and logged.
+
 2. Create a metadata yaml file for each recording session. We **HIGHLY** recommend using the [NWB YAML Creator](https://lorenfranklab.github.io/rec_to_nwb_yaml_creator/) to create the metadata yaml file to ensure compatability and correct format. You can also see this [example metadata yaml file](src/trodes_to_nwb/tests/test_data/20230622_sample_metadata.yml).
 
     The metadata yaml file should be named `{date}_{animal}_metadata.yml` where date is in the `YYYYMMDD` format and placed in the same directory as the `.rec` files.
