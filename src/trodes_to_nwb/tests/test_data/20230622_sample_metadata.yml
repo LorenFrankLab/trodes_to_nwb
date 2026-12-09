@@ -55,11 +55,11 @@ tasks:
 associated_files:
   - name: associated1.txt
     description: good file
-    path: path/
+    path: associated1.txt
     task_epochs: 1
   - name: associated2.txt
     description: good file
-    path: path/
+    path: associated2.txt
     task_epochs: 2
 associated_video_files:
   - name: 20230622_sample_01_a1.1.h264

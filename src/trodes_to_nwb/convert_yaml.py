@@ -7,6 +7,7 @@ import logging
 import uuid
 from copy import deepcopy
 from datetime import datetime
+from pathlib import Path
 from xml.etree import ElementTree
 
 import pandas as pd
@@ -47,7 +48,9 @@ def load_metadata(
     Returns
     -------
     tuple[dict, list[dict]]
-        The yaml generator metadata and list of device metadatas.
+        The yaml generator metadata and list of device metadatas. Relative
+        ``associated_files`` paths are resolved against the folder of
+        ``metadata_path``.
     """
     metadata = None
     with open(metadata_path) as stream:
@@ -66,6 +69,8 @@ def load_metadata(
     if metadata["associated_files"] is not None:
         for file in metadata["associated_files"]:
             file["task_epochs"] = [file["task_epochs"]]
+            # relative to the metadata file, not the current working directory
+            file["path"] = str(Path(metadata_path).parent / file["path"])
     if metadata["associated_video_files"] is not None:
         for file in metadata["associated_video_files"]:
             file["task_epochs"] = [file["task_epochs"]]
@@ -414,6 +419,28 @@ def add_tasks(nwbfile: NWBFile, metadata: dict) -> None:
         nwbfile.processing["tasks"].add(task)
 
 
+def check_associated_files(metadata: dict) -> None:
+    """Raise if a file listed in the metadata's ``associated_files`` is missing.
+
+    Parameters
+    ----------
+    metadata : dict
+        Session metadata, as returned by `load_metadata`.
+
+    Raises
+    ------
+    FileNotFoundError
+        If a listed path is not an existing file. The message names the entry,
+        its epochs and the path.
+    """
+    for file in metadata.get("associated_files") or []:
+        if not Path(file["path"]).is_file():
+            raise FileNotFoundError(
+                f"Associated file {file['name']!r} for epoch(s) "
+                f"{file['task_epochs']} not found at {file['path']}"
+            )
+
+
 def add_associated_files(nwbfile: NWBFile, metadata: dict) -> None:
     """Adds associated files processing module. Reads in file referenced in metadata and stores in processing
 
@@ -423,24 +450,20 @@ def add_associated_files(nwbfile: NWBFile, metadata: dict) -> None:
         nwb file being assembled
     metadata : dict
         metadata from the yaml generator
+
+    Raises
+    ------
+    FileNotFoundError
+        If a file listed in ``associated_files`` does not exist.
     """
     if "associated_files" not in metadata:
         return
 
-    logger = logging.getLogger("convert")
+    check_associated_files(metadata)
     associated_files = []
     for file in metadata["associated_files"]:
-        # read file content
-        content = ""
-        try:
-            with open(file["path"]) as open_file:
-                content = open_file.read()
-        except FileNotFoundError as err:
-            logger.info(f"ERROR: associated file {file['path']} does not exist")
-            logger.info(str(err))
-        except OSError as err:
-            logger.info(f"ERROR: Cannot read file at {file['path']}")
-            logger.info(str(err))
+        with open(file["path"]) as open_file:
+            content = open_file.read()
         # convert task epoch values into strings
         task_epochs = "".join([str(element) + ", " for element in file["task_epochs"]])
         associated_files.append(
