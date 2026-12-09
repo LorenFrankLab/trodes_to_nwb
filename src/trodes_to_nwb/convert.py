@@ -247,10 +247,12 @@ def create_nwbs(
         default ``(-0.25, 0.10)``. The header's PTP flag does not mean the
         camera clock was on PTP time, so every frame is checked. Frames that
         are not on PTP time (camera clock in 1970 or outside this window) are
-        timed from the .rec clock: their arrival time plus the camera's latency
-        (the median difference of the file's frames on PTP time), accurate to a
-        few ms. A camera file with too few frames on PTP time to estimate its
-        latency is timed by arrival time alone, 40-100 ms late. These frames
+        timed from the .rec clock: a straight line through their arrival
+        times against their camera clock, robust to late arrivals, plus the
+        camera's latency (the median difference of the file's frames on PTP
+        time), accurate to under 1 ms plus the latency's error. A camera file
+        with too few frames on PTP time to estimate its latency is timed by the
+        line alone, 40-100 ms late. These frames
         are listed in ``nwbfile.intervals["camera_timing_fallback"]`` and noted
         in the descriptions of the camera's position and video series. On
         2,733 lab camera files with a steady offset, 2,615 form one band from
