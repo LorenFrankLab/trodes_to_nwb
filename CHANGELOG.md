@@ -9,6 +9,7 @@
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
 - Fix electrodes table `ntrode_id` and `bad_channel` when an electrode group has several ntrodes: each electrode now takes them from the ntrode whose `map` contains it, and `bad_channels` are read as ntrode-local `map` keys. Inconsistent channel maps now raise a `ValueError` naming the metadata file #219
+- Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
 - Fix electrodes table `ref_elect_id` when an electrode group has several ntrodes: each electrode now takes the reference (`refNTrodeID`, `refChan`) of its own ntrode instead of the group's last ntrode. A reference to an ntrode or channel that does not exist now raises a `ValueError` naming the header file #223
 
 ### Optogenetics
