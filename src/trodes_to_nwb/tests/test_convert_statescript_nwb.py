@@ -267,3 +267,21 @@ def test_add_statescript_missing_file_skips_epoch(caplog):
     table_df = _statescript_df(nwbfile)
     assert set(table_df["epoch"]) == {1}
     assert "failed to read/parse" in caplog.text
+
+
+def test_add_statescript_without_dio_state_lines_writes(tmp_path):
+    """No `<ts> <int> <int>` line in any log leaves the DIO list columns empty;
+    they must still have an integer dtype so the file can be written."""
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_text("1722349 DOWN 2\n1722379 UP 2\n1722380 count = 3\n")
+    nwbfile = _empty_nwb()
+    add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
+
+    nwb_path = tmp_path / "no_dio_state_lines.nwb"
+    with NWBHDF5IO(nwb_path, mode="w") as io:
+        io.write(nwbfile)
+    with NWBHDF5IO(nwb_path, mode="r") as io:
+        table = io.read().processing["behavior"]["statescript_events"]
+        for column in ("active_DIO_inputs", "active_DIO_outputs"):
+            assert table[column].target.data.dtype == np.int64
+            assert [len(row) for row in table[column][:]] == [0, 0, 0]

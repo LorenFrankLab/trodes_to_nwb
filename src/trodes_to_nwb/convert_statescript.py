@@ -789,6 +789,11 @@ def _add_statescript_table(nwbfile: NWBFile, events_df: pd.DataFrame) -> Dynamic
                 for column in columns
             }
         )
+    # The flattened DIO pin lists are empty when no log has a `<ts> <int> <int>`
+    # line; give them an explicit dtype so the empty dataset can be written.
+    for column in _STATESCRIPT_LIST_COLUMNS:
+        if column in columns:
+            table[column].target.transform(lambda d: np.asarray(d, dtype=np.int64))
 
     nwbfile.processing["behavior"].add(table)
     return table
