@@ -117,6 +117,39 @@ def test_trodes_sample_count_iterator_is_subscriptable():
         iterator[[0, 1]]
 
 
+def test_trodes_sample_count_iterator_edge_slices_match_numpy():
+    # Reversed, empty, out-of-range, and open-ended step-1 slices must follow
+    # numpy's slicing semantics (e.g. a reversed slice is empty, not an error).
+    recfile = [
+        data_path / "20230622_sample_01_a1.rec",
+        data_path / "20230622_sample_02_a1.rec",
+    ]
+    rec_dci = RecFileDataChunkIterator(recfile, stream_id="trodes")
+    expected = np.concatenate(
+        [io.get_analogsignal_timestamps(0, None) for io in rec_dci.neo_io]
+    )
+    iterator = _TrodesSampleCountIterator(rec_dci.neo_io)
+    n = expected.shape[0]
+
+    keys = [
+        slice(10, 5),  # reversed
+        slice(-5, -10),  # reversed, negative bounds
+        slice(n, 0),  # reversed, full span
+        slice(5, 5),  # empty
+        slice(n, n + 5),  # starts at the end
+        slice(n + 10, None),  # starts past the end
+        slice(-n - 10, 5),  # starts before the beginning
+        slice(None, -3),
+        slice(-3, None),
+        slice(None, None),
+        slice(0, n + 100, 1),  # explicit unit step, stop past the end
+    ]
+    for key in keys:
+        got = iterator[key]
+        assert got.dtype == expected.dtype, key
+        np.testing.assert_array_equal(got, expected[key], err_msg=str(key))
+
+
 def test_trodes_sample_count_iterator_streams_in_chunks():
     # Force a small buffer so the iterator yields many chunks: this exercises the
     # actual streaming path (issue #47) and the cross-chunk reconstruction, which

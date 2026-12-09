@@ -53,7 +53,8 @@ class _TrodesSampleCountIterator(GenericDataChunkIterator):
 
     def _get_data(self, selection: tuple) -> np.ndarray:
         start, stop, _ = selection[0].indices(self._total)
-        out = np.empty(stop - start, dtype=np.uint32)
+        # a reversed slice (stop < start) is empty, as in numpy
+        out = np.empty(max(0, stop - start), dtype=np.uint32)
         for i, io in enumerate(self._neo_io):
             file_start = int(self._file_starts[i])
             file_stop = int(self._file_starts[i + 1])
