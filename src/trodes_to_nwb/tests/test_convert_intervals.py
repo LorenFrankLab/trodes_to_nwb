@@ -37,40 +37,51 @@ def test_add_epochs():
     assert len(epochs_df) == 2
     assert list(epochs_df.index) == [0, 1]
     assert list(epochs_df.tags) == [["01_a1"], ["02_a1"]]
-    # Each epoch spans its first to last sample's SysClock time, as in the
-    # rec_to_nwb file -- not from the header's systemTimeAtCreation
-    # (1687474797.888 and 1687474821.109), which precedes the first sample.
-    assert list(epochs_df.start_time) == list(old_epochs_df.start_time)
-    assert list(epochs_df.stop_time) == list(old_epochs_df.stop_time)
+    # Each epoch spans exactly its first to last data timestamp (regressed
+    # SysClock), so it contains every sample it labels -- not from the
+    # header's systemTimeAtCreation (1687474797.888 and 1687474821.109),
+    # which precedes the first sample.
+    file_ends = np.cumsum([io._raw_memmap.shape[0] for io in rec_dci.neo_io])
+    file_starts = np.concatenate([[0], file_ends[:-1]])
+    timestamps = np.asarray(rec_dci.timestamps)
+    np.testing.assert_array_equal(epochs_df.start_time, timestamps[file_starts])
+    np.testing.assert_array_equal(epochs_df.stop_time, timestamps[file_ends - 1])
+    # rec_to_nwb used the raw SysClock, which differs by microseconds
+    np.testing.assert_allclose(
+        epochs_df[["start_time", "stop_time"]],
+        old_epochs_df[["start_time", "stop_time"]],
+        rtol=0,
+        atol=1e-3,
+    )
 
 
 def test_add_epochs_without_sysclock():
-    """Without SysClock, epochs start and stop at the first and last samples'
-    times from Trodes timestamps, which match SysClock."""
+    """Without SysClock, epochs start and stop exactly at the first and last
+    samples' times from Trodes timestamps, which match SysClock."""
     file_info = get_file_info(data_path)
     file_info = file_info[(file_info.animal == "sample") & (file_info.date == 20230622)]
     rec_paths = file_info[file_info.file_extension == ".rec"].full_path.to_list()
     neo_io = []
-    expected = []  # (first, last) sample SysClock time of each epoch's file
+    sysclock_bounds = []  # (first, last) sample SysClock time of each file
+    data_bounds = []  # (first, last) sample time without SysClock
     for path in sorted(rec_paths):
         io = SpikeGadgetsRawIO(filename=path)
         io.parse_header()
         sysclock = io.get_sys_clock(0, None) / NANOSECONDS_PER_SECOND
-        expected.append((sysclock[0], sysclock[-1]))
+        sysclock_bounds.append((sysclock[0], sysclock[-1]))
         io.sysClock_byte = 0  # treat as a recording without SysClock
+        systime = io.get_systime_from_trodes_timestamps(0, None)
+        data_bounds.append((systime[0], systime[-1]))
         neo_io.append(io)
     metadata, _ = load_metadata(data_path / "20230622_sample_metadata.yml", [])
     nwbfile = initialize_nwb(metadata, default_test_xml_tree())
 
     add_epochs(nwbfile, file_info, neo_io)
 
-    epochs_df = nwbfile.epochs.to_dataframe().sort_values("start_time")
-    np.testing.assert_allclose(
-        epochs_df[["start_time", "stop_time"]].to_numpy(),
-        np.array(expected),
-        rtol=0,
-        atol=2e-3,
-    )
+    epochs = nwbfile.epochs.to_dataframe().sort_values("start_time")
+    epochs = epochs[["start_time", "stop_time"]].to_numpy()
+    np.testing.assert_array_equal(epochs, np.array(data_bounds))
+    np.testing.assert_allclose(epochs, np.array(sysclock_bounds), rtol=0, atol=2e-3)
 
 
 def test_add_sample_count():

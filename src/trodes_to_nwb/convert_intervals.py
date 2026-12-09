@@ -11,8 +11,6 @@ from pynwb import NWBFile, TimeSeries
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
-NANOSECONDS_PER_SECOND = 1e9
-
 
 def add_epochs(
     nwbfile: NWBFile,
@@ -43,20 +41,22 @@ def add_epochs(
         logger.info(list(rec_file_list.full_path))
         for io in neo_io:
             if io.filename in list(rec_file_list.full_path):
-                # the file (or split part of a file) spans its first to last
-                # sample
+                # The file (or split part of a file) spans its first to last
+                # sample, timed on the same clock as the data
+                # (RecFileDataChunkIterator.timestamps), so the epoch contains
+                # every sample it labels.
                 n_time = io._raw_memmap.shape[0]
                 if io.sysClock_byte:
-                    file_start_time = io.get_sys_clock(0, 1)[0] / NANOSECONDS_PER_SECOND
-                    file_end_time = (
-                        np.max(io.get_sys_clock(n_time - 1, n_time))
-                        / NANOSECONDS_PER_SECOND
-                    )
+                    if not io.regressed_systime_parameters:
+                        # fit on the whole file, as RecFileDataChunkIterator does
+                        io.get_regressed_systime(0, None)
+                    file_start_time = io.get_regressed_systime(0, 1)[0]
+                    file_end_time = io.get_regressed_systime(n_time - 1, n_time)[0]
                 else:
                     file_start_time = io.get_systime_from_trodes_timestamps(0, 1)[0]
-                    file_end_time = np.max(
-                        io.get_systime_from_trodes_timestamps(n_time - 1, n_time)
-                    )
+                    file_end_time = io.get_systime_from_trodes_timestamps(
+                        n_time - 1, n_time
+                    )[0]
                 if start_time is None or file_start_time < start_time:
                     start_time = float(file_start_time)
                 if end_time is None or file_end_time > end_time:

@@ -15,10 +15,12 @@
     `(first Trodes timestamp - timestampAtCreation) / sampling rate` (1.8 s to
     66.5 s in the test data). Each file has its own delay, so the epochs of a
     session were also shifted relative to each other.
-  - Recordings with SysClock: only `intervals/epochs/start_time` and the
-    `optogenetic_epochs` start times (copied from the epochs) change. They now
-    equal the first sample's SysClock time, as in rec_to_nwb. Data timestamps
-    do not change.
+  - Recordings with SysClock: data timestamps do not change. Epoch start and
+    stop times (and the `optogenetic_epochs` times copied from them) now equal
+    the first and last data timestamps (the regressed SysClock), so each epoch
+    contains every sample it labels. Starts move later by the creation delay
+    (2.2 s and 10.8 s in the test data); stops move by microseconds, from the
+    raw to the regressed SysClock.
 
 ### General
 
