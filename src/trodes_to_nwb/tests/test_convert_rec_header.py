@@ -66,8 +66,9 @@ def test_add_header_device():
     with pytest.raises(
         ValueError,
         match="SpikeGadgets: the xml header does not contain '</Configuration>'",
-    ):
+    ) as excinfo:
         convert_rec_header.read_header(recfile)
+    assert str(recfile) in str(excinfo.value)
 
 
 def test_detect_ptp():

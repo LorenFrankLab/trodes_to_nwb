@@ -40,7 +40,8 @@ def read_header(recfile: Path | str) -> ElementTree.Element:
 
         if header_size is None:
             raise ValueError(
-                "SpikeGadgets: the xml header does not contain '</Configuration>'"
+                "SpikeGadgets: the xml header does not contain '</Configuration>': "
+                f"{recfile}"
             )
 
         f.seek(0)

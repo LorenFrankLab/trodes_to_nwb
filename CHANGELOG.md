@@ -8,7 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
-- Raise instead of hanging when a `.rec` file has no `</Configuration>` header end (empty or truncated) #207
+- Raise an error naming the file, instead of hanging or failing later with an unrelated error, when a `.rec` file is empty, has a truncated header (no `</Configuration>`), or has no complete data packet after the header #207
 
 ### Optogenetics
 

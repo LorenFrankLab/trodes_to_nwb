@@ -155,7 +155,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
         Raises
         ------
         ValueError
-            If the header XML is missing or invalid.
+            If the header XML is missing or invalid, or if the file holds no
+            complete data packet after the header.
         """
         # parse file until "</Configuration>"
         header_size = None
@@ -167,7 +168,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
             if header_size is None:
                 raise ValueError(
-                    "SpikeGadgets: the xml header does not contain '</Configuration>'"
+                    "SpikeGadgets: the xml header does not contain '</Configuration>': "
+                    f"{self.filename}"
                 )
 
             f.seek(0)
@@ -228,6 +230,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
         raw_memmap = np.memmap(self.filename, mode="r", offset=header_size, dtype="<u1")
 
         num_packet = raw_memmap.size // packet_size
+        if num_packet == 0:
+            raise ValueError(
+                f"SpikeGadgets: {self.filename} has no complete data packet after the "
+                f"xml header ({raw_memmap.size} bytes of data, packet size "
+                f"{packet_size} bytes)"
+            )
         raw_memmap = raw_memmap[: num_packet * packet_size]
         self._raw_memmap = raw_memmap.reshape(-1, packet_size)
 
