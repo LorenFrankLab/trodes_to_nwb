@@ -136,6 +136,39 @@ def test_convert_full_with_inspector_error(mocker):
     shutil.rmtree(video_directory)
 
 
+def test_create_nwbs_default_dirs(tmp_path, monkeypatch):
+    """Videos go next to the NWB file and fs-gui yamls are found next to the
+    metadata yaml, not in the current directory."""
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    monkeypatch.chdir(cwd)
+
+    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
+    create_nwbs(
+        path=data_path,
+        output_dir=str(output_dir),
+        query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
+    )
+
+    assert not list(cwd.glob("*.h264"))
+    output_file_path = output_dir / "sample20230622.nwb"
+    with NWBHDF5IO(output_file_path) as io:
+        nwbfile = io.read()
+        videos = nwbfile.processing["video_files"]["video"].time_series.values()
+        external_files = [video.external_file[0] for video in videos]
+        assert "optogenetic_epochs" in nwbfile.intervals
+    assert sorted(external_files) == [
+        "20230622_sample_01_a1.1.h264",
+        "20230622_sample_02_a1.1.h264",
+    ]
+    for external_file in external_files:
+        assert (output_dir / external_file).is_file()
+    report = (output_dir / "sample20230622_nwbinspector_report.txt").read_text()
+    assert "check_image_series_external_file_valid" not in report
+
+
 def check_module_entries(test, reference):
     todo = [
         "camera_sample_frame_counts",

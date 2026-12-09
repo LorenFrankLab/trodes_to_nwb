@@ -1,4 +1,8 @@
+import re
+from pathlib import Path
+
 import numpy as np
+import pytest
 from ndx_franklab_novela import CameraDevice
 from ndx_ophys_devices import (
     ExcitationSource,
@@ -91,3 +95,12 @@ def test_add_optogenetic_epochs():
     assert stim_obj.name == "Light_1"
     assert np.allclose(stim_obj.timestamps, np.array([1.68747480e09, 1.68747483e09]))
     assert np.allclose(opto_df.wavelength_in_nm.values, np.array([488.0, 500.0]))
+
+
+def test_compile_opto_entries_missing_yaml_names_directory(tmp_path, monkeypatch):
+    # the default file_dir "" means the current directory; the error must say so
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(FileNotFoundError, match=re.escape(str(Path.cwd()))):
+        convert_optogenetics.compile_opto_entries(
+            fs_gui_metadata={"name": "fsgui_theta_trigger.yaml"}, nwbfile=None
+        )
