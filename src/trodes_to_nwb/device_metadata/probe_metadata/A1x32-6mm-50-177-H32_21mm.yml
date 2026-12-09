@@ -1,7 +1,6 @@
 probe_type: A1x32-6mm-50-177-H32_21mm
 units: 'um'
 probe_description: 'neuronexus probe'
-num_shanks: 1
 contact_side_numbering: true
 contact_size: 15.0
 shanks:

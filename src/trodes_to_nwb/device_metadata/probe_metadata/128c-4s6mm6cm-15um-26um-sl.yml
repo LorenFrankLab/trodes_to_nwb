@@ -1,7 +1,6 @@
 probe_type: 128c-4s6mm6cm-15um-26um-sl
 units: 'um'
 probe_description: '128 channel polyimide probe'
-num_shanks: 4
 contact_side_numbering: true
 contact_size: 15.0
 shanks:

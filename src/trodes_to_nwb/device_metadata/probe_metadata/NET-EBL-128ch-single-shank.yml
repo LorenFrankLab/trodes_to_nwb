@@ -1,7 +1,6 @@
 probe_type: NET-EBL-128ch-single-shank
 units: 'um'
 probe_description: 'NET Probe 128 channel'
-num_shanks: 1
 contact_side_numbering: true
 contact_size: 20.0
 shanks:
