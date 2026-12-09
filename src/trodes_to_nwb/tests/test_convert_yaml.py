@@ -2,6 +2,7 @@ import logging
 import os
 import shutil
 from datetime import datetime
+from xml.etree import ElementTree
 
 import pandas as pd
 import pytest
@@ -251,11 +252,13 @@ def test_no_reference_electrode():
     hw_channel_map = convert_rec_header.make_hw_channel_map(
         metadata, rec_header.find("SpikeConfiguration")
     )
+    # set ntrode 1, the only ntrode of electrode group 0, to no reference
+    rec_header.find("SpikeConfiguration/SpikeNTrode[@id='1']").attrib[
+        "refNTrodeID"
+    ] = "0"
     ref_electrode_map = convert_rec_header.make_ref_electrode_map(
         metadata, rec_header.find("SpikeConfiguration")
     )
-    # set one tetrode to no reference
-    ref_electrode_map["0"] = (-1, -1)
     convert_yaml.add_electrode_groups(
         nwbfile, metadata, probe_metadata, hw_channel_map, ref_electrode_map
     )
@@ -292,9 +295,47 @@ def test_electrode_ntrode_ids_reconfigured_match_reference():
     with pynwb.NWBHDF5IO(
         data_path / "probe_reconfig_20230622_155936.nwb", "r", load_namespaces=True
     ) as io:
-        reference_ntrode_id = io.read().electrodes.to_dataframe()["ntrode_id"]
-    assert list(df["ntrode_id"]) == list(reference_ntrode_id)
+        reference_df = io.read().electrodes.to_dataframe()
+    assert list(df["ntrode_id"]) == list(reference_df["ntrode_id"])
+    assert list(df["ref_elect_id"]) == list(reference_df["ref_elect_id"])
     assert list(df.index[df["bad_channel"]]) == [69]
+
+
+def test_reference_per_ntrode_reconfigured():
+    """Ntrodes sharing one electrode group each keep their own reference.
+
+    Ntrode k (1-4) references its own channel k + 1, which is probe electrode
+    33 * (k - 1) + 1 (ntrode k maps local channel i to electrode 32 * (k - 1) + i).
+    """
+    metadata_path = data_path / "20230622_sample_metadataProbeReconfig.yml"
+    probe_metadata = [data_path / "128c-4s6mm6cm-15um-26um-sl.yml"]
+    metadata, probe_metadata = convert_yaml.load_metadata(metadata_path, probe_metadata)
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    spike_config = convert_rec_header.read_header(
+        data_path / "reconfig_probeDevice.trodesconf"
+    ).find("SpikeConfiguration")
+    for ntrode in spike_config:
+        ntrode_id = int(ntrode.attrib["id"])
+        ntrode.attrib["refNTrodeID"] = str(ntrode_id)
+        ntrode.attrib["refChan"] = str(ntrode_id + 1)
+
+    hw_channel_map = convert_rec_header.make_hw_channel_map(metadata, spike_config)
+    ref_electrode_map = convert_rec_header.make_ref_electrode_map(
+        metadata, spike_config
+    )
+    convert_yaml.add_electrode_groups(
+        nwbfile, metadata, probe_metadata, hw_channel_map, ref_electrode_map
+    )
+    df = nwbfile.electrodes.to_dataframe()
+
+    expected = {1: 1, 2: 34, 3: 67, 4: 100}
+    assert list(df["ref_elect_id"]) == [expected[n] for n in df["ntrode_id"]]
+    assert sorted(df["ntrode_id"].value_counts().items()) == [
+        (1, 32),
+        (2, 32),
+        (3, 32),
+        (4, 32),
+    ]
 
 
 def _synthetic_probe_metadata(n_electrodes: int = 4) -> list[dict]:
@@ -339,8 +380,21 @@ def _synthetic_metadata(channel_maps: list[dict]) -> dict:
     }
 
 
-def _add_synthetic_electrodes(metadata: dict, **kwargs) -> pd.DataFrame:
-    """Run add_electrode_groups on synthetic metadata; hwChan of electrode i is 100 + i."""
+def _add_synthetic_electrodes(
+    metadata: dict,
+    ref_electrode_map: dict | None = None,
+    n_electrodes: int = 4,
+    **kwargs,
+) -> pd.DataFrame:
+    """Run add_electrode_groups on synthetic metadata; hwChan of electrode i is 100 + i.
+
+    By default no ntrode has a reference.
+    """
+    if ref_electrode_map is None:
+        ref_electrode_map = {
+            str(channel_map["ntrode_id"]): (-1, -1)
+            for channel_map in metadata["ntrode_electrode_group_channel_map"]
+        }
     nwbfile = convert_yaml.initialize_nwb(
         {
             "session_description": "synthetic",
@@ -352,7 +406,7 @@ def _add_synthetic_electrodes(metadata: dict, **kwargs) -> pd.DataFrame:
         },
         default_test_xml_tree(),
     )
-    probe_metadata = _synthetic_probe_metadata()
+    probe_metadata = _synthetic_probe_metadata(n_electrodes)
     hw_channel_map = {
         0: {
             str(electrode["id"]): str(100 + electrode["id"])
@@ -364,10 +418,113 @@ def _add_synthetic_electrodes(metadata: dict, **kwargs) -> pd.DataFrame:
         metadata,
         probe_metadata,
         hw_channel_map,
-        {"0": (-1, -1)},
+        ref_electrode_map,
         **kwargs,
     )
     return nwbfile.electrodes.to_dataframe()
+
+
+def _synthetic_spike_config(ntrodes: list[dict]) -> ElementTree.Element:
+    """SpikeConfiguration with one SpikeNTrode per entry.
+
+    Each entry gives the SpikeNTrode attributes plus ``n_channels``.
+    """
+    spike_config = ElementTree.Element("SpikeConfiguration")
+    for ntrode in ntrodes:
+        attributes = {k: v for k, v in ntrode.items() if k != "n_channels"}
+        element = ElementTree.SubElement(spike_config, "SpikeNTrode", attributes)
+        for _ in range(ntrode["n_channels"]):
+            ElementTree.SubElement(element, "SpikeChannel")
+    return spike_config
+
+
+# Three ntrodes on one electrode group. Ntrode 2's map is not the identity, so
+# its local channel "1" (refChan 2) is probe electrode 2.
+_THREE_NTRODE_MAPS = [
+    {"ntrode_id": 1, "bad_channels": [], "map": {"0": 0, "1": 1}},
+    {"ntrode_id": 2, "bad_channels": [], "map": {"0": 3, "1": 2}},
+    {"ntrode_id": 3, "bad_channels": [], "map": {"0": 4, "1": 5}},
+]
+
+
+def test_reference_per_ntrode_on_one_group():
+    metadata = _synthetic_metadata(_THREE_NTRODE_MAPS)
+    spike_config = _synthetic_spike_config(
+        [
+            # ntrode 1 -> ntrode 2, refChan 2 -> local "1" -> electrode 2
+            {"id": "1", "refNTrodeID": "2", "refChan": "2", "n_channels": 2},
+            # ntrode 2 -> ntrode 1, refChan 1 -> local "0" -> electrode 0
+            {"id": "2", "refNTrodeID": "1", "refChan": "1", "n_channels": 2},
+            # refNTrodeID 0: no reference
+            {"id": "3", "refNTrodeID": "0", "refChan": "1", "n_channels": 2},
+        ]
+    )
+    ref_electrode_map = convert_rec_header.make_ref_electrode_map(
+        metadata, spike_config
+    )
+    df = _add_synthetic_electrodes(metadata, ref_electrode_map, n_electrodes=6)
+    assert list(df["ntrode_id"]) == [1, 1, 2, 2, 3, 3]
+    assert list(df["ref_elect_id"]) == [2, 2, 0, 0, -1, -1]
+
+
+@pytest.mark.parametrize(
+    "ref_attributes, match",
+    [
+        ({"refNTrodeID": "9", "refChan": "1"}, "ntrode 9"),
+        ({"refNTrodeID": "2", "refChan": "3"}, "refChan 3"),
+        ({"refNTrodeID": "2", "refChan": "0"}, "refChan 0"),
+        ({"refNTrodeID": "2"}, "no refChan"),
+    ],
+)
+def test_make_ref_electrode_map_bad_reference_raises(ref_attributes, match):
+    metadata = _synthetic_metadata(_THREE_NTRODE_MAPS)
+    spike_config = _synthetic_spike_config(
+        [
+            {"id": "1", **ref_attributes, "n_channels": 2},
+            {"id": "2", "refNTrodeID": "0", "n_channels": 2},
+            {"id": "3", "refNTrodeID": "0", "n_channels": 2},
+        ]
+    )
+    with pytest.raises(ValueError, match=rf"(?s)synthetic\.rec.*{match}"):
+        convert_rec_header.make_ref_electrode_map(
+            metadata, spike_config, header_path="synthetic.rec"
+        )
+
+
+def test_make_ref_electrode_map_duplicate_ntrode_raises():
+    metadata = _synthetic_metadata(_THREE_NTRODE_MAPS)
+    spike_config = _synthetic_spike_config(
+        [
+            {"id": "1", "refNTrodeID": "0", "n_channels": 2},
+            {"id": "1", "refNTrodeID": "2", "refChan": "1", "n_channels": 2},
+        ]
+    )
+    with pytest.raises(ValueError, match=r"(?s)synthetic\.rec.*ntrode 1"):
+        convert_rec_header.make_ref_electrode_map(
+            metadata, spike_config, header_path="synthetic.rec"
+        )
+
+
+def test_electrode_groups_ntrode_without_reference_entry_raises():
+    metadata = _synthetic_metadata(_THREE_NTRODE_MAPS)
+    with pytest.raises(ValueError, match=r"(?s)synthetic_metadata\.yml.*ntrode 3"):
+        _add_synthetic_electrodes(
+            metadata,
+            {"1": (-1, -1), "2": (-1, -1)},
+            n_electrodes=6,
+            metadata_path="synthetic_metadata.yml",
+        )
+
+
+def test_electrode_groups_reference_not_on_probe_raises():
+    metadata = _synthetic_metadata(_THREE_NTRODE_MAPS)
+    with pytest.raises(ValueError, match=r"(?s)synthetic_metadata\.yml.*electrode 9"):
+        _add_synthetic_electrodes(
+            metadata,
+            {"1": ("0", 9), "2": (-1, -1), "3": (-1, -1)},
+            n_electrodes=6,
+            metadata_path="synthetic_metadata.yml",
+        )
 
 
 def test_electrode_groups_two_ntrodes_on_one_group():

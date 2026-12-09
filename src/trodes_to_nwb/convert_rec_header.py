@@ -193,10 +193,16 @@ def make_hw_channel_map(
 
 
 def make_ref_electrode_map(
-    metadata: dict, spike_config: ElementTree.Element
-) -> dict[tuple]:
-    """Generates a dictionary mapping an nwb electrode group to its reference electrode tuple(nwb_group_id,electrode_id).
-    Values of -1 in the tuple indicate no reference electrode
+    metadata: dict,
+    spike_config: ElementTree.Element,
+    header_path: str | Path | None = None,
+) -> dict[str, tuple]:
+    """Map each ntrode to its reference electrode (nwb_group_id, electrode_id).
+
+    An ntrode's reference is channel ``refChan`` (1-based) of ntrode
+    ``refNTrodeID``, resolved to a probe electrode through that ntrode's
+    ``map`` in ``ntrode_electrode_group_channel_map``. ``(-1, -1)`` means no
+    reference: ``refNTrodeID`` is absent or <= 0.
 
     Parameters
     ----------
@@ -204,45 +210,64 @@ def make_ref_electrode_map(
         metadata from the yaml generator
     spike_config : xml.etree.ElementTree.Element
         Information from the xml header on ntrode grouping of channels and hwChan info for each
+    header_path : str or Path, optional
+        path of the rec/reconfig header file, named in error messages
+
     Returns
     -------
     ref_electrode_map: dict
-        A dictionary mapping a nwb_group_id to its ref electrode e.g. {nwb_group_id->(nwb_group_id,nwb_electrode_id)}
-    """
-    ref_electrode_map = {}  # {nwb_group_id -> ref_id = (nwbb_group_id,electid)}
-    # make dictionary for {ntrodeid:nwbid}
-    ntrode_id_to_nwb = {}
-    for test_meta in metadata["ntrode_electrode_group_channel_map"]:
-        ntrode_id_to_nwb[str(test_meta["ntrode_id"])] = str(
-            test_meta["electrode_group_id"]
-        )
+        {ntrode_id (str) -> (ref nwb_group_id (str), ref probe electrode id)}
 
+    Raises
+    ------
+    ValueError
+        If an ntrode id appears more than once in the header, or an ntrode's
+        reference names an ntrode that is not in the metadata or a ``refChan``
+        that is not one of that ntrode's channels.
+    """
+    ref_electrode_map = {}
     for group in spike_config:
-        # define the current ntrode group's nwb id
         ntrode_id = group.attrib["id"]
-        nwb_group_id = ntrode_id_to_nwb[ntrode_id]
-        if "refNTrodeID" in group.attrib:
-            ntrode_ref_group_id = group.attrib["refNTrodeID"]
-            # if reference defined on null ntrode value, set to -1
-            if int(ntrode_ref_group_id) <= 0:
-                ref_electrode_map[nwb_group_id] = (-1, -1)
-                continue
-            # find channel map for ref group
-            ref_channel_map = None
-            for test_meta in metadata["ntrode_electrode_group_channel_map"]:
-                if str(test_meta["ntrode_id"]) == ntrode_ref_group_id:
-                    ref_channel_map = test_meta
-                    break
-            # get the nwb group and electrode for the reference channel
-            ref_group_nwb = ntrode_id_to_nwb[ntrode_ref_group_id]
-            ref_electrode_nwb = ref_channel_map["map"][
-                str(int(group.attrib["refChan"]) - 1)
-            ]  # adjusted because trodes is 1-indexed
-            # add it to the map (only need one per group)
-            ref_electrode_map[nwb_group_id] = (ref_group_nwb, ref_electrode_nwb)
-        else:  # pragma: no cover
-            # no reference defined
-            ref_electrode_map[nwb_group_id] = (-1, -1)
+        if ntrode_id in ref_electrode_map:
+            raise ValueError(
+                f"Header {header_path}: ntrode {ntrode_id} appears more than once "
+                f"in SpikeConfiguration."
+            )
+        ref_ntrode_id = group.attrib.get("refNTrodeID")
+        # no reference, or reference defined on the null ntrode
+        if ref_ntrode_id is None or int(ref_ntrode_id) <= 0:
+            ref_electrode_map[ntrode_id] = (-1, -1)
+            continue
+        # find channel map for the reference ntrode
+        ref_channel_map = None
+        for test_meta in metadata["ntrode_electrode_group_channel_map"]:
+            if str(test_meta["ntrode_id"]) == ref_ntrode_id:
+                ref_channel_map = test_meta
+                break
+        if ref_channel_map is None:
+            raise ValueError(
+                f"Header {header_path}: ntrode {ntrode_id} references ntrode "
+                f"{ref_ntrode_id} (refNTrodeID), which has no entry in the metadata "
+                f"'ntrode_electrode_group_channel_map'."
+            )
+        ref_chan = group.attrib.get("refChan")
+        if ref_chan is None:
+            raise ValueError(
+                f"Header {header_path}: ntrode {ntrode_id} has refNTrodeID "
+                f"{ref_ntrode_id} but no refChan."
+            )
+        # refChan is 1-based; map keys are 0-based ntrode-local channels
+        ref_channel = str(int(ref_chan) - 1)
+        if ref_channel not in ref_channel_map["map"]:
+            raise ValueError(
+                f"Header {header_path}: ntrode {ntrode_id} references refChan "
+                f"{ref_chan} of ntrode {ref_ntrode_id}, which has channels 1 to "
+                f"{len(ref_channel_map['map'])}."
+            )
+        ref_electrode_map[ntrode_id] = (
+            str(ref_channel_map["electrode_group_id"]),
+            ref_channel_map["map"][ref_channel],
+        )
     return ref_electrode_map
 
 

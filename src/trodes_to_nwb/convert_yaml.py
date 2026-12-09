@@ -245,9 +245,11 @@ def add_electrode_groups(
 ) -> None:
     """Adds electrode groups, probes, shanks, and electrodes to nwb file
 
-    Each electrode's ``ntrode_id`` and ``bad_channel`` come from the
-    ``ntrode_electrode_group_channel_map`` entry whose ``map`` contains that
-    probe electrode; ``bad_channels`` are keys of that ``map``.
+    Each electrode's ``ntrode_id``, ``bad_channel`` and ``ref_elect_id`` come
+    from the ``ntrode_electrode_group_channel_map`` entry whose ``map``
+    contains that probe electrode; ``bad_channels`` are keys of that ``map``.
+    ``ref_elect_id`` is the electrodes-table id of that ntrode's reference
+    electrode, or -1 for no reference.
 
     Parameters
     ----------
@@ -260,20 +262,24 @@ def add_electrode_groups(
     hw_channel_map: dict
         A dictionary of dictionaries mapping {nwb_group_id->{nwb_electrode_id->hwChan}}
     ref_electrode_map : dict
-        {nwb_group_id -> (ref nwb_group_id, ref electrode id)}
+        {ntrode_id (str) -> (ref nwb_group_id, ref probe electrode id)}, with
+        (-1, -1) for no reference; see ``make_ref_electrode_map``
     metadata_path : str or Path, optional
         path of the metadata file, named in error messages
 
     Raises
     ------
     ValueError
-        If a probe electrode is in no ntrode map or in more than one, or a bad
-        channel is not a key of its ntrode's map.
+        If a probe electrode is in no ntrode map or in more than one, a bad
+        channel is not a key of its ntrode's map, an ntrode has no entry in
+        ``ref_electrode_map``, or a reference electrode is not in the table.
     """
 
     electrode_df_list = (
         []
     )  # dataframe to track non-default electrode data. add to electrodes table at end
+    electrode_keys = []  # (electrode group id, probe electrode id) of each row
+    electrode_ntrode_ids = []  # ntrode id of each row
     # loop through the electrode groups
     for egroup_metadata in metadata["electrode_groups"]:
         electrode_to_ntrode = _map_electrodes_to_ntrodes(
@@ -353,6 +359,8 @@ def add_electrode_groups(
                         f"'ntrode_electrode_group_channel_map' entry."
                     )
                 ntrode_id, is_bad_channel = electrode_to_ntrode[electrode_key]
+                electrode_keys.append((str(egroup_metadata["id"]), electrode_key))
+                electrode_ntrode_ids.append(ntrode_id)
                 electrode_df_list.append(
                     pd.DataFrame.from_dict(
                         (
@@ -376,23 +384,30 @@ def add_electrode_groups(
         nwbfile.add_device(probe)
     # add the electrode table information
     extend_electrode_table(nwbfile, pd.concat(electrode_df_list))
-    # define the ref electrode for each row in the table
-    # (done seperately because depends on indexing group id and channel)
+    # define the ref electrode for each row in the table: the electrodes-table
+    # id of the reference of the electrode's own ntrode (-1: no reference)
+    # (done separately because the reference may be a later row)
+    table_id = dict(zip(electrode_keys, nwbfile.electrodes.id[:], strict=True))
     ref_electrode_id = []
-    electrode_table = nwbfile.electrodes.to_dataframe()
-    for nwb_group in list(electrode_table["group_name"]):
-        # use the refference electrode map and defined electrode table to find index of the reference electrode
-        ref_group, ref_electrode = ref_electrode_map[str(nwb_group)]
+    for ntrode_id in electrode_ntrode_ids:
+        if str(ntrode_id) not in ref_electrode_map:
+            raise ValueError(
+                f"Metadata file {metadata_path}: ntrode {ntrode_id} has no "
+                f"reference entry; it is not an ntrode of the rec/reconfig header."
+            )
+        ref_group, ref_electrode = ref_electrode_map[str(ntrode_id)]
         if ref_group == -1:
             # handle case where no reference electrode is defined
             ref_electrode_id.append(-1)
             continue
-        ref_electrode_id.append(
-            electrode_table.index[
-                (electrode_table["group_name"] == ref_group)
-                & (electrode_table["probe_electrode"] == ref_electrode)
-            ][0]
-        )
+        ref_key = (str(ref_group), str(ref_electrode))
+        if ref_key not in table_id:
+            raise ValueError(
+                f"Metadata file {metadata_path}: the reference of ntrode "
+                f"{ntrode_id} is probe electrode {ref_electrode} of electrode "
+                f"group {ref_group}, which is not in the electrodes table."
+            )
+        ref_electrode_id.append(table_id[ref_key])
     # add the ref electrode id list to the electrodes table
     nwbfile.electrodes.add_column(
         name="ref_elect_id",
