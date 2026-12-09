@@ -96,17 +96,6 @@ Developers should install from source.
     )
     ```
 
-    Before converting, check which files will be used. The data folder is searched recursively, and every file whose name matches a session epoch is used for it; all `.rec` files of an epoch are combined into one recording (for a recording split across files). A stray or aborted recording left in a subfolder, even under a different tag, would be combined too. `describe_sessions` lists the files per epoch without converting, and notes epochs that combine several `.rec` files or draw files from several folders:
-
-    ```python
-    from trodes_to_nwb.session_report import describe_sessions
-
-    report = describe_sessions(path, query_expression=None)
-    print(report[report.notes != ""].to_string())  # epochs worth a look
-    ```
-
-    Move any recording that doesn't belong out of the data folder (renaming it doesn't exclude it). The conversion also prints a warning for each epoch that combines several `.rec` files.
-
     For the example directory structure above, the path would look like this:
 
     ```python
@@ -119,5 +108,16 @@ Developers should install from source.
     + `convert_video`: Converts the .h264 video file to .mp4. This requires `ffmpeg` to be installed on your system.
     + `n_workers`: Number of workers to use for parallel processing. Defaults to 1.
     + `query_expression`: A query expression to select which files to convert. For example, if you have several animals in your folder, you could write `"animal == 'sample'"` to select only the sample animal. Defaults to `None` which converts all files in the directory.
+
+    To check which files will be used before converting (see step 1), `describe_sessions` lists the files per epoch, raises on the same duplicate files as `create_nwbs`, and notes epochs that have several `.rec` files or draw files from several folders:
+
+    ```python
+    from trodes_to_nwb.session_report import describe_sessions
+
+    report = describe_sessions(path, query_expression=None)
+    print(report[report.notes != ""].to_string())  # epochs worth a look
+    ```
+
+    The conversion also logs a warning for each epoch that has several `.rec` files.
 
     For complete example code of the conversion, see the [tutorial notebook](notebooks/conversion_tutorial.ipynb)
