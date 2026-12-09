@@ -123,6 +123,54 @@ def _format_step(seconds: float) -> str:
     return f"{seconds:.6f} s"
 
 
+def group_same_start_files(readers: list[SpikeGadgetsRawIO]) -> list[list[str]]:
+    """Find .rec files that start at the same time.
+
+    Files whose first packets have the same Trodes timestamp and SysClock
+    (``systemTimeAtCreation`` without SysClock) are copies of one recording.
+    Reads only the first packet of each file.
+
+    Parameters
+    ----------
+    readers : list of SpikeGadgetsRawIO
+        Readers of the files. A file can have several readers; its first one
+        must start at the file's first packet.
+
+    Returns
+    -------
+    list of list of str
+        File names of each group of two or more files with the same start.
+    """
+    first_readers = {}
+    for reader in readers:
+        first_readers.setdefault(str(reader.filename), reader)
+    files_by_start = {}
+    for filename, reader in first_readers.items():
+        files_by_start.setdefault(_first_packet_clocks(reader), []).append(filename)
+    return [files for files in files_by_start.values() if len(files) > 1]
+
+
+def same_start_hint(groups: list[list[str]]) -> str:
+    """Explain groups of .rec files that start at the same time.
+
+    Parameters
+    ----------
+    groups : list of list of str
+        Output of `group_same_start_files`.
+
+    Returns
+    -------
+    str
+        One line per group, each starting with a newline; empty if no groups.
+    """
+    return "".join(
+        f"\n{' and '.join(files)} start at the same Trodes timestamp and "
+        "system time, so all but one are probably duplicates or partial "
+        "copies. Remove the copies from the session folder."
+        for files in groups
+    )
+
+
 def _check_timestamps_increase(
     timestamps: np.ndarray,
     neo_io: list[SpikeGadgetsRawIO],
@@ -179,20 +227,8 @@ def _check_timestamps_increase(
         f"{_format_step(time_before - time_after)} earlier."
     )
 
-    # the first reader of each file starts at that file's first packet
-    first_readers = {}
-    for reader in neo_io:
-        first_readers.setdefault(str(reader.filename), reader)
-    files_by_start = {}
-    for filename, reader in first_readers.items():
-        files_by_start.setdefault(_first_packet_clocks(reader), []).append(filename)
-    same_start = [files for files in files_by_start.values() if len(files) > 1]
-    for files in same_start:
-        message += (
-            f"\n{' and '.join(files)} start at the same Trodes timestamp and "
-            "system time, so all but one are probably duplicates or partial "
-            "copies. Remove the copies from the session folder."
-        )
+    same_start = group_same_start_files(neo_io)
+    message += same_start_hint(same_start)
     if file_before == file_after:
         message += _inside_file_hint(neo_io, n_time, first, before, after)
     elif not same_start:

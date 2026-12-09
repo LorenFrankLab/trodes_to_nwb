@@ -16,7 +16,12 @@ from datetime import datetime
 
 from trodes_to_nwb.convert_analog import add_analog_data
 from trodes_to_nwb.convert_dios import add_dios
-from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
+from trodes_to_nwb.convert_ephys import (
+    RecFileDataChunkIterator,
+    add_raw_ephys,
+    group_same_start_files,
+    same_start_hint,
+)
 from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_optogenetics import add_optogenetic_epochs, add_optogenetics
 from trodes_to_nwb.convert_position import add_associated_video_files, add_position
@@ -120,7 +125,9 @@ def check_file_timing(filepaths: list[str], logger: logging.Logger):
     Raises
     ------
     ValueError
-        If the timing of the files is not consistent or if files cannot be correctly parsed
+        If the timing of the files is not consistent or if files cannot be correctly parsed.
+        The message also names files that start at the same time, which are
+        probably copies of one recording.
     """
     if len(filepaths) == 0:
         return
@@ -155,6 +162,7 @@ def check_file_timing(filepaths: list[str], logger: logging.Logger):
                 + f" that is {relation} the start time of"
                 + f" {io_list[i-1]._raw_memmap.filename} "
                 + f"({datetime.fromtimestamp(start_times[-1])})"
+                + same_start_hint(group_same_start_files(io_list))
             )
         if len(end_times) > 0 and st_time < end_times[-1]:
             raise ValueError(
@@ -163,6 +171,7 @@ def check_file_timing(filepaths: list[str], logger: logging.Logger):
                 + f"({datetime.fromtimestamp(st_time)}) that is before the end time of "
                 + f"{io_list[i-1]._raw_memmap.filename} "
                 + f"({datetime.fromtimestamp(end_times[-1])})"
+                + same_start_hint(group_same_start_files(io_list))
             )
 
         start_times.append(st_time)
@@ -180,6 +189,7 @@ def check_file_timing(filepaths: list[str], logger: logging.Logger):
                 f"File {io._raw_memmap.filename} has inconsistent timing: \n"
                 + f"start time ({datetime.fromtimestamp(st_time)}) is after "
                 + f"end time ({datetime.fromtimestamp(en_time)})"
+                + same_start_hint(group_same_start_files(io_list))
             )
         end_times.append(en_time)
 

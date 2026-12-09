@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
@@ -15,6 +16,7 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.tests.test_convert_ephys import N_PACKETS, _write_rec
 from trodes_to_nwb.tests.utils import data_path
 
 MICROVOLTS_PER_VOLT = 1e6
@@ -414,3 +416,26 @@ def test_check_file_timing_parses_header():
         MockRawIO.return_value = mock_io
         check_file_timing(["file.rec"], logger=setup_logger("test", "test.log"))
         mock_io.parse_header.assert_called_once()
+
+
+def test_check_file_timing_names_partial_copy(tmp_path):
+    """A partial copy saved under an earlier epoch is named as a copy."""
+    # 15_h1 is a partial copy of 16_h1 saved under the wrong epoch, so it is
+    # listed before 15_s8, which was recorded earlier. The copy and its
+    # original are not adjacent, so comparing neighbors cannot find the copy.
+    later = 5000 + np.arange(N_PACKETS)
+    copy = _write_rec(tmp_path / "20230622_sample_15_h1.rec", later[:200])
+    earlier = _write_rec(
+        tmp_path / "20230622_sample_15_s8.rec", 1000 + np.arange(N_PACKETS)
+    )
+    original = _write_rec(tmp_path / "20230622_sample_16_h1.rec", later)
+
+    with pytest.raises(ValueError) as error:
+        check_file_timing(
+            [copy, earlier, original], logger=setup_logger("test", "test.log")
+        )
+
+    message = str(error.value)
+    print(message)
+    assert "Files are out of order" in message
+    assert f"{copy} and {original} start at the same Trodes timestamp" in message
