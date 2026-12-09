@@ -1,3 +1,4 @@
+import logging
 import os
 import shutil
 from pathlib import Path
@@ -16,6 +17,7 @@ from trodes_to_nwb.convert import (
     get_included_device_metadata_paths,
     setup_logger,
 )
+from trodes_to_nwb.convert_optogenetics import get_virus_device
 from trodes_to_nwb.convert_yaml import load_metadata
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.utils import data_path
@@ -468,3 +470,62 @@ def test_create_nwbs_accepts_single_device_metadata_path(
     )
     probe_types = [device.get("probe_type") for device in device_metadata]
     assert "custom_probe_for_test" in probe_types
+
+
+def test_create_nwbs_adds_device_metadata_to_included(mocker, custom_probe_path):
+    device_metadata = _load_device_metadata_in_create_nwbs(mocker, [custom_probe_path])
+
+    probe_types = [device.get("probe_type") for device in device_metadata]
+    assert "custom_probe_for_test" in probe_types
+    assert "tetrode_12.5" in probe_types  # an included probe
+    # the sample session's virus is in the included metadata only
+    assert get_virus_device("demo_virus_1", device_metadata)["virus_name"] == (
+        "demo_virus_1"
+    )
+
+
+def test_create_nwbs_device_metadata_overrides_included(mocker, tmp_path, caplog):
+    included_path = next(
+        path
+        for path in get_included_device_metadata_paths()
+        if path.name == "tetrode_12.5.yml"
+    )
+    override = yaml.safe_load(included_path.read_text())
+    override["probe_description"] = "user override of tetrode_12.5"
+    override_path = tmp_path / "my_tetrode.yml"
+    override_path.write_text(yaml.safe_dump(override))
+
+    with caplog.at_level(logging.INFO, logger="convert"):
+        device_metadata = _load_device_metadata_in_create_nwbs(mocker, override_path)
+
+    tetrodes = [d for d in device_metadata if d.get("probe_type") == "tetrode_12.5"]
+    assert [d["probe_description"] for d in tetrodes] == [
+        "user override of tetrode_12.5"
+    ]
+    assert "overrides the included" in caplog.text
+    assert str(override_path.resolve()) in caplog.text
+    assert str(included_path.resolve()) in caplog.text
+
+    # the user's file wins whatever its position in the list
+    _, reordered = load_metadata(
+        data_path / "20230622_sample_metadata.yml",
+        [override_path, *get_included_device_metadata_paths()],
+    )
+    tetrodes = [d for d in reordered if d.get("probe_type") == "tetrode_12.5"]
+    assert [d["probe_description"] for d in tetrodes] == [
+        "user override of tetrode_12.5"
+    ]
+
+
+def test_create_nwbs_duplicate_user_device_metadata_raises(
+    mocker, tmp_path, custom_probe_path
+):
+    duplicate_path = tmp_path / "copy_of_custom_probe.yml"
+    duplicate_path.write_text(custom_probe_path.read_text())
+
+    with pytest.raises(ValueError, match="both define probe_type") as excinfo:
+        _load_device_metadata_in_create_nwbs(
+            mocker, [custom_probe_path, duplicate_path]
+        )
+    assert str(custom_probe_path.resolve()) in str(excinfo.value)
+    assert str(duplicate_path.resolve()) in str(excinfo.value)

@@ -29,6 +29,7 @@ from trodes_to_nwb.convert_rec_header import (
     validate_yaml_header_electrode_map,
 )
 from trodes_to_nwb.convert_yaml import (
+    INCLUDED_DEVICE_METADATA_DIR,
     add_acquisition_devices,
     add_associated_files,
     add_cameras,
@@ -84,9 +85,7 @@ def get_included_device_metadata_paths() -> list[Path]:
     device_metadata_paths : list[Path]
         List of probe metadata paths
     """
-    package_dir = Path(__file__).parent.resolve()
-    device_folder = package_dir / "device_metadata"
-    return device_folder.rglob("*.yml")
+    return sorted(INCLUDED_DEVICE_METADATA_DIR.rglob("*.yml"))
 
 
 def _get_file_paths(df: pd.DataFrame, file_extension: str) -> list[str]:
@@ -207,8 +206,12 @@ def create_nwbs(
     header_reconfig_path : Path, optional
         Path to the header reconfiguration file, by default None.
     device_metadata_paths : str, Path or list of str or Path, optional
-        Path, or list of paths, to device metadata yml files, by default None
-        (use the device metadata included in the package).
+        Path, or list of paths, to device metadata yml files (probes, viruses,
+        optical fibers or sources) to use in addition to the device metadata
+        included in the package, by default None (only the included metadata).
+        A file that defines the same device (e.g. the same ``probe_type``) as an
+        included file replaces it; two of these files that define the same
+        device raise a ``ValueError``.
     output_dir : str, optional
         Output directory for the NWB files, by default "/stelmo/nwb/raw".
     video_directory : str, optional
@@ -234,11 +237,14 @@ def create_nwbs(
     if not isinstance(path, Path):
         path = Path(path)
 
-    # provide the included probe metadata files if none are provided
-    if device_metadata_paths is None:
-        device_metadata_paths = get_included_device_metadata_paths()
-    elif isinstance(device_metadata_paths, (str, Path)):
+    # the included device metadata, plus the user's files, which override
+    # included files that define the same device (see load_device_metadata)
+    if isinstance(device_metadata_paths, (str, Path)):
         device_metadata_paths = [device_metadata_paths]
+    device_metadata_paths = [
+        *get_included_device_metadata_paths(),
+        *(device_metadata_paths or []),
+    ]
 
     file_info = get_file_info(path)
 
