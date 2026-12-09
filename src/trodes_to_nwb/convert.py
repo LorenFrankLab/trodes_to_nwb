@@ -38,11 +38,7 @@ from trodes_to_nwb.convert_yaml import (
     initialize_nwb,
     load_metadata,
 )
-from trodes_to_nwb.data_scanner import (
-    check_for_duplicate_files,
-    drop_same_file_duplicates,
-    get_file_info,
-)
+from trodes_to_nwb.data_scanner import get_session_files
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 NANOSECONDS_PER_SECOND = 1e9
@@ -259,15 +255,9 @@ def create_nwbs(
     if device_metadata_paths is None:
         device_metadata_paths = get_included_device_metadata_paths()
 
-    file_info = get_file_info(path)
-
-    if query_expression is not None:
-        file_info = file_info.query(query_expression)
-
-    file_info = drop_same_file_duplicates(file_info)
-    # before the serial/parallel split so it raises in the calling process,
-    # not only in a worker whose errors are printed
-    check_for_duplicate_files(file_info)
+    # before the serial/parallel split so a duplicate-file error is raised in
+    # the calling process, not only in a worker whose errors are printed
+    file_info = get_session_files(path, query_expression)
 
     if n_workers > 1:
 

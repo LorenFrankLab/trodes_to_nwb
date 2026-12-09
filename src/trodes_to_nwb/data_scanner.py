@@ -186,3 +186,36 @@ def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
         "copies. If a copy is a video from an earlier conversion, set "
         "`video_directory` to a folder outside the data folder.\n" + groups
     )
+
+
+def get_session_files(path: Path, query_expression: str | None = None) -> pd.DataFrame:
+    """Find the files a conversion of `path` would use.
+
+    Scans `path` recursively, applies `query_expression`, drops links to files
+    already listed and raises if several files map to the same session file.
+    `create_nwbs` and `describe_sessions` both use this, so they agree.
+
+    Parameters
+    ----------
+    path : Path
+        Data folder.
+    query_expression : str, optional
+        Pandas query expression to filter the files, e.g. ``"animal == 'rat'"``.
+
+    Returns
+    -------
+    pd.DataFrame
+        Output of `get_file_info`, filtered and with one row per distinct file.
+
+    Raises
+    ------
+    ValueError
+        If two or more files map to the same session file; see
+        `check_for_duplicate_files`.
+    """
+    file_info = get_file_info(path)
+    if query_expression is not None:
+        file_info = file_info.query(query_expression)
+    file_info = drop_same_file_duplicates(file_info)
+    check_for_duplicate_files(file_info)
+    return file_info

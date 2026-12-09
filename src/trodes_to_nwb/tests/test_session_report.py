@@ -1,8 +1,10 @@
 import logging
 from pathlib import Path
 
+import pytest
+
 from trodes_to_nwb.convert import _warn_combined_rec_files
-from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.data_scanner import check_for_duplicate_files, get_file_info
 from trodes_to_nwb.session_report import describe_sessions
 
 
@@ -41,14 +43,15 @@ def test_describe_sessions_lists_files_per_epoch(tmp_path):
     assert report.loc[2, "metadata"] == ["20250618_rat_metadata.yml"]
 
 
-def test_describe_sessions_shows_same_name_copies_without_raising(tmp_path):
-    copy = "aborted/20250618_rat_01_s1.rec"
-    _touch(tmp_path, EPOCH_1 + [copy])
+def test_describe_sessions_raises_on_same_name_copies_like_create_nwbs(tmp_path):
+    _touch(tmp_path, EPOCH_1 + ["aborted/20250618_rat_01_s1.rec"])
+    with pytest.raises(ValueError) as expected:
+        check_for_duplicate_files(get_file_info(tmp_path))
 
-    report = describe_sessions(tmp_path)
+    with pytest.raises(ValueError) as raised:
+        describe_sessions(tmp_path)
 
-    assert copy in report.loc[0, "files"]
-    assert report.loc[0, "n_rec"] == 2
+    assert str(raised.value) == str(expected.value)
 
 
 def test_describe_sessions_query_expression(tmp_path):
@@ -72,8 +75,9 @@ def test_warn_combined_rec_files(tmp_path, caplog):
     assert "20250618_rat_02_r1bad.rec" in message
 
 
-def test_describe_sessions_ignores_symlinks_in_folder_count(tmp_path):
-    # e.g. a DeepLabCut project folder of symlinks to the raw videos
+def test_describe_sessions_drops_links_to_listed_files(tmp_path):
+    # e.g. a DeepLabCut project folder of symlinks to the raw videos; the
+    # conversion uses the linked file once, from its own folder
     _touch(tmp_path, EPOCH_1)
     link = tmp_path / "dlc" / "videos" / "20250618_rat_01_s1.1.h264"
     link.parent.mkdir(parents=True)
@@ -81,6 +85,25 @@ def test_describe_sessions_ignores_symlinks_in_folder_count(tmp_path):
 
     report = describe_sessions(tmp_path)
 
+    assert report.loc[0, "files"] == sorted(EPOCH_1)
     assert report.loc[0, "n_folders"] == 1
     assert report.loc[0, "notes"] == ""
-    assert "dlc/videos/20250618_rat_01_s1.1.h264" in report.loc[0, "files"]
+
+
+def test_describe_sessions_counts_folders_of_symlinked_files(tmp_path):
+    # a data folder made of links to recordings stored elsewhere, with a
+    # second .rec for epoch 1 in a subfolder
+    raw = tmp_path / "raw"
+    _touch(raw, EPOCH_1 + EPOCH_2)
+    data = tmp_path / "data"
+    links = {Path(name).name: raw / name for name in EPOCH_1}
+    links["sub/20250618_rat_01_s2.rec"] = raw / EPOCH_2[0]
+    for name, target in links.items():
+        (data / name).parent.mkdir(parents=True, exist_ok=True)
+        (data / name).symlink_to(target)
+
+    report = describe_sessions(data)
+
+    assert report.loc[0, "files"] == sorted(links)
+    assert report.loc[0, "n_folders"] == 2
+    assert report.loc[0, "notes"] == "combines 2 .rec files; files in 2 folders"

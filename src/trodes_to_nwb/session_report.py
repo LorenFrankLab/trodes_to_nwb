@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.data_scanner import get_session_files
 
 
 def describe_sessions(
@@ -13,9 +13,12 @@ def describe_sessions(
     """Summarize the files `create_nwbs` would use, per session epoch.
 
     The data folder is searched recursively and every file whose name
-    matches a session epoch is used for that epoch; all of its `.rec` files
-    are combined into one recording. Check the result before converting, for
-    example for a stray or aborted recording in a subfolder.
+    matches a session epoch is used for that epoch; every `.rec` file of the
+    session is added to its recording, and an epoch spans all of its `.rec`
+    files. Check the result before converting, for example for a stray or
+    aborted recording in a subfolder. Files are found exactly as in
+    `create_nwbs`: links to a file already listed are dropped, and the same
+    error is raised for files that map to the same session file.
 
     Parameters
     ----------
@@ -30,27 +33,24 @@ def describe_sessions(
         One row per (date, animal, epoch), with columns:
 
         - ``tags``: tags in the epoch's file names
-        - ``n_rec``: number of `.rec` files combined into the recording
-        - ``n_folders``: number of folders the epoch's files are in,
-          not counting symlinks
+        - ``n_rec``: number of the epoch's `.rec` files
+        - ``n_folders``: number of folders the epoch's files are in
         - ``files``: the epoch's files, relative to `path`
         - ``metadata``: the session's metadata `.yml` files, relative to `path`
         - ``notes``: ``"combines N .rec files"`` and ``"files in N folders"``
           when N > 1. Expected for a recording split across files; otherwise
           a sign of a stray recording.
+
+    Raises
+    ------
+    ValueError
+        If two or more files map to the same session file, as in `create_nwbs`.
     """
     root = Path(path).absolute()
-    file_info = get_file_info(root)
-    if query_expression is not None:
-        file_info = file_info.query(query_expression)
+    file_info = get_session_files(root, query_expression)
     file_info = file_info.assign(
         file=[str(Path(p).relative_to(root)) for p in file_info.full_path],
-        # symlinks (e.g. a DeepLabCut project's videos) are not counted as
-        # another folder holding the epoch's data
-        folder=[
-            None if Path(p).is_symlink() else str(Path(p).parent)
-            for p in file_info.full_path
-        ],
+        folder=[str(Path(p).parent) for p in file_info.full_path],
     )
 
     is_metadata = file_info.file_extension == ".yml"
