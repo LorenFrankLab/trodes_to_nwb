@@ -9,6 +9,7 @@
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
 - Fix `create_nwbs(n_workers>1)` failing to serialize its task; every failed session is now reported in one `RuntimeError` (chained to the first failure) after the others are written #141
+- Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
 - `create_nwbs` creates `output_dir` and refuses to overwrite existing NWB files unless `overwrite=True`; both are checked before any conversion. **`overwrite=False` is the new default: scripts that rerun conversions into the same folder must now pass `overwrite=True`.** Each NWB file is written to a temporary file and moved into place only when complete, so a failed session leaves no partial `.nwb` behind #183
 
 ### Optogenetics
