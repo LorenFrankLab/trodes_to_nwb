@@ -1208,6 +1208,42 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
         return dio_change_times, change_dir_trim
 
+    def fit_regressed_systime(self) -> None:
+        """Fit the counter -> system-clock regression, if not already fitted.
+
+        Fits over the whole recording in one streaming pass and stores
+        ``slope``, ``intercept`` and the unwrap ``anchor`` in
+        ``regressed_systime_parameters``. Computes no timestamps, so it is the
+        call to use when only the parameters are needed (e.g. before creating
+        partial iterators, which inherit them).
+        """
+        # Streaming over the whole recording, the fit never materialises the
+        # full counter/sysclock arrays (#47). Partial (split) iterators inherit
+        # these parameters and so skip the fit (see SpikeGadgetsRawIOPartial).
+        if self.regressed_systime_parameters:
+            return
+        # Resolve dropped-packet interpolation first so n_total reflects the
+        # final (post-interpolation) length. Otherwise the first counter read
+        # inside the fit expands _raw_memmap mid-fit and the streaming loop
+        # stops short of the inserted tail (a wrap there would be missed). On
+        # the non-split path the iterator already resolves this; this guards
+        # the split path, which fits here before that happens (#47).
+        if self.interpolate_dropped_packets and self.interpolate_index is None:
+            self.get_analogsignal_timestamps(0, 1)
+        slope, intercept = _fit_systime_regression_streaming(
+            self.get_analogsignal_timestamps,
+            self.get_sys_clock,
+            n_total=self._raw_memmap.shape[0],
+        )
+        first_counter = int(self.get_analogsignal_timestamps(0, 1)[0])
+        self.regressed_systime_parameters = {
+            "slope": slope,
+            "intercept": intercept,
+            # unwrapped counter minus row index at the start of the fit:
+            # the counter at any later row is about anchor + row
+            "anchor": first_counter - self._global_sample_offset,
+        }
+
     @functools.lru_cache(maxsize=1)
     def get_regressed_systime(
         self, i_start: int, i_stop: int | None = None
@@ -1231,32 +1267,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
             A NumPy array containing the adjusted system timestamps.
         """
         NANOSECONDS_PER_SECOND = 1e9
-        # Fit the counter -> system-clock regression once, streaming over the
-        # whole recording so the fit never materialises the full counter/sysclock
-        # arrays (#47). Partial (split) iterators inherit these parameters and so
-        # skip the fit (see SpikeGadgetsRawIOPartial).
-        if not self.regressed_systime_parameters:
-            # Resolve dropped-packet interpolation first so n_total reflects the
-            # final (post-interpolation) length. Otherwise the first counter read
-            # inside the fit expands _raw_memmap mid-fit and the streaming loop
-            # stops short of the inserted tail (a wrap there would be missed). On
-            # the non-split path the iterator already resolves this; this guards
-            # the split path, which fits here before that happens (#47).
-            if self.interpolate_dropped_packets and self.interpolate_index is None:
-                self.get_analogsignal_timestamps(0, 1)
-            slope, intercept = _fit_systime_regression_streaming(
-                self.get_analogsignal_timestamps,
-                self.get_sys_clock,
-                n_total=self._raw_memmap.shape[0],
-            )
-            first_counter = int(self.get_analogsignal_timestamps(0, 1)[0])
-            self.regressed_systime_parameters = {
-                "slope": slope,
-                "intercept": intercept,
-                # unwrapped counter minus row index at the start of the fit:
-                # the counter at any later row is about anchor + row
-                "anchor": first_counter - self._global_sample_offset,
-            }
+        self.fit_regressed_systime()
         slope = self.regressed_systime_parameters["slope"]
         intercept = self.regressed_systime_parameters["intercept"]
 
