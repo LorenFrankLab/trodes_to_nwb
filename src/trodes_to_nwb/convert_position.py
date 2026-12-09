@@ -75,10 +75,11 @@ ARRIVAL_STEP_MIN_S = 0.030
 # line through their arrival times, so the arrival times must follow it: the
 # median arrival time over each ARRIVAL_CHECK_BLOCK_S of camera clock (at
 # least MIN_FIT_FRAMES comparable frames) must be within MAX_ARRIVAL_MISFIT_S
-# of the line. Delivery stalls last under a second, so they do not move it; a
-# step between the .rec clock and the camera clock (e.g. the Trodes counter
-# stopping during a .rec pause while the camera runs on) does, and one line
-# would put the frames on one side of it seconds off the ephys.
+# of the line. Delivery stalls last under a second, so they do not move it. A
+# step between the .rec clock and the camera clock splits the segment
+# (`_arrival_steps`), so this catches what a split cannot, such as a camera
+# clock whose rate changes steadily, which one line per segment would leave
+# more than 0.1 s off the ephys.
 ARRIVAL_CHECK_BLOCK_S = 10.0
 MAX_ARRIVAL_MISFIT_S = 0.1
 # Ends the errors raised for camera files whose frames cannot be timed. It does
@@ -1836,9 +1837,10 @@ def _check_arrival_line(
             f"{int(worst['last'])} is {worst.misfit:+.3f} s off that line "
             f"(more than {MAX_ARRIVAL_MISFIT_S} s in {len(off)} block(s) of "
             f"{ARRIVAL_CHECK_BLOCK_S:g} s): the .rec clock and the camera clock "
-            "disagree there, e.g. across a .rec pause where the Trodes counter "
-            "stopped while the camera ran on, so without a camera DIO channel "
-            "the frames cannot be placed on the ephys time base. "
+            "disagree there in a way that a line per camera clock segment cannot "
+            "follow, e.g. the camera clock's rate changed gradually, so without "
+            "a camera DIO channel the frames cannot be placed on the ephys time "
+            "base. "
             f"{UNEXPECTED_CAMERA_TIMING}"
         )
 
