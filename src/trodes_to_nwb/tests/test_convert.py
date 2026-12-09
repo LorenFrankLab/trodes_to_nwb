@@ -89,14 +89,12 @@ def test_convert_session_reports_success_and_failure(mocker):
     mocker.patch("trodes_to_nwb.convert._create_nwb", return_value=None)
     assert _convert_session(session_item, output_dir="/tmp") is None
 
-    # Failure -> (session, error repr), not a raised exception (so the batch can
+    # Failure -> (session, exception), not a raised exception (so the batch can
     # continue and aggregate every failure).
-    mocker.patch(
-        "trodes_to_nwb.convert._create_nwb", side_effect=ValueError("bad metadata")
-    )
+    error = ValueError("bad metadata")
+    mocker.patch("trodes_to_nwb.convert._create_nwb", side_effect=error)
     result = _convert_session(session_item, output_dir="/tmp")
-    assert result[0] == ("20230101", "rat")
-    assert "bad metadata" in result[1]
+    assert result == (("20230101", "rat"), error)
 
 
 def test_create_nwbs_aggregates_session_failures(mocker, tmp_path):
@@ -220,7 +218,7 @@ def test_create_nwbs_parallel_surfaces_worker_death_with_other_failures(
         session = session_item[0]
         if session[0] == 20230102:  # date is an int from get_file_info
             raise RuntimeError("KilledWorker")  # hard death: escapes the task
-        return (session, "boom")  # ordinary failure, returned
+        return (session, RuntimeError("boom"))  # ordinary failure, returned
 
     mocker.patch(
         "trodes_to_nwb.convert._convert_session", side_effect=convert_side_effect
@@ -258,6 +256,32 @@ def test_create_nwbs_reports_only_failed_sessions(mocker, tmp_path):
     assert "2 succeeded" in message
     assert "20230102" in message  # the failed session is named
     assert "20230101" not in message  # successes are not listed
+
+
+@pytest.mark.parametrize("n_workers", [1, 2])
+def test_create_nwbs_failure_keeps_message_and_chains_cause(
+    mocker, tmp_path, n_workers
+):
+    # The summary must carry each failure's message (which names the offending
+    # file), not a repr that can hide it, and chain the first failure so its type
+    # and traceback stay reachable from the raised RuntimeError.
+    mocker.patch(
+        "trodes_to_nwb.convert.get_file_info",
+        return_value=_session_file_info([20230101]),
+    )
+    mocker.patch("trodes_to_nwb.convert.Client", _FakeClient)
+    error = ValueError("bad probe yaml: /data/probe.yml, line 3")
+    mocker.patch("trodes_to_nwb.convert._create_nwb", side_effect=error)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        create_nwbs(
+            tmp_path,
+            output_dir=str(tmp_path),
+            device_metadata_paths=[],
+            n_workers=n_workers,
+        )
+    assert "ValueError: bad probe yaml: /data/probe.yml, line 3" in str(excinfo.value)
+    assert excinfo.value.__cause__ is error
 
 
 def test_create_nwbs_reuses_metadata_paths_across_sessions(mocker, tmp_path):

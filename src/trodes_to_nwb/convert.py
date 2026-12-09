@@ -290,7 +290,14 @@ def create_nwbs(
                     results.append(future.result())
                 except Exception as e:
                     logger.exception(f"Worker died for session {session}")
-                    results.append((session, f"worker died: {e!r}"))
+                    # Also reached if the session's exception could not be
+                    # unpickled on the client.
+                    died = RuntimeError(
+                        "worker died or its result could not be unpickled: "
+                        f"{type(e).__name__}: {e}"
+                    )
+                    died.__cause__ = e
+                    results.append((session, died))
     else:
         results = [
             _convert_session(session_item, **session_kwargs)
@@ -303,13 +310,19 @@ def create_nwbs(
     failures = [result for result in results if result is not None]
     if failures:
         n_succeeded = len(sessions) - len(failures)
-        summary = "\n".join(f"  - {session}: {error}" for session, error in failures)
+        summary = "\n".join(
+            f"  - {session}: {type(error).__name__}: {error}"
+            for session, error in failures
+        )
         message = (
             f"{len(failures)} of {len(sessions)} session(s) failed to convert "
             f"({n_succeeded} succeeded and were written to {output_dir}):\n{summary}"
         )
         logger.error(message)
-        raise RuntimeError(message)
+        # Chain the first failure so its type and traceback stay reachable via
+        # __cause__; every failure is listed in the message and logged with its
+        # traceback.
+        raise RuntimeError(message) from failures[0][1]
 
 
 def _convert_session(session_item, **kwargs):
@@ -332,7 +345,7 @@ def _convert_session(session_item, **kwargs):
     -------
     tuple or None
         ``None`` if the session converted successfully, otherwise
-        ``(session, repr(exception))`` describing the failure.
+        ``(session, exception)`` with the exception that stopped it.
     """
     session, session_df = session_item
     logger = logging.getLogger("convert")
@@ -341,7 +354,7 @@ def _convert_session(session_item, **kwargs):
         return None
     except Exception as e:
         logger.exception(f"Conversion FAILED for session {session}")
-        return (session, repr(e))
+        return (session, e)
 
 
 def _create_nwb(
