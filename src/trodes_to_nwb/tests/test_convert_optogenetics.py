@@ -13,7 +13,7 @@ from ndx_optogenetics import (
     OptogeneticViruses,
     OptogeneticVirusInjections,
 )
-from pynwb import TimeSeries
+from pynwb import NWBHDF5IO, TimeSeries
 
 from trodes_to_nwb import convert, convert_optogenetics, convert_yaml
 from trodes_to_nwb.convert_dios import add_dios
@@ -49,7 +49,12 @@ def test_add_optogenetic_devices():
     assert isinstance(nwbfile.devices["Fiber 1"], OpticalFiber)
 
 
-def test_add_optogenetic_epochs():
+def _nwbfile_with_optogenetic_epochs():
+    """Build an in-memory NWB file for the sample session with opto epochs added.
+
+    The two fs_gui protocols differ in geometry shape: theta has 1 region of 7
+    nodes, ripple has 3 regions of 4 nodes, so both rows are padded to (3, 7, 2).
+    """
     metadata_path = data_path / "20230622_sample_metadata.yml"
     device_paths = convert.get_included_device_metadata_paths()
     metadata, device_metadata = convert_yaml.load_metadata(metadata_path, device_paths)
@@ -72,6 +77,11 @@ def test_add_optogenetic_epochs():
     convert_yaml.add_cameras(nwbfile, metadata)
     convert_optogenetics.add_optogenetics(nwbfile, metadata, device_metadata)
     convert_optogenetics.add_optogenetic_epochs(nwbfile, metadata, data_path)
+    return nwbfile
+
+
+def test_add_optogenetic_epochs():
+    nwbfile = _nwbfile_with_optogenetic_epochs()
     # test added info
     assert isinstance(nwbfile.intervals["optogenetic_epochs"], OptogeneticEpochsTable)
     opto_df = nwbfile.intervals["optogenetic_epochs"].to_dataframe()
@@ -91,3 +101,53 @@ def test_add_optogenetic_epochs():
     assert stim_obj.name == "Light_1"
     assert np.allclose(stim_obj.timestamps, np.array([1.68747480e09, 1.68747483e09]))
     assert np.allclose(opto_df.wavelength_in_nm.values, np.array([488.0, 500.0]))
+
+
+def test_compile_geometry_filters_pads_short_regions():
+    # zone 52 has 4 nodes and zone 56 has 7 in the sample track geometry
+    filters = [
+        {
+            "trackgeometry": {
+                "filename": str(data_path / "fsgui_geometry.trackgeometry"),
+                "zone_id": zone_id,
+            },
+            "cameraWidth": 1000,
+            "cameraHeight": 500,
+        }
+        for zone_id in (52, 56)
+    ]
+    nodes = convert_optogenetics.compile_geometry_filters(filters)[
+        "spatial_filter_region_node_coordinates_in_pixels"
+    ]
+    assert nodes.shape == (2, 7, 2)
+    assert np.all(nodes[0, 4:] == -1)
+    assert np.all(nodes[0, :4] >= 0)
+    assert np.all(nodes[1] >= 0)
+
+
+def test_optogenetic_epochs_node_padding_round_trip(tmp_path):
+    """Padding written to the integer column reads back as -1, not a pixel."""
+    nwbfile = _nwbfile_with_optogenetic_epochs()
+    nwb_path = tmp_path / "opto_padding.nwb"
+    with NWBHDF5IO(nwb_path, "w") as io:
+        io.write(nwbfile)
+
+    with NWBHDF5IO(nwb_path, "r", load_namespaces=True) as io:
+        nodes = (
+            io.read()
+            .intervals["optogenetic_epochs"][
+                "spatial_filter_region_node_coordinates_in_pixels"
+            ]
+            .data[:]
+        )
+
+    assert np.issubdtype(nodes.dtype, np.integer)
+    assert nodes.shape == (2, 3, 7, 2)
+    # padding value documented by the ndx-franklab-novela spec
+    pad = -1
+    # epoch 1 (theta): one 7-node region, then two padded regions
+    assert np.all(nodes[0, 0] >= 0)
+    assert np.all(nodes[0, 1:] == pad)
+    # epoch 2 (ripple): three 4-node regions, each padded to 7 nodes
+    assert np.all(nodes[1, :, :4] >= 0)
+    assert np.all(nodes[1, :, 4:] == pad)

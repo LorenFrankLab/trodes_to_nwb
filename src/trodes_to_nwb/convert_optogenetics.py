@@ -31,6 +31,13 @@ from pynwb import NWBFile
 
 from trodes_to_nwb.tests.utils import data_path
 
+# Fill value for unused (x, y) entries of
+# `spatial_filter_region_node_coordinates_in_pixels`, which pads regions with
+# fewer nodes (and epochs with fewer regions) up to a common shape. The column
+# is integer-typed, so NaN cannot be stored; the ndx-franklab-novela spec
+# documents (-1, -1) as the padding value.
+NODE_COORDINATE_PADDING_VALUE = -1
+
 
 def add_optogenetics(nwbfile: NWBFile, metadata: dict, device_metadata: list[dict]):
     """
@@ -415,8 +422,8 @@ def add_optogenetic_epochs(
         for row in rows:
             nodes = row.get("spatial_filter_region_node_coordinates_in_pixels", None)
             if nodes is None:
-                row["spatial_filter_region_node_coordinates_in_pixels"] = (
-                    np.ones(max_shape) * np.nan
+                row["spatial_filter_region_node_coordinates_in_pixels"] = np.full(
+                    max_shape, NODE_COORDINATE_PADDING_VALUE, dtype=float
                 )
             else:
                 nodes = np.pad(
@@ -427,7 +434,7 @@ def add_optogenetic_epochs(
                         (0, max_shape[2] - nodes.shape[2]),
                     ),
                     mode="constant",
-                    constant_values=np.nan,
+                    constant_values=NODE_COORDINATE_PADDING_VALUE,
                 )
                 row["spatial_filter_region_node_coordinates_in_pixels"] = nodes
 
@@ -651,7 +658,11 @@ def compile_geometry_filters(geometry_filter_metadata_list: list[str]) -> dict:
     n_nodes = [len(data["nodes_x"]) for data in geometry_zones_info.values()]
     max_nodes = max(n_nodes)
 
-    node_data = -1 * np.ones((len(geometry_zones_info), max_nodes, 2))
+    node_data = np.full(
+        (len(geometry_zones_info), max_nodes, 2),
+        NODE_COORDINATE_PADDING_VALUE,
+        dtype=float,
+    )
     n_pixels_x = geometry_filter_metadata_list[0]["cameraWidth"]
     n_pixels_y = geometry_filter_metadata_list[0]["cameraHeight"]
     for i, zone_id in enumerate(target_zones):
