@@ -129,10 +129,12 @@ def test_convert_ptp_offset_window(tmp_path, caplog):
             position["led_0_series_1"].description,
             videos["20230622_sample_02_a1.1.h264"].description,
         ]
-    assert list(intervals.method) == ["rec_time_at_arrival"] * 2
-    assert list(intervals.camera_file) == [
+    # one row per camera clock segment: before and after each camera's
+    # timing pause, where its frame counter restarts
+    assert list(intervals.method) == ["rec_time_at_arrival"] * 4
+    assert sorted(intervals.camera_file) == [
         f"20230622_sample_0{epoch}_a1.1.videoTimeStamps.cameraHWSync"
-        for epoch in (1, 2)
+        for epoch in (1, 1, 2, 2)
     ]
     for description in descriptions:
         assert (
