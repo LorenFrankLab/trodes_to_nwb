@@ -11,7 +11,6 @@ from pynwb import NWBFile, TimeSeries
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
-MILLISECONDS_PER_SECOND = 1e3
 NANOSECONDS_PER_SECOND = 1e9
 
 
@@ -44,21 +43,22 @@ def add_epochs(
         logger.info(list(rec_file_list.full_path))
         for io in neo_io:
             if io.filename in list(rec_file_list.full_path):
-                file_start_time = (
-                    float(io.system_time_at_creation) / MILLISECONDS_PER_SECOND
-                )
-                if start_time is None or file_start_time < start_time:
-                    start_time = file_start_time
+                # the file (or split part of a file) spans its first to last
+                # sample
                 n_time = io._raw_memmap.shape[0]
                 if io.sysClock_byte:
+                    file_start_time = io.get_sys_clock(0, 1)[0] / NANOSECONDS_PER_SECOND
                     file_end_time = (
                         np.max(io.get_sys_clock(n_time - 1, n_time))
                         / NANOSECONDS_PER_SECOND
                     )
                 else:
+                    file_start_time = io.get_systime_from_trodes_timestamps(0, 1)[0]
                     file_end_time = np.max(
                         io.get_systime_from_trodes_timestamps(n_time - 1, n_time)
                     )
+                if start_time is None or file_start_time < start_time:
+                    start_time = float(file_start_time)
                 if end_time is None or file_end_time > end_time:
                     end_time = float(file_end_time)
 

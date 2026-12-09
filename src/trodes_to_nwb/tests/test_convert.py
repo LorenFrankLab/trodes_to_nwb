@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
@@ -293,16 +294,29 @@ def compare_nwbfiles(nwbfile, old_nwbfile, truncated_size=False):
         assert validated, f"Could not find matching series for {series}"
 
 
-def _make_mock_io(start_ns, end_ns, filename="file.rec", sys_clock=True):
-    """Helper to create a mock SpikeGadgetsRawIO-like object."""
+def _make_mock_io(
+    start_ns, end_ns, filename="file.rec", sys_clock=True, creation_ns=None
+):
+    """Helper to create a mock SpikeGadgetsRawIO-like object.
+
+    ``start_ns``/``end_ns`` are the first/last samples' times, from SysClock or
+    (without it) from Trodes timestamps. ``creation_ns`` is the header's
+    systemTimeAtCreation, which precedes the first sample; defaults to
+    ``start_ns``.
+    """
+    if creation_ns is None:
+        creation_ns = start_ns
     mock_io = MagicMock()
     mock_io.get_sys_clock.side_effect = lambda start, end: (
         [start_ns] if end == 1 else [end_ns]
     )
+    mock_io.get_systime_from_trodes_timestamps.side_effect = lambda start, end: (
+        [start_ns / 1e9] if end == 1 else [end_ns / 1e9]
+    )
     mock_io._raw_memmap.shape = (100, 1)
     mock_io._raw_memmap.filename = filename
     mock_io.sysClock_byte = sys_clock
-    mock_io.system_time_at_creation = start_ns / 1e6  # in milliseconds
+    mock_io.system_time_at_creation = creation_ns / 1e6  # in milliseconds
     return mock_io
 
 
@@ -346,6 +360,34 @@ def test_check_file_timing_valid_multiple_files_no_sys_clock():
         MockRawIO.side_effect = [mock_io1, mock_io2]
         # Should not raise
         check_file_timing(["file1.rec", "file2.rec"], setup_logger("test", "test.log"))
+
+
+def test_check_file_timing_no_sys_clock_orders_by_first_sample():
+    """Without SysClock, files are ordered by their first sample's time, not by
+    systemTimeAtCreation, which precedes the first sample by a per-file delay."""
+    base_ns = int(1e18)
+    # created in order, but file2's first sample precedes file1's
+    mock_io1 = _make_mock_io(
+        base_ns + int(100 * 1e9),
+        base_ns + int(200 * 1e9),
+        "file1.rec",
+        sys_clock=False,
+        creation_ns=base_ns,
+    )
+    mock_io2 = _make_mock_io(
+        base_ns + int(60 * 1e9),
+        base_ns + int(300 * 1e9),
+        "file2.rec",
+        sys_clock=False,
+        creation_ns=base_ns + int(50 * 1e9),
+    )
+
+    with patch("trodes_to_nwb.convert.SpikeGadgetsRawIO") as MockRawIO:
+        MockRawIO.side_effect = [mock_io1, mock_io2]
+        with pytest.raises(ValueError, match="out of order"):
+            check_file_timing(
+                ["file1.rec", "file2.rec"], logger=setup_logger("test", "test.log")
+            )
 
 
 def test_check_file_timing_negative_duration_raises():
