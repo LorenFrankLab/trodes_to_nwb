@@ -577,6 +577,31 @@ def test_add_associated_video_files_non_ptp_two_cameras_one_epoch(non_ptp_sessio
         assert np.allclose(second[is_mapped], first[:n_second][is_mapped], atol=1e-3)
 
 
+@pytest.mark.parametrize("other_index", [None, "2"])
+def test_add_associated_video_files_missing_camera_hw_sync(
+    non_ptp_session, other_index
+):
+    """A video without its own .cameraHWSync (none for the epoch, or only
+    another camera's) raises a ValueError naming the video."""
+    session_dir, metadata, video_dir = non_ptp_session
+    stem = GINNY_VIDEOS[2]
+    hw_sync = session_dir / f"{stem}{HW_SYNC_SUFFIX}"
+    if other_index is None:
+        hw_sync.unlink()
+    else:
+        hw_sync.rename(session_dir / f"{stem[:-1]}{other_index}{HW_SYNC_SUFFIX}")
+    with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        with pytest.raises(ValueError, match=rf"{stem}\.h264"):
+            add_associated_video_files(
+                nwbfile,
+                metadata,
+                get_file_info(session_dir),
+                str(video_dir),
+                **_non_ptp_kwargs(nwbfile),
+            )
+
+
 def test_add_associated_video_files_ptp_uses_hw_timestamps(tmp_path):
     """With PTP, every frame's timestamp is the camera HWTimestamp."""
     metadata, _ = convert_yaml.load_metadata(

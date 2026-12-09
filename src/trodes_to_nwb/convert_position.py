@@ -1377,9 +1377,8 @@ def add_associated_video_files(
     FileNotFoundError
         If a video file cannot be found in session_df.
     ValueError
-        If no cameraHWSync file is found for a given epoch, or (without PTP)
-        if a video cannot be placed in time; see
-        :func:`get_video_timestamps_no_ptp`.
+        If no .cameraHWSync file matches a video, or (without PTP) if a video
+        cannot be placed in time; see :func:`get_video_timestamps_no_ptp`.
     """
     if not ptp_enabled and not nwb_file.epochs:
         raise ValueError(
@@ -1420,16 +1419,19 @@ def add_associated_video_files(
                 session_df.file_extension == ".cameraHWSync",
             )
         ]
-        if not len(video_hw_df):
+        video_timestamps_filepaths = [
+            full_path
+            for full_path in video_hw_df.full_path
+            if full_path.split(".")[-3] == video_index
+        ]
+        if not video_timestamps_filepaths:
             raise ValueError(
-                f"No cameraHWSync found for epoch {epoch}, video {video_index} in session_df"
+                f"No .cameraHWSync file found for video {video_path} (epoch "
+                f"{epoch}). Video timestamps are read from the matching "
+                f"'.{video_index}.videoTimeStamps.cameraHWSync' file; sessions "
+                "without it (e.g. only .videoTimeStamps) are not supported."
             )
-        video_timestamps_filepath = video_hw_df[
-            [
-                full_path.split(".")[-3] == video_index
-                for full_path in video_hw_df.full_path
-            ]
-        ].full_path.to_list()[0]
+        video_timestamps_filepath = video_timestamps_filepaths[0]
         # get the timestamps
         if ptp_enabled:
             video_timestamps = np.squeeze(
