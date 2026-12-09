@@ -160,7 +160,9 @@ def check_file_timing(
     """Check that the timing of the given files is consistent
 
     For files with SysClock, also checks the sampling rate in use against the
-    measured Trodes timestamp rate (see `check_header_sampling_rate`).
+    measured Trodes timestamp rate (see `check_header_sampling_rate`). Files
+    without SysClock must not be given a rate that differs from their header's,
+    because nothing can verify it.
 
     Parameters
     ----------
@@ -176,7 +178,8 @@ def check_file_timing(
     ------
     ValueError
         If the timing of the files is not consistent, if files cannot be correctly
-        parsed, or if the sampling rate in use disagrees with the measured rate
+        parsed, if the sampling rate in use disagrees with the measured rate, or
+        if a file without SysClock is given a rate other than its header's
     """
     if len(filepaths) == 0:
         return
@@ -224,6 +227,15 @@ def check_file_timing(
             logger.warning(
                 f"File {io._raw_memmap.filename} does not have sysClock_byte set in header."
             )
+            if io._sampling_rate != io._header_sampling_rate:
+                raise ValueError(
+                    f"File {io._raw_memmap.filename}: the header reconfig file's "
+                    f"samplingRate ({io._sampling_rate:g} Hz) differs from the "
+                    f".rec header's ({io._header_sampling_rate:g} Hz), and the "
+                    "override cannot be verified without SysClock. Use a header "
+                    "reconfig file whose samplingRate matches the .rec header, "
+                    "or one without samplingRate."
+                )
             continue
         en_time = (
             io.get_sys_clock(io._raw_memmap.shape[0] - 1, None)[0]
@@ -265,7 +277,9 @@ def create_nwbs(
         electrode maps. If its HardwareConfiguration has a samplingRate, that
         rate replaces the samplingRate of every .rec file in the session, which
         lets files whose .rec header states the wrong rate be converted; the
-        NWB sample_count description then records both rates.
+        NWB sample_count description then records both rates. The rate is
+        checked against SysClock; a .rec file without SysClock raises if the
+        reconfig rate differs from its header's.
     device_metadata_paths : list[Path], optional
         List of paths to the device metadata files, by default None.
     output_dir : str, optional

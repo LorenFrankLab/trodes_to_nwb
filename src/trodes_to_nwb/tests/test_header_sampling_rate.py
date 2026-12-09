@@ -299,3 +299,17 @@ def test_check_uses_given_sampling_rate(tmp_path):
         "the .rec header says 20000 Hz)" in message
     )
     assert "header_reconfig_path" in message
+
+
+def test_given_rate_without_sys_clock_must_match_header(tmp_path):
+    """Without SysClock a different given rate cannot be verified, so it raises."""
+    counter, _ = _clocks(30000.0)
+    path = _write_rec(tmp_path / "no_sysclock.rec", 20000, counter, None)
+    logger = setup_logger("test", str(tmp_path / "test.log"))
+
+    check_file_timing([path], logger, sampling_rate=20000.0)
+    with pytest.raises(ValueError, match="without SysClock") as err:
+        check_file_timing([path], logger, sampling_rate=30000.0)
+    message = str(err.value)
+    assert path in message
+    assert "30000 Hz" in message and "20000 Hz" in message

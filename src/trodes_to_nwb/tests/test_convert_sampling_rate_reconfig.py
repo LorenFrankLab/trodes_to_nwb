@@ -3,7 +3,9 @@
 These tests convert the sample session after rewriting its .rec header to say
 ``samplingRate="20000"``; the data really run at 30 kHz. They check that the
 conversion stops without a reconfig file, and that a reconfig file with the
-correct rate puts every time in the NWB file on 30 kHz.
+correct rate puts every reader and every time in the NWB file on 30 kHz.
+Without SysClock a reconfig rate that differs from the .rec header cannot be
+verified, so it raises.
 """
 
 from collections.abc import Callable
@@ -14,8 +16,12 @@ import numpy as np
 from pynwb import NWBHDF5IO
 import pytest
 
+from trodes_to_nwb import convert_ephys
 from trodes_to_nwb.convert import create_nwbs
-from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
+from trodes_to_nwb.spike_gadgets_raw_io import (
+    SpikeGadgetsRawIO,
+    SpikeGadgetsRawIOPartial,
+)
 from trodes_to_nwb.tests.utils import data_path
 
 TRUE_RATE = 30000.0
@@ -155,12 +161,35 @@ def test_reconfig_without_correct_rate_raises(tmp_path, reconfig_rate):
     assert f"sampling rate in use is {used} Hz" in str(err.value)
 
 
-@pytest.mark.parametrize("sys_clock", [True, False])
-def test_reconfig_rate_converts_on_correct_rate(tmp_path, sys_clock):
-    session_dir, output_dir, write_reconfig = _make_session(tmp_path, sys_clock)
+def test_reconfig_rate_converts_on_correct_rate(tmp_path, monkeypatch):
+    """Every reader built during conversion uses the reconfig rate.
+
+    Small iterator splits make the chunk iterators build partial readers too.
+    """
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", 100_000)
+    readers = []
+    for reader_class in (SpikeGadgetsRawIO, SpikeGadgetsRawIOPartial):
+        init = reader_class.__init__
+
+        def recording_init(self, *args, _init=init, **kwargs):
+            _init(self, *args, **kwargs)
+            readers.append(self)
+
+        monkeypatch.setattr(reader_class, "__init__", recording_init)
+    session_dir, output_dir, write_reconfig = _make_session(tmp_path, sys_clock=True)
+    readers.clear()  # drop the readers used to build the session
 
     nwb_path = _convert(session_dir, output_dir, write_reconfig(int(TRUE_RATE)))
 
+    # check_file_timing, the main iterator, add_raw_ephys, add_dios and
+    # add_analog_data each read both files; the iterators also split them
+    full_readers = [r for r in readers if type(r) is SpikeGadgetsRawIO]
+    partial_readers = [r for r in readers if type(r) is SpikeGadgetsRawIOPartial]
+    assert len(full_readers) == 5 * len(EPOCH_PREFIXES)
+    assert len(partial_readers) > 0
+    for reader in readers:
+        assert reader._sampling_rate == TRUE_RATE
+        assert reader._header_sampling_rate == WRONG_RATE
     _assert_times_on_rate(nwb_path, TRUE_RATE)
     with NWBHDF5IO(nwb_path, "r") as io:
         description = io.read().processing["sample_count"]["sample_count"].description
@@ -168,11 +197,28 @@ def test_reconfig_rate_converts_on_correct_rate(tmp_path, sys_clock):
     assert "reconfig" in description
 
 
-def test_no_sys_clock_without_reconfig_uses_header_rate(tmp_path):
-    """Without SysClock nothing can catch the wrong header: times use its rate."""
-    session_dir, output_dir, _ = _make_session(tmp_path, sys_clock=False)
+def test_no_sys_clock_reconfig_rate_must_match_header(tmp_path):
+    """Without SysClock a different reconfig rate cannot be verified, so it raises."""
+    session_dir, output_dir, write_reconfig = _make_session(tmp_path, sys_clock=False)
 
-    nwb_path = _convert(session_dir, output_dir, reconfig=None)
+    with pytest.raises(ValueError, match="without SysClock") as err:
+        _convert(session_dir, output_dir, write_reconfig(int(TRUE_RATE)))
+    message = str(err.value)
+    assert f"{EPOCH_PREFIXES[0]}.rec" in message
+    assert "30000 Hz" in message and "20000 Hz" in message
+    assert not (output_dir / "sample20230622.nwb").exists()
+
+
+@pytest.mark.parametrize("reconfig_rate", ["no_reconfig", WRONG_RATE, None])
+def test_no_sys_clock_converts_on_header_rate(tmp_path, reconfig_rate):
+    """Without SysClock, no reconfig, an equal rate or no samplingRate converts.
+
+    Nothing can catch a wrong header here, so times use the header's rate.
+    """
+    session_dir, output_dir, write_reconfig = _make_session(tmp_path, sys_clock=False)
+    reconfig = None if reconfig_rate == "no_reconfig" else write_reconfig(reconfig_rate)
+
+    nwb_path = _convert(session_dir, output_dir, reconfig)
 
     _assert_times_on_rate(nwb_path, float(WRONG_RATE))
     with NWBHDF5IO(nwb_path, "r") as io:

@@ -304,6 +304,7 @@ def _make_mock_io(start_ns, end_ns, filename="file.rec", sys_clock=True):
     mock_io.sysClock_byte = sys_clock
     mock_io.system_time_at_creation = start_ns / 1e6  # in milliseconds
     mock_io._sampling_rate = 30000.0
+    mock_io._header_sampling_rate = 30000.0
     mock_io.estimate_timestamp_rate.return_value = (30000.0, 0.0)
     return mock_io
 
