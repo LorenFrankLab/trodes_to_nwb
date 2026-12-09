@@ -10,11 +10,10 @@ import contextlib
 import logging
 from pathlib import Path
 
+import h5py
 import numpy as np
 import pandas as pd
-from pynwb import NWBHDF5IO
 
-from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.convert_position import (
     DEFAULT_PTP_OFFSET_WINDOW_S,
     RecClock,
@@ -24,6 +23,7 @@ from trodes_to_nwb.convert_position import (
 )
 from trodes_to_nwb.convert_rec_header import detect_ptp_from_header, read_header
 from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 CAMERA_TIMING_CHECK_COLUMNS = [
     "epoch",
@@ -42,15 +42,51 @@ NWB_DIFFERENCE_COLUMNS = ["nwb_max_abs_difference", "nwb_max_abs_difference_vide
 
 
 def _stored_video_timestamps(nwb_path: Path) -> dict[str, np.ndarray]:
-    """Video timestamps of a converted NWB file, keyed by video series name."""
-    with NWBHDF5IO(nwb_path, "r", load_namespaces=True) as io:
-        nwbfile = io.read()
-        if "video_files" not in nwbfile.processing:
+    """Video timestamps of a converted NWB file, keyed by video series name.
+
+    Read with h5py, not pynwb: an NWB file written with newer versions of its
+    extensions than the ones installed cannot be read with pynwb, and only
+    the timestamps are needed.
+    """
+    with h5py.File(nwb_path, "r") as nwb_file:
+        videos = nwb_file.get("processing/video_files/video")
+        if videos is None:
             return {}
-        videos = nwbfile.processing["video_files"]["video"].time_series
-        return {
-            name: np.asarray(series.timestamps[:]) for name, series in videos.items()
-        }
+        return {name: videos[name]["timestamps"][:] for name in videos}
+
+
+def _rec_clock(rec_filepaths: list[str]) -> RecClock:
+    """The .rec clock of a session's .rec files, as conversion builds it.
+
+    Only the packets' Trodes timestamps and SysClock are read, so this works
+    for .rec files with and without ephys alike.
+
+    Parameters
+    ----------
+    rec_filepaths : list[str]
+        The .rec files in session order.
+
+    Returns
+    -------
+    RecClock
+    """
+    neo_io = [
+        SpikeGadgetsRawIO(filename=filepath, interpolate_dropped_packets=False)
+        for filepath in rec_filepaths
+    ]
+    for io in neo_io:
+        io.parse_header()
+    # as add_sample_count does for conversion; this reads every packet
+    sample_count = np.concatenate(
+        [io.get_analogsignal_timestamps(0, None) for io in neo_io]
+    )
+    if all(io.sysClock_byte for io in neo_io):
+        return RecClock(neo_io, sample_count)
+    # without SysClock, the converter's timestamps (RecFileDataChunkIterator)
+    rec_timestamps = np.concatenate(
+        [io.get_systime_from_trodes_timestamps(0, None) for io in neo_io]
+    )
+    return RecClock(neo_io, sample_count, rec_timestamps)
 
 
 def _nwb_differences(
@@ -100,8 +136,6 @@ def check_camera_timing(
     query_expression: str | None = None,
     ptp_offset_window: tuple[float, float] = DEFAULT_PTP_OFFSET_WINDOW_S,
     nwb_path: Path | str | None = None,
-    *,
-    behavior_only: bool = False,
 ) -> pd.DataFrame:
     """Check the PTP camera timing of recordings without converting them.
 
@@ -110,7 +144,14 @@ def check_camera_timing(
     every frame of each .cameraHWSync file against its arrival time (the .rec
     raw SysClock) and finds the timing pause, exactly as conversion does.
     Nothing is written. Sessions without PTP are skipped: conversion aligns
-    their cameras to the camera DIO ticks.
+    their cameras to the camera DIO ticks. .rec files with and without ephys
+    are both read.
+
+    Only the .rec files of epochs with a .cameraHWSync file are read, but each
+    of those is read in full (the Trodes timestamp of every packet), which
+    takes about as long as copying it once. For large sessions, or slow
+    network storage, select epochs with ``query_expression``, e.g.
+    ``"animal == 'beans' and date == 20230622 and epoch in [2, 4]"``.
 
     Parameters
     ----------
@@ -125,9 +166,8 @@ def check_camera_timing(
     nwb_path : Path or str, optional
         An NWB file already converted from these recordings (one session).
         Adds the columns ``nwb_max_abs_difference`` and
-        ``nwb_max_abs_difference_video``, see Returns.
-    behavior_only : bool, optional
-        As for ``create_nwbs``: the .rec files have no ephys. By default False.
+        ``nwb_max_abs_difference_video``, see Returns. Only its video
+        timestamps are read (with h5py).
 
     Returns
     -------
@@ -183,27 +223,22 @@ def check_camera_timing(
     logger = logging.getLogger("convert")
     rows = []
     for session, session_df in sessions:
-        rec_filepaths = session_df[
-            session_df.file_extension == ".rec"
-        ].full_path.to_list()
-        if not rec_filepaths:
+        is_rec = session_df.file_extension == ".rec"
+        if not is_rec.any():
             continue
-        if not detect_ptp_from_header(read_header(rec_filepaths[0])):
+        if not detect_ptp_from_header(
+            read_header(session_df[is_rec].full_path.iloc[0])
+        ):
             logger.info(f"{session}: PTP not enabled in the .rec header; skipped")
             continue
-        rec_dci = RecFileDataChunkIterator(
-            rec_filepaths,
-            interpolate_dropped_packets=False,
-            stream_id="ECU_analog" if behavior_only else "trodes",
-            behavior_only=behavior_only,
-        )
-        # as add_sample_count does for conversion
-        sample_count = np.concatenate(
-            [neo_io.get_analogsignal_timestamps(0, None) for neo_io in rec_dci.neo_io]
-        )
-        rec_clock = RecClock(rec_dci.neo_io, sample_count, rec_dci.timestamps)
-
         camera_files = session_df[session_df.file_extension == ".cameraHWSync"]
+        # only the .rec files of epochs with cameras, in session order
+        camera_rec_filepaths = session_df[
+            is_rec & session_df.epoch.isin(camera_files.epoch)
+        ].full_path.to_list()
+        # without them, each camera file's row says its epoch has no .rec file
+        rec_clock = _rec_clock(camera_rec_filepaths) if camera_rec_filepaths else None
+
         for camera in camera_files.sort_values("full_path").itertuples():
             camera_file = Path(camera.full_path).name
             summary, timing, error, position_frames = None, None, "", None

@@ -147,12 +147,19 @@ Known limitations:
 
 ### Checking recordings and converted NWB files
 
-`check_camera_timing` runs the same check on the `.rec` and `.cameraHWSync` files without converting them, including the search for the timing pause, and returns one row per camera file: `epoch`, `camera_file`, `n_frames`, `n_bad` (frames not on PTP time), `bad_seconds` and `n_stretches` (what conversion times from the `.rec` clock), `latency`, `reason`, `action` (`none`, `partial_fallback`, `whole_file_fallback`, `not_checked` when the `.rec` counter restarts within the epoch, or `error`), `max_abs_offset` (seconds) and `error` (the error conversion would raise for that camera file, such as no timing pause, or empty). Sessions whose `.rec` header does not enable PTP are skipped.
+`check_camera_timing` runs the same check on the `.rec` and `.cameraHWSync` files without converting them, including the search for the timing pause, and returns one row per camera file: `epoch`, `camera_file`, `n_frames`, `n_bad` (frames not on PTP time), `bad_seconds` and `n_stretches` (what conversion times from the `.rec` clock), `latency`, `reason`, `action` (`none`, `partial_fallback`, `whole_file_fallback`, `not_checked` when the `.rec` counter restarts within the epoch, or `error`), `max_abs_offset` (seconds) and `error` (the error conversion would raise for that camera file, such as no timing pause, or empty). Sessions whose `.rec` header does not enable PTP are skipped. `.rec` files with and without ephys (behavior-only) are both handled.
+
+The check reads only the `.rec` files of epochs that have a `.cameraHWSync` file, but it reads each of those in full (every packet's Trodes timestamp), which takes about as long as copying them once. For large sessions, or data on slow network storage, select epochs with `query_expression`:
 
 ```python
 from trodes_to_nwb import check_camera_timing
 
 check_camera_timing("/path/to/your/data", query_expression="animal == 'beans'")
+# only epochs 2 and 4 of one day
+check_camera_timing(
+    "/path/to/your/data",
+    query_expression="animal == 'beans' and date == 20230622 and epoch in [2, 4]",
+)
 ```
 
-To check an NWB file converted before this check existed, also pass `nwb_path="/path/to/file.nwb"` (with a `query_expression` that selects that one session). The result then has two more columns, per camera file: `nwb_max_abs_difference`, the largest difference in seconds between the NWB file's video timestamps and the times a conversion would write now, over the frames that position uses (those after the timing pause); and `nwb_max_abs_difference_video`, the same over every frame of the video. A large `nwb_max_abs_difference` means that camera's position timestamps in the NWB file are off by that much; a large `nwb_max_abs_difference_video` alone means only video frames before the pause are. Reconvert the session to fix either. An NWB file converted with this version gives 0 for both.
+To check an NWB file converted before this check existed, also pass `nwb_path="/path/to/file.nwb"` (with a `query_expression` that selects that one session). Only its video timestamps are read, with h5py, so files written with newer versions of NWB extensions than those installed also work. The result then has two more columns, per camera file: `nwb_max_abs_difference`, the largest difference in seconds between the NWB file's video timestamps and the times a conversion would write now, over the frames that position uses (those after the timing pause); and `nwb_max_abs_difference_video`, the same over every frame of the video. A large `nwb_max_abs_difference` means that camera's position timestamps in the NWB file are off by that much; a large `nwb_max_abs_difference_video` alone means only video frames before the pause are. Reconvert the session to fix either. An NWB file converted with this version gives 0 for both.

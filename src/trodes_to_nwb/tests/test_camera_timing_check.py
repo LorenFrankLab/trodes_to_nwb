@@ -1,4 +1,5 @@
 import datetime
+from pathlib import Path
 
 import numpy as np
 from pynwb import NWBHDF5IO, NWBFile
@@ -6,8 +7,9 @@ from pynwb.behavior import BehavioralEvents
 from pynwb.image import ImageSeries
 import pytest
 
-from trodes_to_nwb import check_camera_timing
+from trodes_to_nwb import camera_timing_check, check_camera_timing
 from trodes_to_nwb.convert import create_nwbs, get_included_device_metadata_paths
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.convert_position import read_trodes_datafile
 from trodes_to_nwb.tests.utils import data_path
 
@@ -166,3 +168,54 @@ def test_check_camera_timing_window():
 def test_check_camera_timing_nwb_path_needs_one_session(tmp_path):
     with pytest.raises(ValueError, match="sessions were found"):
         check_camera_timing(data_path, nwb_path=tmp_path / "x.nwb")
+
+
+@pytest.mark.parametrize(
+    ("rec_files", "behavior_only"),
+    [
+        (["20230622_sample_01_a1.rec", "20230622_sample_02_a1.rec"], False),
+        (["behavior_only.rec"], True),
+    ],
+)
+def test_rec_clock_matches_conversion(rec_files, behavior_only):
+    """The checker reads the same packets, Trodes timestamps and SysClock as
+    conversion's RecFileDataChunkIterator, for .rec files with and without
+    ephys, without being told which."""
+    rec_filepaths = [str(data_path / name) for name in rec_files]
+    rec_dci = RecFileDataChunkIterator(
+        rec_filepaths,
+        interpolate_dropped_packets=False,
+        stream_id="ECU_analog" if behavior_only else "trodes",
+        behavior_only=behavior_only,
+    )
+    sample_count = np.concatenate(
+        [neo_io.get_analogsignal_timestamps(0, None) for neo_io in rec_dci.neo_io]
+    )
+    sys_clock_s = (
+        np.concatenate([neo_io.get_sys_clock(0, None) for neo_io in rec_dci.neo_io])
+        / 1e9
+    )
+    rec_clock = camera_timing_check._rec_clock(rec_filepaths)
+    assert rec_clock.has_sys_clock
+    assert np.array_equal(rec_clock.sample_count, sample_count)
+    packet_ind = np.linspace(0, len(sample_count) - 1, 1001).astype(int)
+    assert np.array_equal(rec_clock.host_time(packet_ind), sys_clock_s[packet_ind])
+
+
+def test_check_camera_timing_reads_only_camera_epochs(tmp_path, monkeypatch):
+    """Only the .rec files of epochs with a camera file are read."""
+    for source in data_path.glob("20230622_sample_*"):
+        if source.name != HW_SYNC.format(1):
+            (tmp_path / source.name).symlink_to(source)
+    read = []
+
+    def spy(rec_filepaths):
+        read.append([Path(filepath).name for filepath in rec_filepaths])
+        return rec_clock(rec_filepaths)
+
+    rec_clock = camera_timing_check._rec_clock
+    monkeypatch.setattr(camera_timing_check, "_rec_clock", spy)
+    result = check_camera_timing(tmp_path, SAMPLE)
+    assert read == [["20230622_sample_02_a1.rec"]]
+    assert list(result.camera_file) == [HW_SYNC.format(2)]
+    assert list(result.action) == ["none"]

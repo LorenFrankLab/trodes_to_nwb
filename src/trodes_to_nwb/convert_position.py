@@ -944,16 +944,22 @@ class RecClock:
         The session's .rec readers in packet order (``rec_dci.neo_io``).
     sample_count : np.ndarray, shape (n_packets,)
         Trodes timestamp of each packet of the session, in the same order.
-    rec_dci_timestamps : np.ndarray, shape (n_packets,)
+    rec_dci_timestamps : np.ndarray, shape (n_packets,), optional
         The converter's timestamp (seconds) of each packet, used as the host
-        clock only for recordings without SysClock.
+        clock only for recordings without SysClock, and required for them.
+
+    Raises
+    ------
+    ValueError
+        If ``sample_count`` does not have one value per packet, or a .rec file
+        has no SysClock and ``rec_dci_timestamps`` is not given.
     """
 
     def __init__(
         self,
         neo_io: list,
         sample_count: np.ndarray,
-        rec_dci_timestamps: np.ndarray,
+        rec_dci_timestamps: np.ndarray | None = None,
     ):
         self.sample_count = sample_count
         self._neo_io = neo_io
@@ -967,6 +973,10 @@ class RecClock:
                 ".rec packets"
             )
         self.has_sys_clock = all(io.sysClock_byte for io in neo_io)
+        if not self.has_sys_clock and rec_dci_timestamps is None:
+            raise ValueError(
+                "rec_dci_timestamps is required for .rec files without SysClock"
+            )
 
     def epoch_slice(self, rec_filepaths: list[str]) -> slice:
         """Packets of an epoch's .rec files.
