@@ -547,10 +547,14 @@ def test_get_decimated_multiplexed_real_data():
     mag_data, mag_idx = io.get_analogsignal_multiplexed_decimated(mag)
     assert mag_data.shape == (0, 3) and mag_idx.size == 0
     # channels from different sensors don't share an update schedule
-    with pytest.raises(ValueError, match="share an update schedule"):
+    with pytest.raises(
+        ValueError, match=r"20230622_sample_01_a1\.rec.*share an update schedule"
+    ):
         io.get_analogsignal_multiplexed_decimated(
             ["Headstage_AccelX", "Headstage_GyroX"]
         )
+    with pytest.raises(ValueError, match=r"20230622_sample_01_a1\.rec.*'Nope'"):
+        io.get_analogsignal_multiplexed_decimated(["Nope"])
 
 
 def test_group_multiplexed_channels_by_schedule_real_data():
@@ -564,6 +568,8 @@ def test_group_multiplexed_channels_by_schedule_real_data():
     assert io.group_multiplexed_channels_by_schedule(
         ["Headstage_AccelX", "Headstage_GyroX"]
     ) == [["Headstage_AccelX"], ["Headstage_GyroX"]]
+    with pytest.raises(ValueError, match=r"20230622_sample_01_a1\.rec.*'Nope'"):
+        io.group_multiplexed_channels_by_schedule(["Nope"])
 
 
 def test_get_ecu_analog_channel_ids_no_ecu_raises(monkeypatch):

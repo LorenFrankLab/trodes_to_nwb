@@ -826,7 +826,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
         order: list[tuple[int, int]] = []
         for name in channel_names:
             if name not in self.multiplexed_channel_xml:
-                raise ValueError(f"Channel name '{name}' not found in file.")
+                raise ValueError(
+                    f"{self.filename}: multiplexed channel '{name}' not found."
+                )
             attrib = self.multiplexed_channel_xml[name].attrib
             key = (
                 int(attrib["interleavedDataIDByte"]),
@@ -880,7 +882,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """
         for ch_name in channel_names:
             if ch_name not in self.multiplexed_channel_xml:
-                raise ValueError(f"Channel name '{ch_name}' not found in file.")
+                raise ValueError(
+                    f"{self.filename}: multiplexed channel '{ch_name}' not found."
+                )
 
         data_offsets = np.empty((len(channel_names), 3), dtype=int)
         for j, ch_name in enumerate(channel_names):
@@ -905,8 +909,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
         common = update[:, 0]
         if not np.all(update == common[:, None]):
             raise ValueError(
-                "Multiplexed channels do not share an update schedule; pass the "
-                "channels of a single sensor (e.g. accelerometer X/Y/Z)."
+                f"{self.filename}: multiplexed channels {channel_names} do not "
+                "share an update schedule; pass the channels of a single sensor "
+                "(e.g. accelerometer X/Y/Z)."
             )
         update_indices = np.flatnonzero(common)
         if update_indices.size == 0:
