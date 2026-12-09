@@ -1,10 +1,10 @@
 import os
-import shutil
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 from pynwb import NWBHDF5IO
+import pytest
 
 from unittest.mock import MagicMock
 
@@ -54,24 +54,25 @@ def test_get_included_device_metadata_paths():
     assert all(probe.exists() for probe in probes)
 
 
-def test_convert_full():
+def test_convert_full(tmp_path, monkeypatch):
     device_metadata = get_included_device_metadata_paths()
-
-    video_directory = data_path / "temp_video_directory_full_convert"
-    if not os.path.exists(video_directory):
-        os.makedirs(video_directory)
+    # create_nwbs writes its log into the working directory
+    monkeypatch.chdir(tmp_path)
+    video_directory = tmp_path / "video"
+    video_directory.mkdir()
 
     exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
     create_nwbs(
         path=data_path,
         device_metadata_paths=device_metadata,
-        output_dir=str(data_path),
+        output_dir=str(tmp_path),
+        video_directory=str(video_directory),
         n_workers=1,
         query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
         fs_gui_dir=data_path,
     )
 
-    output_file_path = data_path / "sample20230622.nwb"
+    output_file_path = tmp_path / "sample20230622.nwb"
     assert output_file_path.exists()
 
     rec_to_nwb_file = data_path / "minirec20230622_.nwb"
@@ -82,45 +83,39 @@ def test_convert_full():
             # run nwb comparison
             compare_nwbfiles(nwbfile, old_nwbfile)
 
-    output_report_path = data_path / "sample20230622_nwbinspector_report.txt"
+    output_report_path = tmp_path / "sample20230622_nwbinspector_report.txt"
     assert os.path.isfile(output_report_path)
 
-    # cleanup
-    os.remove(output_file_path)
-    os.remove(output_report_path)
-    shutil.rmtree(video_directory)
 
-
-def test_convert_full_partial_iterators():
+def test_convert_full_partial_iterators(tmp_path, monkeypatch):
     with patch("trodes_to_nwb.convert_ephys.MAXIMUM_ITERATOR_SIZE", new=5000):
-        test_convert_full()
+        test_convert_full(tmp_path, monkeypatch)
 
 
-def test_convert_full_with_inspector_error(mocker):
+def test_convert_full_with_inspector_error(mocker, tmp_path, monkeypatch):
     def do_nothing(nwbfile, metadata_dict):
         pass
 
     mocker.patch("trodes_to_nwb.convert.add_subject", do_nothing)
 
     device_metadata = get_included_device_metadata_paths()
-
-    video_directory = data_path / "temp_video_directory_full_convert"
-    if not os.path.exists(video_directory):
-        os.makedirs(video_directory)
+    # create_nwbs writes its log into the working directory
+    monkeypatch.chdir(tmp_path)
+    video_directory = tmp_path / "video"
+    video_directory.mkdir()
 
     exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
     create_nwbs(
         path=data_path,
         device_metadata_paths=device_metadata,
-        output_dir=str(data_path),
+        output_dir=str(tmp_path),
+        video_directory=str(video_directory),
         fs_gui_dir=data_path,
         n_workers=1,
         query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
     )
 
-    output_file_path = data_path / "sample20230622.nwb"
-
-    output_report_path = data_path / "sample20230622_nwbinspector_report.txt"
+    output_report_path = tmp_path / "sample20230622_nwbinspector_report.txt"
     assert os.path.isfile(output_report_path)
 
     with open(output_report_path) as f:
@@ -129,11 +124,6 @@ def test_convert_full_with_inspector_error(mocker):
     # TODO check that the error is printed to stdout
     # 0.0  Importance.CRITICAL: check_subject_exists - 'NWBFile' object at location '/'
     #    Message: Subject is missing.
-
-    # cleanup
-    os.remove(output_file_path)
-    os.remove(output_report_path)
-    shutil.rmtree(video_directory)
 
 
 def check_module_entries(test, reference):
@@ -306,7 +296,12 @@ def _make_mock_io(start_ns, end_ns, filename="file.rec", sys_clock=True):
     return mock_io
 
 
-def test_check_file_timing_valid_single_file():
+@pytest.fixture
+def tmp_logger(tmp_path):
+    return setup_logger("test", str(tmp_path / "test.log"))
+
+
+def test_check_file_timing_valid_single_file(tmp_logger):
     """check_file_timing should not raise for a single valid file."""
     start_ns = int(1e18)  # ~31 years in nanoseconds, valid Unix time in seconds
     end_ns = start_ns + int(60 * 1e9)  # 60 seconds later
@@ -315,10 +310,10 @@ def test_check_file_timing_valid_single_file():
     with patch("trodes_to_nwb.convert.SpikeGadgetsRawIO") as MockRawIO:
         MockRawIO.return_value = mock_io
         # Should not raise
-        check_file_timing(["file.rec"], setup_logger("test", "test.log"))
+        check_file_timing(["file.rec"], tmp_logger)
 
 
-def test_check_file_timing_valid_multiple_files():
+def test_check_file_timing_valid_multiple_files(tmp_logger):
     """check_file_timing should not raise for multiple ordered valid files."""
     base_ns = int(1e18)
     mock_io1 = _make_mock_io(base_ns, base_ns + int(60 * 1e9), "file1.rec")
@@ -329,10 +324,10 @@ def test_check_file_timing_valid_multiple_files():
     with patch("trodes_to_nwb.convert.SpikeGadgetsRawIO") as MockRawIO:
         MockRawIO.side_effect = [mock_io1, mock_io2]
         # Should not raise
-        check_file_timing(["file1.rec", "file2.rec"], setup_logger("test", "test.log"))
+        check_file_timing(["file1.rec", "file2.rec"], tmp_logger)
 
 
-def test_check_file_timing_valid_multiple_files_no_sys_clock():
+def test_check_file_timing_valid_multiple_files_no_sys_clock(tmp_logger):
     """check_file_timing should not raise for multiple ordered valid files."""
     base_ns = int(1e18)
     mock_io1 = _make_mock_io(
@@ -345,10 +340,10 @@ def test_check_file_timing_valid_multiple_files_no_sys_clock():
     with patch("trodes_to_nwb.convert.SpikeGadgetsRawIO") as MockRawIO:
         MockRawIO.side_effect = [mock_io1, mock_io2]
         # Should not raise
-        check_file_timing(["file1.rec", "file2.rec"], setup_logger("test", "test.log"))
+        check_file_timing(["file1.rec", "file2.rec"], tmp_logger)
 
 
-def test_check_file_timing_negative_duration_raises():
+def test_check_file_timing_negative_duration_raises(tmp_logger):
     """check_file_timing should raise ValueError when end time is before start time."""
     start_ns = int(1e18)
     end_ns = start_ns - int(10 * 1e9)  # end before start
@@ -357,13 +352,13 @@ def test_check_file_timing_negative_duration_raises():
     with patch("trodes_to_nwb.convert.SpikeGadgetsRawIO") as MockRawIO:
         MockRawIO.return_value = mock_io
         try:
-            check_file_timing(["file.rec"], logger=setup_logger("test", "test.log"))
+            check_file_timing(["file.rec"], logger=tmp_logger)
             assert False, "Expected ValueError for negative duration"
         except ValueError:
             pass
 
 
-def test_check_file_timing_out_of_order_raises():
+def test_check_file_timing_out_of_order_raises(tmp_logger):
     """check_file_timing should raise ValueError when files are out of order."""
     base_ns = int(1e18)
     # file2 starts before file1 ends and before file1 starts
@@ -375,15 +370,13 @@ def test_check_file_timing_out_of_order_raises():
     with patch("trodes_to_nwb.convert.SpikeGadgetsRawIO") as MockRawIO:
         MockRawIO.side_effect = [mock_io1, mock_io2]
         try:
-            check_file_timing(
-                ["file1.rec", "file2.rec"], logger=setup_logger("test", "test.log")
-            )
+            check_file_timing(["file1.rec", "file2.rec"], logger=tmp_logger)
             assert False, "Expected ValueError for out of order files"
         except ValueError:
             pass
 
 
-def test_check_file_timing_equal_start_times_raises():
+def test_check_file_timing_equal_start_times_raises(tmp_logger):
     """check_file_timing should raise ValueError when two files have the same start time."""
     base_ns = int(1e18)
     mock_io1 = _make_mock_io(base_ns, base_ns + int(60 * 1e9), "file1.rec")
@@ -392,25 +385,23 @@ def test_check_file_timing_equal_start_times_raises():
     with patch("trodes_to_nwb.convert.SpikeGadgetsRawIO") as MockRawIO:
         MockRawIO.side_effect = [mock_io1, mock_io2]
         try:
-            check_file_timing(
-                ["file1.rec", "file2.rec"], logger=setup_logger("test", "test.log")
-            )
+            check_file_timing(["file1.rec", "file2.rec"], logger=tmp_logger)
             assert False, "Expected ValueError for equal start times"
         except ValueError:
             pass
 
 
-def test_check_file_timing_empty_list():
+def test_check_file_timing_empty_list(tmp_logger):
     """check_file_timing should not raise for an empty list."""
-    check_file_timing([], logger=setup_logger("test", "test.log"))
+    check_file_timing([], logger=tmp_logger)
 
 
-def test_check_file_timing_parses_header():
+def test_check_file_timing_parses_header(tmp_logger):
     """check_file_timing should call parse_header for each file."""
     base_ns = int(1e18)
     mock_io = _make_mock_io(base_ns, base_ns + int(60 * 1e9))
 
     with patch("trodes_to_nwb.convert.SpikeGadgetsRawIO") as MockRawIO:
         MockRawIO.return_value = mock_io
-        check_file_timing(["file.rec"], logger=setup_logger("test", "test.log"))
+        check_file_timing(["file.rec"], logger=tmp_logger)
         mock_io.parse_header.assert_called_once()

@@ -1,6 +1,4 @@
 import logging
-import os
-import shutil
 from datetime import datetime
 
 from hdmf.common.table import DynamicTable, VectorData
@@ -313,9 +311,9 @@ def test_add_tasks():
         assert task_df["task_environment"][0] == task_metadata["task_environment"]
 
 
-def test_add_associated_files(capsys):
+def test_add_associated_files(capsys, tmp_path):
     # Create a logger
-    logger = convert.setup_logger("convert", "testing.log")
+    logger = convert.setup_logger("convert", str(tmp_path / "testing.log"))
     # Set up test data
     metadata_path = data_path / "20230622_sample_metadata.yml"
     metadata, _ = convert_yaml.load_metadata(metadata_path, [])
@@ -360,7 +358,7 @@ def test_add_associated_files(capsys):
     assert printed_warning
 
 
-def test_add_associated_video_files():
+def test_add_associated_video_files(tmp_path):
     # Set up test data
     metadata_path = data_path / "20230622_sample_metadata.yml"
     metadata, _ = convert_yaml.load_metadata(metadata_path, [])
@@ -371,10 +369,8 @@ def test_add_associated_video_files():
     path_df = get_file_info(data_path)
     session_df = path_df[(path_df.animal == "sample")]
 
-    # make temp video directory
-    video_directory = data_path / "temp_video_directory"
-    if not os.path.exists(video_directory):
-        os.makedirs(video_directory)
+    video_directory = tmp_path / "video"
+    video_directory.mkdir()
 
     # Call the function to be tested
     add_associated_video_files(
@@ -395,6 +391,3 @@ def test_add_associated_video_files():
         assert video.timestamps is not None
         assert isinstance(video.device, CameraDevice)
         assert (video_directory / video.external_file[0]).exists()
-
-    # cleanup
-    shutil.rmtree(video_directory)

@@ -1,5 +1,3 @@
-import os
-
 import numpy as np
 import pynwb
 
@@ -9,7 +7,7 @@ from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
 
 
-def test_add_dios_single_rec():
+def test_add_dios_single_rec(tmp_path):
     # load metadata yml and make nwb file
     metadata_path = data_path / "20230622_sample_metadata.yml"
     probe_metadata = [data_path / "tetrode_12.5.yml"]
@@ -21,7 +19,7 @@ def test_add_dios_single_rec():
 
     add_dios(nwbfile, recfile, metadata)
 
-    filename = "test_add_dios_single_rec.nwb"
+    filename = tmp_path / "test_add_dios_single_rec.nwb"
     with pynwb.NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
 
@@ -60,10 +58,8 @@ def test_add_dios_single_rec():
                 assert current_dio.unit == "N/A"
                 assert ", input=" in current_dio.description
 
-    os.remove(filename)
 
-
-def test_add_dios_two_epoch():
+def test_add_dios_two_epoch(tmp_path):
     # load metadata yml and make nwb file
     metadata_path = data_path / "20230622_sample_metadata.yml"
     probe_metadata = [data_path / "tetrode_12.5.yml"]
@@ -78,7 +74,7 @@ def test_add_dios_two_epoch():
 
     add_dios(nwbfile, recfile, metadata)
 
-    filename = "test_add_dios_two_epoch.nwb"
+    filename = tmp_path / "test_add_dios_two_epoch.nwb"
     with pynwb.NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
 
@@ -116,8 +112,6 @@ def test_add_dios_two_epoch():
                 # rec_to_nwb reference file.
                 assert current_dio.unit == "N/A"
                 assert ", input=" in current_dio.description
-
-    os.remove(filename)
 
 
 def test_add_dios_description_and_unit():

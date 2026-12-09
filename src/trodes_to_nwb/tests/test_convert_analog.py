@@ -1,4 +1,3 @@
-import os
 import shutil
 
 import h5py
@@ -15,7 +14,7 @@ from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.tests.utils import data_path
 
 
-def test_add_analog_data():
+def test_add_analog_data(tmp_path):
     # load metadata yml and make nwb file
     metadata_path = data_path / "20230622_sample_metadata.yml"
     metadata, _ = convert_yaml.load_metadata(metadata_path, [])
@@ -27,7 +26,7 @@ def test_add_analog_data():
     get_analog_channel_names(rec_header)
     add_analog_data(nwbfile, [rec_file])
     # save file
-    filename = "test_add_analog.nwb"
+    filename = tmp_path / "test_add_analog.nwb"
     with pynwb.NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
     # read new and rec_to_nwb_file. Compare.
@@ -76,11 +75,9 @@ def test_add_analog_data():
                     :, index_order[test_index]
                 ]
             ).all()
-    # cleanup
-    # os.remove(filename)
 
 
-def test_update_analog_data():
+def test_update_analog_data(tmp_path):
     """Test that update_analog_data correctly overwrites data in an existing NWB file."""
     rec_files = [
         data_path / "20230622_sample_01_a1.rec",
@@ -97,12 +94,12 @@ def test_update_analog_data():
     add_analog_data(nwbfile, rec_files)
 
     # save file
-    ref_filename = "correctly_added_analog.nwb"
+    ref_filename = tmp_path / "correctly_added_analog.nwb"
     with pynwb.NWBHDF5IO(ref_filename, "w") as io:
         io.write(nwbfile)
 
     # Copy the reference NWB file so we don't modify the original
-    buggy_filename = "test_update_analog_buggy.nwb"
+    buggy_filename = tmp_path / "test_update_analog_buggy.nwb"
     shutil.copy(ref_filename, buggy_filename)
 
     # Zero out the analog data in the copy to simulate the pre-fix (buggy) state
@@ -133,10 +130,6 @@ def test_update_analog_data():
     # compare one non-zero multiplexed channel across all timepoints
     test_index = 14
     assert (correct_data[:, test_index] == updated_data[:, test_index]).all()
-
-    # cleanup
-    os.remove(buggy_filename)
-    os.remove(ref_filename)
 
 
 def test_selection_of_multiplexed_data():

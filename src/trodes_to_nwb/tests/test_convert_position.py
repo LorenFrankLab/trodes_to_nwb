@@ -1,5 +1,3 @@
-import os
-
 import numpy as np
 import pandas as pd
 import pytest
@@ -106,8 +104,8 @@ def test_read_trodes_datafile_missing_fields(tmp_path):
     assert np.array_equal(result["data"], expected_data)
 
 
-def test_find_large_frame_jumps():
-    convert.setup_logger("convert", "testing.log")
+def test_find_large_frame_jumps(tmp_path):
+    convert.setup_logger("convert", str(tmp_path / "testing.log"))
     frame_count = np.array([5, 10, 30, 40, 70])
     jumps = find_large_frame_jumps(frame_count, min_frame_jump=15)
     assert np.array_equal(jumps, [False, False, True, False, True])
@@ -119,8 +117,8 @@ def test_detect_repeat_timestamps():
     assert np.array_equal(repeats, [False, False, True, False, True, True, False])
 
 
-def test_detect_trodes_time_repeats_or_frame_jumps():
-    convert.setup_logger("convert", "testing.log")
+def test_detect_trodes_time_repeats_or_frame_jumps(tmp_path):
+    convert.setup_logger("convert", str(tmp_path / "testing.log"))
     trodes_time = np.array([1, 2, 2, 3, 4, 5])
     frame_count = np.array([0, 10, 20, 30, 40, 1000])
     (
@@ -141,8 +139,8 @@ def test_estimate_camera_time_from_mcu_time():
     assert np.array_equal(is_valid, [True, False, True])
 
 
-def test_estimate_camera_to_mcu_lag():
-    convert.setup_logger("convert", "testing.log")
+def test_estimate_camera_to_mcu_lag(tmp_path):
+    convert.setup_logger("convert", str(tmp_path / "testing.log"))
     camera_systime = np.array([1000, 2000, 3000])
     dio_systime = np.array([900, 1800, 2700])
     lag = estimate_camera_to_mcu_lag(camera_systime, dio_systime)
@@ -203,7 +201,7 @@ def test_correct_timestamps_for_camera_to_mcu_lag():
     np.allclose(corrected_camera_systime, expected_corrected_camera_systime)
 
 
-def test_add_position(prior_position=False):
+def test_add_position(tmp_path, prior_position=False):
     probe_metadata = [data_path / "tetrode_12.5.yml"]
 
     # make session_df
@@ -241,7 +239,7 @@ def test_add_position(prior_position=False):
     assert "position_frame_index" in nwbfile.processing
 
     # save the created file
-    filename = data_path / "test_add_position.nwb"
+    filename = tmp_path / "test_add_position.nwb"
     with NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
 
@@ -294,12 +292,10 @@ def test_add_position(prior_position=False):
                         validated = True
                         break
                 assert validated, f"Could not find matching series for {series}"
-    # cleanup
-    os.remove(filename)
 
 
-def test_add_position_preexisting():
-    test_add_position(prior_position=True)
+def test_add_position_preexisting(tmp_path):
+    test_add_position(tmp_path, prior_position=True)
 
 
 def test_add_position_non_ptp():
@@ -309,8 +305,8 @@ def test_add_position_non_ptp():
     # get metadata
     metadata_path = data_path / "nonptp_metadata.yml"
     metadata, _ = convert_yaml.load_metadata(metadata_path, [])
-    # load the prepped non-ptp nwbfile
-    with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "a", load_namespaces=True) as io:
+    # load the prepped non-ptp nwbfile; add_position changes it only in memory
+    with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "r", load_namespaces=True) as io:
         nwbfile = io.read()
         add_position(
             nwbfile,

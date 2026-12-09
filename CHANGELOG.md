@@ -8,6 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Tests: write outputs (NWB files, logs, copied videos) under pytest's `tmp_path` instead of the working directory or data folder, and open the shared non-PTP fixture read-only #243
 
 ### Optogenetics
 
