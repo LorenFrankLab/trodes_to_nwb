@@ -1,17 +1,21 @@
 """Garbage tails at the end of .rec files are detected and dropped (#235)."""
 
 import logging
+import os
 from pathlib import Path
+import shutil
 
 import numpy as np
+from pynwb import NWBHDF5IO
 import pytest
 
-from trodes_to_nwb.convert import check_file_timing
+from trodes_to_nwb.convert import check_file_timing, create_nwbs
 from trodes_to_nwb.spike_gadgets_raw_io import (
     MIN_VALID_RUN_PACKETS,
     SpikeGadgetsRawIO,
     find_valid_packet_count,
 )
+from trodes_to_nwb.tests.utils import data_path
 
 SAMPLING_RATE = 30000.0
 CREATION_MS = 1_700_000_000_000  # header systemTimeAtCreation, Unix ms
@@ -281,3 +285,89 @@ def test_check_file_timing_uses_kept_packets(tmp_path):
     clean = _clean_packets()
     path = _write_rec(tmp_path / "tail.rec", clean, _sc157_tail(5_000).tobytes())
     check_file_timing([str(path)], logging.getLogger("test"))
+
+
+def test_create_nwbs_with_garbage_tail(tmp_path):
+    """A session whose first rec file ends in garbage converts with its valid data."""
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    for name in [
+        "20230622_sample_metadata.yml",
+        *(
+            f"20230622_sample_0{epoch}_a1{suffix}"
+            for epoch in (1, 2)
+            for suffix in (
+                ".1.h264",
+                ".1.trackgeometry",
+                ".1.videoPositionTracking",
+                ".1.videoTimeStamps",
+                ".1.videoTimeStamps.cameraHWSync",
+                ".stateScriptLog",
+            )
+        ),
+    ]:
+        os.symlink(data_path / name, session_dir / name)
+    os.symlink(
+        data_path / "20230622_sample_02_a1.rec",
+        session_dir / "20230622_sample_02_a1.rec",
+    )
+    clean_rec = data_path / "20230622_sample_01_a1.rec"
+    garbage_rec = session_dir / "20230622_sample_01_a1.rec"
+    shutil.copyfile(clean_rec, garbage_rec)
+
+    clean_io = [_read(clean_rec), _read(data_path / "20230622_sample_02_a1.rec")]
+    packet_size = clean_io[0]._raw_memmap.shape[1]
+    n_garbage = 3_000
+    garbage = np.random.default_rng(RNG_SEED).integers(
+        0, 256, (n_garbage, packet_size), dtype=np.uint8
+    )
+    garbage[:, 0] = 0x55
+    tail = _sc157_tail(n_garbage)
+    sysclock_byte, timestamp_byte = (
+        clean_io[0].sysClock_byte,
+        clean_io[0]._timestamp_byte,
+    )
+    for field, start in [
+        ("sysclock", sysclock_byte),
+        ("trodes_timestamp", timestamp_byte),
+    ]:
+        values = np.ascontiguousarray(tail[field])
+        garbage[:, start : start + values.itemsize] = values.view(np.uint8).reshape(
+            n_garbage, -1
+        )
+    with open(garbage_rec, "ab") as f:
+        f.write(garbage.tobytes())
+
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    create_nwbs(path=session_dir, output_dir=str(output_dir), fs_gui_dir=str(data_path))
+
+    n_kept = [io._raw_memmap.shape[0] for io in clean_io]
+    expected_timestamps = np.concatenate(
+        [io.get_regressed_systime(0, None) for io in clean_io]
+    )
+    with NWBHDF5IO(output_dir / "sample20230622.nwb") as nwb_io:
+        nwbfile = nwb_io.read()
+        eseries = nwbfile.acquisition["e-series"]
+        analog = nwbfile.processing["analog"]["analog"]["analog"]
+        sample_count = nwbfile.processing["sample_count"]["sample_count"]
+
+        assert (
+            f"Garbage tail dropped from 20230622_sample_01_a1.rec: kept {n_kept[0]} of "
+            f"{n_kept[0] + n_garbage} packets; last kept packet: Trodes timestamp "
+            f"{clean_io[0].get_analogsignal_timestamps(n_kept[0] - 1, n_kept[0])[0]}, "
+            f"SysClock {clean_io[0].get_sys_clock(n_kept[0] - 1, n_kept[0])[0]} ns."
+        ) in sample_count.description
+        assert "20230622_sample_02_a1.rec" not in sample_count.description
+
+        assert eseries.data.shape[0] == analog.data.shape[0] == sum(n_kept)
+        assert sample_count.data.shape[0] == sum(n_kept)
+        timestamps = eseries.timestamps[:]
+        assert np.all(np.diff(timestamps) > 0)
+        np.testing.assert_array_equal(timestamps, expected_timestamps)
+        np.testing.assert_array_equal(analog.timestamps[:], expected_timestamps)
+        np.testing.assert_array_equal(sample_count.timestamps[:], expected_timestamps)
+        for dio in nwbfile.processing["behavior"][
+            "behavioral_events"
+        ].time_series.values():
+            assert np.isin(dio.timestamps[:], expected_timestamps).all()
