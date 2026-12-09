@@ -26,9 +26,10 @@
   Optional `sensor_units` metadata can override a sensor's unit *label*. #19
 - Headstage IMU channel names are matched with or without the `Headstage_`
   prefix, so both modern (`Headstage_AccelX`) and bare Trodes (`AccelX`,
-  `GyroX`, `MagX`) channel ids categorize correctly. ECU analog *output*
-  channels (`ECU_Aout*`) are recognized as `analog_output` instead of being
-  warned as `other`.
+  `GyroX`, `MagX`) channel ids categorize correctly. ECU analog channels are
+  matched with or without the `ECU_` prefix (`ECU_Ain1` and the bare `Ain1`
+  of older Trodes files). ECU analog *output* channels (`ECU_Aout*`/`Aout*`)
+  are recognized as `analog_output` instead of being warned as `other`.
 - **Headstage IMU stored at its true rate.** The multiplexed IMU sensors are
   transmitted at the sensor's native rate (~100 Hz) and expanded to the
   acquisition rate by sample-and-hold in the `.rec` stream. They are now

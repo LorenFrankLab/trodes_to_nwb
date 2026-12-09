@@ -81,6 +81,8 @@ GYRO_DPS_PER_LSB = 0.061
 # group is the whole channel-name suffix (``Headstage_AccelXfoo`` does not match).
 # The IMU patterns accept both the modern ``Headstage_AccelX`` channel ids and the
 # bare ``AccelX`` ids that Trodes uses internally (the ``headstageSensor`` device).
+# Likewise the ECU patterns accept both ``ECU_Ain1`` and the bare ``Ain1`` ids
+# written by older Trodes versions.
 SENSOR_TYPE_CONFIG: dict[str, SensorConfig] = {
     "accelerometer": SensorConfig(
         conversion=ACCEL_G_PER_LSB * STANDARD_GRAVITY_M_S2,
@@ -104,13 +106,13 @@ SENSOR_TYPE_CONFIG: dict[str, SensorConfig] = {
         conversion=1.0,  # raw counts; no counts->volts factor is defined
         unit="unspecified",
         description="ECU analog input",
-        pattern=r"ECU_Ain\d+$",
+        pattern=r"(?:ECU_)?Ain\d+$",
     ),
     "analog_output": SensorConfig(
         conversion=1.0,  # raw counts; no counts->volts factor is defined
         unit="unspecified",
         description="ECU analog output",
-        pattern=r"ECU_Aout\d+$",
+        pattern=r"(?:ECU_)?Aout\d+$",
     ),
     # Controller analog inputs ride the multiplexed/aux stream (not the continuous
     # ECU stream), so they are categorized separately to keep acquisition names

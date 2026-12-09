@@ -998,6 +998,33 @@ def test_categorize_ecu_analog_output_not_other():
     assert "other" not in groups
 
 
+def test_categorize_accepts_bare_ecu_names():
+    """Older Trodes files name ECU channels ``Ain1``/``Aout1`` (no ``ECU_`` prefix)."""
+    groups = _categorize_sensor_channels(["Ain1", "Ain8", "Aout1", "Controller_Ain1"])
+    assert groups["analog_input"] == ["Ain1", "Ain8"]
+    assert groups["analog_output"] == ["Aout1"]
+    # the controller input is not swallowed by the (now optional-prefix) ECU pattern
+    assert groups["controller_analog_input"] == ["Controller_Ain1"]
+    assert "other" not in groups
+
+
+def test_add_analog_data_old_era_ecu_ids():
+    """Integration: a 2021 file with bare ``Ain*``/``Aout*`` ECU ids is categorized.
+
+    Requires downloaded .rec fixtures.
+    """
+    rec = data_path / "20210710_j16_02_r1.rec"
+    nwbfile = _make_minimal_nwbfile()
+    add_analog_data(nwbfile, [rec])
+    assert "other" not in nwbfile.acquisition
+    assert nwbfile.acquisition["analog_input"].description.endswith(
+        ": Ain1, Ain2, Ain3, Ain4, Ain5, Ain6, Ain7, Ain8"
+    )
+    assert nwbfile.acquisition["analog_output"].description.endswith(
+        ": Aout1, Aout2, Aout3, Aout4"
+    )
+
+
 def test_categorize_preserves_input_order():
     channels = ["Headstage_AccelY", "Headstage_AccelX", "Headstage_AccelZ"]
     groups = _categorize_sensor_channels(channels)
