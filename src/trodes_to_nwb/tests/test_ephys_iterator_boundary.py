@@ -15,9 +15,11 @@ selection that was a single sample, or one whose final sample was the first
 sample of the next file, was not swept up by a chunk's ``+1`` and the loop
 exited early -- ``_get_data`` returned too few rows and the HDF5 write raised
 (``need at least one array to concatenate`` for the single-sample case, or a
-broadcast error for the boundary case). The loop now reads the contiguous
-``[start, stop)`` range file-by-file, so every config below must reassemble the
-ramp exactly; the last four configs are the alignments that used to crash.
+broadcast error for the boundary case). In one alignment -- a 2-sample final
+buffer whose second sample is the only sample of the last file -- the single
+returned row broadcast into both rows, silently duplicating a sample. The loop
+now reads the contiguous ``[start, stop)`` range file-by-file, so every config
+below must reassemble the ramp exactly.
 """
 
 import numpy as np
@@ -93,10 +95,9 @@ def _assemble(n_time, chunk_t, buffer_t):
     return arr[:, 0]
 
 
-# Correctness must hold for every config. The last four configs are the
-# alignments that regressed before #171 was fixed (single-sample final buffer,
-# a selection ending one sample past a file boundary, and a buffer spanning into
-# a new file) -- they used to crash; they must now reassemble exactly.
+# Correctness must hold for every config. The configs from
+# "single_sample_last_buffer" on are alignments that failed before #171 was
+# fixed: most crashed, and the two "silent_" ones returned wrong data.
 _CONFIGS = [
     pytest.param([100, 80, 120], 50, 50, id="three_files_tiled"),
     pytest.param([100, 100, 95], 64, 64, id="tail_remainder_not_one"),
@@ -106,6 +107,11 @@ _CONFIGS = [
     pytest.param([201], 100, 100, id="single_file_one_sample_tail"),
     pytest.param([101, 99], 51, 102, id="buffer_ends_one_past_boundary"),
     pytest.param([7, 5, 9, 3, 11], 5, 5, id="many_small_files_small_buffer"),
+    # A 2-sample final buffer whose second sample is the only sample of the last
+    # file: the old loop returned 1 row, which broadcast into both rows on write,
+    # so the last sample silently became a copy of the one before it.
+    pytest.param([101, 1], 50, 100, id="silent_two_sample_last_buffer"),
+    pytest.param([50, 51, 1], 50, 100, id="silent_two_sample_last_buffer_3_files"),
 ]
 
 
