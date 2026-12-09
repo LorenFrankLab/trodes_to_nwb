@@ -70,7 +70,8 @@ def load_metadata(
         )
         if reference_errors:
             raise ValueError(
-                "Metadata reference error(s):\n  - " + "\n  - ".join(reference_errors)
+                f"Metadata reference error(s) in {metadata_path}:\n  - "
+                + "\n  - ".join(reference_errors)
             )
     device_metadata = []
     for path in device_metadata_paths:

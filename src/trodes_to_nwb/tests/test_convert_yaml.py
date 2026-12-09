@@ -402,20 +402,28 @@ def test_add_associated_video_files():
     shutil.rmtree(video_directory)
 
 
-def test_load_metadata_raises_on_broken_references(tmp_path, mocker):
-    # load_metadata validates cross-references on schema-valid metadata and
-    # raises early -- before any conversion work and regardless of behavior_only
-    # (#147). A schema-valid file with an unmapped electrode group must raise.
-    metadata = {
-        "electrode_groups": [{"id": 0}],
-        "ntrode_electrode_group_channel_map": [],  # electrode group 0 unmapped
-        "associated_files": None,
-        "associated_video_files": None,
-    }
-    metadata_path = tmp_path / "20230101_rat_metadata.yml"
+def _write_sample_metadata(tmp_path, modify) -> str:
+    """Write a modified copy of the schema-valid sample metadata to ``tmp_path``."""
+    with open(data_path / "20230622_sample_metadata.yml") as stream:
+        metadata = yaml.safe_load(stream)
+    modify(metadata)
+    metadata_path = tmp_path / "20230622_sample_metadata.yml"
     metadata_path.write_text(yaml.safe_dump(metadata))
-    # treat the schema as valid so the referential check (the code under test) runs
-    mocker.patch("trodes_to_nwb.metadata_validation.validate", return_value=(True, []))
+    return str(metadata_path)
 
-    with pytest.raises(ValueError, match="Metadata reference error"):
+
+def test_load_metadata_raises_on_broken_references(tmp_path):
+    # load_metadata checks cross-references on schema-valid metadata and raises
+    # one error naming the file and every broken reference (#147).
+    def break_references(metadata):
+        metadata["tasks"][0]["camera_id"] = [42]
+        metadata["associated_video_files"][0]["camera_id"] = 43
+
+    metadata_path = _write_sample_metadata(tmp_path, break_references)
+
+    with pytest.raises(ValueError) as error:
         convert_yaml.load_metadata(metadata_path, [])
+    message = str(error.value)
+    assert metadata_path in message
+    assert "camera_id 42" in message
+    assert "camera_id 43" in message
