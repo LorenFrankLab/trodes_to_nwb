@@ -1076,6 +1076,31 @@ class RecClock:
         return host_time
 
 
+def _unwrapped_ticks(
+    sample_count: np.ndarray, packet_ind: np.ndarray, wrap_point: int | None
+) -> np.ndarray:
+    """Trodes counter of packets, counting on through a 32-bit wrap.
+
+    Parameters
+    ----------
+    sample_count : np.ndarray, shape (n_packets,)
+        Trodes timestamp of each packet of the epoch.
+    packet_ind : np.ndarray of int, shape (n,)
+        Packets of the epoch.
+    wrap_point : int or None
+        First packet after the counter wraps (:func:`_find_counter_wrap`).
+
+    Returns
+    -------
+    np.ndarray of int64, shape (n,)
+        The packets' counter, plus 2**32 after the wrap.
+    """
+    ticks = sample_count[packet_ind].astype(np.int64)
+    if wrap_point is not None:
+        ticks += 2**32 * (packet_ind >= wrap_point)
+    return ticks
+
+
 def compute_ptp_offsets(
     frame_ind: np.ndarray,
     hw_timestamps: np.ndarray,
@@ -1092,7 +1117,8 @@ def compute_ptp_offsets(
     The arrival time of a frame is the raw SysClock (see :class:`RecClock`) of
     the packet whose Trodes timestamp equals the frame's ``PosTimestamp``. A
     frame with no such packet in the epoch gets SysClock interpolated between
-    the packets before and after it (a dropped packet), or, before the first
+    the packets before and after it (a dropped packet; at a counter wrap, the
+    last packet before the wrap and the first after it), or, before the first
     or after the last packet, the nearest packet's SysClock plus the tick
     difference times the epoch's SysClock seconds per tick. Only the epoch's
     packets are searched, without copying them, and SysClock is read only at
@@ -1172,6 +1198,14 @@ def compute_ptp_offsets(
         ind = np.searchsorted(epoch_sample_count[start:stop], pos_timestamps[is_part])
         after[is_part] = start + np.minimum(ind, stop - start - 1)
         before[is_part] = start + np.maximum(ind - 1, 0)
+    counter_period = 2**32
+    pos_ticks = pos_timestamps.astype(np.int64)
+    if wrap_point is not None:
+        # a frame after the last packet before the wrap, or before the first
+        # packet after it, lies between those two packets
+        after[(frame_part == 0) & (before == wrap_point - 1)] = wrap_point
+        before[(frame_part == 1) & (after == wrap_point)] = wrap_point - 1
+        pos_ticks += frame_part * counter_period
 
     longest_start, longest_stop = max(parts, key=lambda part: part[1] - part[0])
     longest_ends = [longest_start, longest_stop - 1]
@@ -1186,9 +1220,10 @@ def compute_ptp_offsets(
         int(epoch_sample_count[longest_ends[1]])
         - int(epoch_sample_count[longest_ends[0]])
     )
-    pos_ticks = pos_timestamps.astype(np.int64)
-    before_ticks = epoch_sample_count[before].astype(np.int64)
-    after_ticks = epoch_sample_count[after].astype(np.int64)
+    before_ticks, after_ticks = (
+        _unwrapped_ticks(epoch_sample_count, before, wrap_point),
+        _unwrapped_ticks(epoch_sample_count, after, wrap_point),
+    )
     before_time, after_time = host_time(before), host_time(after)
     # dropped packet: interpolate between the packets before and after
     is_between = (before_ticks < pos_ticks) & (pos_ticks < after_ticks)
@@ -1196,12 +1231,8 @@ def compute_ptp_offsets(
         is_between, after_ticks - before_ticks, 1
     )
     # otherwise: from the nearest packet (exact match, or before the first or
-    # after the last packet), by the signed tick difference of the 32-bit
-    # counter
-    counter_period = 2**32
-    tick_diff = (
-        pos_ticks - after_ticks + counter_period // 2
-    ) % counter_period - counter_period // 2
+    # after the last packet), by the signed tick difference
+    tick_diff = pos_ticks - after_ticks
     rec_time = np.where(
         is_between,
         before_time + between_fraction * (after_time - before_time),

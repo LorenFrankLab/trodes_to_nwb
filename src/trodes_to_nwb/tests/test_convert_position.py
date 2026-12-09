@@ -1612,11 +1612,12 @@ def _synthetic_session(
         if packet_clock is None
         else packet_clock(packet_time)
     )
-    sample_count = (counter(packet_time[keep]) + 1000).astype(np.uint32)
+    # the 32-bit counter wraps
+    sample_count = ((counter(packet_time[keep]) + 1000) % 2**32).astype(np.uint32)
     rec_clock = _fake_rec_clock({"a.rec": (sample_count, sys_clock[keep])})
     truth = T0 + 1 + np.arange(n_frames) * FRAME_TICKS / FS
     arrival_ticks = np.ceil((truth + lag_s - T0) * FS / PACKET_TICKS) * PACKET_TICKS
-    pos = (counter(T0 + arrival_ticks / FS) + 1000).astype(np.uint32)
+    pos = ((counter(T0 + arrival_ticks / FS) + 1000) % 2**32).astype(np.uint32)
     for frame in frozen:
         pos[frame] = pos[frame - 1]
     hw_s = truth + camera_offset_s
@@ -1842,6 +1843,52 @@ def test_ptp_pos_timestamp_in_rec_pause_not_compared(packet_clock, counter, paus
     np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
     np.testing.assert_array_equal(summary.is_comparable, ~is_in_pause)
     assert not summary.segment.any()
+
+
+def test_ptp_pos_timestamp_in_rec_pause_at_counter_wrap_not_compared():
+    """A 40 s .rec pause during which the Trodes counter stops for 10 s and
+    then wraps (real case: 20231008_SC1002_12_h1, whose counter drops from
+    4,002,114,765 to 766,450 across a pause; one frame per camera 0.38-0.46 s
+    off on the per-frame check). Frames whose PosTimestamp is after the last
+    packet before the wrap, or before the first packet after it, lie between
+    those two packets, 40 s apart: they are in the pause and not compared,
+    rather than extrapolated from one side. No frame falls back."""
+    n_frames = 3 * 60 * 30
+    pause_start, pause_s = T0 + 60, 40
+    # the counter wraps 15 s into the pause, after its 10 s stop
+    counter_start = 2**32 - 1000 - round(65 * FS)
+
+    def packet_clock(packet_time):
+        keep = (packet_time < pause_start) | (packet_time >= pause_start + pause_s)
+        return keep, packet_time
+
+    def counter(time):
+        held = np.clip(time - pause_start, 0, 10)
+        return counter_start + np.round((time - T0 - held) * FS)
+
+    lag = np.full(n_frames, CAMERA_LAG_S)
+    summary, timing, truth, hw_s, pos = _synthetic_session(
+        lag, n_frames, packet_clock=packet_clock, counter=counter
+    )
+    arrival_packet_time = (
+        T0 + np.ceil((truth + lag - T0) * FS / PACKET_TICKS) * PACKET_TICKS / FS
+    )
+    is_in_pause = (arrival_packet_time >= pause_start) & (
+        arrival_packet_time < pause_start + pause_s
+    )
+    # frames in the pause on both sides of the wrap
+    assert np.any(pos[is_in_pause] > 2**31) and np.any(pos[is_in_pause] < 2**31)
+    raw_offset = hw_s - summary.rec_time
+    is_outside = (raw_offset < WINDOW[0]) | (raw_offset > WINDOW[1])
+    print(
+        f"{is_in_pause.sum()} frames in the pause, {is_outside.sum()} outside the "
+        "window by camera minus arrival, up to "
+        f"{np.max(np.abs(raw_offset)):.2f} s"
+    )
+    assert timing.action == "none"
+    np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
+    np.testing.assert_array_equal(summary.is_comparable, ~is_in_pause)
+    assert not is_outside[~is_in_pause].any()
 
 
 def test_ptp_drifting_clock_crosses_window_edge():
