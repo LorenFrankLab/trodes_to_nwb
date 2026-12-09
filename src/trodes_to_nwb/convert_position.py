@@ -981,15 +981,19 @@ def get_video_timestamps_no_ptp(
     - If the median ``HWTimestamp`` of those frames lies inside the epoch's
       interval, the camera clock is on system time and ``HWTimestamp`` is
       returned for every frame, as for PTP sessions.
-    - Otherwise each frame is mapped from ``PosTimestamp`` to system time with
-      the same alignment as the non-PTP position timestamps
+    - Otherwise ``HWTimestamp`` is the camera's own clock: a good clock with an
+      unknown offset. The frames captured during the epoch are aligned to
+      system time exactly as the non-PTP position timestamps are
       (:func:`get_position_timestamps`): ``PosTimestamp`` is looked up in the
       rec files' own sample count -> system time table (never divided by the
       header sampling rate), then fit against ``HWframeCount`` and corrected
-      for the camera-to-MCU lag. Frames that alignment drops get NaN:
-      frames outside the epoch's recording, frames before the acquisition
-      timing pause, frames in Trodes-time repeats or frame jumps, and frames
-      with a duplicate time.
+      for the camera-to-MCU lag. A least-squares line
+      ``time = intercept + slope * HWTimestamp`` through those aligned frames
+      (the slope absorbs clock drift) then gives every frame a time, so frames
+      that alignment drops (before the acquisition timing pause, outside the
+      recording, in Trodes-time repeats) get times extrapolated on the camera
+      clock instead of NaN. The aligned frames keep their position
+      timestamps to within the fit residual.
 
     Parameters
     ----------
@@ -1007,12 +1011,15 @@ def get_video_timestamps_no_ptp(
     Returns
     -------
     np.ndarray, shape (n_frames,)
-        Timestamp of each video frame in seconds, NaN where it cannot be mapped.
+        Timestamp of each video frame in seconds; ``n_frames`` is the number of
+        rows in the ``.cameraHWSync`` file.
 
     Raises
     ------
     ValueError
-        If no frame of the video was captured during the epoch's recording.
+        If no frame of the video was captured during the epoch's recording, or
+        if the camera clock does not fit the aligned frame times to within one
+        frame period.
     """
     logger = logging.getLogger("convert")
     hw_timestamps = np.squeeze(get_video_timestamps(video_timestamps_filepath))
@@ -1028,9 +1035,9 @@ def get_video_timestamps_no_ptp(
         "PosTimestamp"
     ]
     # Not a tolerance check: frames just outside the recording (e.g. the last
-    # frame a few tens of ms after the last sample) only get NaN below, as in
-    # the position timestamps. Raise only if no frame at all was captured
-    # during the epoch, when neither clock can be checked nor frames mapped.
+    # frame a few tens of ms after the last sample) get times from the camera
+    # clock below. Raise only if no frame at all was captured during the
+    # epoch, when the camera clock can be neither checked nor aligned.
     if not np.isin(pos_timestamps, epoch_samples).any():
         raise ValueError(
             f"No video frame in {video_timestamps_filepath} was captured during "
@@ -1055,13 +1062,29 @@ def get_video_timestamps_no_ptp(
         )
         return hw_timestamps
 
+    aligned_hw = hw_timestamps[frame_ind]
+    aligned_time = frame_df.index.to_numpy()
+    # centre the camera clock so the fit is well conditioned
+    fit = linregress(aligned_hw - aligned_hw[0], aligned_time)
+    video_timestamps = fit.intercept + fit.slope * (hw_timestamps - aligned_hw[0])
+    max_residual = np.max(np.abs(video_timestamps[frame_ind] - aligned_time))
+    # Both clocks are linear in frame count, so the residual should be far below
+    # a frame (sub-microsecond on the test data). A residual of a frame period
+    # or more means the camera clock jumped or the alignment failed, and frame
+    # times would be off by whole frames.
+    frame_period = np.median(np.diff(aligned_time))
+    if max_residual > frame_period:
+        raise ValueError(
+            f"Camera HWTimestamp in {video_timestamps_filepath} does not fit the "
+            f"epoch {epoch} frame times aligned from PosTimestamp: max residual "
+            f"{max_residual:.4f} s exceeds one frame period ({frame_period:.4f} s)."
+        )
     logger.info(
         f"{video_timestamps_filepath}: camera HWTimestamp (median "
-        f"{median_hw_time:.3f} s) is outside epoch {epoch}; mapping frames to "
-        "system time from PosTimestamp"
+        f"{median_hw_time:.3f} s) is outside epoch {epoch}; mapped to system "
+        f"time by a linear fit to the aligned frames (slope {fit.slope:.9f}, "
+        f"max residual {max_residual * 1e6:.3f} us)"
     )
-    video_timestamps = np.full(hw_timestamps.shape, np.nan)
-    video_timestamps[frame_ind] = frame_df.index.to_numpy()
     return video_timestamps
 
 
@@ -1347,9 +1370,9 @@ def add_associated_video_files(
     With PTP, video timestamps are the camera's ``HWTimestamp``. Without PTP
     they come from :func:`get_video_timestamps_no_ptp`, which keeps
     ``HWTimestamp`` if the camera clock is on system time and otherwise maps
-    frames to system time as the non-PTP position timestamps are mapped (NaN
-    for frames that cannot be mapped). Non-PTP sessions therefore need the
-    epochs and camera DIO channels added first.
+    the camera clock onto system time with a linear fit to the frames aligned
+    as the non-PTP position timestamps are. Non-PTP sessions therefore need
+    the epochs and camera DIO channels added first.
 
     Parameters
     ----------
