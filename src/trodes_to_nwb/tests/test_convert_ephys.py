@@ -267,6 +267,7 @@ def _write_rec(
     sys_clock_offset_s=0,
     has_sys_clock=True,
     sys_clock_true_counter=None,
+    sys_clock_ns=None,
 ):
     """Write a small .rec with the sample's header and first packets.
 
@@ -274,7 +275,8 @@ def _write_rec(
     to a clock exactly linear in it, so the regressed time of a packet is
     ``SYS_CLOCK_START_NS / 1e9 + sys_clock_offset_s + counter / SAMPLING_RATE``.
     Pass ``sys_clock_true_counter`` to make SysClock linear in it instead,
-    e.g. the unwrapped counter of a recording that wraps.
+    e.g. the unwrapped counter of a recording that wraps, or ``sys_clock_ns``
+    to set each packet's SysClock directly.
     With ``has_sys_clock=False`` the header's SysClock device is renamed, so
     the packet layout is unchanged but the converter sees no SysClock.
     """
@@ -294,18 +296,19 @@ def _write_rec(
     packets[:, ts_byte : ts_byte + 4] = (
         np.asarray(counter, dtype="<u4").view(np.uint8).reshape(-1, 4)
     )
-    sys_clock_ns = (
-        SYS_CLOCK_START_NS
-        + int(sys_clock_offset_s * 1e9)
-        + np.asarray(
-            counter if sys_clock_true_counter is None else sys_clock_true_counter,
-            dtype=np.int64,
+    if sys_clock_ns is None:
+        sys_clock_ns = (
+            SYS_CLOCK_START_NS
+            + int(sys_clock_offset_s * 1e9)
+            + np.asarray(
+                counter if sys_clock_true_counter is None else sys_clock_true_counter,
+                dtype=np.int64,
+            )
+            * 1_000_000_000
+            // SAMPLING_RATE
         )
-        * 1_000_000_000
-        // SAMPLING_RATE
-    )
     packets[:, sys_byte : sys_byte + 8] = (
-        sys_clock_ns.astype("<i8").view(np.uint8).reshape(-1, 8)
+        np.asarray(sys_clock_ns).astype("<i8").view(np.uint8).reshape(-1, 8)
     )
     if not has_sys_clock:
         header = content[:header_size].replace(b'name="SysClock"', b'name="NoClock"')
@@ -444,6 +447,47 @@ def test_garbage_tail_names_garbage(tmp_path):
     assert f"inside {path}" in message
     assert f"sample {N_PACKETS - 3} is at" in message
     assert "garbage packets (issue #235)" in message
+
+
+# SysClock of the garbage packets, in 1973 as in a lab file
+GARBAGE_SYS_CLOCK_NS = 100_000_000_000_000_000
+
+
+@pytest.mark.parametrize(
+    "garbage_counter",
+    [
+        # the counter drops near 0 and near 2**32 in the last packets
+        pytest.param([5, 2**32 - 10, 3], id="counter_drops"),
+        # the counter keeps counting; only SysClock is garbage
+        pytest.param([1297, 1298, 1299], id="sys_clock_only"),
+    ],
+)
+# split at 299: the file's last reader holds only the last packet, so the
+# tail is read across two readers
+@pytest.mark.parametrize("max_iterator_size", [N_PACKETS, N_PACKETS - 1])
+def test_garbage_tail_that_flips_the_fit_names_garbage(
+    tmp_path, monkeypatch, garbage_counter, max_iterator_size
+):
+    # garbage SysClock in the last 1% of packets makes the fit's slope
+    # negative, so time steps back from the first sample on
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+    counter = 1000 + np.arange(N_PACKETS)
+    counter[-3:] = garbage_counter
+    sys_clock_ns = SYS_CLOCK_START_NS + counter * 1_000_000_000 // SAMPLING_RATE
+    sys_clock_ns[-3:] = GARBAGE_SYS_CLOCK_NS
+    path = _write_rec(
+        tmp_path / "20230622_sample_01_a1.rec", counter, sys_clock_ns=sys_clock_ns
+    )
+
+    with pytest.raises(ValueError) as error:
+        _iterator([path])
+
+    message = str(error.value)
+    print(message)
+    assert f"inside {path}" in message
+    assert "sample 0 is at" in message
+    assert "garbage packets (issue #235)" in message
+    assert "#169" not in message
 
 
 def test_partial_copy_joined_into_session_raises(tmp_path):

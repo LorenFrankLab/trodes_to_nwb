@@ -235,9 +235,12 @@ def _inside_file_hint(
         f"\nThe Trodes timestamp goes from {counter_before} to {counter_after} there."
     )
 
-    in_file = [str(io.filename) == str(reader.filename) for io in neo_io]
-    file_start = reader_starts[in_file.index(True)]
-    file_stop = reader_starts[len(in_file) - in_file[::-1].index(True)]
+    # a file's readers are consecutive
+    in_file = [
+        i for i, io in enumerate(neo_io) if str(io.filename) == str(reader.filename)
+    ]
+    file_start = reader_starts[in_file[0]]
+    file_stop = reader_starts[in_file[-1] + 1]
     slope = reader.regressed_systime_parameters.get("slope")
     # the counter itself drops at a wrap; with a negative slope it can step
     # forward by one tick where time steps back
@@ -251,6 +254,14 @@ def _inside_file_hint(
             " The step is near the end of the file, which probably ends in "
             "garbage packets (issue #235)."
         )
+    elif _file_ends_in_garbage(
+        [neo_io[i] for i in in_file], [n_time[i] for i in in_file]
+    ):
+        hint += (
+            " The file probably ends in garbage packets (issue #235), which "
+            "distort the fit of SysClock against the Trodes timestamp for the "
+            "whole file."
+        )
     elif reader.sysClock_byte and slope is not None and slope < 0:
         hint += (
             " Time runs backward through this file: the fit of SysClock "
@@ -258,6 +269,42 @@ def _inside_file_hint(
             "counter wraps during the recording (issue #169)."
         )
     return hint
+
+
+def _file_ends_in_garbage(readers: list[SpikeGadgetsRawIO], n_time: list[int]) -> bool:
+    """Whether a .rec file's last packets look like garbage.
+
+    Reads only the file's first packet and its last packets.
+
+    Parameters
+    ----------
+    readers : list of SpikeGadgetsRawIO
+        The consecutive readers of one file, in order.
+    n_time : list of int
+        Number of samples of each reader.
+
+    Returns
+    -------
+    bool
+        True if the Trodes timestamp decreases within the last
+        ``GARBAGE_TAIL_FRACTION`` of the file's packets, or if the last
+        packet's SysClock is before the first packet's.
+    """
+    # one more packet than the tail, to include the step into it
+    n_left = int(np.ceil(GARBAGE_TAIL_FRACTION * sum(n_time))) + 1
+    tail = []
+    for reader, n_reader in zip(readers[::-1], n_time[::-1]):
+        start = max(n_reader - n_left, 0)
+        tail.insert(0, reader.get_analogsignal_timestamps(start, n_reader))
+        n_left -= n_reader - start
+        if n_left <= 0:
+            break
+    if np.any(np.diff(np.concatenate(tail).astype(np.int64)) < 0):
+        return True
+    if not readers[0].sysClock_byte:
+        return False
+    last_sys_clock = readers[-1].get_sys_clock(n_time[-1] - 1, n_time[-1])[0]
+    return bool(last_sys_clock < readers[0].get_sys_clock(0, 1)[0])
 
 
 class RecFileDataChunkIterator(GenericDataChunkIterator):
