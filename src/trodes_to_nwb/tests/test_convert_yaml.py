@@ -312,30 +312,49 @@ def test_add_tasks():
         assert row["task_environment"] == task_metadata["task_environment"]
 
 
-def test_add_tasks_persists_to_nwb(tmp_path):
-    """Issue #8: the combined task table has ragged (variable-length) camera_id
-    and task_epochs columns, so it must survive a write/read round-trip to HDF5."""
+def _assert_tasks_round_trip(metadata: dict, nwb_path) -> None:
+    """Write ``metadata["tasks"]`` with ``add_tasks``, read the file back, and
+    check every row's ``task_id``, ``camera_id`` and ``task_epochs``."""
     from pynwb import NWBHDF5IO
 
-    metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     convert_yaml.add_tasks(nwbfile, metadata)
 
-    nwb_path = tmp_path / "tasks_roundtrip.nwb"
     with NWBHDF5IO(nwb_path, mode="w") as io:
         io.write(nwbfile)
     with NWBHDF5IO(nwb_path, mode="r") as io:
         read_nwb = io.read()
-        tasks_table = next(iter(read_nwb.processing["tasks"].data_interfaces.values()))
+        tasks_table = read_nwb.processing["tasks"]["tasks"]
         task_df = tasks_table.to_dataframe()
 
         assert len(task_df) == len(metadata["tasks"])
         for i, task_metadata in enumerate(metadata["tasks"]):
-            assert task_df.iloc[i]["task_id"] == i
-            assert list(task_df.iloc[i]["task_epochs"]) == [
+            row = task_df.iloc[i]
+            assert row["task_id"] == i
+            assert list(row["camera_id"]) == [
+                int(camera_id) for camera_id in task_metadata["camera_id"]
+            ]
+            assert list(row["task_epochs"]) == [
                 int(epoch) for epoch in task_metadata["task_epochs"]
             ]
+
+
+def test_add_tasks_persists_to_nwb(tmp_path):
+    """Issue #8: the combined task table has ragged (variable-length) camera_id
+    and task_epochs columns, so it must survive a write/read round-trip to HDF5."""
+    metadata_path = data_path / "20230622_sample_metadata.yml"
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    _assert_tasks_round_trip(metadata, tmp_path / "tasks_roundtrip.nwb")
+
+
+def test_add_tasks_different_camera_counts_persist(tmp_path):
+    """Rows with different numbers of cameras keep their own camera ids after a
+    write/read round-trip (the sample data has one camera per task)."""
+    metadata_path = data_path / "20230622_sample_metadata.yml"
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata["tasks"][0]["camera_id"] = [0, 1]
+    metadata["tasks"][1]["camera_id"] = [1]
+    _assert_tasks_round_trip(metadata, tmp_path / "tasks_two_cameras.nwb")
 
 
 def test_add_tasks_empty_writes(tmp_path):
