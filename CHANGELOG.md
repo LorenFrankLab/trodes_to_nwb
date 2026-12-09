@@ -9,7 +9,7 @@
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
 - Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
-- `raw_data_to_volts` is no longer required in the metadata YAML: it is only needed for older `.rec` files whose header has no `rawScalingToUv`. Conversion now fails early, naming the file, when neither is present, and warns when a YAML value disagrees with the header.
+- `raw_data_to_volts` is no longer required in the metadata YAML: it is only needed for older `.rec` files whose header has no `rawScalingToUv`. Conversion now raises naming the file when neither is present, and warns when a YAML value disagrees with the header #266
 
 ### Optogenetics
 
