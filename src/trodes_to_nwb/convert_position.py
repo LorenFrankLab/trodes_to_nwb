@@ -935,6 +935,33 @@ def find_camera_dio_channel_per_epoch(
     raise ValueError("No camera dio has sufficient ticks for this epoch")
 
 
+def epochs_with_camera(metadata: dict) -> set[int]:
+    """Epochs that the metadata says were recorded with a camera.
+
+    An epoch has a camera if a task lists a camera and the epoch among its
+    ``task_epochs``, or if an associated video file is listed for it.
+
+    Parameters
+    ----------
+    metadata : dict
+        Session metadata, as returned by `load_metadata`.
+
+    Returns
+    -------
+    set[int]
+        Epoch numbers with a camera.
+    """
+    epochs = {
+        int(epoch)
+        for task in metadata["tasks"]
+        if task["camera_id"]
+        for epoch in task["task_epochs"]
+    }
+    for video in metadata.get("associated_video_files") or []:
+        epochs.update(int(epoch) for epoch in video["task_epochs"])
+    return epochs
+
+
 def add_position(
     nwb_file: NWBFile,
     metadata: dict,
@@ -959,6 +986,13 @@ def add_position(
         The recording timestamps, by default None. Only used if ptp not enabled.
     sample_count : np.ndarray, optional
         The trodes sample count, by default None. Only used if ptp not enabled.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the metadata lists a camera for an epoch (see `epochs_with_camera`)
+        but the epoch has no ``.videoPositionTracking`` file with a matching
+        ``.cameraHWSync`` file.
     """
     logger = logging.getLogger("convert")
 
@@ -1008,7 +1042,9 @@ def add_position(
     if not ptp_enabled:
         epoch_df = nwb_file.epochs.to_dataframe()
 
-    for epoch in session_df.epoch.unique():
+    camera_epochs = epochs_with_camera(metadata)
+    # the metadata .yml row carries a placeholder epoch, not a recorded one
+    for epoch in session_df.loc[session_df.file_extension != ".yml"].epoch.unique():
         try:
             position_tracking_filepath = session_df.loc[
                 np.logical_and(
@@ -1032,7 +1068,18 @@ def add_position(
             ].full_path.to_list()[0]
 
         except IndexError:
-            logging.warning(f"No position tracking data found for epoch {epoch}")
+            if epoch in camera_epochs:
+                epoch_files = session_df.loc[session_df.epoch == epoch].full_path
+                raise FileNotFoundError(
+                    f"The metadata lists a camera for epoch {epoch}, but no "
+                    ".videoPositionTracking file with a matching .cameraHWSync "
+                    f"file was found for it. Files for epoch {epoch}:\n"
+                    + "\n".join(f"  {path}" for path in epoch_files)
+                ) from None
+            logger.info(
+                f"No position tracking for epoch {epoch}; the metadata lists no "
+                "camera for it"
+            )
             continue
 
         logger.info(epoch)
@@ -1078,7 +1125,7 @@ def add_position(
                         timestamps=np.asarray(position_df.index),
                     )
         else:
-            logging.warning(f"No position tracking data found for epoch {epoch}")
+            logger.warning(f"No position tracking data found for epoch {epoch}")
 
         # add the video frame index as a new processing module
         if "position_frame_index" not in nwb_file.processing:

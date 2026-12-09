@@ -302,6 +302,46 @@ def test_add_position_preexisting():
     test_add_position(prior_position=True)
 
 
+def _sample_position_inputs():
+    metadata_path = data_path / "20230622_sample_metadata.yml"
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    rec_file = data_path / "20230622_sample_01_a1.rec"
+    nwbfile = convert_yaml.initialize_nwb(
+        metadata, convert_rec_header.read_header(rec_file)
+    )
+    convert_yaml.add_cameras(nwbfile, metadata)
+    return nwbfile, metadata
+
+
+def test_add_position_raises_when_camera_epoch_has_no_tracking():
+    path_df = get_file_info(data_path)
+    # epoch 2 lists camera 1 in the metadata; drop its position tracking file
+    session_df = path_df[
+        (path_df.animal == "sample")
+        & ~((path_df.epoch == 2) & (path_df.file_extension == ".videoPositionTracking"))
+    ]
+    nwbfile, metadata = _sample_position_inputs()
+    with pytest.raises(FileNotFoundError, match="camera for epoch 2"):
+        add_position(nwbfile, metadata, session_df)
+
+
+def test_add_position_ignores_metadata_row_epoch(caplog):
+    # a session whose first epoch is 2: the metadata .yml row still gets
+    # epoch 1 from the file scanner, but epoch 1 has no recorded files
+    path_df = get_file_info(data_path)
+    session_df = path_df[
+        (path_df.animal == "sample")
+        & ((path_df.epoch == 2) | (path_df.file_extension == ".yml"))
+    ]
+    nwbfile, metadata = _sample_position_inputs()
+    with caplog.at_level("INFO"):
+        add_position(nwbfile, metadata, session_df)
+    assert not [r for r in caplog.records if "epoch 1" in r.getMessage()]
+    assert set(nwbfile.processing["position_frame_index"].data_interfaces) == {
+        "series_2"
+    }
+
+
 def test_add_position_non_ptp():
     # make session_df
     path_df = get_file_info(data_path)
