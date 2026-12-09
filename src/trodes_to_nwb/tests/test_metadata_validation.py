@@ -2,6 +2,8 @@ import copy
 import datetime
 from unittest.mock import patch
 
+import jsonschema
+
 from trodes_to_nwb.metadata_validation import _get_nwb_json_schema_path, validate
 from trodes_to_nwb.tests.test_data import test_metadata_dict_samples
 
@@ -46,3 +48,18 @@ def test_validate_does_not_raise_when_date_of_birth_missing():
     is_valid, errors = validate(data)
     assert is_valid is False
     assert any("date_of_birth" in error for error in errors)
+
+
+def test_validate_checks_subject_date_of_birth_not_current_time(mocker):
+    # Regression: `date_of_birth.utcnow()` is a classmethod call that ignores the
+    # instance, so the schema used to validate today's date instead of the
+    # subject's date of birth.
+    data = copy.deepcopy(test_metadata_dict_samples.basic_data)
+    data["subject"]["date_of_birth"] = datetime.datetime(2023, 7, 24)
+    spy = mocker.spy(jsonschema.Draft202012Validator, "iter_errors")
+
+    is_valid, errors = validate(data)
+
+    assert (is_valid, errors) == (True, [])
+    validated = spy.call_args.args[1]
+    assert validated["subject"]["date_of_birth"] == "2023-07-24T00:00:00"
