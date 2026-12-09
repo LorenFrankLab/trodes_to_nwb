@@ -84,13 +84,6 @@ from .spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 logger = logging.getLogger("convert")
 
-# How far (seconds) a log time may lie outside its epoch's recorded range and
-# still be mapped by extrapolating the .rec clock mapping. StateScript stops
-# logging within a few packets of the recording (the sample epoch-2 log ends 15
-# ms after its .rec), whereas a log paired with the wrong epoch's .rec is off by
-# minutes to hours; 1 s separates the two with a wide margin either way.
-_MAX_EXTRAPOLATION_SECONDS = 1.0
-
 # Largest step (ms) between consecutive timestamped log lines that is part of
 # the normal sequence when the time goes backwards, and the tolerance for an
 # isolated out-of-sequence line. In real logs back-steps are 1-10 ms (66% of
@@ -987,9 +980,10 @@ def _statescript_times_to_nwb(
     with the file whose recorded sample-count range contains it. A log time
     outside every file's range (StateScript keeps running before and after a
     recording) is mapped with the nearest file: the clock is continuous and the
-    mapping is linear in the sample count, so it extends beyond the samples. That
-    extrapolation is limited to `_MAX_EXTRAPOLATION_SECONDS` before the epoch's
-    first or after its last recorded sample.
+    mapping is linear in the sample count, so it extends beyond the samples, at
+    any distance: StateScript often runs for minutes before record is pressed.
+    At least one event must lie inside the epoch's recorded range, otherwise the
+    log does not belong to this recording (or uses another clock origin).
 
     Parameters
     ----------
@@ -1008,8 +1002,8 @@ def _statescript_times_to_nwb(
     Raises
     ------
     ValueError
-        If the epoch has no .rec file, or a log time lies more than `_MAX_EXTRAPOLATION_SECONDS` before
-        or after the epoch's recorded range.
+        If the epoch has no .rec file, or no log time lies inside the epoch's
+        recorded range.
     """
     if not rec_paths:
         raise ValueError(
@@ -1045,14 +1039,13 @@ def _statescript_times_to_nwb(
     outside_epoch = np.maximum(first_sample.min() - trodes_samples, 0) + np.maximum(
         trodes_samples - last_sample.max(), 0
     )
-    max_outside_seconds = outside_epoch.max() / samples_per_ms / 1000
-    if max_outside_seconds > _MAX_EXTRAPOLATION_SECONDS:
+    if not (outside_epoch == 0).any():
         raise ValueError(
-            f"StateScript log {log_path}: {np.sum(outside_epoch > 0)} events lie "
-            f"up to {max_outside_seconds:.1f} s outside the recorded range of its "
-            f"epoch's .rec file(s) {rec_paths} (allowed: "
-            f"{_MAX_EXTRAPOLATION_SECONDS} s). The log probably belongs to another "
-            "epoch or recording; check the file names."
+            f"StateScript log {log_path}: none of its {outside_epoch.size} events "
+            f"lies inside the recorded range of its epoch's .rec file(s) "
+            f"{rec_paths} (the nearest is "
+            f"{outside_epoch.min() / samples_per_ms / 1000:.1f} s outside). The log "
+            "probably belongs to another epoch or recording; check the file names."
         )
 
     nwb_times = np.empty_like(trodes_samples)
@@ -1068,7 +1061,7 @@ def _statescript_times_to_nwb(
         logger.info(
             f"StateScript log {log_path}: {outside.sum()} of {outside.size} events "
             "lie outside the recorded range of the epoch's .rec file(s) (by up to "
-            f"{distance.min(axis=0).max() / samples_per_ms:.0f} ms); "
+            f"{distance.min(axis=0).max() / samples_per_ms / 1000:.3f} s); "
             "their times use the nearest file's clock mapping."
         )
     return nwb_times

@@ -181,35 +181,45 @@ def test_add_statescript_events_after_recording_end_are_extrapolated():
     assert table_df["timestamp_sync"].iloc[-1] > sample_nwb_times[-1]
 
 
-@pytest.mark.parametrize(
-    "side, offset_ms, within",
-    [
-        ("before", 990, True),
-        ("after", 990, True),
-        ("before", 1010, False),
-        ("after", 1010, False),
-    ],
-)
-def test_add_statescript_extrapolation_is_bounded(tmp_path, side, offset_ms, within):
-    """Log times up to 1 s outside the epoch's recorded range are extrapolated;
-    farther ones (a log paired with the wrong .rec) raise, naming the log."""
-    trodes_ts, _ = _sample_times(SAMPLE_REC)
-    first_ms = -(-int(trodes_ts[0]) // SAMPLES_PER_MS)  # first whole ms inside
-    last_ms = int(trodes_ts[-1]) // SAMPLES_PER_MS  # last whole ms inside
-    outlier_ms = first_ms - offset_ms if side == "before" else last_ms + offset_ms
+def test_add_statescript_extrapolates_far_outside_the_recording(tmp_path):
+    """StateScript often runs for minutes before record is pressed: events far
+    before (and after) the recorded range use the file's linear mapping, as long
+    as some event lies inside the range."""
+    trodes_ts, sample_nwb_times = _sample_times(SAMPLE_REC)
+    inside = np.flatnonzero(trodes_ts % SAMPLES_PER_MS == 0)[100]
+    inside_ms = trodes_ts[inside] // SAMPLES_PER_MS
+    first_ms = int(trodes_ts[0]) // SAMPLES_PER_MS
+    last_ms = int(trodes_ts[-1]) // SAMPLES_PER_MS
+    log_ms = np.array([first_ms - 600_000, inside_ms, last_ms + 120_000])
     log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
-    log.write_text(
-        f"{min(outlier_ms, first_ms)} UP 1\n{max(outlier_ms, last_ms)} UP 1\n"
-    )
-    session_df = _session_df((1, log), (1, SAMPLE_REC))
+    log.write_text("".join(f"{ms} UP 1\n" for ms in log_ms))
 
-    if within:
-        nwbfile = _empty_nwb()
-        add_statescript(nwbfile, session_df)
-        assert np.isfinite(_statescript_df(nwbfile)["timestamp_sync"]).all()
-    else:
-        with pytest.raises(ValueError, match=log.name):
-            add_statescript(_empty_nwb(), session_df)
+    nwbfile = _empty_nwb()
+    add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
+    times = _statescript_df(nwbfile)["timestamp_sync"].to_numpy()
+
+    io = SpikeGadgetsRawIO(filename=str(SAMPLE_REC))
+    io.parse_header()
+    np.testing.assert_array_equal(
+        times, io.trodes_timestamps_to_systime(log_ms * SAMPLES_PER_MS)
+    )
+    assert times[1] == sample_nwb_times[inside]
+    assert times[0] < sample_nwb_times[0] - 599
+    assert times[2] > sample_nwb_times[-1] + 119
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_add_statescript_no_event_inside_recording_raises(tmp_path, side):
+    """A log with no event inside its epoch's recorded range is paired with the
+    wrong recording (or another clock origin) and raises, naming the log."""
+    trodes_ts, _ = _sample_times(SAMPLE_REC)
+    first_ms = int(trodes_ts[0]) // SAMPLES_PER_MS
+    last_ms = int(trodes_ts[-1]) // SAMPLES_PER_MS
+    base = first_ms - 100_000 if side == "before" else last_ms + 100_000
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_text(f"{base} UP 1\n{base + 10} 1 0\n")
+    with pytest.raises(ValueError, match=log.name):
+        add_statescript(_empty_nwb(), _session_df((1, log), (1, SAMPLE_REC)))
 
 
 def test_add_statescript_epoch_without_rec_raises():
