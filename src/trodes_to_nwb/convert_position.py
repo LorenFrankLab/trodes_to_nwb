@@ -1189,7 +1189,8 @@ class CameraTiming(NamedTuple):
         ``start_frame`` and ``stop_frame`` (frame index
         in the camera file of the first and last frame), ``start_time`` (the
         first frame's time) and ``stop_time`` (the last frame's time plus the
-        camera's median frame interval), ``reason`` (one of
+        camera's median frame interval, or the next frame's time if earlier,
+        so rows do not overlap), ``reason`` (one of
         ``FALLBACK_REASONS``), ``method`` (one of ``FALLBACK_METHODS``) and
         ``latency`` (seconds added to the fitted arrival time; NaN without a
         latency term).
@@ -1448,12 +1449,18 @@ def _get_ptp_frame_timestamps(
         )
 
     frame_interval = float(np.median(np.diff(hw_timestamps))) if n_frames > 1 else 0.0
+    # a run ends one frame interval after its last frame, but never after the
+    # next frame's time, so the rows of contiguous runs do not overlap
+    next_frame_time = np.append(frame_timestamps[1:], np.inf)[segment_last]
+    run_stop_time = np.minimum(
+        frame_timestamps[segment_last] + frame_interval, next_frame_time
+    )
     fallback_runs = pd.DataFrame(
         {
             "start_frame": summary.frame_ind[segment_first],
             "stop_frame": summary.frame_ind[segment_last],
             "start_time": frame_timestamps[segment_first],
-            "stop_time": frame_timestamps[segment_last] + frame_interval,
+            "stop_time": run_stop_time,
             "reason": FALLBACK_REASONS[reason[segment_first]],
             "method": FALLBACK_METHODS[method_ind],
             "latency": np.nan if is_whole_file else latency,
@@ -1630,7 +1637,8 @@ def add_camera_timing_fallback_intervals(
             "frames of one camera file with one reason and method, split where "
             "the camera clock resets or jumps (each part has its own line), from "
             "the first frame's time to one frame interval after the last "
-            "frame's. Expected accuracy: the fit's error, typically under 1 ms, "
+            "frame's, or to the next frame's time if that is earlier, so rows "
+            "do not overlap. Expected accuracy: the fit's error, typically under 1 ms, "
             "plus, for 'rec_time_plus_latency' rows, any error in the latency "
             "(the latency varies by a median of 3 ms within a camera file on lab "
             "data); 'rec_time_at_arrival' rows are late by the camera's frame "
