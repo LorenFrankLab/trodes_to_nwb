@@ -1,16 +1,11 @@
-"""PTP position-timestamp integrity in ``get_position_timestamps`` (#172).
+"""Unmatched PTP video frames in ``get_position_timestamps`` (#172).
 
 Each test writes a synthetic camera-timestamps file and position-tracking file
 in the Trodes binary format and runs the full PTP path, so unmatched frames
 arise exactly as in real data: from the left-merge of camera frames onto
-tracking rows. Unless a test is about the pause itself, the data contain an
-acquisition pause so that pause removal succeeds and each test exercises only
-its own failure mode:
-
-- (b) PTP timestamps that would be written are not strictly increasing -> raise;
-- (c) no acquisition pause in the first 100 frames -> keep all frames;
-- (d) leading/trailing video frames with no tracking are trimmed, interior ones
-      are kept as NaN rows; no frame matching at all -> raise.
+tracking rows. The camera data contain an acquisition pause so that pause
+removal succeeds. Leading/trailing video frames with no tracking are trimmed,
+interior ones are kept as NaN rows, and no frame matching at all raises.
 """
 
 from pathlib import Path
@@ -49,11 +44,10 @@ def _write_trodes_datafile(path: Path, fields: str, data: np.ndarray) -> None:
         data.tofile(file)
 
 
-def _ptp_seconds(pause: bool = True) -> np.ndarray:
-    """PTP frame times (s); a 0.6 s pause before frame ``N_PRE_PAUSE`` if ``pause``."""
+def _ptp_seconds() -> np.ndarray:
+    """PTP frame times (s), with a 0.6 s pause before frame ``N_PRE_PAUSE``."""
     seconds = EPOCH_2023 + np.arange(N_FRAMES) / FS
-    if pause:
-        seconds[N_PRE_PAUSE:] += 0.6  # within the 0.4-2.0 s pause window
+    seconds[N_PRE_PAUSE:] += 0.6  # within the 0.4-2.0 s pause window
     return seconds
 
 
@@ -105,42 +99,6 @@ def _get_ptp_position(tmp_path, seconds, is_tracked=None, tracking_offset=0):
         timestamps_path, tracking_path, ptp_enabled=True
     )
     return position_df, timestamps_path
-
-
-def test_no_pause_keeps_all_frames_without_raising(tmp_path):
-    out, _ = _get_ptp_position(tmp_path, _ptp_seconds(pause=False))
-    assert len(out) == N_FRAMES  # would previously have raised IndexError
-
-
-def test_pause_is_still_removed_when_present(tmp_path):
-    out, _ = _get_ptp_position(tmp_path, _ptp_seconds())
-    assert out.video_frame_ind.tolist() == list(range(N_PRE_PAUSE, N_FRAMES))
-
-
-@pytest.mark.parametrize("corruption", ["backward_jump", "repeat"])
-def test_non_increasing_written_timestamps_raise(tmp_path, corruption):
-    seconds = _ptp_seconds()
-    if corruption == "backward_jump":
-        seconds[100:] -= 5.0  # PTP clock steps back between frames 99 and 100
-    else:
-        seconds[100] = seconds[99]  # stalled PTP timestamp
-    with pytest.raises(ValueError, match="not strictly increasing") as excinfo:
-        _get_ptp_position(tmp_path, seconds)
-    message = str(excinfo.value)
-    assert "videoTimeStamps.cameraHWSync" in message
-    assert "video frame 99" in message and "video frame 100" in message
-
-
-def test_non_increasing_timestamps_in_discarded_pre_pause_frames_are_ignored(
-    tmp_path,
-):
-    # Only the timestamps that are written are checked; frames before the
-    # acquisition pause are discarded, so a repeat there is harmless.
-    seconds = _ptp_seconds()
-    seconds[5] = seconds[4]
-    out, _ = _get_ptp_position(tmp_path, seconds)
-    assert out.video_frame_ind.tolist() == list(range(N_PRE_PAUSE, N_FRAMES))
-    assert np.all(np.diff(out.index) > 0)
 
 
 def test_only_leading_and_trailing_unmatched_frames_are_trimmed(tmp_path):

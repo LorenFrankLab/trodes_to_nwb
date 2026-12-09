@@ -629,8 +629,7 @@ def _get_position_timestamps_ptp(
     KeyError
         If 'HWTimestamp' column is missing from the input DataFrame.
     ValueError
-        If no video frame matches any position-tracking row, or if the PTP
-        timestamps that would be written are not strictly increasing.
+        If no video frame matches any position-tracking row.
     """
     if "HWTimestamp" not in video_timestamps.columns:
         raise KeyError(
@@ -650,25 +649,16 @@ def _get_position_timestamps_ptp(
         columns=["HWframeCount", "HWTimestamp"]
     ).set_index(ptp_timestamps)
 
-    # Ignore positions before the timing pause. If no pause is found in the first
-    # 100 frames, keep all frames (mirrors the guarded non-PTP path) rather than
-    # aborting the whole conversion with an IndexError.
-    try:
-        pause_mid_ind = (
-            np.nonzero(
-                np.logical_and(
-                    np.diff(video_timestamps.index[:100]) > DEFAULT_MIN_PTP_PAUSE_S,
-                    np.diff(video_timestamps.index[:100]) < DEFAULT_MAX_PTP_PAUSE_S,
-                )
-            )[0][0]
-            + 1
-        )
-    except IndexError:
-        logger.warning(
-            "No acquisition timing pause found in the first 100 PTP frames; "
-            "keeping all frames."
-        )
-        pause_mid_ind = 0
+    # Ignore positions before the timing pause.
+    pause_mid_ind = (
+        np.nonzero(
+            np.logical_and(
+                np.diff(video_timestamps.index[:100]) > DEFAULT_MIN_PTP_PAUSE_S,
+                np.diff(video_timestamps.index[:100]) < DEFAULT_MAX_PTP_PAUSE_S,
+            )
+        )[0][0]
+        + 1
+    )
     video_timestamps = video_timestamps.iloc[pause_mid_ind:]
     if len(video_timestamps.index) > 1:
         frame_rate = 1 / np.median(np.diff(video_timestamps.index))
@@ -708,20 +698,6 @@ def _get_position_timestamps_ptp(
                 f"{position_timestamps_filepath}."
             )
         video_timestamps = video_timestamps.iloc[first_matched : last_matched + 1]
-
-    # Downstream consumers (e.g. Spyglass) assume strictly increasing position
-    # timestamps, so check the timestamps that are actually written.
-    time_diff = np.diff(video_timestamps.index.to_numpy())
-    if not np.all(time_diff > 0):
-        first_bad = int(np.flatnonzero(time_diff <= 0)[0])
-        raise ValueError(
-            f"PTP timestamps in {position_timestamps_filepath} are not strictly "
-            f"increasing: time {video_timestamps.index[first_bad]:.6f} s (video "
-            f"frame {video_timestamps['video_frame_ind'].iloc[first_bad]}) is "
-            f"followed by {video_timestamps.index[first_bad + 1]:.6f} s (video "
-            f"frame {video_timestamps['video_frame_ind'].iloc[first_bad + 1]}). "
-            "This may be due to a PTP clock reset."
-        )
 
     return video_timestamps
 

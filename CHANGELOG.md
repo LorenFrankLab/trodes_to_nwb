@@ -8,7 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
-- Raise (naming the file) on non-increasing ephys or PTP position timestamps instead of warning; trim only leading/trailing PTP video frames with no position tracking; fix IndexError when no PTP acquisition pause is found #172
+- PTP position: drop leading/trailing video frames with no position-tracking row instead of writing them as NaN positions with valid timestamps (with a warning); raise, naming the camera file, if no frame matches the tracking file #172
 - Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
 
 ### Optogenetics
