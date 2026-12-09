@@ -240,10 +240,15 @@ def create_nwbs(
     overwrite : bool, optional
         Replace existing output ``.nwb`` files, by default False.
     strict : bool, optional
-        If True (default), stop the conversion of a session when its metadata
-        fails schema validation or when NWB Inspector reports DANDI-blocking
-        issues (ERROR/CRITICAL/pynwb-validation). If False, log those problems and write
-        the file anyway (the previous behavior).
+        If True (default), fail a session when its metadata does not match the
+        metadata schema (before any conversion work), or when NWB Inspector
+        reports a problem that blocks DANDI upload in the written file: an
+        ``ERROR`` (an inspector check crashed or the file could not be read),
+        ``PYNWB_VALIDATION`` or ``CRITICAL`` importance. The one exception is
+        ``check_image_series_external_file_valid``: videos are stored by file
+        name and found in ``video_directory``, not next to the NWB file, so that
+        check is reported but never fails the session. If False, these problems
+        are only reported and the file is written anyway.
 
     Raises
     ------
@@ -262,14 +267,20 @@ def create_nwbs(
         first failure). A failed session leaves no ``.nwb`` file behind. If a
         session's output file is created by someone else while it converts and
         ``overwrite`` is False, that session fails with a chained
-        ``FileExistsError`` instead of replacing the file.
+        ``FileExistsError`` instead of replacing the file. A session that fails
+        ``strict`` validation fails with a chained ``ValueError`` listing the
+        problems.
 
     Notes
     -----
     Each session is written to a hidden temporary file in ``output_dir``
-    (``.<name>.nwb.<id>.partial``) and moved to its final name only once the
-    write has succeeded. A temporary file can remain only if the process is
-    killed mid-write; it is safe to delete.
+    (``.<name>.nwb.<id>.partial``), checked with NWB Inspector, and moved to its
+    final name only once the write and (with ``strict``) the inspection have
+    succeeded. A temporary file can remain only if the process is killed
+    mid-write; it is safe to delete. If the ``strict`` inspection fails, the
+    inspected file is kept for debugging as ``<name>.nwb.invalid`` (replacing
+    any earlier one) and no ``<name>.nwb`` is created. The inspector report is
+    saved as ``<name>_nwbinspector_report.txt`` in ``output_dir``.
 
     """
 
@@ -556,27 +567,54 @@ def _create_nwb(
             .data,
         )
 
-    # write file
+    # write file, checked with NWB Inspector before it gets its final name
     output_path = _output_path(output_dir, session)
     logger.info(f"WRITING: {output_path}")
-    _write_nwb(nwb_file, output_path, overwrite)
-
-    # run NWB Inspector to validate file for best practices before upload to DANDI
-    logger.info("RUNNING NWB INSPECTOR")
-    _inspect_nwb(output_path, logger, strict=strict)
+    _write_nwb(nwb_file, output_path, overwrite, logger, strict=strict)
 
     logger.info("DONE")
 
     return output_path
 
 
-def _write_nwb(nwb_file: NWBFile, output_path: Path, overwrite: bool) -> None:
-    """Write ``nwb_file`` so that ``output_path`` only ever holds a complete file.
+# NWB Inspector importances that block DANDI upload. ERROR means an inspector
+# check crashed or pynwb could not read the file; PYNWB_VALIDATION (newer
+# nwbinspector only) is a pynwb schema-validation failure.
+_BLOCKING_IMPORTANCES = tuple(
+    importance
+    for importance in nwbinspector.Importance
+    if importance.name in ("ERROR", "PYNWB_VALIDATION", "CRITICAL")
+)
+
+# Checks that are reported but never block, even at a blocking importance.
+# check_image_series_external_file_valid looks for each video next to the NWB
+# file, but videos are stored by bare file name (convert_position.add_position)
+# and live in video_directory, where Spyglass resolves them by name. It
+# therefore fires on every conversion whose video_directory differs from
+# output_dir, which is the normal setup.
+_NON_BLOCKING_CHECKS = frozenset({"check_image_series_external_file_valid"})
+
+# How many blocking problems a strict failure lists before summarizing the rest.
+_MAX_LISTED_PROBLEMS = 20
+
+
+def _write_nwb(
+    nwb_file: NWBFile,
+    output_path: Path,
+    overwrite: bool,
+    logger: logging.Logger,
+    strict: bool = True,
+) -> None:
+    """Write and inspect ``nwb_file`` so ``output_path`` only holds a complete file.
 
     The file is written to a hidden ``.partial`` file next to ``output_path`` and
-    moved into place with :func:`os.replace` (atomic: same directory, so same
-    filesystem) only after the write succeeds. On any failure the temporary
-    file is removed and ``output_path`` is left as it was.
+    checked with NWB Inspector. Only then is it moved into place with
+    :func:`os.replace` (atomic: same directory, so same filesystem). If
+    ``strict`` is True and the inspector reports a blocking problem (see
+    :func:`_is_blocking`), ``output_path`` is not created: the inspected file is
+    kept as ``<name>.nwb.invalid`` for debugging and a ``ValueError`` is raised.
+    On any other failure the temporary file is removed and ``output_path`` is
+    left as it was.
 
     Parameters
     ----------
@@ -586,9 +624,16 @@ def _write_nwb(nwb_file: NWBFile, output_path: Path, overwrite: bool) -> None:
         Final location of the NWB file.
     overwrite : bool
         Whether to replace ``output_path`` if it exists when the write finishes.
+    logger : logging.Logger
+        Logger for the inspection results.
+    strict : bool, optional
+        Whether a blocking NWB Inspector problem fails the write, by default
+        True.
 
     Raises
     ------
+    ValueError
+        If ``strict`` is True and NWB Inspector reports a blocking problem.
     FileExistsError
         If ``overwrite`` is False and ``output_path`` was created (e.g. by
         another job) while this file was being written.
@@ -597,6 +642,10 @@ def _write_nwb(nwb_file: NWBFile, output_path: Path, overwrite: bool) -> None:
     # mistake it for a finished file; unique so concurrent writers don't collide.
     temp_path = output_path.with_name(
         f".{output_path.name}.{uuid.uuid4().hex[:8]}.partial"
+    )
+    invalid_path = output_path.with_name(f"{output_path.name}.invalid")
+    report_file_path = (
+        output_path.parent / f"{output_path.stem}_nwbinspector_report.txt"
     )
     try:
         with warnings.catch_warnings():
@@ -607,6 +656,39 @@ def _write_nwb(nwb_file: NWBFile, output_path: Path, overwrite: bool) -> None:
             io = NWBHDF5IO(temp_path, "x")
         with io:
             io.write(nwb_file)
+
+        # Inspect before the file gets its final name, so a strict failure never
+        # leaves a .nwb behind.
+        logger.info("RUNNING NWB INSPECTOR")
+        messages = list(
+            nwbinspector.inspect_nwbfile(
+                nwbfile_path=temp_path,
+                config=nwbinspector.load_config("dandi"),
+                # Only the temporary name lacks ".nwb"; the final name has it.
+                ignore=["check_file_extension"],
+            )
+        )
+        blocking = [message for message in messages if _is_blocking(message)]
+        rejected = strict and bool(blocking)
+        _inspect_nwb(
+            messages,
+            invalid_path if rejected else output_path,
+            report_file_path,
+            logger,
+        )
+        if rejected:
+            os.replace(temp_path, invalid_path)
+            raise ValueError(
+                _strict_failure_message(
+                    blocking, output_path, invalid_path, report_file_path
+                )
+            )
+        if blocking:
+            logger.warning(
+                f"Writing {output_path} despite {len(blocking)} NWB Inspector "
+                "problem(s) that block DANDI upload (strict=False)"
+            )
+
         if not overwrite and output_path.exists():
             raise FileExistsError(
                 f"Output file was created while converting: {output_path}; "
@@ -618,27 +700,80 @@ def _write_nwb(nwb_file: NWBFile, output_path: Path, overwrite: bool) -> None:
         raise
 
 
-def _inspect_nwb(nwbfile_path: Path, logger: logging.Logger, strict: bool = True):
-    """Run the resulting NWB file through the NWB Inspector to ensure it passes validation checks
-    required for upload to the DANDI archive.
+def _is_blocking(message: nwbinspector.InspectorMessage) -> bool:
+    """Whether an NWB Inspector message fails a ``strict`` conversion.
 
-    If ``strict`` is True (default), raise a ``ValueError`` when the inspector
-    reports any DANDI-blocking issue (ERROR, CRITICAL, or pynwb-validation), so the
-    session is marked failed rather than silently producing an invalid file.
-    Best-practice violations and suggestions are always reported but never
-    raise."""
-    # this may take some time
-    messages = list(
-        nwbinspector.inspect_nwbfile(
-            nwbfile_path=nwbfile_path, config=nwbinspector.load_config("dandi")
-        )
+    Blocking means a DANDI-blocking importance (``ERROR``, ``PYNWB_VALIDATION``
+    or ``CRITICAL``) from a check not in ``_NON_BLOCKING_CHECKS``.
+    """
+    return (
+        message.importance in _BLOCKING_IMPORTANCES
+        and message.check_function_name not in _NON_BLOCKING_CHECKS
     )
+
+
+def _strict_failure_message(
+    blocking: list[nwbinspector.InspectorMessage],
+    output_path: Path,
+    invalid_path: Path,
+    report_file_path: Path,
+) -> str:
+    """Describe a ``strict`` NWB Inspector failure, listing each problem.
+
+    Lists at most ``_MAX_LISTED_PROBLEMS`` problems. The error may be the only
+    output a user sees: dask workers' console output is not shown.
+    """
+    lines = [
+        f"NWB Inspector found {len(blocking)} issue(s) in {output_path.name} "
+        "that block DANDI upload:"
+    ]
+    for message in blocking[:_MAX_LISTED_PROBLEMS]:
+        details = str(message.message).strip().replace("\n", "\n      ")
+        lines.append(
+            f"  - {message.importance.name} {message.check_function_name} "
+            f"at {message.location}: {details}"
+        )
+    n_unlisted = len(blocking) - _MAX_LISTED_PROBLEMS
+    if n_unlisted > 0:
+        lines.append(f"  ... and {n_unlisted} more")
+    lines.append(
+        f"{output_path.name} was not created; the inspected file was kept for "
+        f"debugging as {invalid_path}. Full report: {report_file_path}. "
+        "To write it anyway, rerun this session with strict=False (it does not "
+        "need overwrite=True: no .nwb file was written for it)."
+    )
+    return "\n".join(lines)
+
+
+def _inspect_nwb(
+    messages: list[nwbinspector.InspectorMessage],
+    nwbfile_path: Path,
+    report_file_path: Path,
+    logger: logging.Logger,
+) -> None:
+    """Report NWB Inspector results: log, save to a report file and summarize.
+
+    The console summary uses the same classification as the ``strict``
+    decision (:func:`_is_blocking`).
+
+    Parameters
+    ----------
+    messages : list of nwbinspector.InspectorMessage
+        Results of inspecting the file. Their ``file_path`` is set to
+        ``nwbfile_path``.
+    nwbfile_path : Path
+        Where the inspected file ends up (it was inspected under a temporary
+        name).
+    report_file_path : Path
+        Where to save the full report; replaced if it exists.
+    logger : logging.Logger
+        Logger for the full results.
+    """
+    for message in messages:
+        message.file_path = str(nwbfile_path)
     logger.info("NWB Inspector output:")
     logger.info(messages)
     formatted_messages = nwbinspector.format_messages(messages=messages)
-    report_file_path = (
-        nwbfile_path.parent / f"{nwbfile_path.stem}_nwbinspector_report.txt"
-    )
     nwbinspector.save_report(
         report_file_path=report_file_path,
         formatted_messages=formatted_messages,
@@ -648,73 +783,51 @@ def _inspect_nwb(nwbfile_path: Path, logger: logging.Logger, strict: bool = True
         f"NWB Inspector report saved to {str(Path(report_file_path).absolute())}!"
     )
 
-    # PYNWB_VALIDATION was added in newer nwbinspector; include it if present so
-    # the console summary below and the DANDI-blocking gate further down agree on
-    # what counts as a blocking issue.
-    pynwb_validation = getattr(nwbinspector.Importance, "PYNWB_VALIDATION", None)
-
-    flagged_error_levels = [
-        nwbinspector.Importance.ERROR,
-        nwbinspector.Importance.BEST_PRACTICE_VIOLATION,
-        nwbinspector.Importance.CRITICAL,
+    blocking = [message for message in messages if _is_blocking(message)]
+    not_blocking = [
+        message
+        for message in messages
+        if message.importance in _BLOCKING_IMPORTANCES and not _is_blocking(message)
     ]
-    if pynwb_validation is not None:
-        flagged_error_levels.append(pynwb_validation)
-    critical_errors = list(
-        filter(lambda x: x.importance in flagged_error_levels, messages)
+    violations = [
+        message
+        for message in messages
+        if message.importance == nwbinspector.Importance.BEST_PRACTICE_VIOLATION
+    ]
+    suggestions = [
+        message
+        for message in messages
+        if message.importance == nwbinspector.Importance.BEST_PRACTICE_SUGGESTION
+    ]
+    _print_inspector_messages(
+        f"NWB Inspector found {len(blocking)} issue(s) that block DANDI upload",
+        blocking,
     )
-    if critical_errors:
-        print(
-            f"NWB Inspector found the following {len(critical_errors)} critical errors:"
+    if not_blocking:
+        _print_inspector_messages(
+            f"NWB Inspector found {len(not_blocking)} issue(s) not treated as "
+            "blocking (videos are referenced by file name and kept in the video "
+            "directory, so they are not found next to the NWB file)",
+            not_blocking,
         )
-        formatted_critical_errors = nwbinspector.format_messages(
-            messages=critical_errors
-        )
-        nwbinspector.print_to_console(formatted_messages=formatted_critical_errors)
-    else:
-        print("NWB Inspector found 0 critical errors")
-
-    best_practice_violations = list(
-        filter(
-            lambda x: x.importance == nwbinspector.Importance.BEST_PRACTICE_VIOLATION,
-            messages,
-        )
+    _print_inspector_messages(
+        f"NWB Inspector found {len(violations)} best practice violations",
+        violations,
     )
-    print(
-        f"NWB Inspector found {len(best_practice_violations)} best practice violations"
-    )
-
-    best_practice_suggestions = list(
-        filter(
-            lambda x: x.importance == nwbinspector.Importance.BEST_PRACTICE_SUGGESTION,
-            messages,
-        )
-    )
-    print(
-        f"NWB Inspector found {len(best_practice_suggestions)} best practice suggestions"
-    )
-
+    print(f"NWB Inspector found {len(suggestions)} best practice suggestions")
     print(
         f"Please see {str(Path(report_file_path).absolute())} for the full NWB Inspector report"
     )
 
-    # Gate the conversion on DANDI-blocking issues. ERROR and CRITICAL
-    # importances prevent DANDI upload, as does PYNWB_VALIDATION (an actual pynwb
-    # schema-validation failure, which inspect_nwbfile runs by default and which
-    # sits between ERROR and CRITICAL in severity). Best-practice
-    # violations/suggestions are reported above but never block. By default fail
-    # the session rather than silently reporting success on an invalid file.
-    gating_levels = [
-        nwbinspector.Importance.ERROR,
-        nwbinspector.Importance.CRITICAL,
-    ]
-    if pynwb_validation is not None:
-        gating_levels.append(pynwb_validation)
-    gating_messages = [m for m in messages if m.importance in gating_levels]
-    if gating_messages and strict:
-        raise ValueError(
-            f"NWB Inspector found {len(gating_messages)} issue(s) that block "
-            f"DANDI upload (ERROR/CRITICAL/pynwb-validation). See the report at "
-            f"{Path(report_file_path).absolute()}. Pass strict=False to "
-            "create_nwbs to write the file anyway."
-        )
+
+def _print_inspector_messages(
+    header: str, messages: list[nwbinspector.InspectorMessage]
+) -> None:
+    """Print ``header``, followed by the formatted ``messages`` if any."""
+    if not messages:
+        print(header)
+        return
+    print(f"{header}:")
+    nwbinspector.print_to_console(
+        formatted_messages=nwbinspector.format_messages(messages=messages)
+    )

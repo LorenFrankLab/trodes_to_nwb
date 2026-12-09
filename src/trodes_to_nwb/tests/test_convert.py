@@ -347,65 +347,59 @@ def test_convert_full_partial_iterators():
         test_convert_full()
 
 
-def test_convert_full_with_inspector_error(mocker):
+def test_convert_full_with_inspector_error(mocker, tmp_path):
     def do_nothing(nwbfile, metadata_dict):
         pass
 
     mocker.patch("trodes_to_nwb.convert.add_subject", do_nothing)
 
-    device_metadata = get_included_device_metadata_paths()
-
-    video_directory = data_path / "temp_video_directory_full_convert"
-    if not os.path.exists(video_directory):
-        os.makedirs(video_directory)
+    # Videos go to their own directory, as in normal use: the NWB file then
+    # references a video that is not next to it, which must not block strict.
+    output_dir = tmp_path / "nwb"
+    video_directory = tmp_path / "video"
+    video_directory.mkdir()
 
     exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
-    query = f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
+    conversion = dict(
+        path=data_path,
+        device_metadata_paths=get_included_device_metadata_paths(),
+        output_dir=str(output_dir),
+        video_directory=str(video_directory),
+        fs_gui_dir=data_path,
+        n_workers=1,
+        query_expression=(
+            f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
+        ),
+    )
 
-    output_file_path = data_path / "sample20230622.nwb"
-    output_report_path = data_path / "sample20230622_nwbinspector_report.txt"
+    output_file_path = output_dir / "sample20230622.nwb"
+    invalid_file_path = output_dir / "sample20230622.nwb.invalid"
+    output_report_path = output_dir / "sample20230622_nwbinspector_report.txt"
 
     # Removing the Subject makes NWB Inspector report a CRITICAL issue
     # (check_subject_exists). With strict=True (the default) this must fail the
-    # conversion rather than silently writing a DANDI-invalid file.
-    # Per-session failures are aggregated into a RuntimeError chained from the
-    # session's own error.
+    # conversion rather than silently writing a DANDI-invalid file. Per-session
+    # failures are aggregated into a RuntimeError chained from the session's
+    # own error.
     with pytest.raises(RuntimeError) as excinfo:
-        create_nwbs(
-            path=data_path,
-            device_metadata_paths=device_metadata,
-            output_dir=str(data_path),
-            fs_gui_dir=data_path,
-            n_workers=1,
-            query_expression=query,
-            overwrite=True,
-        )
-    assert isinstance(excinfo.value.__cause__, ValueError)
-    assert "block DANDI upload" in str(excinfo.value.__cause__)
+        create_nwbs(**conversion)
+    cause = excinfo.value.__cause__
+    assert isinstance(cause, ValueError)
+    assert "CRITICAL check_subject_exists at /" in str(cause)
+    assert "check_image_series_external_file_valid" not in str(cause)
+    assert str(invalid_file_path) in str(cause)
 
-    # The inspector report is still written (before the gate raises) and records
-    # the critical issue.
-    assert os.path.isfile(output_report_path)
-    with open(output_report_path) as f:
-        assert "Importance.CRITICAL: check_subject_exists" in f.read()
+    # No .nwb is created; the inspected file is kept under a non-.nwb name and
+    # the report records the critical issue.
+    assert not output_file_path.exists()
+    assert invalid_file_path.exists()
+    report = output_report_path.read_text()
+    assert "Importance.CRITICAL: check_subject_exists" in report
 
-    # Escape hatch: strict=False writes the file anyway (previous behavior).
-    create_nwbs(
-        path=data_path,
-        device_metadata_paths=get_included_device_metadata_paths(),
-        output_dir=str(data_path),
-        fs_gui_dir=data_path,
-        n_workers=1,
-        query_expression=query,
-        strict=False,
-        overwrite=True,
-    )
-    assert os.path.isfile(output_file_path)
-
-    # cleanup
-    os.remove(output_file_path)
-    os.remove(output_report_path)
-    shutil.rmtree(video_directory)
+    # Escape hatch: strict=False writes the file anyway (previous behavior), and
+    # needs no overwrite=True because the strict failure wrote no .nwb.
+    create_nwbs(**conversion, strict=False)
+    assert output_file_path.exists()
 
 
 def check_module_entries(test, reference):
