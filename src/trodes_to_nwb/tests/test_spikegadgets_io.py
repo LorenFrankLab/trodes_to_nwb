@@ -473,3 +473,69 @@ def test_produce_ephys_channel_ids():
     with pytest.raises(ValueError) as excinfo:
         SpikeGadgetsRawIO._produce_ephys_channel_ids(64, 63, 16, ["1", "2", "3"])
     assert "hw_channels_recorded must be provided" in str(excinfo.value)
+
+
+# --- trodes_timestamps_to_systime ---
+
+SAMPLE_REC_FILE = data_path / "20230622_sample_01_a1.rec"
+
+
+def _fresh_sample_io():
+    io = SpikeGadgetsRawIO(filename=str(SAMPLE_REC_FILE))
+    io.parse_header()
+    return io
+
+
+def test_trodes_timestamps_to_systime_matches_regressed_samples():
+    """With a SysClock, mapping the file's own sample timestamps reproduces
+    get_regressed_systime exactly, and its DIO change times."""
+    io = _fresh_sample_io()
+    assert io.sysClock_byte
+    trodes_ts = io.get_analogsignal_timestamps(0, None)
+    mapped = io.trodes_timestamps_to_systime(trodes_ts)
+    np.testing.assert_array_equal(mapped, io.get_regressed_systime(0, None))
+
+    dio_times, _ = _fresh_sample_io().get_digitalsignal("ECU_digital", "ECU_Din2")
+    stream = "ECU_digital"
+    chan = list(io._mask_channels_ids[stream]).index("ECU_Din2")
+    bits = np.unpackbits(
+        io._raw_memmap[:, io._mask_channels_bytes[stream][chan]], axis=1
+    )
+    state = bits[:, io._mask_channels_bits[stream][chan]].reshape(-1)
+    change_ts = trodes_ts[np.flatnonzero(np.diff(state)) + 1]
+    np.testing.assert_array_equal(
+        io.trodes_timestamps_to_systime(change_ts), dio_times[1:]
+    )
+
+
+def test_trodes_timestamps_to_systime_header_formula_without_sysclock():
+    """Without a SysClock, the header-anchored formula is used, matching
+    get_systime_from_trodes_timestamps on the file's samples."""
+    io = _fresh_sample_io()
+    io.sysClock_byte = False
+    trodes_ts = io.get_analogsignal_timestamps(0, None)
+    np.testing.assert_array_equal(
+        io.trodes_timestamps_to_systime(trodes_ts),
+        io.get_systime_from_trodes_timestamps(0, None),
+    )
+    # 1 s of samples after the first one is exactly 1 s after the creation time
+    first = int(trodes_ts[0])
+    expected = int(io.system_time_at_creation) / 1e3 + 1.0
+    assert io.trodes_timestamps_to_systime([first + io._sampling_rate])[0] == expected
+
+
+def test_trodes_timestamps_to_systime_is_linear_beyond_recorded_range():
+    """Times outside the recorded range follow the same linear mapping."""
+    io = _fresh_sample_io()
+    trodes_ts = io.get_analogsignal_timestamps(0, None).astype(np.float64)
+    inside = io.trodes_timestamps_to_systime(trodes_ts[[0, -1]])
+    seconds_per_tick = (inside[1] - inside[0]) / (trodes_ts[-1] - trodes_ts[0])
+    outside = io.trodes_timestamps_to_systime(
+        [trodes_ts[0] - 450.0, trodes_ts[-1] + 450.0]
+    )
+    np.testing.assert_allclose(
+        outside,
+        inside + np.array([-450.0, 450.0]) * seconds_per_tick,
+        rtol=0,
+        atol=1e-6,
+    )
