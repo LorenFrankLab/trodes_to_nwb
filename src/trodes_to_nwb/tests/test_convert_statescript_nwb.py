@@ -17,7 +17,7 @@ SAMPLE_REC = data_path / "20230622_sample_01_a1.rec"
 SAMPLE_LOG_2 = data_path / "20230622_sample_02_a1.stateScriptLog"
 SAMPLE_REC_2 = data_path / "20230622_sample_02_a1.rec"
 SAMPLE_METADATA = data_path / "20230622_sample_metadata.yml"
-SAMPLES_PER_MS = 30  # the sample recordings are sampled at 30 kHz
+SAMPLES_PER_MS = 30  # Trodes timestamp ticks per log ms, at any sampling rate
 
 
 def _session_df(*epoch_files):
@@ -74,6 +74,34 @@ def test_add_statescript_maps_known_trodes_timestamps_exactly(tmp_path):
     table_df = _statescript_df(nwbfile)
     np.testing.assert_array_equal(table_df["trodes_timestamp"], log_ms)
     np.testing.assert_array_equal(table_df["timestamp_sync"], sample_nwb_times[picked])
+
+
+def test_add_statescript_tick_factor_does_not_depend_on_sampling_rate(
+    tmp_path, monkeypatch
+):
+    """Log ms map to Trodes timestamps x 30 even when the .rec header says
+    20 kHz (real 20 kHz recordings fit x 30, not x 20). With a SysClock the
+    mapping itself does not use the sampling rate, so the expected NWB times
+    are those of the same samples as at 30 kHz."""
+    trodes_ts, sample_nwb_times = _sample_times(SAMPLE_REC)
+    picked = np.flatnonzero(trodes_ts % SAMPLES_PER_MS == 0)[[10, -10]]
+    log_ms = trodes_ts[picked] // SAMPLES_PER_MS
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_text("".join(f"{ms} UP 1\n" for ms in log_ms))
+
+    parse_header = SpikeGadgetsRawIO.parse_header
+
+    def parse_header_20khz(self):
+        parse_header(self)
+        self._sampling_rate = 20000.0
+
+    monkeypatch.setattr(SpikeGadgetsRawIO, "parse_header", parse_header_20khz)
+    nwbfile = _empty_nwb()
+    add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
+
+    np.testing.assert_array_equal(
+        _statescript_df(nwbfile)["timestamp_sync"], sample_nwb_times[picked]
+    )
 
 
 def test_add_statescript_times_match_recorded_dio_events():

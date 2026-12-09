@@ -14,8 +14,9 @@ Source Files:
 Timestamp Information:
     - The primary timestamp (`<timestamp_int>`) found in these logs is an integer
       number of milliseconds on the Trodes hardware clock, the same clock that
-      stamps the samples of the ``.rec`` file (Trodes timestamp = log ms *
-      sampling_rate / 1000). It counts from when the hardware clock started, not
+      stamps the samples of the ``.rec`` file (Trodes timestamp = log ms * 30,
+      whatever the recording's sampling rate; see ``_TRODES_TICKS_PER_LOG_MS``).
+      It counts from when the hardware clock started, not
       from the start of the recording.
 
 Log Line Formats:
@@ -87,6 +88,16 @@ logger = logging.getLogger("convert")
 # ms after its .rec), whereas a log paired with the wrong epoch's .rec is off by
 # minutes to hours; 1 s separates the two with a wide margin either way.
 _MAX_EXTRAPOLATION_SECONDS = 1.0
+
+# Trodes timestamp ticks per StateScript log millisecond. A fixed 30, not
+# sampling_rate / 1000: in a scan of real logs paired with their .rec, ms x 30
+# put 2,148 of 2,181 logs within 1 s of the recorded range, and all 460
+# recordings at 20 kHz (by header and by counter) fit x 30 and not x 20, as did
+# files whose header rate disagrees with the counter rate. The log ms also wrap
+# with the uint32 counter: one log drops from 143,165,547 to 19, and
+# 2**32 / 30 = 143,165,576.5. So log ms = counter / 30, presumably because the
+# controller assumes a 30 kHz counter.
+_TRODES_TICKS_PER_LOG_MS = 30
 
 # A log timestamp: non-negative integer milliseconds, written with ASCII digits.
 _TIMESTAMP_RE = re.compile(r"[0-9]+")
@@ -757,7 +768,7 @@ _STATESCRIPT_COLUMN_DESCRIPTIONS = {
     "line_num": "1-based line number of the event in the source .stateScriptLog file",
     "trodes_timestamp": "event time from the log: integer milliseconds on the Trodes hardware clock that also stamps the .rec samples",
     "trodes_timestamp_sec": "trodes_timestamp in seconds (trodes_timestamp / 1000)",
-    "timestamp_sync": "event time in the NWB timebase (seconds): trodes_timestamp converted to a Trodes sample count (x sampling_rate / 1000) and mapped to system time with the same mapping as the epoch's .rec ephys and DIO timestamps (SysClock regression, or the header-anchored formula without a SysClock)",
+    "timestamp_sync": "event time in the NWB timebase (seconds): trodes_timestamp converted to a Trodes timestamp (x 30, independent of the sampling rate) and mapped to system time with the same mapping as the epoch's .rec ephys and DIO timestamps (SysClock regression, or the header-anchored formula without a SysClock)",
     "type": "the parsed line type (e.g. ts_int_int, ts_str_int, ts_str_equals_int, ts_str)",
     "text": "string label/message for the event, if any",
     "value": "integer value associated with the event, if any (stored as float; NaN when absent)",
@@ -860,8 +871,9 @@ def _statescript_times_to_nwb(
     """Map StateScript log times to NWB times through the epoch's .rec file(s).
 
     StateScript log times are milliseconds on the same Trodes hardware clock that
-    stamps the .rec samples, so each log time is converted to a Trodes sample
-    count (``ms * sampling_rate / 1000``) and mapped to system time with
+    stamps the .rec samples, so each log time is converted to a Trodes timestamp
+    (``ms * _TRODES_TICKS_PER_LOG_MS``, independent of the recording's sampling
+    rate) and mapped to system time with
     :meth:`SpikeGadgetsRawIO.trodes_timestamps_to_systime`, the mapping used for
     the .rec file's own ephys and DIO timestamps.
 
@@ -890,8 +902,7 @@ def _statescript_times_to_nwb(
     Raises
     ------
     ValueError
-        If the epoch has no .rec file, its .rec files have different sampling
-        rates, or a log time lies more than `_MAX_EXTRAPOLATION_SECONDS` before
+        If the epoch has no .rec file, or a log time lies more than `_MAX_EXTRAPOLATION_SECONDS` before
         or after the epoch's recorded range.
     """
     if not rec_paths:
@@ -902,15 +913,7 @@ def _statescript_times_to_nwb(
     neo_io = [SpikeGadgetsRawIO(filename=path) for path in rec_paths]
     for io in neo_io:
         io.parse_header()
-    sampling_rates = {io._sampling_rate for io in neo_io}
-    if len(sampling_rates) != 1:
-        raise ValueError(
-            f"The .rec files {rec_paths} of StateScript log {log_path} have "
-            f"different sampling rates {sorted(sampling_rates)}."
-        )
-    samples_per_ms = (
-        sampling_rates.pop() / StateScriptLogProcessor.MILLISECONDS_PER_SECOND
-    )
+    samples_per_ms = _TRODES_TICKS_PER_LOG_MS
     trodes_samples = np.asarray(trodes_ms, dtype=np.float64) * samples_per_ms
 
     # Recorded sample-count range of each file, shape (n_files, 1)
