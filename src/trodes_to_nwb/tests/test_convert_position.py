@@ -1,10 +1,12 @@
+import datetime
 import os
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
-from pynwb import NWBHDF5IO
-from pynwb.behavior import Position
+from pynwb import NWBHDF5IO, NWBFile, TimeSeries
+from pynwb.behavior import BehavioralEvents, Position
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import (
@@ -16,8 +18,10 @@ from trodes_to_nwb.convert_position import (
     estimate_camera_time_from_mcu_time,
     estimate_camera_to_mcu_lag,
     find_acquisition_timing_pause,
+    find_camera_dio_channel_per_epoch,
     find_large_frame_jumps,
     get_framerate,
+    get_position_timestamps,
     parse_dtype,
     read_trodes_datafile,
     remove_acquisition_timing_pause_non_ptp,
@@ -143,12 +147,168 @@ def test_estimate_camera_time_from_mcu_time():
 
 def test_estimate_camera_to_mcu_lag():
     convert.setup_logger("convert", "testing.log")
-    camera_systime = np.array([1000, 2000, 3000])
-    dio_systime = np.array([900, 1800, 2700])
-    lag = estimate_camera_to_mcu_lag(camera_systime, dio_systime)
-    assert np.isclose(lag, 200.0)
-    lag = estimate_camera_to_mcu_lag(camera_systime, dio_systime, n_breaks=1)
-    assert np.isclose(lag, 100.0)
+    rng = np.random.default_rng(0)
+    period, lag = 1 / 30, 0.050  # seconds
+    ticks = 100.0 + period * np.arange(1000)
+    # frame 500 never reached Trodes, so array position != frame count after it
+    frame_count = np.delete(np.arange(1, 1001), 499)
+    arrival = ticks[frame_count - 1] + lag + rng.uniform(-0.004, 0.004, 999)
+
+    assert np.isclose(
+        estimate_camera_to_mcu_lag(arrival, frame_count, ticks), lag, atol=1e-3
+    )
+
+    # a spurious tick shifts the pairing of every later frame by one period
+    extra_tick = np.insert(ticks, 600, ticks[600] - period / 3)
+    with pytest.raises(ValueError, match="varies"):
+        estimate_camera_to_mcu_lag(arrival, frame_count, extra_tick)
+
+    # frames numbered past the last tick cannot be paired
+    with pytest.raises(ValueError, match="outside"):
+        estimate_camera_to_mcu_lag(arrival, frame_count, ticks[:900])
+
+
+def _write_non_ptp_session(
+    directory: Path,
+    first_frame_count: int,
+    rng: np.random.Generator,
+    with_pause: bool = True,
+) -> dict:
+    """Simulate one non-PTP camera epoch and write its .cameraHWSync file.
+
+    The camera is triggered every 1/30 s. The camera-ticks DIO stores both edges
+    of each 1 ms tick pulse plus the initial state. Each frame reaches Trodes
+    50 ms (+-4 ms jitter) after its tick. After a 0.5 s timing pause the frame
+    count restarts at 1, and frame n belongs to the n-th rising edge after the
+    pause. Frame 100 after the pause never reaches Trodes.
+    """
+    sampling_rate, start = 30_000, 1.6e9  # Hz, seconds
+    period, lag = 1 / 30, 0.050  # seconds
+    n_samples = 30 * sampling_rate
+    sample_count = 1_000 + np.arange(n_samples)
+    rec_dci_timestamps = start + np.arange(n_samples) / sampling_rate
+    stop = rec_dci_timestamps[-1]
+
+    pre_pause = start + 0.010 + period * np.arange(10)
+    post_start = pre_pause[-1] + (0.5 if with_pause else period)
+    post_pause = post_start + period * np.arange(int((stop - post_start) / period))
+    rising = np.concatenate([pre_pause, post_pause])
+
+    dio_times = np.concatenate([[start], rising, rising + 0.001])
+    dio_states = np.concatenate([[0], np.ones(rising.size), np.zeros(rising.size)])
+    order = np.argsort(dio_times, kind="stable")
+
+    frame_count = np.concatenate(
+        [first_frame_count + np.arange(10), 1 + np.arange(post_pause.size)]
+    )
+    jitter = rng.uniform(-0.004, 0.004, rising.size)
+    # the first frame after the pause arrives unusually early, as on real data,
+    # so pairing only the first frame and tick gives the wrong lag
+    jitter[10] = -0.008
+    arrival = rising + lag + jitter
+    keep = frame_count != 100
+    keep[:10] = True
+    frame_count, arrival, tick = frame_count[keep], arrival[keep], rising[keep]
+    arrived = arrival < stop
+    frame_count, arrival, tick = frame_count[arrived], arrival[arrived], tick[arrived]
+
+    frames = np.zeros(
+        frame_count.size,
+        dtype=[
+            ("PosTimestamp", "<u4"),
+            ("HWframeCount", "<u4"),
+            ("HWTimestamp", "<u8"),
+        ],
+    )
+    frames["PosTimestamp"] = sample_count[
+        np.round((arrival - start) * sampling_rate).astype(int)
+    ]
+    frames["HWframeCount"] = frame_count
+    frames["HWTimestamp"] = np.round((tick - start) * 1e9).astype(np.uint64)
+    path = directory / "20240101_synthetic_01_r1.1.videoTimeStamps.cameraHWSync"
+    with open(path, "wb") as f:
+        f.write(
+            b"<Start settings>\nClock rate: 30000\n"
+            b"Fields: <PosTimestamp uint32><HWframeCount uint32><HWTimestamp uint64>\n"
+            b"<End settings>\n"
+        )
+        frames.tofile(f)
+
+    nwbfile = NWBFile(
+        session_description="synthetic",
+        identifier="synthetic",
+        session_start_time=datetime.datetime.fromtimestamp(
+            start, datetime.timezone.utc
+        ),
+    )
+    nwbfile.create_processing_module(name="behavior", description="behavior")
+    behavioral_events = BehavioralEvents(name="behavioral_events")
+    behavioral_events.add_timeseries(
+        TimeSeries(
+            name="Camera camera ticks",
+            data=dio_states[order].astype(np.uint8),
+            timestamps=dio_times[order],
+            unit="N/A",
+        )
+    )
+    nwbfile.processing["behavior"].add(behavioral_events)
+
+    return {
+        "path": path,
+        "nwbfile": nwbfile,
+        "sample_count": sample_count,
+        "rec_dci_timestamps": rec_dci_timestamps,
+        "epoch_interval": [start, stop],
+        "tick": tick,
+    }
+
+
+# first counts below and above half the counter period: above it, the counter
+# restart at the pause looks like a wrap to np.unwrap
+@pytest.mark.parametrize("first_frame_count", [2_125, 40_000])
+def test_get_position_timestamps_non_ptp_lag(tmp_path, first_frame_count):
+    convert.setup_logger("convert", "testing.log")
+    session = _write_non_ptp_session(
+        tmp_path, first_frame_count, np.random.default_rng(1)
+    )
+    dio_camera_timestamps = find_camera_dio_channel_per_epoch(
+        session["nwbfile"], *session["epoch_interval"]
+    )
+
+    position_df = get_position_timestamps(
+        session["path"],
+        rec_dci_timestamps=session["rec_dci_timestamps"],
+        dio_camera_timestamps=dio_camera_timestamps,
+        sample_count=session["sample_count"],
+        ptp_enabled=False,
+        epoch_interval=session["epoch_interval"],
+    )
+
+    # each frame is timestamped at its tick; 1 ms is well under the 4 ms jitter
+    # and the 33 ms frame period
+    expected = session["tick"][position_df.video_frame_ind]
+    assert np.all(position_df.video_frame_ind >= 10)  # pre-pause frames removed
+    np.testing.assert_allclose(position_df.index, expected, rtol=0, atol=1e-3)
+
+
+def test_get_position_timestamps_non_ptp_without_pause_raises(tmp_path):
+    convert.setup_logger("convert", "testing.log")
+    session = _write_non_ptp_session(
+        tmp_path, 2_125, np.random.default_rng(1), with_pause=False
+    )
+    dio_camera_timestamps = find_camera_dio_channel_per_epoch(
+        session["nwbfile"], *session["epoch_interval"]
+    )
+
+    with pytest.raises(ValueError, match=r"cameraHWSync: no acquisition timing pause"):
+        get_position_timestamps(
+            session["path"],
+            rec_dci_timestamps=session["rec_dci_timestamps"],
+            dio_camera_timestamps=dio_camera_timestamps,
+            sample_count=session["sample_count"],
+            ptp_enabled=False,
+            epoch_interval=session["epoch_interval"],
+        )
 
 
 def test_remove_acquisition_timing_pause_non_ptp():

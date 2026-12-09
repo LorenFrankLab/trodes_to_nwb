@@ -407,36 +407,85 @@ def estimate_camera_time_from_mcu_time(
 
 
 def estimate_camera_to_mcu_lag(
-    camera_systime: np.ndarray, dio_systime: np.ndarray, n_breaks: int = 0
+    camera_systime: np.ndarray, frame_count: np.ndarray, dio_systime: np.ndarray
 ) -> float:
-    """Estimate lag between camera frame system time and DIO trigger system time.
+    """Estimate the lag from a frame's camera tick to the frame's arrival time.
+
+    The lag is the median over all frames, each paired with its tick by
+    hardware frame count: the camera restarts HWframeCount at 1 at the
+    acquisition timing pause, so the frame with count n is the n-th frame
+    exposed after the pause and is paired with the n-th rising edge after the
+    pause. Pairing by count rather than by array position keeps frames dropped
+    on the way to Trodes from shifting the pairing of later frames. The median
+    is robust to the long-tailed arrival delay of individual frames.
+
+    The offset in this rule (count n with rising edge n, not n + k) comes from
+    the counter, not from timing: frames and ticks are both periodic, so a
+    constant offset of k ticks pairs just as consistently and only changes the
+    lag by k frame periods. Count 1 is the first frame after the restart (the
+    counter also wraps from 65535 to 1, never 0), so k = 0 unless a post-pause
+    tick produced no numbered frame.
 
     Parameters
     ----------
     camera_systime : np.ndarray, shape (n_frames,)
-        System timestamps (nanoseconds) of camera frames.
-    dio_systime : np.ndarray, shape (n_frames,)
-        System timestamps (nanoseconds) of corresponding DIO events.
-    n_breaks : int, optional
-        Number of detected breaks/discontinuities in the data. If 0, uses median lag.
-        If > 0, uses lag from the first pair of points (less robust). Default is 0.
+        System time (seconds) at which each frame arrived in Trodes, from frames
+        after the acquisition timing pause.
+    frame_count : np.ndarray, shape (n_frames,)
+        Hardware frame count of each frame. Counts restart at 1 after the pause.
+    dio_systime : np.ndarray, shape (n_ticks,)
+        System time (seconds) of the camera-tick rising edges after the pause.
 
     Returns
     -------
     float
-        Estimated lag in nanoseconds. Positive means camera time is later than DIO time.
+        Estimated lag in seconds. Positive means the frame arrives after its tick.
+
+    Raises
+    ------
+    ValueError
+        If a frame count has no tick (count < 1 or > n_ticks), or if the lag is
+        not constant over the recording, which means a tick is missing from or
+        added to the DIO and the pairing is wrong from that point on.
     """
     logger = logging.getLogger("convert")
-    if n_breaks == 0:
-        dio_systime = dio_systime[: len(camera_systime)]
-        camera_to_mcu_lag = np.median(camera_systime - dio_systime)
-    else:
-        camera_to_mcu_lag = camera_systime[0] - dio_systime[0]
+    frame_count = np.asarray(frame_count)
+    dio_systime = np.asarray(dio_systime)
 
-    logger.info(
-        "estimated trodes to camera lag: "
-        f"{camera_to_mcu_lag / NANOSECONDS_PER_SECOND:0.3f} s"
-    )
+    tick_index = frame_count - 1
+    has_tick = (tick_index >= 0) & (tick_index < dio_systime.size)
+    if not np.all(has_tick):
+        raise ValueError(
+            f"{np.sum(~has_tick)} of {frame_count.size} camera frames have a "
+            f"frame count outside 1..{dio_systime.size} (the number of camera "
+            "ticks after the timing pause), so they cannot be paired with ticks"
+        )
+    lag = np.asarray(camera_systime) - dio_systime[tick_index]
+    camera_to_mcu_lag = np.median(lag)
+
+    # A tick missing from or added to the DIO shifts the pairing of every later
+    # frame by one frame period, so the lag steps by a period at that point.
+    # The per-frame spread cannot show this: arrival jitter alone can exceed a
+    # frame period (66 frames/s camera: 1st-99th percentile spread 19 ms vs a
+    # 15 ms period). The medians of consecutive segments can: on the test data
+    # they vary by ~1% of a period, and a single bad tick moves them by a whole
+    # period, so half a period separates the two.
+    n_segments = min(10, lag.size)
+    segment_medians = [
+        np.median(segment) for segment in np.array_split(lag, n_segments)
+    ]
+    frame_period = np.median(np.diff(dio_systime))
+    if np.ptp(segment_medians) > frame_period / 2:
+        raise ValueError(
+            "camera frames cannot be paired with camera ticks by frame count: "
+            "the median frame-to-tick lag varies from "
+            f"{np.min(segment_medians) * 1e3:0.1f} to "
+            f"{np.max(segment_medians) * 1e3:0.1f} ms over the recording, more "
+            f"than half a frame period ({frame_period * 1e3:0.1f} ms). A camera "
+            "tick is likely missing from or added to the DIO."
+        )
+
+    logger.info(f"estimated camera to MCU lag: {camera_to_mcu_lag * 1e3:0.2f} ms")
     return camera_to_mcu_lag
 
 
@@ -686,8 +735,8 @@ def _get_position_timestamps_no_ptp(
         DataFrame containing 'HWTimestamp' (nanoseconds) and other columns like 'HWframeCount'.
     logger : logging.Logger
         Logger instance.
-    dio_camera_timestamps : np.ndarray, shape (n_dio_events,)
-        Timestamps of the dio camera ticks used for non-PTP data.
+    dio_camera_timestamps : np.ndarray, shape (n_ticks,)
+        Times (seconds) of the camera-tick rising edges, one per camera frame.
     sample_count : np.ndarray, shape (n_samples,)
         Trodes timestamps from the rec file used for non-PTP data.
     epoch_interval : list[float]
@@ -704,10 +753,10 @@ def _get_position_timestamps_no_ptp(
     ------
     KeyError
         If 'HWTimestamp' column is missing from the input DataFrame.
-    IndexError
-        If no valid timing pause is found within the search window.
     ValueError
-        If the length of dio_camera_timestamps does not match the length of video_timestamps.
+        If no valid timing pause is found within the search window, or if the
+        frames cannot be paired with the camera ticks (see
+        `estimate_camera_to_mcu_lag`).
     """
     try:
         # dio_camera_timestamps are in units of seconds
@@ -723,8 +772,13 @@ def _get_position_timestamps_no_ptp(
             "Camera frame rate estimated from DIO camera ticks:"
             f" {frame_rate_from_dio:0.1f} frames/s"
         )
-    except IndexError:
-        pause_mid_time = -1
+    except IndexError as err:
+        # The camera restarts its frame count at the pause; without the pause
+        # there is no anchor for pairing frames with ticks.
+        raise ValueError(
+            "no acquisition timing pause found in the first 100 camera ticks, so "
+            "camera frames cannot be paired with camera ticks"
+        ) from err
 
     frame_count = np.asarray(video_timestamps.HWframeCount)
 
@@ -759,8 +813,16 @@ def _get_position_timestamps_no_ptp(
         "Camera frame rate estimated from camera sys time:"
         f" {frame_rate_from_camera_systime:0.1f} frames/s"
     )
+    # The camera restarts its frame count at 1 at the pause. When the pre-pause
+    # count was above half the counter period, the unwrap in
+    # get_position_timestamps reads that restart as a wrap and adds one period
+    # to every later count; remove it so post-pause counts start at 1 again.
+    counter_period = np.iinfo(np.uint16).max
+    post_pause_frame_count = frame_count - counter_period * (
+        (frame_count[0] - 1) // counter_period
+    )
     camera_to_mcu_lag = estimate_camera_to_mcu_lag(
-        camera_systime, dio_camera_timestamps, len(non_repeat_timestamp_labels_id)
+        camera_systime, post_pause_frame_count, dio_camera_timestamps
     )
     corrected_camera_systime = []
     for id in non_repeat_timestamp_labels_id:
@@ -802,7 +864,8 @@ def get_position_timestamps(
     rec_dci_timestamps : np.ndarray, optional
         system clock times from the rec file used for non-ptp data, by default None
     dio_camera_timestamps : np.ndarray, optional
-        Timestamps of the dio camera ticks used for non-ptp data, by default None
+        Times (seconds) of the camera-tick rising edges used for non-ptp data, as
+        returned by `find_camera_dio_channel_per_epoch`, by default None
     sample_count : np.ndarray, optional
         trodes timestamps from the rec file used for non-ptp data, by default None
     ptp_enabled : bool, optional
@@ -814,6 +877,12 @@ def get_position_timestamps(
     -------
     np.ndarray
         timestamps for the position data
+
+    Raises
+    ------
+    ValueError
+        For non-ptp data, if the camera frames cannot be paired with the camera
+        ticks. The message names `position_timestamps_filepath`.
     """
     logger = logging.getLogger("convert")
 
@@ -872,24 +941,34 @@ def get_position_timestamps(
     if ptp_enabled:
         return _get_position_timestamps_ptp(video_timestamps, logger)
     else:
-        return _get_position_timestamps_no_ptp(
-            rec_dci_timestamps,
-            video_timestamps,
-            logger,
-            dio_camera_timestamps,
-            sample_count,
-            epoch_interval,
-            non_repeat_timestamp_labels_id,
-        )
+        try:
+            return _get_position_timestamps_no_ptp(
+                rec_dci_timestamps,
+                video_timestamps,
+                logger,
+                dio_camera_timestamps,
+                sample_count,
+                epoch_interval,
+                non_repeat_timestamp_labels_id,
+            )
+        except ValueError as err:
+            raise ValueError(f"{position_timestamps_filepath}: {err}") from err
 
 
 def find_camera_dio_channel_per_epoch(
     nwb_file: NWBFile, epoch_start: float, epoch_end: float
 ):
     """
-    Find the camera DIO channel timestamps relevant for a given epoch.
+    Find the camera tick times relevant for a given epoch.
     Searches through DIO channels with "camera ticks" in the name.
     Selects first one with at least 100 ticks within the epoch interval.
+
+    A DIO series stores both edges of each tick pulse (data 1 for a rising
+    edge, 0 for a falling edge; its first entry in each .rec file is the
+    initial state). Only the rising edges are returned, so there is one tick
+    per camera frame. An initial state of 1 is returned too; it precedes the
+    acquisition timing pause, so the non-PTP alignment drops it along with the
+    other pre-pause ticks.
 
     Parameters
     ----------
@@ -902,8 +981,9 @@ def find_camera_dio_channel_per_epoch(
 
     Returns
     -------
-    dio_camera_timestamps : np.ndarray
-        The DIO timestamps (seconds) for the selected camera channel, restricted to the epoch.
+    dio_camera_timestamps : np.ndarray, shape (n_ticks,)
+        Times (seconds) of the rising edges of the selected camera channel,
+        restricted to the epoch.
 
     Raises
     ------
@@ -922,13 +1002,15 @@ def find_camera_dio_channel_per_epoch(
             "No camera dio channel found by name. Check metadata YAML. Name must contain 'camera ticks'"
         )
     for camera in dio_camera_list:
-        dio_camera_timestamps = (
-            nwb_file.processing["behavior"]["behavioral_events"]
-            .time_series[camera]
-            .timestamps
-        )
-        epoch_ind = np.logical_and(
-            dio_camera_timestamps >= epoch_start, dio_camera_timestamps <= epoch_end
+        dio_series = nwb_file.processing["behavior"]["behavioral_events"].time_series[
+            camera
+        ]
+        dio_camera_timestamps = np.asarray(dio_series.timestamps[:])
+        is_rising_edge = np.asarray(dio_series.data[:]) == 1
+        epoch_ind = (
+            is_rising_edge
+            & (dio_camera_timestamps >= epoch_start)
+            & (dio_camera_timestamps <= epoch_end)
         )
         if np.sum(epoch_ind) > 100:
             return dio_camera_timestamps[epoch_ind]
