@@ -1,0 +1,279 @@
+"""Check PTP camera timing of recordings without converting them.
+
+Runs the same per-frame check as :func:`trodes_to_nwb.convert.create_nwbs` on
+each epoch's .rec and .cameraHWSync files and reports, per camera file, which
+frames conversion would time from the .rec clock. Optionally compares the
+result with the video timestamps of an already converted NWB file.
+"""
+
+import contextlib
+import logging
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from pynwb import NWBHDF5IO
+
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
+from trodes_to_nwb.convert_position import (
+    DEFAULT_PTP_OFFSET_WINDOW_S,
+    RecClock,
+    _get_camera_timing,
+    _get_epoch_rec_filepaths,
+    get_position_timestamps,
+)
+from trodes_to_nwb.convert_rec_header import detect_ptp_from_header, read_header
+from trodes_to_nwb.data_scanner import get_file_info
+
+CAMERA_TIMING_CHECK_COLUMNS = [
+    "epoch",
+    "camera_file",
+    "n_frames",
+    "n_bad",
+    "bad_seconds",
+    "n_stretches",
+    "latency",
+    "reason",
+    "action",
+    "max_abs_offset",
+    "error",
+]
+NWB_DIFFERENCE_COLUMNS = ["nwb_max_abs_difference", "nwb_max_abs_difference_video"]
+
+
+def _stored_video_timestamps(nwb_path: Path) -> dict[str, np.ndarray]:
+    """Video timestamps of a converted NWB file, keyed by video series name."""
+    with NWBHDF5IO(nwb_path, "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        if "video_files" not in nwbfile.processing:
+            return {}
+        videos = nwbfile.processing["video_files"]["video"].time_series
+        return {
+            name: np.asarray(series.timestamps[:]) for name, series in videos.items()
+        }
+
+
+def _nwb_differences(
+    camera_file: str,
+    frame_timestamps: np.ndarray,
+    position_frames: np.ndarray | None,
+    stored_timestamps: dict[str, np.ndarray],
+) -> tuple[float, float]:
+    """Largest |stored - new| video timestamp of a camera file.
+
+    The video series is matched by name: ``{stem}.videoTimeStamps.cameraHWSync``
+    goes with ``{stem}.h264`` or ``{stem}.mp4``, as conversion names them.
+
+    Returns
+    -------
+    position_difference : float
+        Over the frames position uses (after the timing pause); NaN if those
+        are unknown.
+    video_difference : float
+        Over all frames. Both are NaN if there is no single matching video
+        series of the same length.
+    """
+    logger = logging.getLogger("convert")
+    stem = camera_file.split(".videoTimeStamps", maxsplit=1)[0]
+    matches = [name for name in stored_timestamps if name.rsplit(".", 1)[0] == stem]
+    if len(matches) != 1:
+        logger.warning(
+            f"{camera_file}: no single video series in the NWB file to compare"
+        )
+        return np.nan, np.nan
+    stored = stored_timestamps[matches[0]]
+    if len(stored) != len(frame_timestamps):
+        logger.warning(
+            f"{camera_file}: the NWB file's video {matches[0]} has {len(stored)} "
+            f"timestamps, but the camera file has {len(frame_timestamps)} frames"
+        )
+        return np.nan, np.nan
+    difference = np.abs(stored - frame_timestamps)
+    video_difference = float(difference.max()) if len(difference) else np.nan
+    if position_frames is None or not len(position_frames):
+        return np.nan, video_difference
+    return float(difference[position_frames].max()), video_difference
+
+
+def check_camera_timing(
+    path: Path | str,
+    query_expression: str | None = None,
+    ptp_offset_window: tuple[float, float] = DEFAULT_PTP_OFFSET_WINDOW_S,
+    nwb_path: Path | str | None = None,
+    *,
+    behavior_only: bool = False,
+) -> pd.DataFrame:
+    """Check the PTP camera timing of recordings without converting them.
+
+    Finds the recordings in ``path`` as :func:`trodes_to_nwb.convert.create_nwbs`
+    does and, for each epoch with a .rec file whose header enables PTP, checks
+    every frame of each .cameraHWSync file against its arrival time (the .rec
+    raw SysClock) and finds the timing pause, exactly as conversion does.
+    Nothing is written. Sessions without PTP are skipped: conversion aligns
+    their cameras to the camera DIO ticks.
+
+    Parameters
+    ----------
+    path : Path or str
+        Folder with the recordings, as for ``create_nwbs``.
+    query_expression : str, optional
+        Pandas query on the files found, as for ``create_nwbs``, e.g.
+        ``"animal == 'sample' and epoch == 1"``.
+    ptp_offset_window : tuple[float, float], optional
+        The ``(min, max)`` camera clock minus arrival time in seconds of a
+        frame on PTP time, as for ``create_nwbs``; by default ``(-0.25, 0.10)``.
+    nwb_path : Path or str, optional
+        An NWB file already converted from these recordings (one session).
+        Adds the columns ``nwb_max_abs_difference`` and
+        ``nwb_max_abs_difference_video``, see Returns.
+    behavior_only : bool, optional
+        As for ``create_nwbs``: the .rec files have no ephys. By default False.
+
+    Returns
+    -------
+    pd.DataFrame, shape (n_camera_files, 11 or 13)
+        One row per camera file:
+
+        - ``epoch``, ``camera_file`` (.cameraHWSync file name);
+        - ``n_frames``: frames in the file;
+        - ``n_bad``: frames whose camera clock is not on PTP time;
+        - ``bad_seconds``: total duration of the stretches of frames
+          conversion times from the .rec clock;
+        - ``n_stretches``: number of those stretches;
+        - ``latency``: median camera clock minus arrival time (seconds) of the
+          frames on PTP time, NaN if none;
+        - ``reason``: ``"clock_1970"``, ``"clock_offset"``, both
+          (comma-separated) or ``""``;
+        - ``action``: ``"none"``, ``"partial_fallback"`` (those frames get
+          their arrival time plus the latency), ``"whole_file_fallback"``
+          (every frame gets its arrival time), ``"not_checked"`` (the .rec
+          counter restarts within the epoch; the camera clock is kept) or
+          ``"error"`` (the frames cannot be timed; see ``error``);
+        - ``max_abs_offset``: largest absolute camera clock minus arrival
+          time (seconds) over the compared frames;
+        - ``error``: the error conversion would raise for this camera file
+          (e.g. no timing pause), or ``""``;
+        - ``nwb_max_abs_difference``: only with ``nwb_path``; the largest
+          absolute difference in seconds between the NWB file's video
+          timestamps and the times conversion writes now, over the frames
+          position uses (those after the timing pause, without Trodes
+          timestamp repeats); NaN if the pause is not found;
+        - ``nwb_max_abs_difference_video``: the same over all frames of the
+          video.
+
+    Raises
+    ------
+    ValueError
+        If ``nwb_path`` is given and the files found are from more than one
+        session.
+    """
+    file_info = get_file_info(Path(path))
+    if query_expression is not None:
+        file_info = file_info.query(query_expression)
+    sessions = list(file_info.groupby(["date", "animal"]))
+    if nwb_path is not None and len(sessions) != 1:
+        raise ValueError(
+            f"nwb_path is one NWB file, but {len(sessions)} sessions were found in "
+            f"{path}; select one with query_expression"
+        )
+    stored_timestamps = (
+        _stored_video_timestamps(Path(nwb_path)) if nwb_path is not None else None
+    )
+
+    logger = logging.getLogger("convert")
+    rows = []
+    for session, session_df in sessions:
+        rec_filepaths = session_df[
+            session_df.file_extension == ".rec"
+        ].full_path.to_list()
+        if not rec_filepaths:
+            continue
+        if not detect_ptp_from_header(read_header(rec_filepaths[0])):
+            logger.info(f"{session}: PTP not enabled in the .rec header; skipped")
+            continue
+        rec_dci = RecFileDataChunkIterator(
+            rec_filepaths,
+            interpolate_dropped_packets=False,
+            stream_id="ECU_analog" if behavior_only else "trodes",
+            behavior_only=behavior_only,
+        )
+        # as add_sample_count does for conversion
+        sample_count = np.concatenate(
+            [neo_io.get_analogsignal_timestamps(0, None) for neo_io in rec_dci.neo_io]
+        )
+        rec_clock = RecClock(rec_dci.neo_io, sample_count, rec_dci.timestamps)
+
+        camera_files = session_df[session_df.file_extension == ".cameraHWSync"]
+        for camera in camera_files.sort_values("full_path").itertuples():
+            camera_file = Path(camera.full_path).name
+            summary, timing, error, position_frames = None, None, "", None
+            epoch_slice = None
+            try:
+                epoch_slice = rec_clock.epoch_slice(
+                    _get_epoch_rec_filepaths(session_df, camera.epoch)
+                )
+                # the same steps as conversion, including the timing pause
+                position_df = get_position_timestamps(
+                    camera.full_path,
+                    ptp_enabled=True,
+                    ptp_offset_window=ptp_offset_window,
+                    rec_clock=rec_clock,
+                    epoch_slice=epoch_slice,
+                )
+                summary = position_df.attrs["ptp_offsets"]
+                timing = position_df.attrs["camera_timing"]
+                position_frames = position_df["video_frame_ind"].to_numpy()
+            except ValueError as conversion_error:
+                error = str(conversion_error)
+                if epoch_slice is not None:
+                    # e.g. no timing pause: the frames can still be timed. If
+                    # they cannot (e.g. times go backwards), `error` says why.
+                    with contextlib.suppress(ValueError):
+                        summary, timing = _get_camera_timing(
+                            camera.full_path,
+                            rec_clock=rec_clock,
+                            epoch_slice=epoch_slice,
+                            offset_window=ptp_offset_window,
+                        )
+            row = {
+                "epoch": camera.epoch,
+                "camera_file": camera_file,
+                "n_frames": np.nan,
+                "n_bad": np.nan,
+                "bad_seconds": np.nan,
+                "n_stretches": np.nan,
+                "latency": np.nan,
+                "reason": "",
+                "action": "error",
+                "max_abs_offset": np.nan,
+                "error": error,
+            }
+            if timing is not None:
+                row |= {
+                    "n_frames": len(timing.frame_timestamps),
+                    "n_bad": timing.n_bad,
+                    "bad_seconds": timing.fallback_seconds,
+                    "n_stretches": timing.n_stretches,
+                    "latency": timing.latency,
+                    "reason": ",".join(sorted(set(timing.fallback_runs.reason))),
+                    "action": timing.action,
+                }
+            if summary is not None:
+                row["max_abs_offset"] = float(np.nanmax(np.abs(summary.offset_s)))
+            if stored_timestamps is not None:
+                differences = (
+                    _nwb_differences(
+                        camera_file,
+                        timing.frame_timestamps,
+                        position_frames,
+                        stored_timestamps,
+                    )
+                    if timing is not None
+                    else (np.nan, np.nan)
+                )
+                row |= dict(zip(NWB_DIFFERENCE_COLUMNS, differences, strict=True))
+            rows.append(row)
+    columns = CAMERA_TIMING_CHECK_COLUMNS + (
+        NWB_DIFFERENCE_COLUMNS if nwb_path is not None else []
+    )
+    return pd.DataFrame(rows, columns=columns)

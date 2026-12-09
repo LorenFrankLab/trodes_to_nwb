@@ -144,3 +144,15 @@ Known limitations:
 
 - If the `.rec` counter restarts within an epoch (an epoch split across `.rec` files whose counter starts over), frames cannot be matched to packets: the check does not run for that epoch's cameras, their camera clock times are used as before, and a warning names the file.
 - An epoch's camera files can only be checked if the epoch has a `.rec` file; with PTP, a camera file in an epoch without one raises an error.
+
+### Checking recordings and converted NWB files
+
+`check_camera_timing` runs the same check on the `.rec` and `.cameraHWSync` files without converting them, including the search for the timing pause, and returns one row per camera file: `epoch`, `camera_file`, `n_frames`, `n_bad` (frames not on PTP time), `bad_seconds` and `n_stretches` (what conversion times from the `.rec` clock), `latency`, `reason`, `action` (`none`, `partial_fallback`, `whole_file_fallback`, `not_checked` when the `.rec` counter restarts within the epoch, or `error`), `max_abs_offset` (seconds) and `error` (the error conversion would raise for that camera file, such as no timing pause, or empty). Sessions whose `.rec` header does not enable PTP are skipped.
+
+```python
+from trodes_to_nwb import check_camera_timing
+
+check_camera_timing("/path/to/your/data", query_expression="animal == 'beans'")
+```
+
+To check an NWB file converted before this check existed, also pass `nwb_path="/path/to/file.nwb"` (with a `query_expression` that selects that one session). The result then has two more columns, per camera file: `nwb_max_abs_difference`, the largest difference in seconds between the NWB file's video timestamps and the times a conversion would write now, over the frames that position uses (those after the timing pause); and `nwb_max_abs_difference_video`, the same over every frame of the video. A large `nwb_max_abs_difference` means that camera's position timestamps in the NWB file are off by that much; a large `nwb_max_abs_difference_video` alone means only video frames before the pause are. Reconvert the session to fix either. An NWB file converted with this version gives 0 for both.

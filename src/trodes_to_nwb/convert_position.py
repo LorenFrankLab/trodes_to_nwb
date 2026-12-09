@@ -1767,7 +1767,9 @@ def get_position_timestamps(
     -------
     pd.DataFrame
         position data indexed by time (seconds). With PTP, ``attrs["camera_timing"]``
-        is the :class:`CameraTiming` of every frame of the camera file.
+        is the :class:`CameraTiming` of every frame of the camera file and
+        ``attrs["ptp_offsets"]`` its :class:`PTPOffsetSummary` (None if the
+        check could not run).
 
     Raises
     ------
@@ -1856,6 +1858,7 @@ def get_position_timestamps(
             logger,
         )
         position_df.attrs["camera_timing"] = camera_timing
+        position_df.attrs["ptp_offsets"] = summary
         return position_df
     else:
         return _get_position_timestamps_no_ptp(
