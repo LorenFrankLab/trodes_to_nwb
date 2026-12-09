@@ -283,43 +283,25 @@ def test_generate_reconfig_header_retargets_references_to_merged_numbering():
     assert {ref_group for ref_group, _ in ref_map.values()} == {"0"}
 
 
-def test_generate_reconfig_header_retargets_legacy_refNTrode_index():
-    """Issue #113 review #189: default Trodes configs express the reference as the
-    legacy ``refNTrode`` (a 1-based position in the ntrode list) with no
-    ``refNTrodeID``. It must be retargeted (otherwise the merged header keeps
-    out-of-range indices like 9/17/25 with only 4 merged ntrodes, which Trodes
-    resolves by an unchecked array index on reopen), and the canonical
-    ``refNTrodeID`` must be emitted -- it is what Trodes writes on save and the
-    only form make_ref_electrode_map reads, so without it the reference is
-    silently dropped from the NWB output."""
+@pytest.mark.parametrize("ref_ntrode_id", [None, "5"])
+def test_generate_reconfig_header_rejects_legacy_refNTrode(ref_ntrode_id):
+    """Issue #113 review #189: ``refNTrode`` is a position in the workspace's
+    ntrode order, but nothing documents whether it is 0- or 1-based, no test
+    header carries it, and the converter ignores it. Merging moves positions, so
+    it cannot be retargeted reliably. An active reference that carries it, alone
+    or alongside ``refNTrodeID``, must raise instead of being guessed."""
     raw = convert_rec_header.read_header(data_path / "20230622_sample_01_a1.rec")
-    sc = raw.find("SpikeConfiguration")
-    # Emulate a default-config header: refNTrode self-index, no refNTrodeID.
-    for nt in sc:
-        nt.attrib["refOn"] = "1"
-        nt.attrib["refNTrode"] = nt.attrib["id"]  # ntrode at position i -> i
-        del nt.attrib["refNTrodeID"]
+    first = list(raw.find("SpikeConfiguration"))[0]
+    first.attrib["refNTrode"] = "5"
+    if ref_ntrode_id is None:
+        del first.attrib["refNTrodeID"]
+    else:
+        first.attrib["refNTrodeID"] = ref_ntrode_id
 
-    new_header = convert_rec_header.generate_reconfig_header(
-        raw, convert_rec_header.group_ntrodes_uniformly(32, 8)
-    )
-    new_ntrodes = list(new_header.find("SpikeConfiguration"))
-
-    # Each merged ntrode (whose first source ntrode self-references) now points at
-    # itself by the merged numbering, in both the legacy and canonical forms.
-    assert [nt.attrib["refNTrode"] for nt in new_ntrodes] == ["1", "2", "3", "4"]
-    assert [nt.attrib["refNTrodeID"] for nt in new_ntrodes] == ["1", "2", "3", "4"]
-
-    # The reference now survives into the NWB reference map instead of being
-    # dropped to (-1, -1).
-    metadata, _ = convert_yaml.load_metadata(
-        data_path / "20230622_sample_metadataProbeReconfig.yml", []
-    )
-    ref_map = convert_rec_header.make_ref_electrode_map(
-        metadata, new_header.find("SpikeConfiguration")
-    )
-    assert (-1, -1) not in ref_map.values()
-    assert {ref_group for ref_group, _ in ref_map.values()} == {"0"}
+    with pytest.raises(ValueError, match=r"source ntrode 1\b.*refNTrode"):
+        convert_rec_header.generate_reconfig_header(
+            raw, convert_rec_header.group_ntrodes_uniformly(32, 8)
+        )
 
 
 @pytest.mark.parametrize("ref_chan", ["5", "0"])
@@ -357,37 +339,38 @@ def test_generate_reconfig_header_rejects_reference_to_missing_ntrode():
         )
 
 
-def test_generate_reconfig_header_rejects_out_of_range_refNTrode():
-    """Issue #113 review #189: a legacy refNTrode index past the source ntrode
-    count cannot be resolved to a merged ntrode, so it must raise rather than
-    silently mis-resolve."""
-    raw = convert_rec_header.read_header(data_path / "20230622_sample_01_a1.rec")
-    first = list(raw.find("SpikeConfiguration"))[0]
-    first.attrib["refOn"] = "1"
-    first.attrib["refNTrode"] = "99"  # only 32 source ntrodes exist
-    del first.attrib["refNTrodeID"]
-
-    with pytest.raises(ValueError, match="out of range"):
-        convert_rec_header.generate_reconfig_header(
-            raw, convert_rec_header.group_ntrodes_uniformly(32, 8)
-        )
-
-
-def test_generate_reconfig_header_preserves_no_reference_sentinel():
-    """Issue #113 review #189: an ntrode carrying Trodes' no-reference sentinel
-    (refNTrodeID <= 0) has nothing to retarget and must be left untouched, not
-    turned into a spurious reference."""
+@pytest.mark.parametrize(
+    ("ref_ntrode_id", "ref_ntrode"), [("-1", None), ("0", None), ("0", "2")]
+)
+def test_generate_reconfig_header_preserves_no_reference_sentinel(
+    ref_ntrode_id, ref_ntrode
+):
+    """Issue #113 review #189: refNTrodeID <= 0 means "no reference" to
+    make_ref_electrode_map. The merged ntrode must keep its reference attributes
+    verbatim, even when a legacy refNTrode is also present, rather than turning
+    into a real reference."""
     raw = convert_rec_header.read_header(data_path / "20230622_sample_01_a1.rec")
     for nt in raw.find("SpikeConfiguration"):
-        nt.attrib["refNTrodeID"] = "-1"
-        nt.attrib.pop("refNTrode", None)
+        nt.attrib["refNTrodeID"] = ref_ntrode_id
+        nt.attrib["refChan"] = "5"
+        if ref_ntrode is not None:
+            nt.attrib["refNTrode"] = ref_ntrode
 
-    new_ntrodes = list(
-        convert_rec_header.generate_reconfig_header(
-            raw, convert_rec_header.group_ntrodes_uniformly(32, 8)
-        ).find("SpikeConfiguration")
+    new_header = convert_rec_header.generate_reconfig_header(
+        raw, convert_rec_header.group_ntrodes_uniformly(32, 8)
     )
-    assert all(nt.attrib["refNTrodeID"] == "-1" for nt in new_ntrodes)
+    for nt in new_header.find("SpikeConfiguration"):
+        assert nt.attrib["refNTrodeID"] == ref_ntrode_id
+        assert nt.attrib["refChan"] == "5"
+        assert nt.attrib.get("refNTrode") == ref_ntrode
+
+    metadata, _ = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadataProbeReconfig.yml", []
+    )
+    ref_map = convert_rec_header.make_ref_electrode_map(
+        metadata, new_header.find("SpikeConfiguration")
+    )
+    assert set(ref_map.values()) == {(-1, -1)}
 
 
 def test_generate_reconfig_header_validates_inputs():

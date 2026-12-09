@@ -111,15 +111,13 @@ def generate_reconfig_header(
     ntrodes in each group into a single new ntrode.
 
     Each merged ntrode inherits the reference of its first source ntrode. Because
-    the merged ntrodes are renumbered, ntrode-level references are retargeted to
-    the merged numbering. The reference may be stored as ``refNTrodeID`` (the
-    referenced ntrode's id) or the legacy ``refNTrode`` (its 1-based position,
-    used by default Trodes configs); both are repointed at the merged ntrode that
-    now holds the referenced channel, and ``refChan`` is shifted by that channel's
-    offset within the merged ntrode. ``refNTrodeID`` is always written on the
-    output -- it is the canonical reference Trodes emits on save and the only form
-    the converter reads, so a legacy ``refNTrode``-only source gains it rather
-    than losing the reference downstream.
+    the merged ntrodes are renumbered, its ``refNTrodeID`` (the referenced
+    ntrode's id) is repointed at the merged ntrode that now holds the referenced
+    channel, and ``refChan`` (1-based within the referenced ntrode) is shifted by
+    that channel's offset within the merged ntrode. ``refNTrodeID <= 0`` means
+    "no reference" and is kept verbatim. The legacy ``refNTrode`` attribute (a
+    position in the ntrode order, with no documented base) cannot be retargeted
+    reliably, so an active reference that carries it raises.
 
     Parameters
     ----------
@@ -145,8 +143,9 @@ def generate_reconfig_header(
         If the header has no ``SpikeConfiguration``; if ``ntrode_groups`` is
         empty or contains an empty group; if a source ntrode is assigned to more
         than one group (which would place one channel in two electrode groups);
-        if source ntrodes are left unassigned; or if a merged ntrode's
-        ``refChan`` is outside ``1..n`` for its ``n``-channel reference ntrode.
+        if source ntrodes are left unassigned; if a merged ntrode's active
+        reference uses the legacy ``refNTrode``; or if its ``refChan`` is
+        outside ``1..n`` for its ``n``-channel reference ntrode.
     KeyError
         If a referenced ntrode id is not present in the header.
     """
@@ -161,11 +160,6 @@ def generate_reconfig_header(
         raise ValueError("rec_header has no SpikeConfiguration element")
 
     source_by_id = {ntrode.attrib["id"]: ntrode for ntrode in spike_config}
-    # Document order of source ntrodes; the legacy refNTrode reference is a 1-based
-    # index into this list (Trodes stores the reference both as refNTrodeID -- the
-    # referenced ntrode's id -- and refNTrode -- its position), so resolving it
-    # needs position->id.
-    source_ids_in_order = [ntrode.attrib["id"] for ntrode in spike_config]
 
     # Validate that ntrode_groups is a clean partition of the source ntrodes.
     # Assigning a source ntrode to two groups (or twice within a group) would
@@ -222,28 +216,26 @@ def generate_reconfig_header(
     # ntrode) to the merged numbering. Leaving the source values would dangle --
     # make_ref_electrode_map raises KeyError on a refNTrodeID absent from the
     # reconfig metadata, or silently resolves to the wrong merged group when a
-    # stale source id happens to collide with a merged id; a stale refNTrode index
-    # likewise points outside the merged ntrode list when the header is reopened
-    # in Trodes (default Trodes configs use refNTrode without refNTrodeID).
+    # stale source id happens to collide with a merged id.
     for merged, group in zip(merged_ntrodes, ntrode_groups, strict=True):
         attrib = merged.attrib
-        ref_id = attrib.get("refNTrodeID")
-        ref_index = attrib.get("refNTrode")
-        # Resolve the referenced source ntrode id. refNTrodeID (the id) is
-        # authoritative when present and positive; otherwise fall back to the
-        # legacy refNTrode (a 1-based position in the source ntrode list).
-        if ref_id is not None and int(ref_id) > 0:
-            src_ref_id = ref_id
-        elif ref_index is not None and int(ref_index) > 0:
-            idx = int(ref_index) - 1
-            if not 0 <= idx < len(source_ids_in_order):
-                raise ValueError(
-                    f"ntrode reference refNTrode={ref_index} is out of range for "
-                    f"the {len(source_ids_in_order)} source ntrodes."
-                )
-            src_ref_id = source_ids_in_order[idx]
-        else:
-            continue  # Trodes "no reference" sentinel; nothing to retarget.
+        src_ref_id = attrib.get("refNTrodeID")
+        if src_ref_id is not None and int(src_ref_id) <= 0:
+            # make_ref_electrode_map reads refNTrodeID <= 0 as "no reference";
+            # keep the reference attributes verbatim.
+            continue
+        if "refNTrode" in attrib:
+            # refNTrode is a position in the workspace's ntrode order, with no
+            # documented base. Merging moves positions, so it cannot be retargeted
+            # without guessing.
+            raise ValueError(
+                f"source ntrode {group[0]} stores its reference as the legacy "
+                f"refNTrode={attrib['refNTrode']} (a position in the ntrode "
+                "order), which cannot be retargeted after merging. Re-save the "
+                "workspace in Trodes so it uses refNTrodeID, or remove refNTrode."
+            )
+        if src_ref_id is None:
+            continue  # no reference defined
         target = source_to_merged.get(src_ref_id)
         if target is None:
             raise ValueError(
@@ -262,14 +254,7 @@ def generate_reconfig_header(
                 f"reference ntrode {src_ref_id} has only {n_ref_channels} "
                 "channels (refChan is 1-based)."
             )
-        # Merged ntrodes are numbered 1..N in document order, so a merged ntrode's
-        # id equals its 1-based position; refNTrodeID and refNTrode both become it.
-        # Always emit refNTrodeID -- it is the canonical reference Trodes writes on
-        # save, and the only one make_ref_electrode_map reads, so a legacy
-        # refNTrode-only source must gain it or the reference is dropped from NWB.
         attrib["refNTrodeID"] = str(new_ref_id)
-        if ref_index is not None:
-            attrib["refNTrode"] = str(new_ref_id)
         if "refChan" in attrib:
             # refChan is 1-based within the referenced source ntrode; shift it by
             # that ntrode's channel offset within its merged ntrode.
