@@ -548,3 +548,27 @@ def test_controller_messages_and_comments_are_accepted():
     df = processor.get_events_dataframe()
     assert df.index.tolist() == [4, 7]
     assert df["type"].tolist() == ["ts_str_int", "ts_str_equals_int"]
+
+
+@pytest.mark.parametrize("cut_line", ["7625", "3922512 0", "6339764"])
+def test_from_file_drops_incomplete_final_line(tmp_path, caplog, cut_line):
+    """A file that does not end with a line terminator was cut mid-record: its
+    final line is dropped with a warning (``7625`` would otherwise parse as a
+    valid but wrong time)."""
+    import logging
+
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_bytes(b"# script\r\n7625000 UP 1\r\n7625010 1 0\r\n" + cut_line.encode())
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        df = StateScriptLogProcessor.from_file(log).get_events_dataframe()
+    assert df["trodes_timestamp"].tolist() == [7625000, 7625010]
+    assert str(log) in caplog.text
+    assert repr(cut_line) in caplog.text
+
+
+def test_from_file_complete_line_without_timestamp_raises(tmp_path):
+    """A complete (terminated) line without a timestamp is not a truncation."""
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_bytes(b"# script\n 0 8\n100 1 0\n")
+    with pytest.raises(ValueError, match="line 2"):
+        StateScriptLogProcessor.from_file(log).get_events_dataframe()

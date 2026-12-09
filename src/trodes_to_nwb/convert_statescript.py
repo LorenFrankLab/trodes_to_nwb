@@ -534,9 +534,26 @@ class StateScriptLogProcessor:
         Logs are decoded as UTF-8 (which includes plain ASCII, the encoding of
         the timestamped lines StateScript writes). Undecodable bytes are not
         replaced or escaped, so that no altered text reaches the NWB file.
+
+        A file that does not end with a line terminator was cut off mid-write
+        (the recording stopped while a line was being written), so its final
+        line is an incomplete record: it is dropped with a warning naming the
+        file and the dropped text. A cut-off timestamp would otherwise parse as
+        a valid but wrong time (e.g. ``7625`` cut from a 7-digit time).
         """
         file_path = pathlib.Path(file_path)  # Ensure Path object for consistency
         data = file_path.read_bytes()
+        if data and not data.endswith((b"\n", b"\r")):
+            last_terminator = max(data.rfind(b"\n"), data.rfind(b"\r"))
+            data, incomplete = (
+                data[: last_terminator + 1],
+                data[last_terminator + 1 :],
+            )
+            logger.warning(
+                f"StateScript log {file_path} does not end with a line terminator; "
+                f"dropping its incomplete final line "
+                f"{incomplete.decode('utf-8', errors='backslashreplace')!r}."
+            )
         try:
             content = data.decode("utf-8")
         except UnicodeDecodeError as err:
