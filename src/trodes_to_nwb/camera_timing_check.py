@@ -142,7 +142,8 @@ def check_camera_timing(
     Finds the recordings in ``path`` as :func:`trodes_to_nwb.convert.create_nwbs`
     does and, for each epoch with a .rec file whose header enables PTP, checks
     every frame of each .cameraHWSync file against its arrival time (the .rec
-    raw SysClock) and finds the timing pause, exactly as conversion does.
+    raw SysClock), per camera clock segment and de-jittered, and finds the
+    timing pause, exactly as conversion does.
     Nothing is written. Sessions without PTP are skipped: conversion aligns
     their cameras to the camera DIO ticks. .rec files with and without ephys
     are both read.
@@ -161,8 +162,9 @@ def check_camera_timing(
         Pandas query on the files found, as for ``create_nwbs``, e.g.
         ``"animal == 'sample' and epoch == 1"``.
     ptp_offset_window : tuple[float, float], optional
-        The ``(min, max)`` camera clock minus arrival time in seconds of a
-        frame on PTP time, as for ``create_nwbs``; by default ``(-0.25, 0.10)``.
+        The ``(min, max)`` de-jittered camera clock minus arrival time in
+        seconds of a frame on PTP time, as for ``create_nwbs``; by default
+        ``(-0.25, 0.10)``.
     nwb_path : Path or str, optional
         An NWB file already converted from these recordings (one session).
         Adds the columns ``nwb_max_abs_difference`` and
@@ -180,17 +182,23 @@ def check_camera_timing(
         - ``bad_seconds``: total duration of the stretches of frames
           conversion times from the .rec clock;
         - ``n_stretches``: number of those stretches;
-        - ``latency``: median camera clock minus arrival time (seconds) of the
-          frames on PTP time, NaN if none;
+        - ``latency``: median de-jittered offset (seconds; see
+          ``max_abs_offset``) of the comparable frames on PTP time, NaN if
+          none;
         - ``reason``: ``"clock_1970"``, ``"clock_offset"``, both
           (comma-separated) or ``""``;
         - ``action``: ``"none"``, ``"partial_fallback"`` (those frames get
-          their arrival time plus the latency), ``"whole_file_fallback"``
-          (every frame gets its arrival time), ``"not_checked"`` (the .rec
+          their fitted arrival time plus the latency),
+          ``"whole_file_fallback"`` (every frame gets its fitted arrival
+          time), ``"not_checked"`` (the .rec
           counter restarts within the epoch; the camera clock is kept) or
           ``"error"`` (the frames cannot be timed; see ``error``);
-        - ``max_abs_offset``: largest absolute camera clock minus arrival
-          time (seconds) over the compared frames;
+        - ``max_abs_offset``: largest absolute de-jittered offset (seconds)
+          over all frames: the camera clock minus the line fitted to its camera
+          clock segment's arrival times (see
+          :func:`trodes_to_nwb.convert_position.compute_ptp_offsets`), not the
+          raw camera clock minus each frame's arrival time, so late deliveries
+          and frames in a .rec pause do not raise it;
         - ``error``: the error conversion would raise for this camera file
           (e.g. no timing pause), or ``""``;
         - ``nwb_max_abs_difference``: only with ``nwb_path``; the largest
