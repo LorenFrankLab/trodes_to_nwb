@@ -28,6 +28,7 @@
 - Add method to rectify nwb converted with incorrect trodes config #166
 - Non-PTP position: keep the sample at an epoch's start time when selecting
   the epoch's samples; epochs now start exactly on their first sample #215
+- Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
 
 ### Optogenetics
 
