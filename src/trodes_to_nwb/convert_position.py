@@ -960,9 +960,10 @@ class PTPOffsetSummary(NamedTuple):
         De-jittered offset of every frame, in seconds: ``HWTimestamp`` minus
         the segment's line through its comparable frames' arrival times
         against their camera clock (:func:`_fit_camera_clock`), evaluated at
-        the frame's ``HWTimestamp``. Single late arrivals do not move it. NaN
-        for the frames of a segment with no comparable frame before the
-        acquisition timing pause, which are not checked.
+        the frame's ``HWTimestamp``. Single late arrivals do not move it. With
+        PTP, NaN for the frames of a segment with no comparable frame before
+        the acquisition timing pause, which are not checked; without PTP,
+        such frames get the next segment's line.
     is_bad : np.ndarray of bool, shape (n_frames,)
         Checked frames whose camera time is in 1970 or whose ``offset_s`` is
         outside the valid window; without PTP, every frame.
@@ -1216,7 +1217,10 @@ def compute_ptp_offsets(
     align it with), the frames are timed on their segment's line itself, so
     a packet's time is its NWB time (:meth:`RecClock.nwb_time`), the time
     base of the ephys, not its raw SysClock, which can differ from it by
-    seconds across a .rec pause. Every frame is then off PTP time.
+    seconds across a .rec pause. Every frame is then off PTP time, and a
+    segment with no comparable frame before the acquisition timing pause
+    gets the line of the nearest following segment that has comparable
+    frames (see :func:`_dejittered_offsets`), so no frame is left unchecked.
 
     Parameters
     ----------
@@ -1343,6 +1347,7 @@ def compute_ptp_offsets(
         is_comparable,
         camera_filepath=camera_filepath,
         first_frame_after_pause=0 if pause is None else int(new_time_frames[pause]),
+        ptp=ptp,
     )
     offset_s = _dejittered_offsets(
         frame_ind,
@@ -1351,6 +1356,7 @@ def compute_ptp_offsets(
         is_comparable,
         segment,
         camera_filepath=camera_filepath,
+        ptp=ptp,
     )
     # NaN offsets (unchecked frames) compare False
     is_bad = (
@@ -1378,6 +1384,7 @@ def _camera_clock_segments(
     *,
     camera_filepath: Path | str,
     first_frame_after_pause: int,
+    ptp: bool = True,
 ) -> np.ndarray:
     """Split a camera file's frames where the camera clock is discontinuous.
 
@@ -1406,8 +1413,9 @@ def _camera_clock_segments(
     between them without crossing 1970: only the frame counter restarted,
     the clock did not step, so its state did not change. Otherwise, if it
     ends before the acquisition timing pause, its frames are dropped from
-    position and it is left unchecked (logged at INFO; see
-    :func:`_dejittered_offsets`), else it raises.
+    position and it is left unchecked, or without PTP timed on the line of
+    the segment after it (logged at INFO; see :func:`_dejittered_offsets`),
+    else it raises.
 
     Parameters
     ----------
@@ -1426,6 +1434,9 @@ def _camera_clock_segments(
     first_frame_after_pause : int
         Position of the first frame after the acquisition timing pause (0 if
         there is none).
+    ptp : bool, optional
+        Whether the camera is a PTP camera, by default True; only changes the
+        log.
 
     Returns
     -------
@@ -1471,14 +1482,19 @@ def _camera_clock_segments(
     for empty in np.flatnonzero(n_comparable == 0):
         frames = np.flatnonzero(segment == empty)
         if frames[-1] < first_frame_after_pause:
+            timed = (
+                "they keep their camera clock times unchecked"
+                if ptp
+                else "they are timed on the line through the arrival times of "
+                "the frames after them, extrapolated on their camera clock"
+            )
             logging.getLogger("convert").info(
                 f"{Path(camera_filepath).name}: frames {frame_ind[frames[0]]} to "
                 f"{frame_ind[frames[-1]]}, before the acquisition timing pause, "
                 "cannot be compared with the .rec clock (they arrived while the "
                 ".rec clock was paused or stopped, or inside a gap of the .rec "
                 "file), and their camera clock is not continuous with the frames "
-                "before or after them; they keep their camera clock times "
-                "unchecked (position drops them)."
+                f"before or after them; {timed} (position drops them)."
             )
             continue
         raise ValueError(
@@ -1588,8 +1604,16 @@ def _dejittered_offsets(
     segment: np.ndarray,
     *,
     camera_filepath: Path | str,
+    ptp: bool = True,
 ) -> np.ndarray:
     """Camera clock minus each camera clock segment's line through its arrival times.
+
+    A segment with no comparable frame has no line of its own. With PTP it
+    is left unchecked. Without PTP its frames get the line of the nearest
+    following segment that has comparable frames, extrapolated on their
+    camera clock: a free-running camera clock does not step when the camera
+    restarts acquisition (:func:`_camera_clock_segments` leaves only such
+    segments before the acquisition timing pause).
 
     Parameters
     ----------
@@ -1605,13 +1629,16 @@ def _dejittered_offsets(
         Camera clock segment of each frame (:func:`_camera_clock_segments`).
     camera_filepath : Path or str
         The .cameraHWSync file, named in errors.
+    ptp : bool, optional
+        Whether the camera is a PTP camera, by default True.
 
     Returns
     -------
     np.ndarray, shape (n_frames,)
         ``HWTimestamp`` minus the segment's line (:func:`_fit_camera_clock`)
-        at the frame's ``HWTimestamp``, in seconds; NaN in a segment with no
-        comparable frame (left unchecked by :func:`_camera_clock_segments`).
+        at the frame's ``HWTimestamp``, in seconds; with PTP, NaN in a
+        segment with no comparable frame (left unchecked by
+        :func:`_camera_clock_segments`).
 
     Raises
     ------
@@ -1621,10 +1648,15 @@ def _dejittered_offsets(
     offset_s = np.full(len(hw_timestamps), np.nan)
     segment_start = np.flatnonzero(np.diff(segment, prepend=-1))
     segment_stop = np.append(segment_start[1:], len(segment))
+    # without PTP, the first frame of the segments with no comparable frame
+    # just before this one, which get its line
+    unlined_start = None
     for start, stop in zip(segment_start, segment_stop, strict=True):
         frames = slice(start, stop)
         is_fit = is_comparable[frames]
         if not is_fit.any():
+            if not ptp and unlined_start is None:
+                unlined_start = start
             continue
         fit_hw = hw_timestamps[frames][is_fit]
         intercept, slope = _fit_camera_clock(fit_hw, rec_time[frames][is_fit])
@@ -1636,9 +1668,11 @@ def _dejittered_offsets(
                 "camera clock cannot be compared with the .rec clock. "
                 f"{UNEXPECTED_CAMERA_TIMING}"
             )
-        offset_s[frames] = hw_timestamps[frames] - (
-            intercept + slope * (hw_timestamps[frames] - fit_hw[0])
+        lined = slice(start if unlined_start is None else unlined_start, stop)
+        offset_s[lined] = hw_timestamps[lined] - (
+            intercept + slope * (hw_timestamps[lined] - fit_hw[0])
         )
+        unlined_start = None
     return offset_s
 
 
@@ -1877,9 +1911,10 @@ def _get_ptp_frame_timestamps(
       20-250 ms. All rows get the reason of most frames off PTP time.
     - Without PTP (``ptp=False``: a camera without a camera DIO channel to
       align it with), every frame gets its segment's line through its
-      arrival times on the NWB time base, with no latency added, so late by
-      the camera's frame latency (method ``"rec_time_at_arrival"``, reason
-      ``"no_camera_dio"``).
+      arrival times on the NWB time base (a segment with no comparable
+      frame, before the acquisition timing pause, the next segment's line),
+      with no latency added, so late by the camera's frame latency (method
+      ``"rec_time_at_arrival"``, reason ``"no_camera_dio"``).
 
     Each run of consecutive fallback frames within one camera clock segment
     is one row of ``fallback_runs``. A camera file with any fallback is

@@ -1985,6 +1985,7 @@ def _no_camera_dio_session(
     n_frames=10 * 60 * 30,
     *,
     counter_step_s=0.0,
+    frozen_pre_pause=False,
     clock_curvature=0.0,
 ):
     """A non-PTP session with no camera DIO channel, in tmp_path.
@@ -1997,7 +1998,8 @@ def _no_camera_dio_session(
     computer in order, CAMERA_LAG_S after exposure plus 0-2 ms, 10% of them up
     to 30 ms later, with a delivery stall halfway (0.24 s, then a burst 1 ms
     apart); a frame's PosTimestamp is the Trodes counter at the next 1 ms
-    packet. The .rec file has no packets during NO_DIO_REC_PAUSE,
+    packet, the same for all frames before the timing pause if
+    `frozen_pre_pause`. The .rec file has no packets during NO_DIO_REC_PAUSE,
     across which its raw SysClock jumps 1 s more than its NWB time (the
     converter's timestamps; here the Trodes counter at 30 kHz). The counter
     is the true time, but advances `counter_step_s` more across the pause: it
@@ -2044,6 +2046,8 @@ def _no_camera_dio_session(
 
     arrival_ticks = np.ceil((arrival - T0) * FS / PACKET_TICKS) * PACKET_TICKS
     pos = (counter(T0 + arrival_ticks / FS) + 1000).astype(np.uint32)
+    if frozen_pre_pause:
+        pos[:N_PRE_PAUSE] = pos[0]
 
     packet_ticks = np.arange(0, round((arrival[-1] + 1 - T0) * FS), PACKET_TICKS)
     packet_time = T0 + packet_ticks / FS
@@ -2195,6 +2199,52 @@ def test_non_ptp_no_camera_dio_times_frames_at_arrival(tmp_path, caplog):
     assert video.description == f"video of animal behavior from epoch. {note}"
     position = nwbfile.processing["behavior"]["position"]
     assert position["led_0_series_1"].description == f"xloc, yloc. {note}"
+
+
+def test_non_ptp_no_camera_dio_frozen_before_pause(tmp_path, caplog):
+    """Like 20260914_James epoch 6, but without PTP: every frame before the
+    timing pause repeats the first one's PosTimestamp, so none can be compared
+    with the .rec clock, and the camera clock jumps 1 s at the pause, so they
+    cannot be joined to the frames after it. A free-running camera clock does
+    not step when acquisition restarts, so they are timed on the line of the
+    frames after the pause, extrapolated on their camera clock: within 3 ms
+    of exposure plus the arrival lag like every other frame, not their camera
+    clock 14 s off, and in the fallback rows."""
+    nwbfile, metadata, session_df, kwargs, truth, _, _ = _no_camera_dio_session(
+        tmp_path, frozen_pre_pause=True
+    )
+    with caplog.at_level(logging.INFO, logger="convert"):
+        camera_timing, times = _time_no_camera_dio_session(
+            tmp_path, nwbfile, metadata, session_df, kwargs
+        )
+    error = times - (truth + CAMERA_LAG_S)
+    print(
+        f"frame time minus exposure plus lag: before the pause "
+        f"{error[:N_PRE_PAUSE].min() * 1e3:.2f} to "
+        f"{error[:N_PRE_PAUSE].max() * 1e3:.2f} ms, after "
+        f"{error[N_PRE_PAUSE:].min() * 1e3:.2f} to "
+        f"{error[N_PRE_PAUSE:].max() * 1e3:.2f} ms"
+    )
+    assert not np.isnan(times).any()
+    assert np.all(np.diff(times) > 0)
+    assert np.max(np.abs(error)) < 0.003
+    frame_ind, position_times = _frame_times(nwbfile)
+    assert frame_ind[0] == N_PRE_PAUSE
+    np.testing.assert_array_equal(position_times, times[frame_ind])
+    intervals = _intervals(nwbfile, camera_timing)
+    assert list(intervals.reason) == ["no_camera_dio"] * 2
+    assert list(intervals.method) == ["rec_time_at_arrival"] * 2
+    timing = camera_timing[session_df.full_path.iloc[1]]
+    assert list(timing.fallback_runs.start_frame) == [0, N_PRE_PAUSE]
+    assert timing.fallback_fraction == 1.0
+    assert (
+        f"{NO_DIO_STEM}.1{HW_SYNC_SUFFIX}: frames 0 to {N_PRE_PAUSE - 1}, before "
+        "the acquisition timing pause, cannot be compared with the .rec clock"
+    ) in caplog.text
+    assert (
+        "they are timed on the line through the arrival times of the frames "
+        "after them, extrapolated on their camera clock (position drops them)"
+    ) in caplog.text
 
 
 @pytest.mark.parametrize("counter_step_s", [0.1, 0.5])
