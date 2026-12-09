@@ -1901,6 +1901,93 @@ def _check_arrival_line(
         )
 
 
+def _fallback_runs(
+    frame_ind: np.ndarray,
+    frame_timestamps: np.ndarray,
+    hw_timestamps: np.ndarray,
+    is_fallback: np.ndarray,
+    segment: np.ndarray,
+    *,
+    reason: np.ndarray,
+    method_ind: int,
+    latency: float,
+) -> tuple[pd.DataFrame, float, int]:
+    """Rows of the fallback table for one camera file.
+
+    Parameters
+    ----------
+    frame_ind : np.ndarray, shape (n_frames,)
+        Index in the camera file of each frame.
+    frame_timestamps : np.ndarray, shape (n_frames,)
+        Time (seconds) of each frame.
+    hw_timestamps : np.ndarray, shape (n_frames,)
+        Camera ``HWTimestamp`` of each frame, in seconds, for the frame
+        interval.
+    is_fallback : np.ndarray of bool, shape (n_frames,)
+        Frames listed in the table.
+    segment : np.ndarray of int, shape (n_frames,)
+        Segment of each frame; a row never spans two segments.
+    reason : np.ndarray of int, shape (n_frames,)
+        Index into ``FALLBACK_REASONS`` of each frame's reason.
+    method_ind : int
+        Index into ``FALLBACK_METHODS`` of the frames' method.
+    latency : float
+        Value of the rows' ``latency`` column (seconds; NaN for none).
+
+    Returns
+    -------
+    fallback_runs : pd.DataFrame, shape (n_runs, 7)
+        One row per run of consecutive fallback frames within one segment;
+        see ``CameraTiming.fallback_runs``.
+    fallback_seconds : float
+        Total duration (seconds) of the stretches of consecutive fallback
+        frames, whatever their segment, each from its first frame's time to
+        one frame interval after its last.
+    n_stretches : int
+        Number of those stretches.
+    """
+    n_frames = len(hw_timestamps)
+    # runs of consecutive fallback frames within one segment
+    is_new_segment = np.diff(segment, prepend=-1) != 0
+    is_first = is_fallback & (
+        is_new_segment | ~np.concatenate(([False], is_fallback[:-1]))
+    )
+    is_last = is_fallback & np.concatenate((is_first[1:] | ~is_fallback[1:], [True]))
+    run_first, run_last = np.flatnonzero(is_first), np.flatnonzero(is_last)
+    frame_interval = float(np.median(np.diff(hw_timestamps))) if n_frames > 1 else 0.0
+    # a run ends one frame interval after its last frame, but never after the
+    # next frame's time, so the rows of contiguous runs do not overlap
+    next_frame_time = np.append(frame_timestamps[1:], np.inf)[run_last]
+    run_stop_time = np.minimum(
+        frame_timestamps[run_last] + frame_interval, next_frame_time
+    )
+    fallback_runs = pd.DataFrame(
+        {
+            "start_frame": frame_ind[run_first],
+            "stop_frame": frame_ind[run_last],
+            "start_time": frame_timestamps[run_first],
+            "stop_time": run_stop_time,
+            "reason": FALLBACK_REASONS[reason[run_first]],
+            "method": FALLBACK_METHODS[method_ind],
+            "latency": latency,
+        },
+        columns=_FALLBACK_RUN_COLUMNS,
+    )
+
+    # stretches of consecutive fallback frames, whatever their segment
+    stretch_edges = np.diff(np.concatenate(([0], is_fallback.astype(np.int8), [0])))
+    stretch_first = np.flatnonzero(stretch_edges == 1)
+    stretch_last = np.flatnonzero(stretch_edges == -1) - 1
+    fallback_seconds = float(
+        np.sum(
+            frame_timestamps[stretch_last]
+            - frame_timestamps[stretch_first]
+            + frame_interval
+        )
+    )
+    return fallback_runs, fallback_seconds, len(stretch_first)
+
+
 def _get_ptp_frame_timestamps(
     camera_filepath: Path,
     summary: PTPOffsetSummary,
@@ -2006,44 +2093,15 @@ def _get_ptp_frame_timestamps(
             f"{UNEXPECTED_CAMERA_TIMING}"
         )
 
-    # runs of consecutive fallback frames within one camera clock segment
-    is_new_segment = np.diff(summary.segment, prepend=-1) != 0
-    is_first = is_fallback & (
-        is_new_segment | ~np.concatenate(([False], is_fallback[:-1]))
-    )
-    is_last = is_fallback & np.concatenate((is_first[1:] | ~is_fallback[1:], [True]))
-    run_first, run_last = np.flatnonzero(is_first), np.flatnonzero(is_last)
-    frame_interval = float(np.median(np.diff(hw_timestamps))) if n_frames > 1 else 0.0
-    # a run ends one frame interval after its last frame, but never after the
-    # next frame's time, so the rows of contiguous runs do not overlap
-    next_frame_time = np.append(frame_timestamps[1:], np.inf)[run_last]
-    run_stop_time = np.minimum(
-        frame_timestamps[run_last] + frame_interval, next_frame_time
-    )
-    fallback_runs = pd.DataFrame(
-        {
-            "start_frame": summary.frame_ind[run_first],
-            "stop_frame": summary.frame_ind[run_last],
-            "start_time": frame_timestamps[run_first],
-            "stop_time": run_stop_time,
-            "reason": FALLBACK_REASONS[reason[run_first]],
-            "method": FALLBACK_METHODS[method_ind],
-            "latency": np.nan if is_whole_file else latency,
-        },
-        columns=_FALLBACK_RUN_COLUMNS,
-    )
-
-    # stretches of consecutive frames timed from the .rec clock, whatever
-    # their camera clock segment
-    stretch_edges = np.diff(np.concatenate(([0], is_fallback.astype(np.int8), [0])))
-    stretch_first = np.flatnonzero(stretch_edges == 1)
-    stretch_last = np.flatnonzero(stretch_edges == -1) - 1
-    fallback_seconds = float(
-        np.sum(
-            frame_timestamps[stretch_last]
-            - frame_timestamps[stretch_first]
-            + frame_interval
-        )
+    fallback_runs, fallback_seconds, n_stretches = _fallback_runs(
+        summary.frame_ind,
+        frame_timestamps,
+        hw_timestamps,
+        is_fallback,
+        summary.segment,
+        reason=reason,
+        method_ind=method_ind,
+        latency=np.nan if is_whole_file else latency,
     )
     if not ptp:
         action = "no_camera_dio"
@@ -2061,7 +2119,7 @@ def _get_ptp_frame_timestamps(
         n_bad=n_bad,
         fallback_fraction=float(is_fallback.mean()),
         fallback_seconds=fallback_seconds,
-        n_stretches=len(stretch_first),
+        n_stretches=n_stretches,
     )
     if action == "none":
         n_segments = int(summary.segment[-1]) + 1
