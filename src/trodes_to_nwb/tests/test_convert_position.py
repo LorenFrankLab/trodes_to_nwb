@@ -1,4 +1,7 @@
+import logging
 import os
+import shutil
+import subprocess
 
 import numpy as np
 import pandas as pd
@@ -10,6 +13,8 @@ from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import (
     add_position,
     convert_datafile_to_pandas,
+    convert_h264_to_mp4,
+    copy_video_to_directory,
     correct_timestamps_for_camera_to_mcu_lag,
     detect_repeat_timestamps,
     detect_trodes_time_repeats_or_frame_jumps,
@@ -357,3 +362,71 @@ def test_add_position_non_ptp():
                         validated = True
                         break
             assert validated, f"Could not find matching series for {series}"
+
+
+H264_PATH = data_path / "20230622_sample_01_a1.1.h264"
+
+
+def test_copy_video_to_directory_replaces_stale_and_reuses_complete(tmp_path, caplog):
+    target = tmp_path / H264_PATH.name
+    target.touch()  # 0-byte file left by an interrupted run
+
+    with caplog.at_level(logging.INFO, logger="convert"):
+        assert copy_video_to_directory(str(H264_PATH), str(tmp_path)) == str(target)
+    assert "Replacing it" in caplog.text
+    assert target.read_bytes() == H264_PATH.read_bytes()
+    assert [path.name for path in tmp_path.iterdir()] == [target.name]
+
+    caplog.clear()
+    inode = target.stat().st_ino
+    with caplog.at_level(logging.INFO, logger="convert"):
+        assert copy_video_to_directory(str(H264_PATH), str(tmp_path)) == str(target)
+    assert target.stat().st_ino == inode  # reused, not rewritten
+    assert f"Video file {target} already exists" in caplog.text
+    assert "Reusing it" in caplog.text
+
+
+def _mp4_header_frame_count(video_path) -> int:
+    """Frame count stored in an mp4 header (ffprobe nb_frames)."""
+    out = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=nb_frames",
+            "-of",
+            "csv=p=0",
+            str(video_path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return int(out)
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe not on PATH",
+)
+def test_convert_h264_to_mp4_replaces_stale_and_reuses_complete(tmp_path, caplog):
+    target = tmp_path / "20230622_sample_01_a1.1.mp4"
+    target.touch()  # 0-byte file left by an interrupted run
+
+    with caplog.at_level(logging.INFO, logger="convert"):
+        assert convert_h264_to_mp4(str(H264_PATH), str(tmp_path)) == str(target)
+    assert "Replacing it" in caplog.text
+    # 270 frames in the source h264 (ffprobe -count_packets)
+    assert _mp4_header_frame_count(target) == 270
+    assert [path.name for path in tmp_path.iterdir()] == [target.name]
+
+    caplog.clear()
+    inode = target.stat().st_ino
+    with caplog.at_level(logging.INFO, logger="convert"):
+        assert convert_h264_to_mp4(str(H264_PATH), str(tmp_path)) == str(target)
+    assert target.stat().st_ino == inode  # reused, not rewritten
+    assert f"Video file {target} already exists" in caplog.text
+    assert "Reusing it" in caplog.text

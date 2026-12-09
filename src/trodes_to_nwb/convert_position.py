@@ -5,8 +5,10 @@ and ImageSeries. Includes logic for PTP and non-PTP timestamp alignment.
 
 import datetime
 import logging
+import os
 import re
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -1112,6 +1114,64 @@ def add_position(
         )
 
 
+def _temp_video_path(target: Path) -> Path:
+    """Hidden temporary path next to ``target``, for writing it atomically.
+
+    The path is in the same directory, so :func:`os.replace` onto ``target`` is
+    atomic. Its ``.partial`` suffix keeps a file left behind by a killed process
+    from being picked up as a video by the data scanner.
+
+    Parameters
+    ----------
+    target : Path
+        Final path of the video file.
+
+    Returns
+    -------
+    Path
+        Unique temporary path in ``target``'s directory.
+    """
+    return target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.partial")
+
+
+def _count_video_frames(path: Path) -> int | None:
+    """Count the frames of the first video stream of ``path`` with ffprobe.
+
+    Counts packets, which reads the file without decoding it.
+
+    Parameters
+    ----------
+    path : Path
+        Video file (e.g. raw .h264 or .mp4).
+
+    Returns
+    -------
+    int or None
+        Number of frames, or None if ffprobe cannot read a video stream from
+        ``path`` (e.g. an empty or truncated mp4).
+    """
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_packets",
+            "-show_entries",
+            "stream=nb_read_packets",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        check=False,  # an unreadable file is reported as None
+        capture_output=True,
+        text=True,
+    )
+    n_frames = result.stdout.strip()
+    return int(n_frames) if result.returncode == 0 and n_frames.isdigit() else None
+
+
 def convert_h264_to_mp4(file: str, video_directory: str) -> str:
     """
     Converts an H.264 file to MP4 format using ffmpeg.
@@ -1135,19 +1195,38 @@ def convert_h264_to_mp4(file: str, video_directory: str) -> str:
         If the ffmpeg command fails.
     OSError
         If the video directory cannot be created.
+
+    Notes
+    -----
+    An existing output file is reused only if it has the same number of frames
+    as the input (counted with ffprobe); otherwise it is replaced. The output is
+    written to a temporary file and renamed when complete, so an interrupted
+    conversion never leaves a partial file under the output name.
     """
     new_file_name = Path(video_directory) / Path(file.replace(".h264", ".mp4")).name
 
     logger = logging.getLogger("convert")
     if new_file_name.exists():
-        logger.info(f"Video file {new_file_name} already exists. Skipping conversion.")
-        return str(new_file_name)
-    else:
-        new_file_name = str(new_file_name)
+        n_frames = _count_video_frames(new_file_name)
+        if n_frames is not None and n_frames == _count_video_frames(Path(file)):
+            logger.info(
+                f"Video file {new_file_name} already exists with the same number "
+                f"of frames ({n_frames}) as {file}. Reusing it."
+            )
+            return str(new_file_name)
+        logger.warning(
+            f"Video file {new_file_name} already exists but its frame count "
+            f"({n_frames}) does not match {file}. Replacing it."
+        )
+    temp_file_name = _temp_video_path(new_file_name)
+    new_file_name = str(new_file_name)
 
     try:
         # Construct the ffmpeg command
-        subprocess.run(["ffmpeg", "-i", file, new_file_name], check=True)
+        subprocess.run(
+            ["ffmpeg", "-i", file, "-f", "mp4", str(temp_file_name)], check=True
+        )
+        os.replace(temp_file_name, new_file_name)
         logger.info(
             f"Video conversion completed. {file} has been converted to {new_file_name}"
         )
@@ -1157,6 +1236,8 @@ def convert_h264_to_mp4(file: str, video_directory: str) -> str:
             f"Video conversion FAILED. {file} has NOT been converted to {new_file_name}"
         )
         raise e
+    finally:
+        temp_file_name.unlink(missing_ok=True)
 
 
 def copy_video_to_directory(file: str, video_directory: str) -> str:
@@ -1181,17 +1262,34 @@ def copy_video_to_directory(file: str, video_directory: str) -> str:
         If the copy command fails.
     OSError
         If the video directory cannot be created.
+
+    Notes
+    -----
+    An existing file with the same name is reused only if it has the same size
+    as the input; otherwise it is replaced. The copy is written to a temporary
+    file and renamed when complete, so an interrupted copy never leaves a
+    partial file under the output name.
     """
     new_file_name = Path(video_directory) / Path(file).name
     logger = logging.getLogger("convert")
     if new_file_name.exists():
-        return str(new_file_name)
-    else:
-        new_file_name = str(new_file_name)
+        if new_file_name.stat().st_size == Path(file).stat().st_size:
+            logger.info(
+                f"Video file {new_file_name} already exists with the same size "
+                f"as {file}. Reusing it."
+            )
+            return str(new_file_name)
+        logger.warning(
+            f"Video file {new_file_name} already exists but its size differs "
+            f"from {file}. Replacing it."
+        )
+    temp_file_name = _temp_video_path(new_file_name)
+    new_file_name = str(new_file_name)
 
     try:
         # Construct the ffmpeg command
-        subprocess.run(["cp", file, new_file_name], check=True)
+        subprocess.run(["cp", file, str(temp_file_name)], check=True)
+        os.replace(temp_file_name, new_file_name)
         logger.info(f"Video copy completed. {file} has been copied to {new_file_name}")
         return new_file_name
     except subprocess.CalledProcessError as e:
@@ -1199,6 +1297,8 @@ def copy_video_to_directory(file: str, video_directory: str) -> str:
             f"Video copy FAILED. {file} has NOT been copied to {new_file_name}"
         )
         raise e
+    finally:
+        temp_file_name.unlink(missing_ok=True)
 
 
 def add_associated_video_files(
