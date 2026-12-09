@@ -85,7 +85,9 @@ class _LazyTimestamps:
     from the per-file counter->system-clock regression (or the Trodes-timestamp
     fallback for non-sysClock files), so the full array is never materialised.
 
-    Values are **byte-identical** to the old concatenation: every timestamp is
+    Values are **byte-identical** to concatenating each file's
+    ``get_regressed_systime(0, None)`` (with the same fitted regression
+    parameters): every timestamp is
     ``intercept + slope * unwrapped_counter`` (sysClock path) or
     ``(counter - counter0) / rate + t_creation`` (fallback). The computation is
     **chunk-independent** -- any sub-range read equals the whole-file read sliced,
@@ -479,15 +481,14 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         # This first call scans only the uint32 counter, never the float64
         # timestamps. Split (partial) iterators already resolve it in __init__.
         for neo_io in self.neo_io:
-            if getattr(neo_io, "interpolate_dropped_packets", False) and (
-                getattr(neo_io, "interpolate_index", None) is None
-            ):
+            if neo_io.interpolate_dropped_packets and neo_io.interpolate_index is None:
                 neo_io.get_analogsignal_timestamps(0, 1)
 
         # Timestamps are built lazily (#47): a virtual array that computes each
         # requested slice / index on demand from the per-file clock regression,
         # instead of concatenating every file's full timestamps (~14.7 GB at 17 h)
-        # up front. Values are byte-identical to the old concatenation.
+        # up front. Values are byte-identical to concatenating each file's
+        # full-range timestamps.
         if timestamps is not None:
             self.timestamps = timestamps
         elif self.neo_io[0].sysClock_byte:  # use this if have sysClock

@@ -36,15 +36,9 @@ class _TrodesSampleCountIterator(GenericDataChunkIterator):
     *after* construction those lengths (and every subsequent read) would
     silently misalign with the written timestamps.
 
-    Limitation: chunked reads are only reliable for non-interpolated inputs
-    (``interpolate_dropped_packets=False``, which is what ``create_nwbs`` uses).
-    With ``interpolate_dropped_packets=True`` the memmap is an
-    ``InsertedMemmap``, and ``SpikeGadgetsRawIO.get_analogsignal_timestamps``
-    fails when a read boundary falls at an inserted sample: a read ending at the
-    inserted location returns one sample too few (broadcast ``ValueError``), and
-    a read starting just after it raises "assignment destination is read-only".
-    Reads that span an inserted sample, or that avoid those boundaries, return
-    the same values as the concatenation.
+    Interpolated inputs (``interpolate_dropped_packets=True``, an
+    ``InsertedMemmap``) read correctly in any chunking, including reads whose
+    boundary falls at an inserted sample (#217).
     """
 
     def __init__(self, neo_io: list[SpikeGadgetsRawIO], **kwargs):
