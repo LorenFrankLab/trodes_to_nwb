@@ -5,6 +5,8 @@ from unittest.mock import patch
 
 import numpy as np
 from pynwb import NWBHDF5IO
+import pytest
+import yaml
 
 from unittest.mock import MagicMock
 
@@ -14,6 +16,7 @@ from trodes_to_nwb.convert import (
     get_included_device_metadata_paths,
     setup_logger,
 )
+from trodes_to_nwb.convert_yaml import load_metadata
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.utils import data_path
 
@@ -414,3 +417,54 @@ def test_check_file_timing_parses_header():
         MockRawIO.return_value = mock_io
         check_file_timing(["file.rec"], logger=setup_logger("test", "test.log"))
         mock_io.parse_header.assert_called_once()
+
+
+@pytest.fixture
+def custom_probe_path(tmp_path):
+    """A probe metadata yml whose probe_type is not among the included probes."""
+    probe = {
+        "probe_type": "custom_probe_for_test",
+        "units": "um",
+        "probe_description": "custom test probe",
+        "num_shanks": 1,
+        "contact_side_numbering": True,
+        "contact_size": 10.0,
+        "shanks": [],
+    }
+    path = tmp_path / "custom_probe_for_test.yml"
+    path.write_text(yaml.safe_dump(probe))
+    return path
+
+
+def _load_device_metadata_in_create_nwbs(mocker, device_metadata_paths):
+    """Run create_nwbs on the sample session up to loading its metadata.
+
+    Returns the device metadata that ``load_metadata`` loads from the paths
+    ``create_nwbs`` passes on.
+    """
+    loaded = {}
+
+    def load_only(session, session_df, header_reconfig_path, paths, *args, **kwargs):
+        _, loaded["device_metadata"] = load_metadata(
+            data_path / "20230622_sample_metadata.yml", paths
+        )
+
+    mocker.patch("trodes_to_nwb.convert._create_nwb", side_effect=load_only)
+    create_nwbs(
+        path=data_path,
+        device_metadata_paths=device_metadata_paths,
+        output_dir=str(data_path),
+        query_expression="animal == 'sample'",
+    )
+    return loaded["device_metadata"]
+
+
+@pytest.mark.parametrize("path_type", [str, Path])
+def test_create_nwbs_accepts_single_device_metadata_path(
+    mocker, custom_probe_path, path_type
+):
+    device_metadata = _load_device_metadata_in_create_nwbs(
+        mocker, path_type(custom_probe_path)
+    )
+    probe_types = [device.get("probe_type") for device in device_metadata]
+    assert "custom_probe_for_test" in probe_types

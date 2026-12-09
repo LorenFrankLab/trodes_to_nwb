@@ -187,7 +187,7 @@ def check_file_timing(filepaths: list[str], logger: logging.Logger):
 def create_nwbs(
     path: Path,
     header_reconfig_path: Path | None = None,
-    device_metadata_paths: list[Path] | None = None,
+    device_metadata_paths: str | Path | list[str | Path] | None = None,
     output_dir: str = "/stelmo/nwb/raw",
     video_directory: str = "",
     convert_video: bool = False,
@@ -206,8 +206,9 @@ def create_nwbs(
         Path to the SpikeGadgets data file.
     header_reconfig_path : Path, optional
         Path to the header reconfiguration file, by default None.
-    device_metadata_paths : list[Path], optional
-        List of paths to the device metadata files, by default None.
+    device_metadata_paths : str, Path or list of str or Path, optional
+        Path, or list of paths, to device metadata yml files, by default None
+        (use the device metadata included in the package).
     output_dir : str, optional
         Output directory for the NWB files, by default "/stelmo/nwb/raw".
     video_directory : str, optional
@@ -236,6 +237,8 @@ def create_nwbs(
     # provide the included probe metadata files if none are provided
     if device_metadata_paths is None:
         device_metadata_paths = get_included_device_metadata_paths()
+    elif isinstance(device_metadata_paths, (str, Path)):
+        device_metadata_paths = [device_metadata_paths]
 
     file_info = get_file_info(path)
 

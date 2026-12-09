@@ -8,6 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- `create_nwbs` accepts a single `str` or `Path` for `device_metadata_paths`, as well as a list (a `str` used to be iterated character by character) #231
 
 ### Optogenetics
 
