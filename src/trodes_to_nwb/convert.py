@@ -613,6 +613,7 @@ def _write_nwb(
     ``strict`` is True and the inspector reports a blocking problem (see
     :func:`_is_blocking`), ``output_path`` is not created: the inspected file is
     kept as ``<name>.nwb.invalid`` for debugging and a ``ValueError`` is raised.
+    A successful write removes any ``.invalid`` left by an earlier failure.
     On any other failure the temporary file is removed and ``output_path`` is
     left as it was.
 
@@ -695,6 +696,8 @@ def _write_nwb(
                 "pass overwrite=True to create_nwbs to replace it"
             )
         os.replace(temp_path, output_path)
+        # A .invalid left by an earlier strict failure is now stale.
+        invalid_path.unlink(missing_ok=True)
     except BaseException:
         temp_path.unlink(missing_ok=True)
         raise

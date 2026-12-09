@@ -400,6 +400,8 @@ def test_convert_full_with_inspector_error(mocker, tmp_path):
     # needs no overwrite=True because the strict failure wrote no .nwb.
     create_nwbs(**conversion, strict=False)
     assert output_file_path.exists()
+    # The successful write removes the stale .invalid from the failed run.
+    assert not invalid_file_path.exists()
 
 
 def check_module_entries(test, reference):
