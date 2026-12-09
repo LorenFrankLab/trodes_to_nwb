@@ -77,3 +77,41 @@ def test_validate_errors_name_their_location():
     assert is_valid is False
     assert "$.subject: 'date_of_birth' is a required property" in errors
     assert "$: 'lab' is a required property" in errors
+
+
+def _with_electrode_group(device_type):
+    data = copy.deepcopy(test_metadata_dict_samples.basic_data)
+    data["electrode_groups"] = [
+        {
+            "id": 0,
+            "location": "CA1",
+            "device_type": device_type,
+            "description": "custom probe",
+            "targeted_location": "CA1",
+            "targeted_x": 1.0,
+            "targeted_y": 2.0,
+            "targeted_z": 3.0,
+            "units": "mm",
+        }
+    ]
+    return data
+
+
+def test_validate_skips_only_the_device_type_enum():
+    # A device_type not shipped with the package is not a schema error (it is
+    # checked against the loaded probe metadata in load_metadata), but other
+    # enums, such as subject.sex, are still enforced.
+    data = _with_electrode_group("my_custom_probe")
+    data["subject"]["sex"] = "X"
+
+    is_valid, errors = validate(data)
+
+    assert is_valid is False
+    assert errors == ["$.subject.sex: 'X' is not one of ['M', 'F', 'U', 'O']"]
+
+
+def test_validate_reports_device_type_that_is_not_a_string():
+    is_valid, errors = validate(_with_electrode_group(5))
+
+    assert is_valid is False
+    assert errors == ["$.electrode_groups[0].device_type: 5 is not of type 'string'"]
