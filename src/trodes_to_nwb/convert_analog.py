@@ -226,28 +226,6 @@ def _warn_other_channels(channel_names: list[str], logger: logging.Logger) -> No
     )
 
 
-def _unique_acquisition_name(
-    nwbfile: NWBFile, base: str, logger: logging.Logger
-) -> str:
-    """Return ``base``, or a suffixed variant if that name is already taken.
-
-    ECU and headstage sources can both produce a generic category (e.g.
-    ``analog_input``); this keeps acquisition names unique rather than colliding.
-    """
-    if base not in nwbfile.acquisition:
-        return base
-    suffix = 2
-    while f"{base}_{suffix}" in nwbfile.acquisition:
-        suffix += 1
-    name = f"{base}_{suffix}"
-    logger.warning(
-        "Acquisition name '%s' already exists; storing this stream as '%s'.",
-        base,
-        name,
-    )
-    return name
-
-
 def add_analog_data(
     nwbfile: NWBFile,
     rec_file_path: list[str],
@@ -268,10 +246,9 @@ def add_analog_data(
       acquisition rate by sample-and-hold in the ``.rec`` stream. These are
       *decimated* back to their true rate using the per-packet update flags and
       stored with explicit ``timestamps`` taken from the genuinely-sampled
-      packets. Each sensor's channels are partitioned by their update schedule
-      (``interleavedDataIDByte``/``Bit``) so co-sampled channels share one
-      timestamp vector; if a sensor's channels update on different schedules they
-      are written as separate streams. A sensor that never updates (a disabled
+      packets. All channels of a sensor must share one update schedule
+      (``interleavedDataIDByte``/``Bit``) and so one timestamps vector; a
+      ``ValueError`` is raised otherwise. A sensor that never updates (a disabled
       sensor) is omitted with a WARNING.
 
     Every sensor type is written as its own ``TimeSeries`` in
@@ -335,7 +312,7 @@ def add_analog_data(
             ),
         )
         ts = pynwb.TimeSeries(
-            name=_unique_acquisition_name(nwbfile, sensor_type, logger),
+            name=sensor_type,
             description=f"{config.description}: {', '.join(channel_names)}",
             data=data_io,
             unit=config.unit,
@@ -357,54 +334,59 @@ def add_analog_data(
             multiplexed_ids
         ).items():
             config = SENSOR_TYPE_CONFIG.get(sensor_type, _OTHER_CONFIG)
-            # A sensor's channels are not guaranteed to share an update schedule, so
-            # split by (interleavedDataIDByte, interleavedDataIDBit): each group is a
-            # genuinely co-sampled stream rather than assuming one sensor == one
-            # timestamp vector. Co-scheduled axes (the common case) stay one stream;
-            # divergent schedules become separate streams (disambiguated by name).
+            # All axes of a sensor must share one update schedule
+            # (interleavedDataIDByte, interleavedDataIDBit) to be stored as one
+            # TimeSeries with one timestamps vector.
             schedule_groups = neo_ios[0].group_multiplexed_channels_by_schedule(
                 channel_names
             )
-            for group in schedule_groups:
-                data_parts, time_parts = [], []
-                for file_index, neo_io in enumerate(neo_ios):
-                    file_data, update_indices = (
-                        neo_io.get_analogsignal_multiplexed_decimated(group)
-                    )
-                    if update_indices.size:
-                        data_parts.append(file_data)
-                        time_parts.append(
-                            shared_timestamps[file_start[file_index] + update_indices]
-                        )
-                if not data_parts:
-                    logger.warning(
-                        "Headstage sensor '%s' (%s) has no sampled data (disabled); "
-                        "skipping.",
-                        sensor_type,
-                        group,
-                    )
-                    continue
-                if sensor_type == "other":
-                    _warn_other_channels(group, logger)
-                sensor_timestamps = np.concatenate(time_parts)
-                # The continuous (ECU) path inherits the iterator's monotonicity
-                # check; the decimated path builds its own timestamps, check here.
-                if np.any(np.diff(sensor_timestamps) <= 0):
-                    logger.warning(
-                        "Decimated timestamps for headstage sensor '%s' are not "
-                        "strictly increasing (clock regression at a file boundary?).",
-                        sensor_type,
-                    )
-                nwbfile.add_acquisition(
-                    pynwb.TimeSeries(
-                        name=_unique_acquisition_name(nwbfile, sensor_type, logger),
-                        description=f"{config.description}: {', '.join(group)}",
-                        data=np.concatenate(data_parts),
-                        unit=config.unit,
-                        conversion=config.conversion,
-                        timestamps=sensor_timestamps,
-                    )
+            if len(schedule_groups) > 1:
+                raise ValueError(
+                    f"{rec_file_path[0]}: the channels of headstage sensor "
+                    f"'{sensor_type}' update on different schedules "
+                    "(interleavedDataIDByte/interleavedDataIDBit), grouped as "
+                    f"{schedule_groups}; all axes of a sensor must be sampled "
+                    "together."
                 )
+            data_parts, time_parts = [], []
+            for file_index, neo_io in enumerate(neo_ios):
+                file_data, update_indices = (
+                    neo_io.get_analogsignal_multiplexed_decimated(channel_names)
+                )
+                if update_indices.size:
+                    data_parts.append(file_data)
+                    time_parts.append(
+                        shared_timestamps[file_start[file_index] + update_indices]
+                    )
+            if not data_parts:
+                logger.warning(
+                    "Headstage sensor '%s' (%s) has no sampled data (disabled); "
+                    "skipping.",
+                    sensor_type,
+                    channel_names,
+                )
+                continue
+            if sensor_type == "other":
+                _warn_other_channels(channel_names, logger)
+            sensor_timestamps = np.concatenate(time_parts)
+            # The continuous (ECU) path inherits the iterator's monotonicity
+            # check; the decimated path builds its own timestamps, check here.
+            if np.any(np.diff(sensor_timestamps) <= 0):
+                logger.warning(
+                    "Decimated timestamps for headstage sensor '%s' are not "
+                    "strictly increasing (clock regression at a file boundary?).",
+                    sensor_type,
+                )
+            nwbfile.add_acquisition(
+                pynwb.TimeSeries(
+                    name=sensor_type,
+                    description=f"{config.description}: {', '.join(channel_names)}",
+                    data=np.concatenate(data_parts),
+                    unit=config.unit,
+                    conversion=config.conversion,
+                    timestamps=sensor_timestamps,
+                )
+            )
 
 
 _NWB_ANALOG_DATA_PATH = "processing/analog/analog/analog/data"

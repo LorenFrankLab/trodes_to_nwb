@@ -33,12 +33,10 @@
   transmitted at the sensor's native rate (~100 Hz) and expanded to the
   acquisition rate by sample-and-hold in the `.rec` stream. They are now
   decimated back to their true rate using the per-packet update flags and
-  stored with explicit `timestamps`. Each sensor's channels are partitioned by
-  their per-channel update schedule (`interleavedDataIDByte`/`Bit`): co-sampled
-  channels share one timestamp vector (the common case — one stream per sensor),
-  and channels that update on different schedules are written as separate
-  streams rather than assuming one sensor equals one schedule. A sensor that
-  never updates (disabled) is omitted with a warning. ECU analog inputs, which
+  stored with explicit `timestamps`. All axes of a sensor must share one
+  update schedule (`interleavedDataIDByte`/`Bit`), and so one timestamps
+  vector; if they do not, conversion raises a `ValueError` naming the file. A
+  sensor that never updates (disabled) is omitted with a warning. ECU analog inputs, which
   are genuinely continuous, remain at the full acquisition rate and lazy/chunked.
 - Reading the continuous ECU analog streams no longer materializes the
   whole-file sample-and-held multiplexed array (a memory regression): the ECU

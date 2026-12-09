@@ -17,7 +17,6 @@ from trodes_to_nwb.convert_analog import (
     SENSOR_TYPE_CONFIG,
     SensorConfig,
     _categorize_sensor_channels,
-    _unique_acquisition_name,
     add_analog_data,
     update_analog_data,
 )
@@ -47,10 +46,8 @@ class _FakeNeoIO:
     ``(data, update_indices)`` that ``get_analogsignal_multiplexed_decimated``
     should return. Groups not present are treated as disabled (no samples).
 
-    ``schedule`` optionally maps each channel name to its
-    ``(interleavedDataIDByte, interleavedDataIDBit)`` pair. When omitted, all
-    channels share one schedule (a single group), matching the common case. The
-    pairs populate ``multiplexed_channel_xml`` so this fake reuses the *real*
+    All channels share one ``(interleavedDataIDByte, interleavedDataIDBit)``
+    schedule, set in ``multiplexed_channel_xml`` so this fake reuses the *real*
     ``group_multiplexed_channels_by_schedule`` rather than re-implementing it.
     """
 
@@ -59,11 +56,9 @@ class _FakeNeoIO:
         SpikeGadgetsRawIO.group_multiplexed_channels_by_schedule
     )
 
-    def __init__(self, multiplexed_ids, decimated, schedule=None):
-        schedule = schedule or {}
+    def __init__(self, multiplexed_ids, decimated):
         self.multiplexed_channel_xml = {
-            name: _FakeMuxChannel(*schedule.get(name, (0, 0)))
-            for name in multiplexed_ids
+            name: _FakeMuxChannel(0, 0) for name in multiplexed_ids
         }
         self._decimated = decimated
 
@@ -86,13 +81,11 @@ class _FakeRecDCI:
     plus ``timestamps``, ``n_time``, ``neo_io``, ``maxshape`` and ``_get_data``.
     """
 
-    def __init__(
-        self, combined_data, multiplexed_ids, timestamps, decimated=None, schedule=None
-    ):
+    def __init__(self, combined_data, multiplexed_ids, timestamps, decimated=None):
         self._data = combined_data
         self.timestamps = timestamps
         self.n_time = [combined_data.shape[0]]
-        self.neo_io = [_FakeNeoIO(multiplexed_ids, decimated or {}, schedule=schedule)]
+        self.neo_io = [_FakeNeoIO(multiplexed_ids, decimated or {})]
 
     @property
     def maxshape(self):
@@ -120,7 +113,6 @@ def _patch_analog_source(
     combined_data,
     timestamps,
     decimated=None,
-    schedule=None,
 ):
     """Patch add_analog_data's rec-file reads to serve synthetic data.
 
@@ -129,9 +121,7 @@ def _patch_analog_source(
     monkeypatch.setattr(
         convert_analog, "_get_ecu_analog_channel_ids", lambda path: list(ecu_ids)
     )
-    fake = _FakeRecDCI(
-        combined_data, multiplexed_ids, timestamps, decimated, schedule=schedule
-    )
+    fake = _FakeRecDCI(combined_data, multiplexed_ids, timestamps, decimated)
     monkeypatch.setattr(
         convert_analog, "RecFileDataChunkIterator", lambda *a, **k: fake
     )
@@ -623,54 +613,45 @@ def test_include_multiplexed_flag_propagates_to_split_partials(monkeypatch):
     assert rec_dci.maxshape[1] == len(ecu_ids)
 
 
-def test_mixed_update_schedule_splits_into_streams(monkeypatch):
-    """A sensor whose axes update on different schedules splits into separate streams.
+def _write_rec_with_header_edit(src, dst, old, new, n_packets=3000):
+    """Write the first ``n_packets`` of ``src`` to ``dst`` with one header edit.
 
-    Rather than raising (the reader requires one shared schedule per call), the
-    channels are partitioned by (interleavedDataIDByte, interleavedDataIDBit) and
-    each co-sampled group is written as its own acquisition TimeSeries.
+    ``old`` and ``new`` must have equal length so the binary layout is unchanged.
     """
-    accel = ["Headstage_AccelX", "Headstage_AccelY", "Headstage_AccelZ"]
-    n_time = 40
-    combined = np.zeros((n_time, 1), dtype=np.int16)
-    timestamps = np.arange(n_time, dtype=float)
-    # AccelX/Y share one schedule; AccelZ updates on a different bit
-    schedule = {
-        "Headstage_AccelX": (0, 3),
-        "Headstage_AccelY": (0, 3),
-        "Headstage_AccelZ": (0, 4),
-    }
-    xy_data = np.array([[1, 2], [3, 4]], dtype=np.int16)
-    z_data = np.array([[5], [6], [7]], dtype=np.int16)
-    decimated = {
-        ("Headstage_AccelX", "Headstage_AccelY"): (xy_data, np.array([5, 25])),
-        ("Headstage_AccelZ",): (z_data, np.array([8, 18, 28])),
-    }
-    _patch_analog_source(
-        monkeypatch,
-        ["ECU_Ain1"],
-        accel,
-        combined,
-        timestamps,
-        decimated,
-        schedule=schedule,
+    assert len(old) == len(new)
+    with open(src, "rb") as f:
+        while b"</Configuration>" not in f.readline():
+            pass
+        header_size = f.tell()
+        f.seek(0)
+        header = f.read(header_size)
+    assert header.count(old) == 1
+    io = SpikeGadgetsRawIO(filename=str(src))
+    io.parse_header()
+    with open(dst, "wb") as f:
+        f.write(header.replace(old, new))
+        f.write(np.ascontiguousarray(io._raw_memmap[:n_packets]).tobytes())
+
+
+def test_mixed_update_schedule_raises(tmp_path):
+    """A sensor whose axes update on different schedules raises, naming the file.
+
+    Writing each schedule as its own stream would leave downstream tools that
+    look up ``acquisition["accelerometer"]`` with only some of the axes.
+    Requires downloaded .rec fixtures.
+    """
+    rec = tmp_path / "mixed_schedule.rec"
+    # move AccelZ onto a different update bit (same byte length, same packets)
+    _write_rec_with_header_edit(
+        data_path / "20230622_sample_01_a1.rec",
+        rec,
+        b'id="Headstage_AccelZ" interleavedDataIDBit="3"',
+        b'id="Headstage_AccelZ" interleavedDataIDBit="4"',
     )
     nwbfile = _make_minimal_nwbfile()
-    add_analog_data(nwbfile, ["fake.rec"])
-
-    # two streams written (not one, and no ValueError), disambiguated by name
-    assert "accelerometer" in nwbfile.acquisition
-    assert "accelerometer_2" in nwbfile.acquisition
-    xy = nwbfile.acquisition["accelerometer"]
-    z = nwbfile.acquisition["accelerometer_2"]
-    assert (xy.data[:] == xy_data).all()
-    assert (z.data[:] == z_data).all()
-    # each group rides its own (distinct) decimated timebase
-    assert (xy.timestamps[:] == timestamps[[5, 25]]).all()
-    assert (z.timestamps[:] == timestamps[[8, 18, 28]]).all()
-    # the two groups list their own channels in the descriptions
-    assert "Headstage_AccelX, Headstage_AccelY" in xy.description
-    assert "Headstage_AccelZ" in z.description
+    with pytest.raises(ValueError, match=r"mixed_schedule\.rec.*accelerometer"):
+        add_analog_data(nwbfile, [rec])
+    assert "accelerometer" not in nwbfile.acquisition
 
 
 def test_accelerometer_conversion_recovers_gravity():
@@ -1035,25 +1016,3 @@ def test_sensor_config_rejects_invalid(bad):
     kwargs = {"conversion": 1.0, "unit": "g", "description": "d", **bad}
     with pytest.raises(ValueError):
         SensorConfig(**kwargs)
-
-
-def test_unique_acquisition_name_dedups_and_warns(caplog):
-    """A colliding acquisition name is suffixed and warned, not silently dropped."""
-    logger = logging.getLogger("convert")
-    nwbfile = _make_minimal_nwbfile()
-    # first use of a name is returned unchanged
-    assert _unique_acquisition_name(nwbfile, "analog_input", logger) == "analog_input"
-    nwbfile.add_acquisition(
-        pynwb.TimeSeries(name="analog_input", data=[0], unit="unspecified", rate=1.0)
-    )
-    with caplog.at_level(logging.WARNING, logger="convert"):
-        assert (
-            _unique_acquisition_name(nwbfile, "analog_input", logger)
-            == "analog_input_2"
-        )
-    assert "already exists" in caplog.text
-    # a third collision increments the suffix
-    nwbfile.add_acquisition(
-        pynwb.TimeSeries(name="analog_input_2", data=[0], unit="unspecified", rate=1.0)
-    )
-    assert _unique_acquisition_name(nwbfile, "analog_input", logger) == "analog_input_3"
