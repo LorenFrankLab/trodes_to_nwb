@@ -26,6 +26,7 @@ from trodes_to_nwb.convert_rec_header import (
     make_hw_channel_map,
     make_ref_electrode_map,
     read_header,
+    read_sampling_rate,
     validate_yaml_header_electrode_map,
 )
 from trodes_to_nwb.convert_yaml import (
@@ -111,11 +112,12 @@ def _get_file_paths(df: pd.DataFrame, file_extension: str) -> list[str]:
 
 
 def check_header_sampling_rate(io: SpikeGadgetsRawIO) -> None:
-    """Check the header samplingRate against the Trodes timestamp rate.
+    """Check the sampling rate in use against the Trodes timestamp rate.
 
-    The Trodes timestamp counts one per packet at the hardware sampling rate.
-    Its rate is measured against SysClock with
-    `SpikeGadgetsRawIO.estimate_timestamp_rate`. The two must agree within
+    The rate in use is the one given to the reader from a header reconfig file,
+    or else the .rec header's samplingRate. The Trodes timestamp counts one per
+    packet at the hardware sampling rate. Its rate is measured against SysClock
+    with `SpikeGadgetsRawIO.estimate_timestamp_rate`. The two must agree within
     `SAMPLING_RATE_TOLERANCE`, or within the measurement's own error bound
     when that is larger (very short files). A file whose rate cannot be
     measured (no two valid packets) is not flagged.
@@ -128,27 +130,36 @@ def check_header_sampling_rate(io: SpikeGadgetsRawIO) -> None:
     Raises
     ------
     ValueError
-        If the header samplingRate and the measured timestamp rate disagree.
+        If the sampling rate in use and the measured timestamp rate disagree.
     """
-    header_rate = io._sampling_rate
+    rate = io._sampling_rate
     measured_rate, relative_error = io.estimate_timestamp_rate()
     tolerance = max(SAMPLING_RATE_TOLERANCE, relative_error)
-    if abs(measured_rate / header_rate - 1) > tolerance:
+    if abs(measured_rate / rate - 1) > tolerance:
+        source = (
+            "from the .rec header"
+            if rate == io._header_sampling_rate
+            else "from the header reconfig file; the .rec header says "
+            f"{io._header_sampling_rate:g} Hz"
+        )
         raise ValueError(
-            f"File {io._raw_memmap.filename}: the header samplingRate is "
-            f"{header_rate:g} Hz, but the Trodes timestamp runs at "
-            f"{measured_rate:.1f} counts per second of SysClock. "
-            "The header is wrong, so times computed from it would be wrong. "
-            "Reconfigure the .rec header with the correct samplingRate before "
-            "converting this file (the header_reconfig_path option of "
-            "create_nwbs does not change the sampling rate)."
+            f"File {io._raw_memmap.filename}: the sampling rate in use is "
+            f"{rate:g} Hz ({source}), but the Trodes timestamp runs at "
+            f"{measured_rate:.1f} counts per second of SysClock, so times "
+            "computed from the sampling rate would be wrong. To convert this "
+            "file, pass a header reconfig file (header_reconfig_path) whose "
+            "HardwareConfiguration samplingRate matches the measured rate."
         )
 
 
-def check_file_timing(filepaths: list[str], logger: logging.Logger):
+def check_file_timing(
+    filepaths: list[str],
+    logger: logging.Logger,
+    sampling_rate: float | None = None,
+):
     """Check that the timing of the given files is consistent
 
-    For files with SysClock, also checks the header samplingRate against the
+    For files with SysClock, also checks the sampling rate in use against the
     measured Trodes timestamp rate (see `check_header_sampling_rate`).
 
     Parameters
@@ -157,20 +168,21 @@ def check_file_timing(filepaths: list[str], logger: logging.Logger):
         List of file paths to check
     logger : logging.Logger
         Logger object to log warnings and errors
+    sampling_rate : float, optional
+        Sampling rate in Hz to use in place of each header's samplingRate (from
+        a header reconfig file), by default None (use the headers)
 
     Raises
     ------
     ValueError
         If the timing of the files is not consistent, if files cannot be correctly
-        parsed, or if a header samplingRate disagrees with the measured rate
+        parsed, or if the sampling rate in use disagrees with the measured rate
     """
     if len(filepaths) == 0:
         return
     io_list = []
     for file in filepaths:
-        io = SpikeGadgetsRawIO(
-            file,
-        )
+        io = SpikeGadgetsRawIO(file, sampling_rate=sampling_rate)
         io.parse_header()
         io_list.append(io)
     sys_clock = [bool(io.sysClock_byte) for io in io_list]
@@ -248,7 +260,12 @@ def create_nwbs(
     path : Path
         Path to the SpikeGadgets data file.
     header_reconfig_path : Path, optional
-        Path to the header reconfiguration file, by default None.
+        Path to the header reconfiguration file (a Trodes .trodesconf), by
+        default None. Its SpikeConfiguration replaces the .rec header's for the
+        electrode maps. If its HardwareConfiguration has a samplingRate, that
+        rate replaces the samplingRate of every .rec file in the session, which
+        lets files whose .rec header states the wrong rate be converted; the
+        NWB sample_count description then records both rates.
     device_metadata_paths : list[Path], optional
         List of paths to the device metadata files, by default None.
     output_dir : str, optional
@@ -352,7 +369,18 @@ def _create_nwb(
     logger.info(f"Creating NWB file for session: {session}")
     rec_filepaths = _get_file_paths(session_df, ".rec")
     logger.info(f"\trec_filepaths: {rec_filepaths}")
-    check_file_timing(rec_filepaths, logger)
+    # a reconfig header's samplingRate replaces the .rec headers' in every reader
+    reconfig_header = None
+    sampling_rate = None
+    if header_reconfig_path is not None:
+        reconfig_header = read_header(header_reconfig_path)
+        sampling_rate = read_sampling_rate(reconfig_header)
+        if sampling_rate is not None:
+            logger.info(
+                f"\tusing samplingRate {sampling_rate:g} Hz from the header "
+                f"reconfig file {header_reconfig_path} for all .rec files"
+            )
+    check_file_timing(rec_filepaths, logger, sampling_rate=sampling_rate)
 
     logger.info("CREATING REC DATA ITERATORS")
     # make generic rec file data chunk iterator to pass to functions
@@ -361,15 +389,15 @@ def _create_nwb(
         interpolate_dropped_packets=False,
         stream_id="ECU_analog" if behavior_only else "trodes",
         behavior_only=behavior_only,
+        sampling_rate=sampling_rate,
     )
     rec_dci_timestamps = (
         rec_dci.timestamps
     )  # pass these when creating other non-interpolated rec iterators to save time
 
     rec_header = read_header(rec_filepaths[0])
-    reconfig_header = rec_header
-    if header_reconfig_path is not None:
-        reconfig_header = read_header(header_reconfig_path)
+    if reconfig_header is None:
+        reconfig_header = rec_header
 
     metadata_filepaths = _get_file_paths(session_df, ".yml")
     if len(metadata_filepaths) != 1:
@@ -426,15 +454,17 @@ def _create_nwb(
             rec_filepaths,
             map_row_ephys_data_to_row_electrodes_table,
             metadata,
+            sampling_rate=sampling_rate,
         )
     logger.info("ADDING DIO DATA")
-    add_dios(nwb_file, rec_filepaths, metadata)
+    add_dios(nwb_file, rec_filepaths, metadata, sampling_rate=sampling_rate)
     logger.info("ADDING ANALOG DATA")
     add_analog_data(
         nwb_file,
         rec_filepaths,
         timestamps=rec_dci_timestamps,
         behavior_only=behavior_only,
+        sampling_rate=sampling_rate,
     )
     logger.info("ADDING SAMPLE COUNTS")
     add_sample_count(nwb_file, rec_dci)

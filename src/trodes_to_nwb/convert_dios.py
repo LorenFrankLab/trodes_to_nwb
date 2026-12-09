@@ -70,7 +70,12 @@ def _get_channel_name_map(metadata: dict) -> dict[str, dict]:
     return channel_name_map
 
 
-def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
+def add_dios(
+    nwbfile: NWBFile,
+    recfile: list[str],
+    metadata: dict,
+    sampling_rate: float | None = None,
+) -> None:
     """Adds DIO event information and data to nwb file.
 
     Parameters
@@ -81,11 +86,15 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
         List of paths to rec files.
     metadata : dict
         Metadata from the yaml generator.
+    sampling_rate : float, optional
+        Sampling rate in Hz to use in place of each rec header's samplingRate,
+        by default None (use the headers).
     """
 
     # TODO remove redundancy with convert_ephys.py
     neo_io = [
-        SpikeGadgetsRawIO(filename=file) for file in recfile
+        SpikeGadgetsRawIO(filename=file, sampling_rate=sampling_rate)
+        for file in recfile
     ]  # get all streams for all files
     [neo_io.parse_header() for neo_io in neo_io]
 

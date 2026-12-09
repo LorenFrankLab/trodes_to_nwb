@@ -45,6 +45,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         filename: str = "",
         selected_streams: list[str] | str | None = None,
         interpolate_dropped_packets: bool = False,
+        sampling_rate: float | None = None,
     ):
         """
         Initializes the SpikeGadgetsRawIO class for reading SpikeGadgets .rec files.
@@ -58,11 +59,15 @@ class SpikeGadgetsRawIO(BaseRawIO):
             If a list, loads multiple specified streams.
         interpolate_dropped_packets : bool, optional
             If True, enables interpolation for dropped packets in analog data. Default is False.
+        sampling_rate : float, optional
+            Sampling rate in Hz to use in place of the header's samplingRate, e.g.
+            from a header reconfig file. If None (default), the header's value is used.
         """
         BaseRawIO.__init__(self)
         self.filename = filename
         self.selected_streams = selected_streams
         self.interpolate_dropped_packets = interpolate_dropped_packets
+        self._given_sampling_rate = sampling_rate
 
     def _source_name(self) -> str:
         """
@@ -193,7 +198,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
         # convert to python datetime object
         # dt = datetime.datetime.fromtimestamp(int(self.system_time_at_creation) / 1000.0)
 
-        self._sampling_rate = float(hconf.attrib["samplingRate"])
+        self._header_sampling_rate = float(hconf.attrib["samplingRate"])
+        self._sampling_rate = (
+            self._header_sampling_rate
+            if self._given_sampling_rate is None
+            else float(self._given_sampling_rate)
+        )
         num_chip_channels = int(
             hconf.attrib["numChannels"]
         )  # number of channels the hardware supports
@@ -1294,6 +1304,7 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self.header = full_io.header
         self.system_time_at_creation = full_io.system_time_at_creation
         self.timestamp_at_creation = full_io.timestamp_at_creation
+        self._header_sampling_rate = full_io._header_sampling_rate
         self._sampling_rate = full_io._sampling_rate
         self.sysClock_byte = full_io.sysClock_byte
         self._timestamp_byte = full_io._timestamp_byte

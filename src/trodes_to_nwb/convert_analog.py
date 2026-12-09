@@ -36,6 +36,7 @@ def add_analog_data(
     rec_file_path: list[str],
     timestamps: np.ndarray = None,
     behavior_only: bool = False,
+    sampling_rate: float | None = None,
     **kwargs,
 ) -> None:
     """Adds analog streams to the nwb file.
@@ -50,6 +51,9 @@ def add_analog_data(
         Array of timestamps for the analog data.
     behavior_only : bool, optional
         Whether to process only behavior data, by default False.
+    sampling_rate : float, optional
+        Sampling rate in Hz to use in place of each rec header's samplingRate,
+        by default None (use the headers).
     **kwargs
         Additional keyword arguments.
     """
@@ -67,6 +71,7 @@ def add_analog_data(
         is_analog=True,
         timestamps=timestamps,
         behavior_only=behavior_only,
+        sampling_rate=sampling_rate,
     )
 
     # add headstage channel IDs to the list of analog channel IDs

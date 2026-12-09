@@ -47,6 +47,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         interpolate_dropped_packets: bool = False,
         timestamps=None,  # Use this if you already have timestamps from intializing another rec iterator on the same files
         behavior_only: bool = False,
+        sampling_rate: float | None = None,
         **kwargs,
     ):
         """
@@ -71,6 +72,9 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             timestamps to use. Can provide efficiency improvements by skipping recalculating timestamps from rec files, by default None
         behavior_only : bool, optional
             indicate if file contains only behavior data (no e-phys), by default False
+        sampling_rate : float, optional
+            sampling rate in Hz to use in place of each rec header's samplingRate
+            (e.g. from a header reconfig file), by default None (use the headers)
         kwargs : dict
             additional arguments to pass to GenericDataChunkIterator
         """
@@ -81,7 +85,9 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         self.is_analog = is_analog
         self.neo_io = [
             SpikeGadgetsRawIO(
-                filename=file, interpolate_dropped_packets=interpolate_dropped_packets
+                filename=file,
+                interpolate_dropped_packets=interpolate_dropped_packets,
+                sampling_rate=sampling_rate,
             )
             for file in rec_file_path
         ]  # get all streams for all files
@@ -349,6 +355,7 @@ def add_raw_ephys(
     recfile: list[str],
     electrode_row_indices: list[int],
     metadata: dict = None,
+    sampling_rate: float | None = None,
 ) -> None:
     """Adds the raw ephys data to a NWB file. Must be called after add_electrode_groups
 
@@ -362,6 +369,9 @@ def add_raw_ephys(
         which electrodes to add to table
     metadata : dict, optional
         metadata dictionary, useed only for conversion if not in rec, by default None
+    sampling_rate : float, optional
+        sampling rate in Hz to use in place of each rec header's samplingRate,
+        by default None (use the headers)
     """
 
     electrode_table_region = nwbfile.create_electrode_table_region(
@@ -389,6 +399,7 @@ def add_raw_ephys(
         conversion=conversion,
         interpolate_dropped_packets=True,
         stream_id="trodes",
+        sampling_rate=sampling_rate,
     )  # can set buffer_gb if needed
 
     # (16384, 32) chunks of dtype int16 (2 bytes) is 1 MB, which is recommended

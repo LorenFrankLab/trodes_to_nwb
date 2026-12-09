@@ -49,6 +49,26 @@ def read_header(recfile: Path | str) -> ElementTree.Element:
     return ElementTree.fromstring(header_txt)
 
 
+def read_sampling_rate(header: ElementTree.Element) -> float | None:
+    """Read the HardwareConfiguration samplingRate of a header.
+
+    Parameters
+    ----------
+    header : ElementTree.Element
+        XML header of a .rec file or header reconfig file.
+
+    Returns
+    -------
+    float or None
+        The samplingRate in Hz, or None if the header has no
+        HardwareConfiguration or it has no samplingRate.
+    """
+    hardware_config = header.find("HardwareConfiguration")
+    if hardware_config is None or "samplingRate" not in hardware_config.attrib:
+        return None
+    return float(hardware_config.attrib["samplingRate"])
+
+
 def add_header_device(nwbfile: NWBFile, rec_header: ElementTree.Element) -> None:
     """Reads global configuration from rec file and inserts into a header device within the nwbfile
 

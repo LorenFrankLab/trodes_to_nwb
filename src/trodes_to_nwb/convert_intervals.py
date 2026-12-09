@@ -75,6 +75,9 @@ def add_sample_count(
         nwbfle to add sample counts to
     rec_dci: RecFileDataChunkIterator
         rec file iterator with all the rec files for the session already in it
+
+    If the readers used a sampling rate other than their .rec headers' (from a
+    header reconfig file), the series description records both rates.
     """
     if "sample_count" in nwbfile.processing:
         try:
@@ -90,6 +93,21 @@ def add_sample_count(
         description="corespondence between sample count and timestamps",
     )
 
+    description = "acquisition system sample count"
+    replaced_rates = sorted(
+        {
+            io._header_sampling_rate
+            for io in rec_dci.neo_io
+            if io._header_sampling_rate != io._sampling_rate
+        }
+    )
+    if replaced_rates:
+        description += (
+            f"; sampling rate {rec_dci.neo_io[0]._sampling_rate:g} Hz from the "
+            "header reconfig file was used in place of the .rec header samplingRate "
+            f"({', '.join(f'{rate:g}' for rate in replaced_rates)} Hz)"
+        )
+
     # get the systime information
     systime = np.array(rec_dci.timestamps)
     # get the sample count information
@@ -101,7 +119,7 @@ def add_sample_count(
     nwbfile.processing["sample_count"].add(
         TimeSeries(
             name="sample_count",
-            description="acquisition system sample count",
+            description=description,
             data=trodes_sample,
             timestamps=systime,
             unit="int64",

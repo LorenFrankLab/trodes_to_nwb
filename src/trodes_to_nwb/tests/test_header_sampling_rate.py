@@ -18,7 +18,11 @@ from trodes_to_nwb.convert import (
     check_header_sampling_rate,
     setup_logger,
 )
-from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
+from trodes_to_nwb.spike_gadgets_raw_io import (
+    SpikeGadgetsRawIO,
+    SpikeGadgetsRawIOPartial,
+)
+from trodes_to_nwb.tests.utils import data_path
 
 UINT32_PERIOD = 2**32
 START_NS = 1_700_000_000 * 10**9  # 2023-11-14, in SysClock ns
@@ -125,8 +129,8 @@ def _clocks(
     return counter, sys_clock_ns
 
 
-def _io(path: str) -> SpikeGadgetsRawIO:
-    io = SpikeGadgetsRawIO(path)
+def _io(path: str, sampling_rate: float | None = None) -> SpikeGadgetsRawIO:
+    io = SpikeGadgetsRawIO(path, sampling_rate=sampling_rate)
     io.parse_header()
     return io
 
@@ -143,10 +147,10 @@ def test_wrong_header_rate_raises_with_both_rates(tmp_path, header_rate, counter
 
     message = str(err.value)
     assert path in message
-    assert f"samplingRate is {header_rate} Hz" in message
+    assert f"sampling rate in use is {header_rate} Hz (from the .rec header)" in message
     measured = float(re.search(r"runs at ([\d.]+) counts", message).group(1))
     assert measured == pytest.approx(counter_rate, rel=0.01)
-    assert "Reconfigure the .rec header" in message
+    assert "header_reconfig_path" in message
 
 
 @pytest.mark.parametrize("rate", [20000, 30000])
@@ -233,3 +237,65 @@ def test_too_short_to_measure_is_not_flagged(tmp_path):
     path = _write_rec(tmp_path / "short.rec", 30000, counter, sys_clock_ns)
 
     check_header_sampling_rate(_io(path))
+
+
+# --------------------------------------------------------------------------- #
+# A sampling rate given to the reader (from a header reconfig file) replaces the
+# .rec header's samplingRate.
+# --------------------------------------------------------------------------- #
+def test_reader_uses_given_sampling_rate_for_time(tmp_path):
+    """Without SysClock, times come from the counter and the rate in use."""
+    counter, _ = _clocks(30000.0)
+    path = _write_rec(tmp_path / "no_sysclock.rec", 20000, counter, None)
+
+    io = _io(path, sampling_rate=30000.0)
+
+    assert io._sampling_rate == 30000.0
+    assert io._header_sampling_rate == 20000.0
+    assert set(io.header["signal_channels"]["sampling_rate"]) == {30000.0}
+    assert io._segment_t_stop(0, 0) == pytest.approx(N_PACKETS / 30000.0)
+    systime = io.get_systime_from_trodes_timestamps(0, None)
+    assert systime[-1] - systime[0] == pytest.approx((N_PACKETS - 1) / 30000.0)
+
+
+def test_partial_reader_keeps_given_sampling_rate():
+    # the partial reader needs a Multiplexed device, so use the sample .rec (30000)
+    io = _io(str(data_path / "20230622_sample_01_a1.rec"), sampling_rate=20000.0)
+
+    partial = SpikeGadgetsRawIOPartial(io, start_index=1000, stop_index=2000)
+
+    assert partial._sampling_rate == 20000.0
+    assert partial._header_sampling_rate == 30000.0
+    partial_systime = partial.get_systime_from_trodes_timestamps(0, None)
+    assert partial_systime[-1] - partial_systime[0] == pytest.approx(
+        999 / 20000.0, abs=1e-6
+    )
+
+
+def test_reader_without_given_rate_uses_header(tmp_path):
+    counter, _ = _clocks(30000.0)
+    path = _write_rec(tmp_path / "no_sysclock.rec", 20000, counter, None)
+
+    io = _io(path)
+
+    assert io._sampling_rate == io._header_sampling_rate == 20000.0
+    systime = io.get_systime_from_trodes_timestamps(0, None)
+    assert systime[-1] - systime[0] == pytest.approx((N_PACKETS - 1) / 20000.0)
+
+
+def test_check_uses_given_sampling_rate(tmp_path):
+    counter, sys_clock_ns = _clocks(30000.0)
+    path = _write_rec(tmp_path / "wrong_fs.rec", 20000, counter, sys_clock_ns)
+    logger = setup_logger("test", str(tmp_path / "test.log"))
+
+    check_header_sampling_rate(_io(path, sampling_rate=30000.0))
+    check_file_timing([path], logger, sampling_rate=30000.0)
+
+    with pytest.raises(ValueError) as err:
+        check_file_timing([path], logger, sampling_rate=25000.0)
+    message = str(err.value)
+    assert (
+        "sampling rate in use is 25000 Hz (from the header reconfig file; "
+        "the .rec header says 20000 Hz)" in message
+    )
+    assert "header_reconfig_path" in message
