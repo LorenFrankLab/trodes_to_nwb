@@ -124,7 +124,9 @@ def test_add_dios_description_and_unit():
     # #116/#117: each DIO description carries the specific header channel id and
     # the input flag with its meaning, and the unit is "N/A".
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(
+        metadata_path, [data_path / "tetrode_12.5.yml"]
+    )
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
 
     add_dios(nwbfile, [data_path / "20230622_sample_01_a1.rec"], metadata)
