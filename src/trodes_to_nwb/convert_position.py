@@ -59,12 +59,12 @@ MIN_FIT_SECONDS = 1.0
 # Arrival time residuals up to this (seconds) are never outliers of the fit
 MIN_OUTLIER_RESIDUAL_S = 1e-4
 _MAX_FIT_ITERATIONS = 10
-# Ends the errors raised for PTP camera files whose frames cannot be timed
+# Ends the errors raised for camera files whose frames cannot be timed. It does
+# not suggest disable_ptp=True: that cannot help a session without PTP, and
+# drops PTP for every camera of a session with it.
 UNEXPECTED_CAMERA_TIMING = (
     "This is unexpected; please report it as an issue at "
-    "https://github.com/LorenFrankLab/trodes_to_nwb/issues with this message. "
-    "As a last resort only, disable_ptp=True converts the whole session "
-    "without PTP, aligning all its cameras with the camera DIO ticks."
+    "https://github.com/LorenFrankLab/trodes_to_nwb/issues with this message."
 )
 
 
@@ -1363,8 +1363,8 @@ def _camera_clock_segments(
             "with the .rec clock (they arrived while the .rec clock was paused "
             "or stopped, or inside a gap of the .rec file), and the camera clock "
             "jumps, or its frame counter restarts with a gap, before and after "
-            "them, so whether their camera clock is on PTP time cannot be "
-            f"checked. {UNEXPECTED_CAMERA_TIMING}"
+            "them, so their camera clock cannot be compared with the .rec "
+            f"clock. {UNEXPECTED_CAMERA_TIMING}"
         )
     return segment
 
@@ -1418,8 +1418,8 @@ def _dejittered_offsets(
             raise ValueError(
                 f"{Path(camera_filepath).name}: the arrival times of frames "
                 f"{frame_ind[start]} to {frame_ind[stop - 1]} do not increase "
-                f"with their camera clock (fitted slope {slope:.3g}), so whether "
-                "their camera clock is on PTP time cannot be checked. "
+                f"with their camera clock (fitted slope {slope:.3g}), so their "
+                "camera clock cannot be compared with the .rec clock. "
                 f"{UNEXPECTED_CAMERA_TIMING}"
             )
         offset_s[frames] = hw_timestamps[frames] - (
@@ -1651,10 +1651,9 @@ def _get_ptp_frame_timestamps(
     if is_backwards.any():
         i = int(np.flatnonzero(is_backwards)[0])
         raise ValueError(
-            f"{name}: timing the frames whose camera clock is not on PTP time "
-            f"from the .rec clock makes the frame times go backwards at "
-            f"{int(is_backwards.sum())} frame(s), first from frame "
-            f"{summary.frame_ind[i]} to {summary.frame_ind[i + 1]} "
+            f"{name}: timing the frames from the .rec clock makes the frame "
+            f"times go backwards at {int(is_backwards.sum())} frame(s), first "
+            f"from frame {summary.frame_ind[i]} to {summary.frame_ind[i + 1]} "
             f"({frame_timestamps[i]:.3f} s then {frame_timestamps[i + 1]:.3f} s). "
             f"{UNEXPECTED_CAMERA_TIMING}"
         )
