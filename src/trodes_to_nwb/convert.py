@@ -309,6 +309,24 @@ def _create_nwb(
     logger.info(f"Creating NWB file for session: {session}")
     rec_filepaths = _get_file_paths(session_df, ".rec")
     logger.info(f"\trec_filepaths: {rec_filepaths}")
+
+    # load and check the metadata first: it needs no rec data, so its errors
+    # surface before the rec files are parsed
+    metadata_filepaths = _get_file_paths(session_df, ".yml")
+    if len(metadata_filepaths) != 1:
+        try:
+            raise ValueError("There must be exactly one metadata file per session")
+        except ValueError as e:
+            logger.exception("ERROR:")
+            raise e
+    else:
+        metadata_filepaths = metadata_filepaths[0]
+    logger.info(f"\tmetadata_filepath: {metadata_filepaths}")
+
+    metadata, device_metadata = load_metadata(
+        metadata_filepaths, device_metadata_paths=device_metadata_paths
+    )
+
     check_file_timing(rec_filepaths, logger)
 
     logger.info("CREATING REC DATA ITERATORS")
@@ -327,21 +345,6 @@ def _create_nwb(
     reconfig_header = rec_header
     if header_reconfig_path is not None:
         reconfig_header = read_header(header_reconfig_path)
-
-    metadata_filepaths = _get_file_paths(session_df, ".yml")
-    if len(metadata_filepaths) != 1:
-        try:
-            raise ValueError("There must be exactly one metadata file per session")
-        except ValueError as e:
-            logger.exception("ERROR:")
-            raise e
-    else:
-        metadata_filepaths = metadata_filepaths[0]
-    logger.info(f"\tmetadata_filepath: {metadata_filepaths}")
-
-    metadata, device_metadata = load_metadata(
-        metadata_filepaths, device_metadata_paths=device_metadata_paths
-    )
 
     logger.info("CREATING HARDWARE MAPS")
     # test that yaml and headder are compatible hardware maps

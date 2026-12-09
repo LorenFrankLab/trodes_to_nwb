@@ -4,11 +4,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pandas as pd
+import pytest
+import yaml
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
 
 from trodes_to_nwb.convert import (
+    _create_nwb,
     check_file_timing,
     create_nwbs,
     get_included_device_metadata_paths,
@@ -413,3 +417,52 @@ def test_check_file_timing_parses_header():
         MockRawIO.return_value = mock_io
         check_file_timing(["file.rec"], logger=setup_logger("test", "test.log"))
         mock_io.parse_header.assert_called_once()
+
+
+def _run_create_nwb_with_metadata(tmp_path, monkeypatch, modify, behavior_only):
+    """Run ``_create_nwb`` on a modified sample yaml with rec processing stubbed.
+
+    ``check_file_timing`` and ``RecFileDataChunkIterator`` raise ``RuntimeError``
+    so the test detects whether rec processing starts before the metadata
+    checks.
+    """
+    with open(data_path / "20230622_sample_metadata.yml") as stream:
+        metadata = yaml.safe_load(stream)
+    modify(metadata)
+    metadata_path = tmp_path / "20230622_sample_metadata.yml"
+    metadata_path.write_text(yaml.safe_dump(metadata))
+    session_df = pd.DataFrame(
+        {
+            "full_path": [
+                str(tmp_path / "20230622_sample_01_a1.rec"),
+                str(metadata_path),
+            ],
+            "file_extension": [".rec", ".yml"],
+        }
+    )
+    monkeypatch.chdir(tmp_path)  # the session log file is written to the cwd
+    reached_rec = RuntimeError("rec processing started")
+    with (
+        patch("trodes_to_nwb.convert.check_file_timing", side_effect=reached_rec),
+        patch(
+            "trodes_to_nwb.convert.RecFileDataChunkIterator", side_effect=reached_rec
+        ),
+    ):
+        _create_nwb(
+            ("20230622", "sample"),
+            session_df,
+            device_metadata_paths=[],
+            output_dir=str(tmp_path),
+            behavior_only=behavior_only,
+        )
+
+
+def test_create_nwb_checks_metadata_before_reading_rec_files(tmp_path, monkeypatch):
+    def break_reference(metadata):
+        metadata["tasks"][0]["camera_id"] = [42]
+
+    with pytest.raises(ValueError, match="camera_id 42") as error:
+        _run_create_nwb_with_metadata(
+            tmp_path, monkeypatch, break_reference, behavior_only=False
+        )
+    assert str(tmp_path / "20230622_sample_metadata.yml") in str(error.value)
