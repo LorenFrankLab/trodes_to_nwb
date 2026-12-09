@@ -64,3 +64,11 @@
 | AP from Bregma |
 | DV to Cortical Surface |
 | Units | file.electrode_groups[Name].units | Distance units defining positioning | _str_|
+
+## Cross-reference rules
+
+`load_metadata` checks these after schema validation. Any violation raises one `ValueError` that names the yaml file and lists every problem; there is no option to skip it, since each would otherwise fail (or write wrong links) later in the conversion.
+
+- `electrode_groups` ids, `ntrode_electrode_group_channel_map` `ntrode_id`s and `cameras` ids are each unique.
+- Every electrode group has at least one `ntrode_electrode_group_channel_map` entry, and every entry's `electrode_group_id` is a defined electrode group. Skipped for `behavior_only` conversions, where the ntrode map is empty and electrode groups are not written.
+- Every `camera_id` in `tasks`, `associated_video_files` and `fs_gui_yamls` is a defined camera id. For `fs_gui_yamls` this applies even when no speed or spatial filter uses the camera.
