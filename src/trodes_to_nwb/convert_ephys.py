@@ -3,7 +3,9 @@ into an NWB ElectricalSeries object. Includes a DataChunkIterator for efficient 
 """
 
 import logging
+from pathlib import Path
 from warnings import warn
+from xml.etree import ElementTree
 
 import numpy as np
 from hdmf.backends.hdf5 import H5DataIO
@@ -344,6 +346,58 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         return np.dtype("int16")
 
 
+def get_raw_scaling_to_uv(
+    spike_config: ElementTree.Element, metadata: dict, recfile: str | Path
+) -> float:
+    """Return the factor that converts raw ephys samples to microvolts.
+
+    The .rec header's ``rawScalingToUv`` is used when present. The metadata
+    YAML's ``raw_data_to_volts`` is only needed for older .rec files whose
+    header lacks it.
+
+    Parameters
+    ----------
+    spike_config : ElementTree.Element
+        ``SpikeConfiguration`` element of the .rec header.
+    metadata : dict
+        Metadata from the YAML file.
+    recfile : str or Path
+        Path of the .rec file the header came from, used in messages.
+
+    Returns
+    -------
+    float
+        Microvolts per raw sample unit.
+
+    Raises
+    ------
+    ValueError
+        If the header has no ``rawScalingToUv`` and the metadata has no
+        ``raw_data_to_volts``.
+    """
+    yaml_volts = metadata.get("raw_data_to_volts")
+    header_uv = spike_config[0].attrib.get("rawScalingToUv")
+    if header_uv is None:
+        if yaml_volts is None:
+            raise ValueError(
+                f"{recfile}: the .rec header has no rawScalingToUv, so the "
+                "metadata YAML must set raw_data_to_volts (volts per raw sample "
+                "unit, e.g. 1.95e-07 for Intan headstages)."
+            )
+        return yaml_volts * MICROVOLTS_PER_VOLT
+
+    header_uv = float(header_uv)
+    if yaml_volts is not None and not np.isclose(
+        yaml_volts * MICROVOLTS_PER_VOLT, header_uv
+    ):
+        logging.getLogger("convert").warning(
+            f"{recfile}: ignoring metadata raw_data_to_volts={yaml_volts}; "
+            f"using the .rec header's rawScalingToUv={header_uv} "
+            f"({header_uv / MICROVOLTS_PER_VOLT} V)."
+        )
+    return header_uv
+
+
 def add_raw_ephys(
     nwbfile: NWBFile,
     recfile: list[str],
@@ -374,13 +428,9 @@ def add_raw_ephys(
     ]
     # get conversion factor from rec file
     rec_header = convert_rec_header.read_header(recfile[0])
-    spike_config = rec_header.find("SpikeConfiguration")
-    if "rawScalingToUv" in spike_config[0].attrib:
-        conversion = float(spike_config[0].attrib["rawScalingToUv"])
-    else:
-        conversion = (
-            metadata["raw_data_to_volts"] * MICROVOLTS_PER_VOLT
-        )  # Use metadata-provided conversion if not available in rec file
+    conversion = get_raw_scaling_to_uv(
+        rec_header.find("SpikeConfiguration"), metadata or {}, recfile[0]
+    )
 
     # make the data iterator
     rec_dci = RecFileDataChunkIterator(

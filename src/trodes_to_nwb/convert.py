@@ -16,7 +16,11 @@ from datetime import datetime
 
 from trodes_to_nwb.convert_analog import add_analog_data
 from trodes_to_nwb.convert_dios import add_dios
-from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
+from trodes_to_nwb.convert_ephys import (
+    RecFileDataChunkIterator,
+    add_raw_ephys,
+    get_raw_scaling_to_uv,
+)
 from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_optogenetics import add_optogenetic_epochs, add_optogenetics
 from trodes_to_nwb.convert_position import add_associated_video_files, add_position
@@ -342,6 +346,12 @@ def _create_nwb(
     metadata, device_metadata = load_metadata(
         metadata_filepaths, device_metadata_paths=device_metadata_paths
     )
+
+    if not behavior_only:
+        # fail before the slow video copy if no ephys scaling is available
+        get_raw_scaling_to_uv(
+            rec_header.find("SpikeConfiguration"), metadata, rec_filepaths[0]
+        )
 
     logger.info("CREATING HARDWARE MAPS")
     # test that yaml and headder are compatible hardware maps

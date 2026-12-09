@@ -1,10 +1,13 @@
+import logging
 import os
+from xml.etree import ElementTree
 
 import numpy as np
 import pynwb
+import pytest
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
-from trodes_to_nwb.convert_ephys import add_raw_ephys
+from trodes_to_nwb.convert_ephys import add_raw_ephys, get_raw_scaling_to_uv
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
 
@@ -250,3 +253,42 @@ def test_add_raw_ephys_two_epoch():
             )
 
     os.remove(filename)
+
+
+def _spike_config(raw_scaling_to_uv: str | None) -> ElementTree.Element:
+    attrib = {"id": "1"}
+    if raw_scaling_to_uv is not None:
+        attrib["rawScalingToUv"] = raw_scaling_to_uv
+    spike_config = ElementTree.Element("SpikeConfiguration")
+    ElementTree.SubElement(spike_config, "SpikeNTrode", attrib)
+    return spike_config
+
+
+def test_raw_scaling_from_header_without_yaml_value():
+    assert get_raw_scaling_to_uv(_spike_config("0.195"), {}, "a.rec") == 0.195
+
+
+def test_raw_scaling_falls_back_to_yaml():
+    metadata = {"raw_data_to_volts": 1.95e-7}
+    scaling = get_raw_scaling_to_uv(_spike_config(None), metadata, "a.rec")
+    assert scaling == pytest.approx(0.195)
+
+
+def test_raw_scaling_missing_everywhere_raises_naming_file():
+    with pytest.raises(ValueError, match=r"old\.rec.*raw_data_to_volts"):
+        get_raw_scaling_to_uv(_spike_config(None), {}, "old.rec")
+
+
+def test_raw_scaling_header_wins_and_warns_on_yaml_mismatch(caplog):
+    metadata = {"raw_data_to_volts": 1.0}
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        scaling = get_raw_scaling_to_uv(_spike_config("0.195"), metadata, "a.rec")
+    assert scaling == 0.195
+    assert "raw_data_to_volts" in caplog.text
+
+
+def test_raw_scaling_matching_yaml_value_does_not_warn(caplog):
+    metadata = {"raw_data_to_volts": 1.95e-7}
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        get_raw_scaling_to_uv(_spike_config("0.19500000000000001"), metadata, "a.rec")
+    assert caplog.text == ""
