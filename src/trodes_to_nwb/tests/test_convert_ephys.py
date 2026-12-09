@@ -505,13 +505,14 @@ def test_garbage_tail_that_flips_the_fit_names_garbage(
     assert "#272" not in message
 
 
-def _write_rec_with_corrupt_blocks(path, blocks):
+def _write_rec_with_corrupt_blocks(path, blocks, bad_sync_only=()):
     """Write a .rec whose packets in ``blocks`` were overwritten in place.
 
     The packets of each block ``(start, stop)`` get a bad sync byte and
     garbage Trodes timestamps and SysClock, as in lab files. The other packets
     count on as if the blocks were intact. The garbage pulls the SysClock fit
-    to a negative slope, so time steps back from the first sample on.
+    to a negative slope, so time steps back from the first sample on. The
+    packets at ``bad_sync_only`` get a bad sync byte but keep their clocks.
     """
     counter = 1000 + np.arange(N_PACKETS)
     sys_clock_ns = SYS_CLOCK_START_NS + counter * 1_000_000_000 // SAMPLING_RATE
@@ -521,7 +522,10 @@ def _write_rec_with_corrupt_blocks(path, blocks):
     )
     sys_clock_ns[corrupt] = GARBAGE_SYS_CLOCK_NS
     return _write_rec(
-        path, counter, sys_clock_ns=sys_clock_ns, bad_sync_packets=corrupt
+        path,
+        counter,
+        sys_clock_ns=sys_clock_ns,
+        bad_sync_packets=list(corrupt) + list(bad_sync_only),
     )
 
 
@@ -548,6 +552,35 @@ def test_corrupt_blocks_near_end_of_file_are_not_called_a_garbage_tail(tmp_path)
     assert "#169" not in message
     # the step at sample 0 is an artifact of the distorted fit
     assert "sample 0" not in message
+
+
+@pytest.mark.parametrize(
+    "edge_packet, packets",
+    [
+        pytest.param(225, "220-225", id="last_packet"),
+        pytest.param(219, "219-224", id="first_packet"),
+    ],
+)
+def test_corrupt_block_includes_edge_packet_with_intact_clocks(
+    tmp_path, edge_packet, packets
+):
+    # as packet 1438392 of SC157: the overwrite ended partway through the
+    # packet, so its sync byte is garbage but its Trodes timestamp and
+    # SysClock are intact
+    path = _write_rec_with_corrupt_blocks(
+        tmp_path / "20230622_sample_01_a1.rec",
+        [(220, 225)],
+        bad_sync_only=[edge_packet],
+    )
+
+    with pytest.raises(ValueError) as error:
+        _iterator([path])
+
+    message = str(error.value)
+    print(message)
+    assert "6 packet(s) in 1 block(s)" in message
+    assert f"packet(s) {packets} " in message
+    assert "overwritten in place" in message
 
 
 def test_corrupt_block_early_in_file_is_not_called_a_wrap(tmp_path):
@@ -766,6 +799,9 @@ def mixed_rec(tmp_path_factory):
     # a garbage packet with a valid sync byte inside a block
     counter[520] = 7
     bad_sync.remove(520)
+    # packets next to blocks with a bad sync byte but an intact counter, in
+    # the readers before (499) and after (1028) a split
+    bad_sync += [499, 1028]
     # a garbage block after which the counter jumps: only its sync bytes
     # show it is corrupt
     counter[2600:2603] = rng.integers(0, 2**32, 3)
@@ -802,7 +838,15 @@ def test_corrupt_blocks_from_recorded_steps_match_full_read(
     blocks = convert_ephys._find_corrupt_blocks(iterator.neo_io, iterator.n_time)
 
     expected = _naive_corrupt_blocks(mixed_rec)
-    assert [start for start, _, _ in expected] == [0, 100, 500, 1023, 1500, 2047, 2600]
+    assert [(start, stop) for start, stop, _ in expected] == [
+        (0, 3),
+        (100, 101),
+        (499, 540),
+        (1023, 1029),
+        (1500, 1501),
+        (2047, 2049),
+        (2600, 2603),
+    ]
     assert blocks == expected
 
 

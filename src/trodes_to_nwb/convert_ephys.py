@@ -45,6 +45,9 @@ GARBAGE_TAIL_FRACTION = 0.01
 TRODES_TIMESTAMP_PERIOD = 2**32  # the uint32 Trodes counter wraps here
 SYNC_BYTE = 0x55  # first byte of every valid packet
 N_CORRUPT_BLOCKS_SHOWN = 5  # corrupt blocks listed in an error message
+# packets on either side of a corrupt block whose sync bytes are read; a
+# block's edge packets can keep an intact Trodes timestamp
+N_EDGE_SYNC_PACKETS = 2
 
 
 def _count_timestamp_steps(
@@ -212,6 +215,31 @@ def _sync_byte_is_bad(
     return False
 
 
+def _counter_at(
+    readers: list[SpikeGadgetsRawIO], sample_starts: np.ndarray, sample: int
+) -> int:
+    """Trodes timestamp of one sample of a file.
+
+    Parameters
+    ----------
+    readers : list of SpikeGadgetsRawIO
+        The consecutive readers of one file, in order.
+    sample_starts : np.ndarray, shape (n_readers + 1,)
+        Index of each reader's first sample in the file, then the file's
+        number of samples.
+    sample : int
+        Sample of the file.
+
+    Returns
+    -------
+    int
+        The sample's Trodes timestamp.
+    """
+    i = int(np.searchsorted(sample_starts, sample, side="right")) - 1
+    local = sample - int(sample_starts[i])
+    return int(readers[i].get_analogsignal_timestamps(local, local + 1)[0])
+
+
 def _file_packet(
     readers: list[SpikeGadgetsRawIO], sample_starts: np.ndarray, sample: int
 ) -> int:
@@ -263,15 +291,19 @@ def _find_corrupt_blocks(
 
     Uses the irregular steps of the Trodes timestamp that the readers recorded
     when their timestamps were read, so it does not read the file again. It
-    reads only the boundaries between the readers and the sync bytes of runs
-    that the Trodes timestamp alone does not show to be corrupt.
+    reads only the boundaries between the readers, the sync bytes of runs
+    that the Trodes timestamp alone does not show to be corrupt, and the sync
+    bytes of up to ``N_EDGE_SYNC_PACKETS`` packets on either side of each run.
+    A block extends over those with a bad sync byte: an overwrite can start
+    or end partway through a packet and leave its Trodes timestamp intact.
 
-    Limitations: a corrupt packet whose garbage Trodes timestamp happens to be
-    exactly one tick from a neighbor's (a chance of about 2**-32) is taken as
-    in sequence, so it is missed or splits its block. Its own timestamp is
-    then not wrong, but its samples are. And it can only run if the readers
-    read their timestamps: with timestamps passed to the iterator, they have
-    no record of the steps, and no corrupt packets are looked for.
+    Limitations: a corrupt packet whose Trodes timestamp is in sequence, as
+    an intact one or as garbage that happens to be one tick from a
+    neighbor's, is found only within ``N_EDGE_SYNC_PACKETS`` packets of a
+    run. Its timestamp is then not wrong, but its samples are. And this can
+    only run if the readers read their timestamps: with timestamps passed to
+    the iterator, they have no record of the steps, and no corrupt packets
+    are looked for.
 
     Parameters
     ----------
@@ -325,18 +357,55 @@ def _find_corrupt_blocks(
         - before[np.searchsorted(steps, np.maximum(starts - 1, 0))]
     )
     is_corrupt = (starts > 0) & ((resume == stops - starts + 1) | (resume == 1))
-    for i in np.flatnonzero(~is_corrupt):
-        is_corrupt[i] = _sync_byte_is_bad(readers, sample_starts, starts[i], stops[i])
-    return [
-        (
-            _file_packet(readers, sample_starts, int(start)),
-            _file_packet(readers, sample_starts, int(stop) - 1) + 1,
-            int(ticks) if start > 0 else None,
+
+    def sync_is_bad(start: int, stop: int) -> bool:
+        return _sync_byte_is_bad(readers, sample_starts, start, stop)
+
+    blocks = []  # [start, stop, resume or -1 if it must be read]
+    for start, stop, ticks, corrupt in zip(starts, stops, resume, is_corrupt):
+        # an overwrite can start or end partway through a packet, leaving its
+        # Trodes timestamp intact but not its sync byte
+        block_start, block_stop = int(start), int(stop)
+        while (
+            start - block_start < N_EDGE_SYNC_PACKETS
+            and block_start > 0
+            and sync_is_bad(block_start - 1, block_start)
+        ):
+            block_start -= 1
+        while (
+            block_stop - stop < N_EDGE_SYNC_PACKETS
+            and block_stop < n_samples
+            and sync_is_bad(block_stop, block_stop + 1)
+        ):
+            block_stop += 1
+        extended = (block_start, block_stop) != (start, stop)
+        if not (corrupt or extended or sync_is_bad(int(start), int(stop))):
+            continue
+        ticks = -1 if extended else int(ticks)
+        if blocks and block_start <= blocks[-1][1]:
+            block_start = blocks.pop()[0]
+            ticks = -1
+        blocks.append([block_start, block_stop, ticks])
+
+    result = []
+    for start, stop, ticks in blocks:
+        if stop == n_samples:  # extended to the end of the file
+            continue
+        if start == 0:
+            ticks = None
+        elif ticks == -1:
+            ticks = (
+                _counter_at(readers, sample_starts, stop)
+                - _counter_at(readers, sample_starts, start - 1)
+            ) % TRODES_TIMESTAMP_PERIOD
+        result.append(
+            (
+                _file_packet(readers, sample_starts, start),
+                _file_packet(readers, sample_starts, stop - 1) + 1,
+                ticks,
+            )
         )
-        for start, stop, ticks in zip(
-            starts[is_corrupt], stops[is_corrupt], resume[is_corrupt]
-        )
-    ]
+    return result
 
 
 def _corruption_hint(filename: str, blocks: list[tuple[int, int, int | None]]) -> str:
