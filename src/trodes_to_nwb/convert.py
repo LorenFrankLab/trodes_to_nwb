@@ -19,11 +19,7 @@ from trodes_to_nwb.convert_dios import add_dios
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
 from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_optogenetics import add_optogenetic_epochs, add_optogenetics
-from trodes_to_nwb.convert_position import (
-    add_associated_video_files,
-    add_position,
-    epochs_with_camera,
-)
+from trodes_to_nwb.convert_position import add_associated_video_files, add_position
 from trodes_to_nwb.convert_rec_header import (
     add_header_device,
     detect_ptp_from_header,
@@ -126,8 +122,7 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
     has a different date or animal and was grouped into another session.
 
     If the session has exactly one metadata file, also checks that the files
-    in its ``associated_files`` exist and that every epoch with a camera (see
-    `epochs_with_camera`) has a ``.videoPositionTracking`` file.
+    in its ``associated_files`` exist.
 
     Parameters
     ----------
@@ -141,7 +136,7 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
     ValueError
         If an epoch has position or video files but no ``.rec`` file.
     FileNotFoundError
-        If an associated file or a position tracking file is missing.
+        If an associated file is missing.
     """
     data_df = session_df[session_df.file_extension != ".yml"]
     rec_epochs = data_df.epoch[data_df.file_extension == ".rec"]
@@ -162,19 +157,6 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
         return  # _create_nwb raises for a missing or ambiguous metadata file
     metadata, _ = load_metadata(metadata_paths[0], device_metadata_paths=[])
     check_associated_files(metadata)
-    tracking_epochs = data_df.epoch[data_df.file_extension == ".videoPositionTracking"]
-    data_epochs = {int(epoch) for epoch in data_df.epoch}
-    missing = sorted(
-        (epochs_with_camera(metadata) & data_epochs)
-        - {int(epoch) for epoch in tracking_epochs}
-    )
-    if missing:
-        raise FileNotFoundError(
-            f"Session {session}: the metadata {metadata_paths[0]} lists a camera "
-            f"for epoch(s) {missing}, but they have no .videoPositionTracking "
-            "file. Epochs recorded without position tracking (e.g. sleep) must "
-            "not list a camera."
-        )
 
 
 def check_file_timing(filepaths: list[str], logger: logging.Logger):

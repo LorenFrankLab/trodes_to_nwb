@@ -313,15 +313,31 @@ def _sample_position_inputs():
     return nwbfile, metadata
 
 
-def test_add_position_raises_when_camera_epoch_has_no_tracking():
+def test_add_position_skips_epoch_without_tracking(caplog):
+    # epoch 2 lists camera 1 in the metadata but has no position tracking
+    # file, as when video is tracked later with DLC
     path_df = get_file_info(data_path)
-    # epoch 2 lists camera 1 in the metadata; drop its position tracking file
     session_df = path_df[
         (path_df.animal == "sample")
         & ~((path_df.epoch == 2) & (path_df.file_extension == ".videoPositionTracking"))
     ]
     nwbfile, metadata = _sample_position_inputs()
-    with pytest.raises(FileNotFoundError, match="camera for epoch 2"):
+    with caplog.at_level("INFO", logger="convert"):
+        add_position(nwbfile, metadata, session_df)
+    assert "No .videoPositionTracking file for epoch 2" in caplog.text
+    assert set(nwbfile.processing["position_frame_index"].data_interfaces) == {
+        "series_1"
+    }
+
+
+def test_add_position_raises_when_tracking_has_no_hw_sync():
+    path_df = get_file_info(data_path)
+    session_df = path_df[
+        (path_df.animal == "sample")
+        & ~((path_df.epoch == 2) & (path_df.file_extension == ".cameraHWSync"))
+    ]
+    nwbfile, metadata = _sample_position_inputs()
+    with pytest.raises(FileNotFoundError, match="No .cameraHWSync file matches"):
         add_position(nwbfile, metadata, session_df)
 
 

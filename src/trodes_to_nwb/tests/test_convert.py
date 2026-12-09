@@ -471,19 +471,10 @@ def test_create_nwbs_raises_for_misdated_rec(tmp_path):
 
 
 @pytest.mark.parametrize("n_workers", [1, 2])
-def test_create_nwbs_raises_for_missing_position_tracking(tmp_path, n_workers):
-    # the metadata lists camera 1 for epoch 2 (wtrack task); with n_workers > 1
-    # the check must run before the work is handed to workers
-    missing = "20230622_sample_02_a1.1.videoPositionTracking"
-    data_dir = _sample_session_dir(tmp_path, drop=(missing,))
-    with pytest.raises(FileNotFoundError, match=r"camera for epoch\(s\) \[2\]"):
-        _create_sample_nwbs(data_dir, tmp_path, n_workers=n_workers)
-    assert not list(tmp_path.glob("*.nwb"))
-
-
-def test_create_nwbs_raises_for_missing_associated_file(tmp_path):
+def test_create_nwbs_raises_for_missing_associated_file(tmp_path, n_workers):
+    # with n_workers > 1 the check must run before the work is handed to workers
     data_dir = _sample_session_dir(tmp_path)
     (data_dir / "associated2.txt").unlink()
     with pytest.raises(FileNotFoundError, match="associated2.txt"):
-        _create_sample_nwbs(data_dir, tmp_path)
+        _create_sample_nwbs(data_dir, tmp_path, n_workers=n_workers)
     assert not list(tmp_path.glob("*.nwb"))
