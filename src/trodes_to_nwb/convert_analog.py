@@ -348,7 +348,7 @@ def add_analog_data(
                     f"{schedule_groups}; all axes of a sensor must be sampled "
                     "together."
                 )
-            data_parts, time_parts = [], []
+            data_parts, time_parts, part_files = [], [], []
             for file_index, neo_io in enumerate(neo_ios):
                 file_data, update_indices = (
                     neo_io.get_analogsignal_multiplexed_decimated(channel_names)
@@ -358,6 +358,7 @@ def add_analog_data(
                     time_parts.append(
                         shared_timestamps[file_start[file_index] + update_indices]
                     )
+                    part_files.append(neo_io.filename)
             if not data_parts:
                 logger.warning(
                     "Headstage sensor '%s' (%s) has no sampled data (disabled); "
@@ -369,13 +370,17 @@ def add_analog_data(
             if sensor_type == "other":
                 _warn_other_channels(channel_names, logger)
             sensor_timestamps = np.concatenate(time_parts)
-            # The continuous (ECU) path inherits the iterator's monotonicity
-            # check; the decimated path builds its own timestamps, check here.
-            if np.any(np.diff(sensor_timestamps) <= 0):
-                logger.warning(
-                    "Decimated timestamps for headstage sensor '%s' are not "
-                    "strictly increasing (clock regression at a file boundary?).",
-                    sensor_type,
+            # The decimated path builds its own timestamps, so check them here.
+            not_increasing = np.flatnonzero(np.diff(sensor_timestamps) <= 0)
+            if not_increasing.size:
+                sample = not_increasing[0] + 1
+                part_end = np.cumsum([part.size for part in time_parts])
+                bad_file = part_files[np.searchsorted(part_end, sample, side="right")]
+                raise ValueError(
+                    f"{bad_file}: decimated timestamps for headstage sensor "
+                    f"'{sensor_type}' are not strictly increasing (sample {sample}: "
+                    f"{sensor_timestamps[sample - 1]} -> {sensor_timestamps[sample]} "
+                    "s); is the clock regressing at a file boundary?"
                 )
             nwbfile.add_acquisition(
                 pynwb.TimeSeries(

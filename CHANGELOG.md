@@ -35,8 +35,9 @@
   decimated back to their true rate using the per-packet update flags and
   stored with explicit `timestamps`. All axes of a sensor must share one
   update schedule (`interleavedDataIDByte`/`Bit`), and so one timestamps
-  vector; if they do not, conversion raises a `ValueError` naming the file. A
-  sensor that never updates (disabled) is omitted with a warning. ECU analog inputs, which
+  vector; if they do not, conversion raises a `ValueError` naming the file, as
+  it does if a sensor's timestamps are not strictly increasing. A sensor that
+  never updates (disabled) is omitted with a warning. ECU analog inputs, which
   are genuinely continuous, remain at the full acquisition rate and lazy/chunked.
 - Reading the continuous ECU analog streams no longer materializes the
   whole-file sample-and-held multiplexed array (a memory regression): the ECU

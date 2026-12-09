@@ -56,7 +56,8 @@ class _FakeNeoIO:
         SpikeGadgetsRawIO.group_multiplexed_channels_by_schedule
     )
 
-    def __init__(self, multiplexed_ids, decimated):
+    def __init__(self, multiplexed_ids, decimated, filename="fake.rec"):
+        self.filename = filename
         self.multiplexed_channel_xml = {
             name: _FakeMuxChannel(0, 0) for name in multiplexed_ids
         }
@@ -349,6 +350,41 @@ def test_add_analog_data_multifile_decimation_synthetic(monkeypatch):
     expected_idx = np.concatenate([i0, i1 + n0])
     assert (acc.timestamps[:] == timestamps[expected_idx]).all()
     assert np.all(np.diff(acc.timestamps[:]) > 0)
+
+
+def test_decimated_timestamps_going_backwards_raise(monkeypatch):
+    """Synthetic 2-file: a clock that restarts at the file boundary raises.
+
+    The error names the rec file whose samples go back in time.
+    """
+    accel = ["Headstage_AccelX", "Headstage_AccelY", "Headstage_AccelZ"]
+    n0, n1 = 100, 80
+    # the second file's clock restarts below the first file's last timestamp
+    timestamps = np.concatenate([np.arange(n0), np.arange(n1)]) * 0.001
+    fake = _patch_analog_source(
+        monkeypatch,
+        ["ECU_Ain1"],
+        accel,
+        np.zeros((n0 + n1, 1), dtype=np.int16),
+        timestamps,
+    )
+    fake.n_time = [n0, n1]
+    fake.neo_io = [
+        _FakeNeoIO(
+            accel,
+            {tuple(accel): (np.ones((2, 3), dtype=np.int16), np.array([10, 90]))},
+            filename="a.rec",
+        ),
+        _FakeNeoIO(
+            accel,
+            {tuple(accel): (np.ones((2, 3), dtype=np.int16), np.array([5, 35]))},
+            filename="b.rec",
+        ),
+    ]
+    nwbfile = _make_minimal_nwbfile()
+    with pytest.raises(ValueError, match=r"b\.rec.*accelerometer.*strictly increasing"):
+        add_analog_data(nwbfile, ["a.rec", "b.rec"])
+    assert "accelerometer" not in nwbfile.acquisition
 
 
 def test_metadata_cannot_relabel_scaled_sensor(monkeypatch):
