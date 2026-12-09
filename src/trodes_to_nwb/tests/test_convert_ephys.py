@@ -268,6 +268,7 @@ def _write_rec(
     has_sys_clock=True,
     sys_clock_true_counter=None,
     sys_clock_ns=None,
+    bad_sync_packets=(),
 ):
     """Write a small .rec with the sample's header and first packets.
 
@@ -279,6 +280,7 @@ def _write_rec(
     to set each packet's SysClock directly.
     With ``has_sys_clock=False`` the header's SysClock device is renamed, so
     the packet layout is unchanged but the converter sees no SysClock.
+    The packets at ``bad_sync_packets`` get a sync byte other than 0x55.
     """
     io = SpikeGadgetsRawIO(filename=str(SAMPLE_REC))
     io.parse_header()
@@ -310,6 +312,7 @@ def _write_rec(
     packets[:, sys_byte : sys_byte + 8] = (
         np.asarray(sys_clock_ns).astype("<i8").view(np.uint8).reshape(-1, 8)
     )
+    packets[list(bad_sync_packets), 0] = 0xDE
     if not has_sys_clock:
         header = content[:header_size].replace(b'name="SysClock"', b'name="NoClock"')
         content[:header_size] = header.ljust(header_size)
@@ -465,8 +468,11 @@ GARBAGE_SYS_CLOCK_NS = 100_000_000_000_000_000
 # split at 299: the file's last reader holds only the last packet, so the
 # tail is read across two readers
 @pytest.mark.parametrize("max_iterator_size", [N_PACKETS, N_PACKETS - 1])
+# garbage packets in lab files have a bad sync byte; it must not make the
+# tail look like corruption inside the file
+@pytest.mark.parametrize("bad_sync", [False, True])
 def test_garbage_tail_that_flips_the_fit_names_garbage(
-    tmp_path, monkeypatch, garbage_counter, max_iterator_size
+    tmp_path, monkeypatch, garbage_counter, max_iterator_size, bad_sync
 ):
     # garbage SysClock in the last 1% of packets makes the fit's slope
     # negative, so time steps back from the first sample on
@@ -476,7 +482,10 @@ def test_garbage_tail_that_flips_the_fit_names_garbage(
     sys_clock_ns = SYS_CLOCK_START_NS + counter * 1_000_000_000 // SAMPLING_RATE
     sys_clock_ns[-3:] = GARBAGE_SYS_CLOCK_NS
     path = _write_rec(
-        tmp_path / "20230622_sample_01_a1.rec", counter, sys_clock_ns=sys_clock_ns
+        tmp_path / "20230622_sample_01_a1.rec",
+        counter,
+        sys_clock_ns=sys_clock_ns,
+        bad_sync_packets=range(N_PACKETS - 3, N_PACKETS) if bad_sync else (),
     )
 
     with pytest.raises(ValueError) as error:
@@ -487,6 +496,111 @@ def test_garbage_tail_that_flips_the_fit_names_garbage(
     assert f"inside {path}" in message
     assert "sample 0 is at" in message
     assert "garbage packets (issue #235)" in message
+    assert "#169" not in message
+    assert "#272" not in message
+
+
+def _write_rec_with_corrupt_blocks(path, blocks):
+    """Write a .rec whose packets in ``blocks`` were overwritten in place.
+
+    The packets of each block ``(start, stop)`` get a bad sync byte and
+    garbage Trodes timestamps and SysClock, as in lab files. The other packets
+    count on as if the blocks were intact. The garbage pulls the SysClock fit
+    to a negative slope, so time steps back from the first sample on.
+    """
+    counter = 1000 + np.arange(N_PACKETS)
+    sys_clock_ns = SYS_CLOCK_START_NS + counter * 1_000_000_000 // SAMPLING_RATE
+    corrupt = np.concatenate([np.arange(start, stop) for start, stop in blocks])
+    counter[corrupt] = np.random.default_rng(0).integers(
+        2**31, 2**32, size=len(corrupt)
+    )
+    sys_clock_ns[corrupt] = GARBAGE_SYS_CLOCK_NS
+    return _write_rec(
+        path, counter, sys_clock_ns=sys_clock_ns, bad_sync_packets=corrupt
+    )
+
+
+def test_corrupt_blocks_near_end_of_file_are_not_called_a_garbage_tail(tmp_path):
+    # the SC157 shape (issue #272): blocks overwritten in place late in the
+    # file, the last in its last 1% of packets, with valid packets after it
+    path = _write_rec_with_corrupt_blocks(
+        tmp_path / "20230622_sample_01_a1.rec", [(220, 225), (295, 298)]
+    )
+
+    with pytest.raises(ValueError) as error:
+        _iterator([path])
+
+    message = str(error.value)
+    print(message)
+    assert f"first inside {path}" in message
+    assert f"{path} is corrupted inside, not only at its end" in message
+    assert "8 packet(s) in 2 block(s)" in message
+    assert "packet(s) 220-224, 295-297" in message
+    assert "overwritten in place" in message
+    assert "#272" in message
+    assert "#235" not in message
+    assert "probably ends in garbage" not in message
+    assert "#169" not in message
+    # the step at sample 0 is an artifact of the distorted fit
+    assert "sample 0" not in message
+
+
+def test_corrupt_block_early_in_file_is_not_called_a_wrap(tmp_path):
+    path = _write_rec_with_corrupt_blocks(
+        tmp_path / "20230622_sample_01_a1.rec", [(20, 25)]
+    )
+
+    with pytest.raises(ValueError) as error:
+        _iterator([path])
+
+    message = str(error.value)
+    print(message)
+    assert f"{path} is corrupted inside, not only at its end" in message
+    assert "5 packet(s) in 1 block(s)" in message
+    assert "packet(s) 20-24" in message
+    assert "#272" in message
+    assert "wrap" not in message
+    assert "negative slope" not in message
+    assert "#169" not in message
+
+
+@pytest.mark.parametrize(
+    "counter_after, how",
+    [
+        # the packet was overwritten: the counter after it is 2 past the one
+        # before it
+        pytest.param(1226, "overwritten in place", id="in_place"),
+        # the packet was inserted: the counter continues from the one before
+        pytest.param(1225, "inserted", id="inserted"),
+    ],
+)
+def test_single_out_of_sequence_packet_is_named(tmp_path, counter_after, how):
+    # the SC57 shape (issue #272): one packet with a valid sync byte whose
+    # counter is 80,001 ticks ahead, then the counter goes on from before it
+    counter = np.concatenate(
+        [
+            1000 + np.arange(225),
+            [1224 + 80_001],
+            counter_after + np.arange(N_PACKETS - 226),
+        ]
+    )
+    path = _write_rec(
+        tmp_path / "20230622_sample_01_a1.rec",
+        counter,
+        sys_clock_true_counter=1000 + np.arange(N_PACKETS),
+    )
+
+    with pytest.raises(ValueError) as error:
+        _iterator([path])
+
+    message = str(error.value)
+    print(message)
+    assert f"{path} is corrupted inside, not only at its end" in message
+    assert "1 packet(s) in 1 block(s)" in message
+    assert "packet(s) 225 " in message
+    assert how in message
+    assert "#272" in message
+    assert "#235" not in message
     assert "#169" not in message
 
 
