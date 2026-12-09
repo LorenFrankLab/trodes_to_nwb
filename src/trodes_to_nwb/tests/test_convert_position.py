@@ -460,37 +460,85 @@ def test_add_associated_video_files_non_ptp_camera_clock(non_ptp_session):
             assert np.mean((timestamps >= start) & (timestamps <= stop)) > 0.99
 
 
-def test_add_associated_video_files_non_ptp_system_clock(non_ptp_session):
-    """Camera HWTimestamp already on the system (Unix) clock without PTP: the
-    timestamps are HWTimestamp, as before, even though the header has no PTP."""
+# A non-PTP camera clock set to wall time but not to the system clock, as on
+# SC127 (20250922: 13.9 s behind SysClock, drifting about 0.5 s/day).
+WALL_CLOCK_OFFSET_S = -14.0
+WALL_CLOCK_DRIFT = 5e-5  # 50 ppm: 74 ms over epoch 1, several frame periods
+
+
+def test_add_associated_video_files_non_ptp_wall_clock_offset(non_ptp_session):
+    """A camera HWTimestamp that looks like system time (inside the epoch) but
+    is 14 s off and drifting is not trusted: the video is mapped onto the
+    system clock, not left 14 s off."""
     session_dir, metadata, video_dir = non_ptp_session
     with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "r", load_namespaces=True) as io:
         nwbfile = io.read()
-        expected = {}
+        session_df = get_file_info(session_dir)
+        kwargs = _non_ptp_kwargs(nwbfile)
+        add_position(nwbfile, metadata, session_df, **kwargs)
+        true_times = {}
         for epoch, stem in GINNY_VIDEOS.items():
             path = session_dir / f"{stem}{HW_SYNC_SUFFIX}"
             data = read_trodes_datafile(path)["data"]
-            # shift the camera clock so that its frames are centred on the epoch
+            # True frame times: ginny's own camera clock (a linear clock near
+            # 1970) mapped onto the position timestamps of its frames.
+            camera_ns = data["HWTimestamp"][:, 0].astype(np.int64)
+            camera_time = (camera_ns - camera_ns[0]) / 1e9
+            position_frames = nwbfile.processing["position_frame_index"][
+                f"series_{epoch}"
+            ]
+            slope, intercept = np.polyfit(
+                camera_time[np.asarray(position_frames.data)],
+                np.asarray(position_frames.timestamps),
+                1,
+            )
+            true_time = intercept + slope * camera_time
+            # Replace the camera clock by an offset, drifting wall clock.
+            wall_time = (
+                true_time
+                + WALL_CLOCK_OFFSET_S
+                + WALL_CLOCK_DRIFT * (true_time - true_time[0])
+            )
             start, stop = _epoch_interval(nwbfile, epoch)
-            shift = int((start + stop) / 2 * 1e9) - int(np.median(data["HWTimestamp"]))
-            data["HWTimestamp"] += np.uint64(shift)
+            assert start < np.median(wall_time) < stop
+            data["HWTimestamp"][:, 0] = np.round(wall_time * 1e9).astype(np.uint64)
             path.unlink()
             _write_camera_hw_sync(data_path / path.name, path, data)
-            expected[stem] = np.squeeze(data["HWTimestamp"]).astype(np.float64) / 1e9
+            true_times[epoch] = true_time
 
         add_associated_video_files(
-            nwbfile,
-            metadata,
-            get_file_info(session_dir),
-            str(video_dir),
-            **_non_ptp_kwargs(nwbfile),
+            nwbfile, metadata, session_df, str(video_dir), **kwargs
         )
-        for stem, hw_timestamps in expected.items():
-            timestamps = nwbfile.processing["video_files"]["video"][
-                f"{stem}.h264"
-            ].timestamps
-            assert timestamps.dtype == np.float64
-            assert timestamps.tobytes() == hw_timestamps.tobytes()
+        for epoch, true_time in true_times.items():
+            timestamps, _ = _assert_video_on_position_clock(
+                nwbfile, epoch, f"{GINNY_VIDEOS[epoch]}.h264", len(true_time)
+            )
+            frame_period = np.median(np.diff(true_time))
+            assert np.max(np.abs(timestamps - true_time)) < frame_period
+
+
+def test_add_associated_video_files_non_ptp_too_few_aligned_frames(non_ptp_session):
+    """A video that stops two frames after the acquisition timing pause has too
+    few aligned frames to fit the camera clock: raise naming its file rather
+    than fall back to HWTimestamp."""
+    session_dir, metadata, video_dir = non_ptp_session
+    stem = GINNY_VIDEOS[1]
+    path = session_dir / f"{stem}{HW_SYNC_SUFFIX}"
+    data = read_trodes_datafile(path)["data"]
+    with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        session_df = get_file_info(session_dir)
+        kwargs = _non_ptp_kwargs(nwbfile)
+        add_position(nwbfile, metadata, session_df, **kwargs)
+        first_aligned = nwbfile.processing["position_frame_index"]["series_1"].data[0]
+        path.unlink()
+        _write_camera_hw_sync(data_path / path.name, path, data[: first_aligned + 2])
+        with pytest.raises(
+            ValueError, match=rf"Only 2 frame\(s\) of .*{stem}{HW_SYNC_SUFFIX}"
+        ):
+            add_associated_video_files(
+                nwbfile, metadata, session_df, str(video_dir), **kwargs
+            )
 
 
 def test_add_associated_video_files_non_ptp_video_longer_than_recording(

@@ -964,6 +964,11 @@ def _get_epoch_interval_and_camera_dio(
     return [epoch_start, epoch_end], dio_camera_timestamps
 
 
+# A line has two parameters; a third aligned frame is needed for the fit
+# residual check in get_video_timestamps_no_ptp to test anything.
+MIN_ALIGNED_FRAMES = 3
+
+
 def get_video_timestamps_no_ptp(
     video_timestamps_filepath: Path,
     nwb_file: NWBFile,
@@ -973,27 +978,23 @@ def get_video_timestamps_no_ptp(
 ) -> np.ndarray:
     """Get per-frame video timestamps on the system clock for a non-PTP session.
 
-    Without PTP, the camera's ``HWTimestamp`` may or may not be on the system
-    (Unix) clock: some cameras count from their own power-on (times shortly
-    after 1970), others are set to Unix time. The video's frames that were
-    captured during the epoch, by their Trodes ``PosTimestamp``, decide which:
+    Without PTP, the camera's ``HWTimestamp`` is never taken as system time.
+    Some cameras count from their own power-on (times shortly after 1970);
+    others are set to wall time but are seconds off the system clock and
+    drift against it. Either way it is a smooth clock with an unknown offset
+    and rate, so it is always mapped onto system time.
 
-    - If the median ``HWTimestamp`` of those frames lies inside the epoch's
-      interval, the camera clock is on system time and ``HWTimestamp`` is
-      returned for every frame, as for PTP sessions.
-    - Otherwise ``HWTimestamp`` is the camera's own clock: a good clock with an
-      unknown offset. The frames captured during the epoch are aligned to
-      system time exactly as the non-PTP position timestamps are
-      (:func:`get_position_timestamps`): ``PosTimestamp`` is looked up in the
-      rec files' own sample count -> system time table (never divided by the
-      header sampling rate), then fit against ``HWframeCount`` and corrected
-      for the camera-to-MCU lag. A least-squares line
-      ``time = intercept + slope * HWTimestamp`` through those aligned frames
-      (the slope absorbs clock drift) then gives every frame a time, so frames
-      that alignment drops (before the acquisition timing pause, outside the
-      recording, in Trodes-time repeats) get times extrapolated on the camera
-      clock instead of NaN. The aligned frames keep their position
-      timestamps to within the fit residual.
+    The frames captured during the epoch are aligned to system time exactly as
+    the non-PTP position timestamps are (:func:`get_position_timestamps`):
+    ``PosTimestamp`` is looked up in the rec files' own sample count -> system
+    time table (never divided by the header sampling rate), then fit against
+    ``HWframeCount`` and corrected for the camera-to-MCU lag. A least-squares
+    line ``time = intercept + slope * HWTimestamp`` through those aligned
+    frames (the intercept removes the offset, the slope the drift) then gives
+    every frame a time, so frames that alignment drops (before the acquisition
+    timing pause, outside the recording, in Trodes-time repeats) get times
+    extrapolated on the camera clock instead of NaN. The aligned frames keep
+    their position timestamps to within the fit residual.
 
     Parameters
     ----------
@@ -1017,9 +1018,10 @@ def get_video_timestamps_no_ptp(
     Raises
     ------
     ValueError
-        If no frame of the video was captured during the epoch's recording, or
-        if the camera clock does not fit the aligned frame times to within one
-        frame period.
+        If no frame of the video was captured during the epoch's recording, if
+        fewer than ``MIN_ALIGNED_FRAMES`` frames could be aligned to system
+        time, or if the camera clock does not fit the aligned frame times to
+        within one frame period.
     """
     logger = logging.getLogger("convert")
     hw_timestamps = np.squeeze(get_video_timestamps(video_timestamps_filepath))
@@ -1053,14 +1055,12 @@ def get_video_timestamps_no_ptp(
         epoch_interval=epoch_interval,
     )
     frame_ind = frame_df["video_frame_ind"].to_numpy()
-
-    median_hw_time = np.median(hw_timestamps[frame_ind])
-    if epoch_interval[0] <= median_hw_time <= epoch_interval[1]:
-        logger.info(
-            f"{video_timestamps_filepath}: camera HWTimestamp is on the system "
-            "clock; using it for video timestamps"
+    if len(frame_ind) < MIN_ALIGNED_FRAMES:
+        raise ValueError(
+            f"Only {len(frame_ind)} frame(s) of {video_timestamps_filepath} could "
+            f"be aligned to epoch {epoch}'s system time; at least "
+            f"{MIN_ALIGNED_FRAMES} are needed to map the camera clock onto it."
         )
-        return hw_timestamps
 
     aligned_hw = hw_timestamps[frame_ind]
     aligned_time = frame_df.index.to_numpy()
@@ -1080,10 +1080,10 @@ def get_video_timestamps_no_ptp(
             f"{max_residual:.4f} s exceeds one frame period ({frame_period:.4f} s)."
         )
     logger.info(
-        f"{video_timestamps_filepath}: camera HWTimestamp (median "
-        f"{median_hw_time:.3f} s) is outside epoch {epoch}; mapped to system "
-        f"time by a linear fit to the aligned frames (slope {fit.slope:.9f}, "
-        f"max residual {max_residual * 1e6:.3f} us)"
+        f"{video_timestamps_filepath}: camera HWTimestamp mapped to system time "
+        f"by a linear fit to {len(frame_ind)} aligned frames of epoch {epoch} "
+        f"(offset {video_timestamps[0] - hw_timestamps[0]:.3f} s at the first "
+        f"frame, slope {fit.slope:.9f}, max residual {max_residual * 1e6:.3f} us)"
     )
     return video_timestamps
 
@@ -1368,10 +1368,9 @@ def add_associated_video_files(
     Copies or converts video files to the specified video directory.
 
     With PTP, video timestamps are the camera's ``HWTimestamp``. Without PTP
-    they come from :func:`get_video_timestamps_no_ptp`, which keeps
-    ``HWTimestamp`` if the camera clock is on system time and otherwise maps
-    the camera clock onto system time with a linear fit to the frames aligned
-    as the non-PTP position timestamps are. Non-PTP sessions therefore need
+    they come from :func:`get_video_timestamps_no_ptp`, which maps the camera
+    clock onto system time with a linear fit to the frames aligned as the
+    non-PTP position timestamps are. Non-PTP sessions therefore need
     the epochs and camera DIO channels added first.
 
     Parameters
