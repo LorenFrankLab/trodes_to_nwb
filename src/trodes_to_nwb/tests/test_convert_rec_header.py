@@ -1,7 +1,11 @@
 from xml.etree import ElementTree
 
-import pytest
 from ndx_franklab_novela import HeaderDevice
+import numpy as np
+import pandas as pd
+from pynwb import NWBHDF5IO
+import pytest
+import yaml
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.tests.utils import data_path
@@ -301,6 +305,62 @@ def test_write_reconfig_trodesconf_out_of_range_refChan_names_file(tmp_path):
     assert str(source) in msg
     assert "source ntrode 1 " in msg
     assert "refChan=5" in msg
+
+
+def test_create_nwbs_with_generated_reconfig_header(tmp_path):
+    """Issue #113: converting with a generated reconfig .trodesconf gives the
+    same electrodes table and ephys data as converting with the hand-made one."""
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    for path in data_path.glob("20230622_sample_0[12]_a1*"):
+        (session_dir / path.name).symlink_to(path)
+    with open(data_path / "20230622_sample_metadataProbeReconfig.yml") as stream:
+        metadata = yaml.safe_load(stream)
+    # The reconfig YAML lists placeholder videos (video1..video5) that are not in
+    # the test data; use the per-tetrode YAML's entries for the real .h264 files.
+    with open(data_path / "20230622_sample_metadata.yml") as stream:
+        metadata["associated_video_files"] = yaml.safe_load(stream)[
+            "associated_video_files"
+        ]
+    with open(session_dir / "20230622_sample_metadataProbeReconfig.yml", "w") as f:
+        yaml.safe_dump(metadata, f)
+
+    generated = convert_rec_header.write_reconfig_trodesconf(
+        data_path / "20230622_sample_01_a1.rec",
+        tmp_path / "generated.trodesconf",
+        convert_rec_header.group_ntrodes_uniformly(32, 8),
+    )
+    headers = {
+        "generated": generated,
+        "handmade": data_path / "reconfig_probeDevice.trodesconf",
+    }
+    for label, header_path in headers.items():
+        (tmp_path / label).mkdir()
+        convert.create_nwbs(
+            path=session_dir,
+            header_reconfig_path=header_path,
+            device_metadata_paths=convert.get_included_device_metadata_paths(),
+            output_dir=str(tmp_path / label),
+            video_directory=str(tmp_path),
+            n_workers=1,
+            query_expression="animal == 'sample'",
+        )
+
+    with (
+        NWBHDF5IO(tmp_path / "generated" / "sample20230622.nwb", "r") as io_gen,
+        NWBHDF5IO(tmp_path / "handmade" / "sample20230622.nwb", "r") as io_hand,
+    ):
+        nwb_gen, nwb_hand = io_gen.read(), io_hand.read()
+        electrodes_gen = nwb_gen.electrodes.to_dataframe().drop(columns="group")
+        electrodes_hand = nwb_hand.electrodes.to_dataframe().drop(columns="group")
+        assert electrodes_gen.shape == (128, electrodes_hand.shape[1])
+        pd.testing.assert_frame_equal(electrodes_gen, electrodes_hand)
+        assert list(nwb_gen.electrode_groups) == list(nwb_hand.electrode_groups)
+
+        eseries_gen = nwb_gen.acquisition["e-series"].data
+        eseries_hand = nwb_hand.acquisition["e-series"].data
+        assert eseries_gen.shape == eseries_hand.shape
+        np.testing.assert_array_equal(eseries_gen[:1000], eseries_hand[:1000])
 
 
 def test_group_ntrodes_uniformly():
