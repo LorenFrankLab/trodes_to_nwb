@@ -145,7 +145,8 @@ def generate_reconfig_header(
         If the header has no ``SpikeConfiguration``; if ``ntrode_groups`` is
         empty or contains an empty group; if a source ntrode is assigned to more
         than one group (which would place one channel in two electrode groups);
-        or if source ntrodes are left unassigned.
+        if source ntrodes are left unassigned; or if a merged ntrode's
+        ``refChan`` is outside ``1..n`` for its ``n``-channel reference ntrode.
     KeyError
         If a referenced ntrode id is not present in the header.
     """
@@ -224,7 +225,7 @@ def generate_reconfig_header(
     # stale source id happens to collide with a merged id; a stale refNTrode index
     # likewise points outside the merged ntrode list when the header is reopened
     # in Trodes (default Trodes configs use refNTrode without refNTrodeID).
-    for merged in merged_ntrodes:
+    for merged, group in zip(merged_ntrodes, ntrode_groups, strict=True):
         attrib = merged.attrib
         ref_id = attrib.get("refNTrodeID")
         ref_index = attrib.get("refNTrode")
@@ -251,6 +252,16 @@ def generate_reconfig_header(
                 "retargeted to the merged header."
             )
         new_ref_id, ref_offset = target
+        ref_chan = attrib.get("refChan")
+        n_ref_channels = len(source_by_id[src_ref_id])
+        if ref_chan is not None and not 1 <= int(ref_chan) <= n_ref_channels:
+            # Shifting an out-of-range refChan by the merge offset would land on a
+            # neighbouring source ntrode's channel instead of failing.
+            raise ValueError(
+                f"source ntrode {group[0]} has refChan={ref_chan}, but its "
+                f"reference ntrode {src_ref_id} has only {n_ref_channels} "
+                "channels (refChan is 1-based)."
+            )
         # Merged ntrodes are numbered 1..N in document order, so a merged ntrode's
         # id equals its 1-based position; refNTrodeID and refNTrode both become it.
         # Always emit refNTrodeID -- it is the canonical reference Trodes writes on

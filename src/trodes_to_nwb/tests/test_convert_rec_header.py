@@ -322,6 +322,25 @@ def test_generate_reconfig_header_retargets_legacy_refNTrode_index():
     assert {ref_group for ref_group, _ in ref_map.values()} == {"0"}
 
 
+@pytest.mark.parametrize("ref_chan", ["5", "0"])
+def test_generate_reconfig_header_rejects_out_of_range_refChan(ref_chan):
+    """Issue #113 review #189: refChan is 1-based within the referenced ntrode.
+    A value outside 1..n_channels has no channel to retarget; shifting it by the
+    merge offset would silently land on a neighbouring tetrode's channel (refChan=5
+    on tetrode 2 would become merged channel 9, tetrode 3's first channel). The
+    original header already fails in make_ref_electrode_map, so raise naming the
+    ntrode and the refChan."""
+    raw = convert_rec_header.read_header(data_path / "20230622_sample_01_a1.rec")
+    first = list(raw.find("SpikeConfiguration"))[0]
+    first.attrib["refNTrodeID"] = "2"  # a 4-channel tetrode
+    first.attrib["refChan"] = ref_chan
+
+    with pytest.raises(ValueError, match=rf"ntrode 1\b.*refChan={ref_chan}\b"):
+        convert_rec_header.generate_reconfig_header(
+            raw, convert_rec_header.group_ntrodes_uniformly(32, 8)
+        )
+
+
 def test_generate_reconfig_header_rejects_reference_to_missing_ntrode():
     """Issue #113 review #189: a reference to an ntrode id that is not in the
     header cannot be retargeted, so fail loudly rather than emit a dangling
