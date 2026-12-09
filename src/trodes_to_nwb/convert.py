@@ -19,7 +19,11 @@ from trodes_to_nwb.convert_dios import add_dios
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
 from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_optogenetics import add_optogenetic_epochs, add_optogenetics
-from trodes_to_nwb.convert_position import add_associated_video_files, add_position
+from trodes_to_nwb.convert_position import (
+    add_associated_video_files,
+    add_position,
+    epochs_with_camera,
+)
 from trodes_to_nwb.convert_rec_header import (
     add_header_device,
     detect_ptp_from_header,
@@ -35,6 +39,7 @@ from trodes_to_nwb.convert_yaml import (
     add_electrode_groups,
     add_subject,
     add_tasks,
+    check_associated_files,
     initialize_nwb,
     load_metadata,
 )
@@ -105,6 +110,71 @@ def _get_file_paths(df: pd.DataFrame, file_extension: str) -> list[str]:
         File paths for the given file extension
     """
     return df.loc[df.file_extension == file_extension].full_path.to_list()
+
+
+# files read per epoch and placed on the time line of that epoch's .rec files
+EPOCH_VIDEO_EXTENSIONS = [".videoPositionTracking", ".cameraHWSync", ".h264", ".mp4"]
+
+
+def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> None:
+    """Raise if a session lacks an input that its files or metadata require.
+
+    Checks that every epoch with position or video files has a ``.rec`` file:
+    the epoch's interval, ephys, DIO and sample counts all come from its
+    ``.rec`` files, so without one its position and video would be written
+    with no epoch to belong to. This usually means the ``.rec`` file's name
+    has a different date or animal and was grouped into another session.
+
+    If the session has exactly one metadata file, also checks that the files
+    in its ``associated_files`` exist and that every epoch with a camera (see
+    `epochs_with_camera`) has a ``.videoPositionTracking`` file.
+
+    Parameters
+    ----------
+    session : tuple[int, str]
+        The session's (date, animal).
+    session_df : pd.DataFrame
+        The session's rows of the `get_file_info` table.
+
+    Raises
+    ------
+    ValueError
+        If an epoch has position or video files but no ``.rec`` file.
+    FileNotFoundError
+        If an associated file or a position tracking file is missing.
+    """
+    data_df = session_df[session_df.file_extension != ".yml"]
+    rec_epochs = data_df.epoch[data_df.file_extension == ".rec"]
+    orphans = data_df[
+        data_df.file_extension.isin(EPOCH_VIDEO_EXTENSIONS)
+        & ~data_df.epoch.isin(rec_epochs)
+    ]
+    if len(orphans):
+        raise ValueError(
+            f"Session {session}: epoch(s) {sorted({int(epoch) for epoch in orphans.epoch})} have "
+            "position or video files but no .rec file. If the .rec file is named "
+            "with a different date or animal, rename it to match. Files:\n"
+            + "\n".join(f"  {path}" for path in orphans.full_path)
+        )
+
+    metadata_paths = _get_file_paths(session_df, ".yml")
+    if len(metadata_paths) != 1:
+        return  # _create_nwb raises for a missing or ambiguous metadata file
+    metadata, _ = load_metadata(metadata_paths[0], device_metadata_paths=[])
+    check_associated_files(metadata)
+    tracking_epochs = data_df.epoch[data_df.file_extension == ".videoPositionTracking"]
+    data_epochs = {int(epoch) for epoch in data_df.epoch}
+    missing = sorted(
+        (epochs_with_camera(metadata) & data_epochs)
+        - {int(epoch) for epoch in tracking_epochs}
+    )
+    if missing:
+        raise FileNotFoundError(
+            f"Session {session}: the metadata {metadata_paths[0]} lists a camera "
+            f"for epoch(s) {missing}, but they have no .videoPositionTracking "
+            "file. Epochs recorded without position tracking (e.g. sleep) must "
+            "not list a camera."
+        )
 
 
 def check_file_timing(filepaths: list[str], logger: logging.Logger):
@@ -237,10 +307,25 @@ def create_nwbs(
     if device_metadata_paths is None:
         device_metadata_paths = get_included_device_metadata_paths()
 
+    if not path.exists():
+        raise FileNotFoundError(f"Data path {path} does not exist")
     file_info = get_file_info(path)
+    if file_info.empty:
+        raise ValueError(f"No Trodes session files found in {path}")
 
     if query_expression is not None:
+        n_files = len(file_info)
         file_info = file_info.query(query_expression)
+        if file_info.empty:
+            raise ValueError(
+                f"query_expression {query_expression!r} matched none of the "
+                f"{n_files} session files found in {path}"
+            )
+
+    # before the serial/parallel split so it raises in the calling process,
+    # not only in a worker whose errors are printed
+    for session, session_df in file_info.groupby(["date", "animal"]):
+        check_session_inputs(session, session_df)
 
     if n_workers > 1:
 

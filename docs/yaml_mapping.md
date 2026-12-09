@@ -37,7 +37,7 @@
 |__Associated Files__|
 | Name | names file in nwb | |_str_|
 | Description | file.processing['associated_files'][Name].description | description of the file|_str_|
-| Path | used to open and load content in nwbfile.processing['associated_files'][Name].content | |_str_|
+| Path | used to open and load content in nwbfile.processing['associated_files'][Name].content; a relative path is resolved against the metadata file's folder, and a missing file is an error | |_str_|
 | Task Epoch | file.processing['associated_files'][Name].task_epochs | what tasks/epochs was this code run for | _str_|
 |__Associated Video Files__|
 | Name |

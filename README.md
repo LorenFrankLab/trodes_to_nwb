@@ -44,7 +44,7 @@ Developers should install from source.
 
 1. Place your files in a folder. Subfolders are okay. The files with the following extensions should be in your directory:
     + `.rec`: binary file containing the ephys recording, accelerometer, gyroscope, magnetometer, DIO data, header
-    + `.videoPositionTracking`:  trodes tracked position (optional)
+    + `.videoPositionTracking`:  trodes tracked position (required for each epoch whose task or associated video lists a camera in the metadata; an epoch recorded without position tracking, e.g. sleep, must not list a camera)
     + `.h264`: video file
     + `.cameraHWSync`: position timestamps
     + `.stateScriptLog`: state script controls the experimenter parameters
@@ -56,6 +56,8 @@ Developers should install from source.
 2. Create a metadata yaml file for each recording session. We **HIGHLY** recommend using the [NWB YAML Creator](https://lorenfranklab.github.io/rec_to_nwb_yaml_creator/) to create the metadata yaml file to ensure compatability and correct format. You can also see this [example metadata yaml file](src/trodes_to_nwb/tests/test_data/20230622_sample_metadata.yml).
 
     The metadata yaml file should be named `{date}_{animal}_metadata.yml` where date is in the `YYYYMMDD` format and placed in the same directory as the `.rec` files.
+
+    A relative `path` in the metadata's `associated_files` is resolved against the folder of the metadata yaml file. Every listed associated file must exist.
 
     Here is an example valid directory structure:
 
@@ -108,5 +110,7 @@ Developers should install from source.
     + `convert_video`: Converts the .h264 video file to .mp4. This requires `ffmpeg` to be installed on your system.
     + `n_workers`: Number of workers to use for parallel processing. Defaults to 1.
     + `query_expression`: A query expression to select which files to convert. For example, if you have several animals in your folder, you could write `"animal == 'sample'"` to select only the sample animal. Defaults to `None` which converts all files in the directory.
+
+    Before converting, `create_nwbs` raises an error if `path` does not exist or no files match `query_expression`, if an epoch has position or video files but no `.rec` file (e.g. a `.rec` whose file name has a different date), if an epoch that the metadata gives a camera has no `.videoPositionTracking` file, or if an associated file is missing.
 
     For complete example code of the conversion, see the [tutorial notebook](notebooks/conversion_tutorial.ipynb)

@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
@@ -414,3 +415,75 @@ def test_check_file_timing_parses_header():
         MockRawIO.return_value = mock_io
         check_file_timing(["file.rec"], logger=setup_logger("test", "test.log"))
         mock_io.parse_header.assert_called_once()
+
+
+def _sample_session_dir(tmp_path, rename=None, drop=()):
+    """Link the sample session's files into ``tmp_path / "data"``.
+
+    Parameters
+    ----------
+    rename : dict[str, str], optional
+        Link a file under a different name.
+    drop : tuple[str], optional
+        File names to leave out.
+    """
+    rename = rename or {}
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    for file in data_path.glob("20230622_sample_0*"):
+        if file.name not in drop:
+            (data_dir / rename.get(file.name, file.name)).symlink_to(file.resolve())
+    for name in ["20230622_sample_metadata.yml", "associated1.txt", "associated2.txt"]:
+        shutil.copy(data_path / name, data_dir / name)
+    return data_dir
+
+
+def _create_sample_nwbs(data_dir, tmp_path, **kwargs):
+    create_nwbs(
+        path=data_dir,
+        output_dir=str(tmp_path),
+        video_directory=str(tmp_path),
+        fs_gui_dir=data_path,
+        **kwargs,
+    )
+
+
+def test_create_nwbs_raises_for_missing_path(tmp_path):
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        _create_sample_nwbs(tmp_path / "no_such_dir", tmp_path)
+
+
+def test_create_nwbs_raises_when_query_matches_nothing(tmp_path):
+    data_dir = _sample_session_dir(tmp_path)
+    with pytest.raises(ValueError, match="matched none"):
+        _create_sample_nwbs(data_dir, tmp_path, query_expression="animal == 'nobody'")
+
+
+def test_create_nwbs_raises_for_misdated_rec(tmp_path):
+    # the epoch-2 .rec is named for the next day, so it lands in another session
+    data_dir = _sample_session_dir(
+        tmp_path,
+        rename={"20230622_sample_02_a1.rec": "20230623_sample_02_a1.rec"},
+    )
+    with pytest.raises(ValueError, match=r"epoch\(s\) \[2\] have position or video"):
+        _create_sample_nwbs(data_dir, tmp_path)
+    assert not list(tmp_path.glob("*.nwb"))
+
+
+@pytest.mark.parametrize("n_workers", [1, 2])
+def test_create_nwbs_raises_for_missing_position_tracking(tmp_path, n_workers):
+    # the metadata lists camera 1 for epoch 2 (wtrack task); with n_workers > 1
+    # the check must run before the work is handed to workers
+    missing = "20230622_sample_02_a1.1.videoPositionTracking"
+    data_dir = _sample_session_dir(tmp_path, drop=(missing,))
+    with pytest.raises(FileNotFoundError, match=r"camera for epoch\(s\) \[2\]"):
+        _create_sample_nwbs(data_dir, tmp_path, n_workers=n_workers)
+    assert not list(tmp_path.glob("*.nwb"))
+
+
+def test_create_nwbs_raises_for_missing_associated_file(tmp_path):
+    data_dir = _sample_session_dir(tmp_path)
+    (data_dir / "associated2.txt").unlink()
+    with pytest.raises(FileNotFoundError, match="associated2.txt"):
+        _create_sample_nwbs(data_dir, tmp_path)
+    assert not list(tmp_path.glob("*.nwb"))
