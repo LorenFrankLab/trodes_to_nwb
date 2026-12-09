@@ -74,7 +74,7 @@ from typing import Any, Dict, List, Optional, Type, TypeVar, Union
 
 import numpy as np
 import pandas as pd
-from hdmf.common.table import DynamicTable
+from hdmf.common.table import DynamicTable, VectorData, VectorIndex
 from pynwb import NWBFile
 
 from .spike_gadgets_raw_io import SpikeGadgetsRawIO
@@ -773,60 +773,76 @@ _STATESCRIPT_INT_COLUMNS = ("epoch", "line_num", "trodes_timestamp")
 _STATESCRIPT_TEXT_COLUMNS = ("type", "text", "raw_line")
 
 
-def _coerce_statescript_cell(column: str, value: Any) -> Any:
-    """Convert a DataFrame cell to a type the NWB table can store."""
+def _statescript_column_data(column: str, values: pd.Series) -> Any:
+    """Convert an events-DataFrame column to data the NWB table can store.
+
+    Parameters
+    ----------
+    column : str
+        Column name; selects the conversion (list, text, integer, float).
+    values : pd.Series, shape (n_events,)
+        The column.
+
+    Returns
+    -------
+    Any
+        For list columns, a tuple ``(flat, index)`` of int64 arrays: the
+        concatenated pin numbers and the end offset of each row in ``flat``.
+        Otherwise the column as a list of str, or an int64 / float64 array
+        (missing values as NaN).
+    """
     if column in _STATESCRIPT_LIST_COLUMNS:
-        if isinstance(value, (list, tuple, np.ndarray)):
-            return [int(v) for v in value]
-        return []
+        rows = [v if isinstance(v, (list, tuple, np.ndarray)) else [] for v in values]
+        index = np.cumsum([len(row) for row in rows], dtype=np.int64)
+        # Explicit dtype: the flat data is empty when no log has a
+        # `<ts> <int> <int>` line, and an empty list has no writable dtype.
+        flat = np.fromiter(
+            (int(v) for row in rows for v in row), dtype=np.int64, count=index[-1]
+        )
+        return flat, index
     if column in _STATESCRIPT_TEXT_COLUMNS:
-        if (
-            value is None
-            or (isinstance(value, float) and np.isnan(value))
-            or pd.isna(value)
-        ):
-            return ""
-        return str(value)
+        return [str(v) for v in values.astype(object).where(values.notna(), "")]
     if column in _STATESCRIPT_INT_COLUMNS:
-        return int(value)
+        return values.to_numpy(dtype=np.int64)
     if column in _STATESCRIPT_FLOAT_COLUMNS:
-        return float(value) if not pd.isna(value) else float("nan")
-    return value
+        return pd.to_numeric(values).to_numpy(dtype=np.float64, na_value=np.nan)
+    return values.tolist()
 
 
 def _add_statescript_table(nwbfile: NWBFile, events_df: pd.DataFrame) -> DynamicTable:
-    """Build the statescript_events DynamicTable and add it to the behavior module."""
+    """Build the statescript_events DynamicTable and add it to the behavior module.
+
+    The columns are built whole and the table is created in one step; adding
+    rows one at a time scales quadratically with the number of events.
+    """
     if "behavior" not in nwbfile.processing:
         nwbfile.create_processing_module(
             name="behavior", description="Contains all behavior-related data"
         )
 
-    columns = [c for c in _STATESCRIPT_COLUMN_ORDER if c in events_df.columns]
-    columns += [c for c in events_df.columns if c not in columns]
+    column_names = [c for c in _STATESCRIPT_COLUMN_ORDER if c in events_df.columns]
+    column_names += [c for c in events_df.columns if c not in column_names]
+
+    columns = []
+    for column in column_names:
+        description = _STATESCRIPT_COLUMN_DESCRIPTIONS.get(column, column)
+        data = _statescript_column_data(column, events_df[column])
+        if column in _STATESCRIPT_LIST_COLUMNS:
+            flat, index = data
+            target = VectorData(name=column, description=description, data=flat)
+            columns += [
+                target,
+                VectorIndex(name=f"{column}_index", target=target, data=index),
+            ]
+        else:
+            columns.append(VectorData(name=column, description=description, data=data))
 
     table = DynamicTable(
         name="statescript_events",
         description="Parsed StateScript log events, one row per event",
+        columns=columns,
+        colnames=column_names,
     )
-    for column in columns:
-        table.add_column(
-            name=column,
-            description=_STATESCRIPT_COLUMN_DESCRIPTIONS.get(column, column),
-            index=column in _STATESCRIPT_LIST_COLUMNS,
-        )
-    for _, row in events_df.iterrows():
-        table.add_row(
-            **{
-                column: _coerce_statescript_cell(column, row[column])
-                for column in columns
-            }
-        )
-    # The flattened DIO pin lists are empty when no log has a `<ts> <int> <int>`
-    # line; give them an explicit dtype so the empty dataset can be written.
-    for column in _STATESCRIPT_LIST_COLUMNS:
-        if column in columns:
-            table[column].target.transform(lambda d: np.asarray(d, dtype=np.int64))
-
     nwbfile.processing["behavior"].add(table)
     return table
 
