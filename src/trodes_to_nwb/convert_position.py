@@ -8,15 +8,18 @@ import logging
 import re
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import pandas as pd
 from pynwb import NWBFile, TimeSeries
 from pynwb.behavior import BehavioralEvents, Position
+from pynwb.epoch import TimeIntervals
 from pynwb.image import ImageSeries
 from scipy.ndimage import label
 from scipy.stats import linregress
+
+from trodes_to_nwb.spike_gadgets_raw_io import SYSCLOCK_SIZE_BYTES
 
 NANOSECONDS_PER_SECOND = 1e9
 DEFAULT_MIN_PTP_PAUSE_S = (
@@ -24,6 +27,31 @@ DEFAULT_MIN_PTP_PAUSE_S = (
 )
 DEFAULT_MAX_PTP_PAUSE_S = (
     2.0  # Maximum duration for detecting acquisition timing pause (PTP)
+)
+# Valid range (seconds) of PTP camera time minus .rec time for each frame
+# (HWTimestamp minus the .rec time of the frame's PosTimestamp packet). See
+# `create_nwbs` for how it was chosen.
+DEFAULT_PTP_OFFSET_WINDOW_S = (-0.250, 0.100)
+# Fewest frames on PTP time to estimate a camera's latency from, for timing
+# its other frames from the .rec clock: about 1 s of a 30 Hz camera. The
+# latency is their median offset, whose spread within a file is a few ms.
+MIN_PTP_GOOD_FRAMES = 30
+# Camera times before 2000 are from a camera clock counting from power-on
+YEAR_2000_S = datetime.datetime(2000, 1, 1, tzinfo=datetime.timezone.utc).timestamp()
+
+# Frames timed from the .rec clock are listed in this NWB intervals table, one
+# row per stretch of frames with one reason and one method.
+CAMERA_TIMING_FALLBACK_TABLE = "camera_timing_fallback"
+# Why a frame is timed from the .rec clock (index 0: it is not)
+FALLBACK_REASONS = np.array(["", "clock_1970", "clock_offset"])
+# How it is timed (index 0: camera clock on PTP time)
+FALLBACK_METHODS = np.array(
+    [
+        "",
+        "rec_time_plus_latency",
+        "camera_steps_from_anchor",
+        "rec_time_at_arrival",
+    ]
 )
 
 
@@ -599,60 +627,106 @@ def get_video_timestamps(video_timestamps_filepath: Path) -> np.ndarray:
         ) from err
 
 
-def _get_position_timestamps_ptp(
-    video_timestamps: pd.DataFrame, logger: logging.Logger
-) -> pd.DataFrame:
-    """
-    Processes video timestamps using PTP logic. Sets index to PTP time (seconds)
-    and removes initial frames before the timing pause.
+def _find_first_frame_after_pause(
+    frame_ind: np.ndarray, arrival_time: np.ndarray, camera_filepath: Path | str
+) -> int:
+    """Find the first frame after the acquisition timing pause.
+
+    The pause is found on the frames' arrival times at the recording computer,
+    not the camera clock: a camera that locks to PTP time at the pause jumps
+    from 1970 there, which hides the pause in its clock.
 
     Parameters
     ----------
-    video_timestamps_df : pd.DataFrame
-        DataFrame containing 'HWTimestamp' (nanoseconds) and other columns like 'HWframeCount'.
-        Index is typically Trodes time (sample count).
+    frame_ind : np.ndarray, shape (n_kept_frames,)
+        Camera-file index of each frame kept for position.
+    arrival_time : np.ndarray, shape (n_frames_in_file,)
+        Arrival time (seconds) of every frame of the camera file.
+    camera_filepath : Path or str
+        The .cameraHWSync file, named in the error.
+
+    Returns
+    -------
+    int
+        Position in ``frame_ind`` of the first frame after the pause.
+
+    Raises
+    ------
+    ValueError
+        If there is no timing pause in the first 100 kept frames.
+    """
+    arrival_diff = np.diff(arrival_time[frame_ind[:100]])
+    pause_start_ind = np.flatnonzero(
+        (arrival_diff > DEFAULT_MIN_PTP_PAUSE_S)
+        & (arrival_diff < DEFAULT_MAX_PTP_PAUSE_S)
+    )
+    if not len(pause_start_ind):
+        raise ValueError(
+            f"{Path(camera_filepath).name}: no acquisition timing pause (a "
+            f"{DEFAULT_MIN_PTP_PAUSE_S}-{DEFAULT_MAX_PTP_PAUSE_S} s gap between "
+            "frame arrival times on the .rec clock) in the first 100 frames, so "
+            "the frames before the camera's timing sync cannot be dropped from "
+            "the position. Check that the video was recorded with Trodes' timing "
+            "pause, or convert with disable_ptp=True to align the camera with "
+            "the camera DIO ticks instead."
+        )
+    return int(pause_start_ind[0] + 1)
+
+
+def _get_position_timestamps_ptp(
+    video_timestamps: pd.DataFrame,
+    camera_timing: "CameraTiming",
+    arrival_time: np.ndarray,
+    camera_filepath: Path,
+    logger: logging.Logger,
+) -> pd.DataFrame:
+    """
+    Processes video timestamps using PTP logic. Sets index to the frame times
+    (seconds) and removes initial frames before the timing pause.
+
+    Parameters
+    ----------
+    video_timestamps : pd.DataFrame
+        DataFrame containing 'HWTimestamp' (nanoseconds), 'HWframeCount' and
+        'video_frame_ind' columns. Index is typically Trodes time (sample count).
+    camera_timing : CameraTiming
+        Times of the camera file's frames, from :func:`_get_ptp_frame_timestamps`.
+    arrival_time : np.ndarray, shape (n_frames_in_file,)
+        Arrival time (seconds) of each frame at the recording computer, used
+        to find the timing pause (see :func:`_find_first_frame_after_pause`).
+    camera_filepath : Path
+        The .cameraHWSync file, named in errors.
     logger : logging.Logger
         Logger instance.
 
     Returns
     -------
     pd.DataFrame
-        Processed DataFrame indexed by PTP time in seconds, with initial pause frames removed.
+        Processed DataFrame indexed by frame time in seconds, with initial pause
+        frames removed.
 
     Raises
     ------
     KeyError
         If 'HWTimestamp' column is missing from the input DataFrame.
+    ValueError
+        If there is no timing pause in the first 100 frames.
     """
     if "HWTimestamp" not in video_timestamps.columns:
         raise KeyError(
             "'HWTimestamp' column missing from input DataFrame for PTP processing."
         )
 
-    ptp_systime = np.asarray(video_timestamps.HWTimestamp)
-    # Convert from integer nanoseconds to float seconds
-    ptp_timestamps = pd.Index(ptp_systime / NANOSECONDS_PER_SECOND, name="time")
-    # Check that the PTP timestamps correspond to a time later than 2000, log a warning if not
-    if datetime.datetime.fromtimestamp(ptp_timestamps[0]).year < 2000:
-        logger.warning(
-            "PTP timestamps correspond to a time earlier than 2000. This may be due to a PTP clock reset."
-        )
-
+    frame_ind = video_timestamps["video_frame_ind"].to_numpy()
     video_timestamps = video_timestamps.drop(
         columns=["HWframeCount", "HWTimestamp"]
-    ).set_index(ptp_timestamps)
+    ).set_index(pd.Index(camera_timing.frame_timestamps[frame_ind], name="time"))
 
     # Ignore positions before the timing pause.
-    pause_mid_ind = (
-        np.nonzero(
-            np.logical_and(
-                np.diff(video_timestamps.index[:100]) > DEFAULT_MIN_PTP_PAUSE_S,
-                np.diff(video_timestamps.index[:100]) < DEFAULT_MAX_PTP_PAUSE_S,
-            )
-        )[0][0]
-        + 1
+    first_frame = _find_first_frame_after_pause(
+        frame_ind, arrival_time, camera_filepath
     )
-    video_timestamps = video_timestamps.iloc[pause_mid_ind:]
+    video_timestamps = video_timestamps.iloc[first_frame:]
     if len(video_timestamps.index) > 1:
         frame_rate = 1 / np.median(np.diff(video_timestamps.index))
         logger.info(
@@ -782,6 +856,868 @@ def _get_position_timestamps_no_ptp(
     ).first()  # TODO: Figure out why duplicate timesteps make it to this point and why this line is necessary
 
 
+class PTPOffsetSummary(NamedTuple):
+    """Offsets of a PTP camera clock from the frames' arrival times, frame by frame.
+
+    Attributes
+    ----------
+    frame_ind : np.ndarray, shape (n_frames,)
+        Index in the camera file of each frame.
+    rec_time : np.ndarray, shape (n_frames,)
+        Host clock time (seconds) of each frame's arrival: the raw SysClock of
+        the packet whose Trodes timestamp is the frame's ``PosTimestamp``.
+    offset_s : np.ndarray, shape (n_frames,)
+        ``HWTimestamp`` minus ``rec_time``, in seconds; NaN where the frame is
+        not comparable.
+    is_comparable : np.ndarray of bool, shape (n_frames,)
+        False where the frame's ``PosTimestamp`` equals the previous frame's:
+        Trodes' counter froze (.rec paused or stopped) while the camera kept
+        running, so ``PosTimestamp`` does not give the frame's time.
+    is_bad : np.ndarray of bool, shape (n_frames,)
+        Comparable frames whose camera time is in 1970 or whose offset is
+        outside the valid window.
+    """
+
+    frame_ind: np.ndarray
+    rec_time: np.ndarray
+    offset_s: np.ndarray
+    is_comparable: np.ndarray
+    is_bad: np.ndarray
+
+
+class CounterRestartError(ValueError):
+    """The .rec Trodes counter decreases within an epoch other than by one wrap."""
+
+
+# packets compared per step when looking for counter decreases, to bound memory
+_COUNTER_CHUNK_SIZE = 2**24
+
+
+def _find_counter_wrap(sample_count: np.ndarray) -> int | None:
+    """Find where an epoch's Trodes counter wraps.
+
+    Parameters
+    ----------
+    sample_count : np.ndarray, shape (n_packets,)
+        Trodes timestamp of each packet of the epoch.
+
+    Returns
+    -------
+    int or None
+        Index of the first packet after the wrap, or None if the counter only
+        increases.
+
+    Raises
+    ------
+    CounterRestartError
+        If the counter decreases more than once, or once without wrapping
+        (the parts before and after overlap in value), e.g. when it restarts
+        in the second .rec file of an epoch.
+    """
+    decrease = []
+    for start in range(0, max(len(sample_count) - 1, 0), _COUNTER_CHUNK_SIZE):
+        chunk = sample_count[start : start + _COUNTER_CHUNK_SIZE + 1]
+        decrease.extend(start + np.flatnonzero(chunk[1:] < chunk[:-1]))
+    if not decrease:
+        return None
+    if len(decrease) == 1 and sample_count[-1] < sample_count[0]:
+        return int(decrease[0]) + 1
+    raise CounterRestartError(
+        f"the Trodes counter decreases at {len(decrease)} packet(s) of the epoch "
+        f"(first at packet {decrease[0] + 1})"
+    )
+
+
+class RecClock:
+    """Trodes counter and host clock of each packet of a session's .rec files.
+
+    The host clock is each packet's raw SysClock, read from the .rec file only
+    at the packets asked for. PTP camera time is on the same host clock, so
+    the camera check compares the two directly, without the straight-line fit
+    of SysClock on the Trodes counter used for the ephys timestamps. SysClock
+    has a few ms of block jitter because packets reach the computer in
+    USB/ethernet blocks.
+
+    Parameters
+    ----------
+    neo_io : list[SpikeGadgetsRawIO]
+        The session's .rec readers in packet order (``rec_dci.neo_io``).
+    sample_count : np.ndarray, shape (n_packets,)
+        Trodes timestamp of each packet of the session, in the same order.
+    rec_dci_timestamps : np.ndarray, shape (n_packets,)
+        The converter's timestamp (seconds) of each packet, used as the host
+        clock only for recordings without SysClock.
+    """
+
+    def __init__(
+        self,
+        neo_io: list,
+        sample_count: np.ndarray,
+        rec_dci_timestamps: np.ndarray,
+    ):
+        self.sample_count = sample_count
+        self._neo_io = neo_io
+        self._timestamps = rec_dci_timestamps
+        self._io_start = np.concatenate(
+            ([0], np.cumsum([io._raw_memmap.shape[0] for io in neo_io]))
+        )
+        if self._io_start[-1] != len(sample_count):
+            raise ValueError(
+                f"{len(sample_count)} sample counts for {self._io_start[-1]} "
+                ".rec packets"
+            )
+        self.has_sys_clock = all(io.sysClock_byte for io in neo_io)
+
+    def epoch_slice(self, rec_filepaths: list[str]) -> slice:
+        """Packets of an epoch's .rec files.
+
+        Parameters
+        ----------
+        rec_filepaths : list[str]
+            The epoch's .rec files.
+
+        Returns
+        -------
+        slice
+            The epoch's packets in the session.
+
+        Raises
+        ------
+        ValueError
+            If none of the files is in the session or they are not consecutive.
+        """
+        rec_filepaths = {str(path) for path in rec_filepaths}
+        io_ind = np.flatnonzero([io.filename in rec_filepaths for io in self._neo_io])
+        if not len(io_ind) or np.any(np.diff(io_ind) != 1):
+            raise ValueError(
+                f"The .rec files {sorted(rec_filepaths)} are not consecutive files "
+                "of the session"
+            )
+        return slice(
+            int(self._io_start[io_ind[0]]), int(self._io_start[io_ind[-1] + 1])
+        )
+
+    def host_time(self, packet_ind: np.ndarray) -> np.ndarray:
+        """Host clock time of packets.
+
+        Parameters
+        ----------
+        packet_ind : np.ndarray of int, shape (n,)
+            Session index of each packet.
+
+        Returns
+        -------
+        np.ndarray, shape (n,)
+            The packets' raw SysClock in seconds.
+        """
+        packet_ind = np.asarray(packet_ind)
+        if not self.has_sys_clock:
+            # Without SysClock, the converter's timestamps (the header sampling
+            # rate from the file's creation time) are the only host time. No
+            # PTP-flagged .rec file without SysClock was found among the 4,205
+            # PTP-flagged lab .rec files scanned.
+            return self._timestamps[packet_ind]
+        host_time = np.empty(len(packet_ind), dtype=np.float64)
+        io_ind = np.searchsorted(self._io_start, packet_ind, side="right") - 1
+        for i in np.unique(io_ind):
+            io = self._neo_io[i]
+            is_io = io_ind == i
+            # fancy indexing reads only these packets' pages of the memmap
+            sys_clock_bytes = np.ascontiguousarray(
+                io._raw_memmap[
+                    packet_ind[is_io] - self._io_start[i],
+                    io.sysClock_byte : io.sysClock_byte + SYSCLOCK_SIZE_BYTES,
+                ]
+            )
+            host_time[is_io] = (
+                sys_clock_bytes.view(np.int64).reshape(-1) / NANOSECONDS_PER_SECOND
+            )
+        return host_time
+
+
+def compute_ptp_offsets(
+    frame_ind: np.ndarray,
+    hw_timestamps: np.ndarray,
+    pos_timestamps: np.ndarray,
+    *,
+    rec_clock: RecClock,
+    epoch_slice: slice,
+    offset_window: tuple[float, float] = DEFAULT_PTP_OFFSET_WINDOW_S,
+) -> PTPOffsetSummary:
+    """Compare each frame's PTP camera time with the host clock time of its arrival.
+
+    The arrival time of a frame is the raw SysClock (see :class:`RecClock`) of
+    the packet whose Trodes timestamp equals the frame's ``PosTimestamp``. A
+    frame with no such packet in the epoch gets SysClock interpolated between
+    the packets before and after it (a dropped packet), or, before the first
+    or after the last packet, the nearest packet's SysClock plus the tick
+    difference times the epoch's SysClock seconds per tick. Only the epoch's
+    packets are searched, without copying them, and SysClock is read only at
+    the packets used.
+
+    Frames whose ``PosTimestamp`` repeats the previous frame's are not
+    compared; see ``PTPOffsetSummary.is_comparable``.
+
+    Parameters
+    ----------
+    frame_ind : np.ndarray, shape (n_frames,)
+        Index in the camera file of each frame, consecutive.
+    hw_timestamps : np.ndarray, shape (n_frames,)
+        Camera ``HWTimestamp`` of each frame, in seconds.
+    pos_timestamps : np.ndarray, shape (n_frames,)
+        Trodes timestamp (``PosTimestamp``) of each frame.
+    rec_clock : RecClock
+        The session's packets.
+    epoch_slice : slice
+        The camera's epoch's packets (:meth:`RecClock.epoch_slice`).
+    offset_window : tuple[float, float], optional
+        Valid ``(min, max)`` offset in seconds, by default
+        ``DEFAULT_PTP_OFFSET_WINDOW_S``.
+
+    Returns
+    -------
+    PTPOffsetSummary
+        Per-frame arrival times, offsets, and the frames off PTP time.
+
+    Raises
+    ------
+    CounterRestartError
+        If the Trodes counter restarts within the epoch, so frames cannot be
+        matched to packets.
+    """
+    frame_ind = np.asarray(frame_ind)
+    hw_timestamps = np.asarray(hw_timestamps)
+    epoch_sample_count = rec_clock.sample_count[epoch_slice]
+    n_packets = len(epoch_sample_count)
+    # match the counter's dtype so searchsorted does not copy the counter
+    pos_timestamps = np.asarray(pos_timestamps).astype(epoch_sample_count.dtype)
+
+    # Like `wrapped_digitize`, a counter that wraps once within the epoch is
+    # searched in its two sorted parts.
+    wrap_point = _find_counter_wrap(epoch_sample_count)
+    if wrap_point is None:
+        parts = [(0, n_packets)]
+        frame_part = np.zeros(len(pos_timestamps), dtype=int)
+    else:
+        parts = [(0, wrap_point), (wrap_point, n_packets)]
+        frame_part = (pos_timestamps < epoch_sample_count[0]).astype(int)
+    # packets at or after (after) and before (before) each frame's timestamp
+    after = np.zeros(len(pos_timestamps), dtype=np.int64)
+    before = np.zeros(len(pos_timestamps), dtype=np.int64)
+    for part, (start, stop) in enumerate(parts):
+        is_part = frame_part == part
+        ind = np.searchsorted(epoch_sample_count[start:stop], pos_timestamps[is_part])
+        after[is_part] = start + np.minimum(ind, stop - start - 1)
+        before[is_part] = start + np.maximum(ind - 1, 0)
+
+    longest_start, longest_stop = max(parts, key=lambda part: part[1] - part[0])
+    longest_ends = [longest_start, longest_stop - 1]
+    read_ind = np.unique(np.concatenate((before, after, longest_ends)))
+    read_time = rec_clock.host_time(epoch_slice.start + read_ind)
+
+    def host_time(ind):
+        return read_time[np.searchsorted(read_ind, ind)]
+
+    ends_time = host_time(np.asarray(longest_ends))
+    seconds_per_tick = (ends_time[1] - ends_time[0]) / (
+        int(epoch_sample_count[longest_ends[1]])
+        - int(epoch_sample_count[longest_ends[0]])
+    )
+    pos_ticks = pos_timestamps.astype(np.int64)
+    before_ticks = epoch_sample_count[before].astype(np.int64)
+    after_ticks = epoch_sample_count[after].astype(np.int64)
+    before_time, after_time = host_time(before), host_time(after)
+    # dropped packet: interpolate between the packets before and after
+    is_between = (before_ticks < pos_ticks) & (pos_ticks < after_ticks)
+    between_fraction = (pos_ticks - before_ticks) / np.where(
+        is_between, after_ticks - before_ticks, 1
+    )
+    # otherwise: from the nearest packet (exact match, or before the first or
+    # after the last packet), by the signed tick difference of the 32-bit
+    # counter
+    counter_period = 2**32
+    tick_diff = (
+        pos_ticks - after_ticks + counter_period // 2
+    ) % counter_period - counter_period // 2
+    rec_time = np.where(
+        is_between,
+        before_time + between_fraction * (after_time - before_time),
+        after_time + tick_diff * seconds_per_tick,
+    )
+
+    is_comparable = np.concatenate(([True], pos_timestamps[1:] != pos_timestamps[:-1]))
+    offset_s = np.where(is_comparable, hw_timestamps - rec_time, np.nan)
+    is_bad = is_comparable & (
+        (hw_timestamps < YEAR_2000_S)
+        | (offset_s < offset_window[0])
+        | (offset_s > offset_window[1])
+    )
+    return PTPOffsetSummary(
+        frame_ind=frame_ind,
+        rec_time=rec_time,
+        offset_s=offset_s,
+        is_comparable=is_comparable,
+        is_bad=is_bad,
+    )
+
+
+class CameraTiming(NamedTuple):
+    """Times of a PTP camera file's frames and which came from the .rec clock.
+
+    Attributes
+    ----------
+    frame_timestamps : np.ndarray, shape (n_frames,)
+        Time of each frame in seconds.
+    fallback_runs : pd.DataFrame, shape (n_runs, 7)
+        One row per run of consecutive frames timed from the .rec clock with
+        one reason and method: ``start_frame`` and ``stop_frame`` (frame index
+        in the camera file of the first and last frame), ``start_time`` (the
+        first frame's time) and ``stop_time`` (the last frame's time plus the
+        camera's median frame interval), ``reason`` (one of
+        ``FALLBACK_REASONS``), ``method`` (one of ``FALLBACK_METHODS``) and
+        ``latency`` (seconds added to the arrival time; NaN without a latency
+        term).
+    action : str
+        ``"none"`` (every frame on PTP time), ``"partial_fallback"`` (frames
+        not on PTP time get the arrival time plus the latency),
+        ``"whole_file_fallback"`` (too few frames on PTP time to estimate the
+        latency; every frame gets its arrival time) or ``"not_checked"`` (the
+        .rec counter restarts within the epoch; the camera clock is used
+        unchecked).
+    latency : float
+        Median camera clock minus arrival time (seconds) of the frames on PTP
+        time; NaN if there are none.
+    n_bad : int
+        Number of compared frames whose camera clock is not on PTP time.
+    fallback_fraction : float
+        Fraction of the file's frames timed from the .rec clock.
+    fallback_seconds : float
+        Total duration (seconds) of the stretches of frames timed from the
+        .rec clock, each from its first frame's time to one frame interval
+        after its last.
+    n_stretches : int
+        Number of stretches of consecutive frames timed from the .rec clock.
+    """
+
+    frame_timestamps: np.ndarray
+    fallback_runs: pd.DataFrame
+    action: str
+    latency: float
+    n_bad: int
+    fallback_fraction: float
+    fallback_seconds: float
+    n_stretches: int
+
+
+_FALLBACK_RUN_COLUMNS = [
+    "start_frame",
+    "stop_frame",
+    "start_time",
+    "stop_time",
+    "reason",
+    "method",
+    "latency",
+]
+
+
+def _unchecked_camera_timing(hw_timestamps: np.ndarray, action: str) -> CameraTiming:
+    """Camera timing that keeps the camera clock, without fallback."""
+    return CameraTiming(
+        frame_timestamps=np.array(hw_timestamps, dtype=np.float64),
+        fallback_runs=pd.DataFrame(columns=_FALLBACK_RUN_COLUMNS),
+        action=action,
+        latency=np.nan,
+        n_bad=0,
+        fallback_fraction=0.0,
+        fallback_seconds=0.0,
+        n_stretches=0,
+    )
+
+
+def _get_ptp_frame_timestamps(
+    camera_filepath: Path,
+    summary: PTPOffsetSummary,
+    hw_timestamps: np.ndarray,
+) -> CameraTiming:
+    """Frame times for a PTP camera, falling back to the .rec clock where needed.
+
+    - Compared frames on PTP time keep their ``HWTimestamp``.
+    - Bad frames (camera time in 1970 or offset outside the window) get their
+      arrival time on the host clock (the raw SysClock, the same clock as PTP
+      camera time) plus the camera latency ``L``: the median offset of this
+      camera file's good frames (method ``"rec_time_plus_latency"``).
+    - If fewer than ``MIN_PTP_GOOD_FRAMES`` frames are good, ``L`` cannot be
+      estimated and the whole file falls back: every compared frame gets its
+      arrival time, which is later than its exposure by the camera's frame
+      latency (method ``"rec_time_at_arrival"``). Another camera's latency is
+      not used: cameras in a session differ by 20-250 ms. All rows get the
+      reason of most bad frames.
+    - Frames that arrived while the .rec clock was paused or stopped (not
+      compared) keep the shift (time minus ``HWTimestamp``) of the nearest
+      preceding compared frame, so they follow the camera clock's steps from
+      it: their ``HWTimestamp`` if that frame is on PTP time, else method
+      ``"camera_steps_from_anchor"`` with that frame's reason.
+
+    A camera file with any fallback is logged as one warning.
+
+    Parameters
+    ----------
+    camera_filepath : Path
+        The .cameraHWSync file, named in warnings and errors.
+    summary : PTPOffsetSummary
+        Output of :func:`compute_ptp_offsets` for these frames.
+    hw_timestamps : np.ndarray, shape (n_frames,)
+        Camera ``HWTimestamp`` of each frame, in seconds.
+
+    Returns
+    -------
+    CameraTiming
+        The frame times and the runs timed from the .rec clock.
+
+    Raises
+    ------
+    ValueError
+        If the camera clock steps by more than 1 s at a frame that arrived
+        while the .rec clock was paused or stopped after a frame timed from
+        the .rec clock, or if the frame times would not increase where frames
+        timed from the .rec clock meet other frames.
+    """
+    logger = logging.getLogger("convert")
+    name = Path(camera_filepath).name
+    is_good = summary.is_comparable & ~summary.is_bad
+    n_bad, n_good = int(summary.is_bad.sum()), int(is_good.sum())
+    latency = float(np.median(summary.offset_s[is_good])) if n_good else np.nan
+    is_whole_file = n_bad > 0 and n_good < MIN_PTP_GOOD_FRAMES
+
+    # index into FALLBACK_METHODS of each frame
+    if is_whole_file:
+        is_fallback, added_latency = summary.is_comparable, 0.0
+        method = np.where(is_fallback, 3, 0)
+    else:
+        is_fallback, added_latency = summary.is_bad, latency
+        method = np.where(is_fallback, 1, 0)
+    frame_timestamps = np.array(hw_timestamps, dtype=np.float64)
+    frame_timestamps[is_fallback] = summary.rec_time[is_fallback] + added_latency
+
+    # frames not compared: shift of the nearest preceding compared frame
+    # (exactly 0 when that frame keeps its HWTimestamp); the first frame is
+    # always compared
+    is_frozen = ~summary.is_comparable
+    anchor = np.maximum.accumulate(
+        np.where(summary.is_comparable, np.arange(len(frame_timestamps)), 0)
+    )
+    is_frozen_fallback = is_frozen & is_fallback[anchor]
+    hw_step = np.diff(hw_timestamps, prepend=hw_timestamps[:1])
+    is_jump = is_frozen_fallback & (np.abs(hw_step) > 1.0)
+    if is_jump.any():
+        jump_frames = summary.frame_ind[is_jump]
+        raise ValueError(
+            f"{name}: the camera clock jumps by more than 1 s at "
+            f"{len(jump_frames)} frames (frames {jump_frames.min()} to "
+            f"{jump_frames.max()}) that arrived while the .rec clock was paused "
+            "or stopped, next to frames whose camera clock is not on PTP time, "
+            "so these frames cannot be timed. Convert with disable_ptp=True to "
+            "align the camera with the camera DIO ticks instead."
+        )
+    shift = frame_timestamps - hw_timestamps
+    frame_timestamps[is_frozen] = (hw_timestamps + shift[anchor])[is_frozen]
+    method[is_frozen_fallback] = 2
+
+    # index into FALLBACK_REASONS of each frame
+    is_1970 = hw_timestamps < YEAR_2000_S
+    if is_whole_file:
+        n_bad_1970 = int((summary.is_bad & is_1970).sum())
+        reason = np.full(len(method), 1 if 2 * n_bad_1970 >= n_bad else 2)
+    else:
+        reason = np.where(is_1970, 1, 2)[anchor]
+    reason[method == 0] = 0
+
+    is_rec_timed = method != 0
+    is_backwards = (np.diff(frame_timestamps) <= 0) & (
+        is_rec_timed[:-1] | is_rec_timed[1:]
+    )
+    if is_backwards.any():
+        i = int(np.flatnonzero(is_backwards)[0])
+        raise ValueError(
+            f"{name}: timing the frames whose camera clock is not on PTP time "
+            f"from the .rec clock makes the frame times go backwards at "
+            f"{int(is_backwards.sum())} frame(s), first from frame "
+            f"{summary.frame_ind[i]} to {summary.frame_ind[i + 1]} "
+            f"({frame_timestamps[i]:.3f} s then {frame_timestamps[i + 1]:.3f} s): "
+            "the camera latency varies too much within this file to time them "
+            "this way. Convert with disable_ptp=True to align the camera with "
+            "the camera DIO ticks instead."
+        )
+
+    # runs of consecutive frames with one reason and method
+    frame_interval = (
+        float(np.median(np.diff(hw_timestamps))) if len(hw_timestamps) > 1 else 0.0
+    )
+    key = reason * len(FALLBACK_METHODS) + method
+    is_first = (key != 0) & (key != np.concatenate(([0], key[:-1])))
+    is_last = (key != 0) & (key != np.concatenate((key[1:], [0])))
+    run_first, run_last = np.flatnonzero(is_first), np.flatnonzero(is_last)
+    fallback_runs = pd.DataFrame(
+        {
+            "start_frame": summary.frame_ind[run_first],
+            "stop_frame": summary.frame_ind[run_last],
+            "start_time": frame_timestamps[run_first],
+            "stop_time": frame_timestamps[run_last] + frame_interval,
+            "reason": FALLBACK_REASONS[reason[run_first]],
+            "method": FALLBACK_METHODS[method[run_first]],
+            "latency": np.nan if is_whole_file else latency,
+        }
+    )
+
+    # stretches of consecutive frames timed from the .rec clock, whatever
+    # their reason and method
+    stretch_edges = np.diff(np.concatenate(([0], is_rec_timed.astype(np.int8), [0])))
+    stretch_first = np.flatnonzero(stretch_edges == 1)
+    stretch_last = np.flatnonzero(stretch_edges == -1) - 1
+    fallback_seconds = float(
+        np.sum(
+            frame_timestamps[stretch_last]
+            - frame_timestamps[stretch_first]
+            + frame_interval
+        )
+    )
+    if is_whole_file:
+        action = "whole_file_fallback"
+    elif n_bad:
+        action = "partial_fallback"
+    else:
+        action = "none"
+    camera_timing = CameraTiming(
+        frame_timestamps=frame_timestamps,
+        fallback_runs=fallback_runs,
+        action=action,
+        latency=latency,
+        n_bad=n_bad,
+        fallback_fraction=float(is_rec_timed.mean()),
+        fallback_seconds=fallback_seconds,
+        n_stretches=len(stretch_first),
+    )
+    if action == "none":
+        logger.info(
+            f"\t{name}: camera clock on PTP time; camera minus .rec clock over "
+            f"{n_good} frames: {np.nanmin(summary.offset_s) * 1e3:.1f} to "
+            f"{np.nanmax(summary.offset_s) * 1e3:.1f} ms"
+        )
+    else:
+        logger.warning(camera_timing_message(camera_filepath, camera_timing))
+    return camera_timing
+
+
+def camera_timing_message(
+    camera_filepath: Path | str, camera_timing: CameraTiming
+) -> str:
+    """One-line summary of a camera file whose frames are not all on PTP time.
+
+    Parameters
+    ----------
+    camera_filepath : Path or str
+        The .cameraHWSync file; its name starts the line.
+    camera_timing : CameraTiming
+        Timing of the file (:func:`_get_camera_timing`); its action is not
+        ``"none"``.
+
+    Returns
+    -------
+    str
+        The summary line.
+    """
+    name = Path(camera_filepath).name
+    see = f"See intervals/{CAMERA_TIMING_FALLBACK_TABLE}."
+    if camera_timing.action == "not_checked":
+        return (
+            f"{name}: the PTP camera clock check could not run because the .rec "
+            "counter restarts within the epoch (an epoch split across .rec "
+            "files); the camera clock times are used unchecked."
+        )
+    if camera_timing.action == "whole_file_fallback":
+        return (
+            f"{name}: camera clock not on PTP time for the whole file; all frames "
+            "are timed by their arrival time at the recording computer (expected "
+            f"40-100 ms late). {see}"
+        )
+    stretches = "stretch" if camera_timing.n_stretches == 1 else "stretches"
+    latency_ms = camera_timing.latency * 1e3
+    sign = "minus" if latency_ms <= 0 else "plus"
+    return (
+        f"{name}: camera clock not on PTP time for "
+        f"{camera_timing.fallback_seconds:.1f} s "
+        f"({camera_timing.fallback_fraction:.1%} of frames, "
+        f"{camera_timing.n_stretches} {stretches}); those frames are timed from "
+        f"the .rec clock {sign} {abs(latency_ms):.0f} ms camera latency. {see}"
+    )
+
+
+def _camera_timing_note(camera_timing: CameraTiming) -> str:
+    """Sentence for the description of a camera's position and video series.
+
+    Parameters
+    ----------
+    camera_timing : CameraTiming
+        Output of :func:`_get_ptp_frame_timestamps`; its action is
+        ``"partial_fallback"`` or ``"whole_file_fallback"``.
+
+    Returns
+    -------
+    str
+        The sentence.
+    """
+    see = f"see intervals/{CAMERA_TIMING_FALLBACK_TABLE}."
+    if camera_timing.action == "whole_file_fallback":
+        return (
+            "Timestamps for all of this camera's frames come from the .rec clock "
+            "(arrival time at the recording computer) because the camera clock "
+            f"was not on PTP time; {see}"
+        )
+    stretches = "stretch" if camera_timing.n_stretches == 1 else "stretches"
+    return (
+        f"Timestamps for {camera_timing.fallback_seconds:.1f} s of this camera's "
+        f"frames ({camera_timing.n_stretches} {stretches}) come from the .rec "
+        f"clock because the camera clock was not on PTP time; {see}"
+    )
+
+
+def _describe(description: str, camera_timing: CameraTiming | None) -> str:
+    """Append the camera timing note to a series description if needed."""
+    if camera_timing is None or camera_timing.action not in (
+        "partial_fallback",
+        "whole_file_fallback",
+    ):
+        return description
+    return f"{description}. {_camera_timing_note(camera_timing)}"
+
+
+def add_camera_timing_fallback_intervals(
+    nwb_file: NWBFile,
+    camera_timing: dict[str, CameraTiming],
+    offset_window: tuple[float, float],
+) -> None:
+    """Add the frames timed from the .rec clock to the NWB file.
+
+    The rows of all camera files go to
+    ``nwb_file.intervals[CAMERA_TIMING_FALLBACK_TABLE]``, sorted by start time.
+    The table is only created if there is a row.
+
+    Parameters
+    ----------
+    nwb_file : NWBFile
+        The NWB file.
+    camera_timing : dict[str, CameraTiming]
+        Timing of each camera file, keyed by .cameraHWSync path.
+    offset_window : tuple[float, float]
+        The ``(min, max)`` camera minus .rec clock offset (seconds) of frames on
+        PTP time, stated in the table's description.
+    """
+    runs = [
+        timing.fallback_runs.assign(camera_file=Path(path).name)
+        for path, timing in camera_timing.items()
+        if len(timing.fallback_runs)
+    ]
+    if not runs:
+        return
+    runs = pd.concat(runs).sort_values(["start_time", "camera_file"], kind="stable")
+    table = TimeIntervals(
+        name=CAMERA_TIMING_FALLBACK_TABLE,
+        description=(
+            "Camera frames timed from the .rec clock because the camera clock "
+            "was not on PTP time. A frame's camera clock is on PTP time if its "
+            "time minus the frame's arrival time at the recording computer is "
+            f"within [{offset_window[0]}, {offset_window[1]}] s. Arrival times "
+            "are the host clock (the .rec file's raw SysClock), the same clock "
+            "as PTP camera time; they have a few ms of jitter because packets "
+            "arrive in USB/ethernet blocks. One row per stretch of consecutive "
+            "frames of one camera file with one reason and method, from the "
+            "first frame's time to one frame interval after the last frame's. "
+            "Expected accuracy: a few ms for 'rec_time_plus_latency' and "
+            "'camera_steps_from_anchor' rows with a latency (the latency varies "
+            "by a median of 3 ms within a camera file on lab data); for "
+            "'rec_time_at_arrival' rows the times are late by the camera's "
+            "frame latency, typically 40-100 ms. A 'rec_time_at_arrival' row "
+            "covers the whole camera file, so it can include a few frames whose "
+            "camera clock was within the window; its reason is that of most of "
+            "the file's frames that were not."
+        ),
+    )
+    table.add_column(
+        name="camera_file", description="name of the camera's .cameraHWSync file"
+    )
+    table.add_column(
+        name="reason",
+        description=(
+            "why the frames are timed from the .rec clock: 'clock_1970' = "
+            "camera clock counting from power-on (time before 2000); "
+            "'clock_offset' = camera clock outside the window in the table "
+            "description"
+        ),
+    )
+    table.add_column(
+        name="method",
+        description=(
+            "how the frames are timed: 'rec_time_plus_latency' = the frame's "
+            "arrival time plus this camera file's latency (column latency); "
+            "'camera_steps_from_anchor' = frames that arrived while the .rec "
+            "clock was paused or stopped, timed by the camera clock's steps "
+            "from the preceding frame; 'rec_time_at_arrival' = camera with too "
+            "few frames on PTP time to estimate its latency, so all its frames "
+            "get their arrival time"
+        ),
+    )
+    table.add_column(
+        name="latency",
+        description=(
+            "seconds added to the arrival time: the median camera clock minus "
+            "arrival time of this camera file's frames on PTP time (negative: "
+            "frames are exposed before they arrive); NaN if no latency was added"
+        ),
+    )
+    for run in runs.itertuples():
+        table.add_row(
+            start_time=run.start_time,
+            stop_time=run.stop_time,
+            camera_file=run.camera_file,
+            reason=run.reason,
+            method=run.method,
+            latency=run.latency,
+        )
+    nwb_file.add_time_intervals(table)
+
+
+def _get_camera_timing(
+    camera_filepath: Path,
+    *,
+    rec_clock: RecClock,
+    epoch_slice: slice,
+    offset_window: tuple[float, float],
+    camera_data: np.ndarray | None = None,
+) -> tuple[PTPOffsetSummary | None, CameraTiming]:
+    """Check every frame of a PTP camera file against the .rec clock and time it.
+
+    Parameters
+    ----------
+    camera_filepath : Path
+        The .cameraHWSync file.
+    rec_clock : RecClock
+        The session's packets.
+    epoch_slice : slice
+        The camera's epoch's packets (:meth:`RecClock.epoch_slice`).
+    offset_window : tuple[float, float]
+        Valid ``(min, max)`` camera minus .rec clock offset in seconds.
+    camera_data : np.ndarray, optional
+        The file's data, if already read with :func:`read_trodes_datafile`.
+
+    Returns
+    -------
+    summary : PTPOffsetSummary or None
+        Per-frame arrival times and offsets (:func:`compute_ptp_offsets`);
+        None if the file has no frames or the check could not run.
+    camera_timing : CameraTiming
+        Per-frame times (:func:`_get_ptp_frame_timestamps`). If the .rec
+        counter restarts within the epoch, the camera clock times with action
+        ``"not_checked"``, logged as a warning.
+    """
+    if camera_data is None:
+        camera_data = read_trodes_datafile(camera_filepath)["data"]
+    hw_timestamps = (
+        np.asarray(camera_data["HWTimestamp"]).reshape(-1).astype(np.float64)
+        / NANOSECONDS_PER_SECOND
+    )
+    if not len(hw_timestamps):
+        return None, _unchecked_camera_timing(hw_timestamps, "none")
+    try:
+        summary = compute_ptp_offsets(
+            np.arange(len(hw_timestamps)),
+            hw_timestamps,
+            np.asarray(camera_data["PosTimestamp"]).reshape(-1),
+            rec_clock=rec_clock,
+            epoch_slice=epoch_slice,
+            offset_window=offset_window,
+        )
+    except CounterRestartError:
+        camera_timing = _unchecked_camera_timing(hw_timestamps, "not_checked")
+        logging.getLogger("convert").warning(
+            camera_timing_message(camera_filepath, camera_timing)
+        )
+        return None, camera_timing
+    return summary, _get_ptp_frame_timestamps(camera_filepath, summary, hw_timestamps)
+
+
+def raise_on_ptp_mismatch(camera_timing: dict[str, CameraTiming]) -> None:
+    """Raise if any camera file has frames whose camera clock is not on PTP time.
+
+    Parameters
+    ----------
+    camera_timing : dict[str, CameraTiming]
+        Timing of each PTP camera file of the session, keyed by path.
+
+    Raises
+    ------
+    ValueError
+        Listing every such camera file with its summary line.
+    """
+    lines = [
+        camera_timing_message(path, timing)
+        for path, timing in camera_timing.items()
+        if timing.action in ("partial_fallback", "whole_file_fallback")
+    ]
+    if lines:
+        listing = "\n".join(f"  {line}" for line in lines)
+        raise ValueError(
+            f"Camera clock not on PTP time in {len(lines)} camera file(s). With "
+            "on_ptp_mismatch='fallback' (the default) they would be timed as "
+            f"follows:\n{listing}\nConvert with on_ptp_mismatch='fallback' to "
+            "use these times, or with disable_ptp=True to align all cameras "
+            "with the camera DIO ticks instead of PTP time. No files were "
+            "written."
+        )
+
+
+def report_camera_timing(
+    camera_timing: dict[str, CameraTiming], logger: logging.Logger
+) -> None:
+    """Log the session's camera timing summary.
+
+    Parameters
+    ----------
+    camera_timing : dict[str, CameraTiming]
+        Timing of each PTP camera file of the session, keyed by path.
+    logger : logging.Logger
+        Logger for the summary: one warning line per camera file not entirely
+        on PTP time (or not checked), or one info line if there are none.
+    """
+    lines = [
+        camera_timing_message(path, timing)
+        for path, timing in camera_timing.items()
+        if timing.action != "none"
+    ]
+    for line in lines:
+        logger.warning(f"Camera timing summary: {line}")
+    if not lines:
+        logger.info("Camera timing summary: All camera clocks on PTP time")
+
+
+def _get_epoch_rec_filepaths(session_df: pd.DataFrame, epoch: int) -> list[str]:
+    """The .rec files of an epoch.
+
+    Raises
+    ------
+    ValueError
+        If the epoch has no .rec file: its camera frames cannot be checked.
+    """
+    rec_filepaths = session_df[
+        (session_df.epoch == epoch) & (session_df.file_extension == ".rec")
+    ].full_path.to_list()
+    if not rec_filepaths:
+        raise ValueError(
+            f"Epoch {epoch} has no .rec file, so its PTP camera frames cannot be "
+            "checked against the .rec clock"
+        )
+    return rec_filepaths
+
+
 def get_position_timestamps(
     position_timestamps_filepath: Path,
     position_tracking_filepath: Path | None = None,
@@ -790,8 +1726,17 @@ def get_position_timestamps(
     sample_count: np.ndarray | None = None,  # units = samples
     ptp_enabled: bool = True,
     epoch_interval: list[float] | None = None,  # units = seconds
+    *,
+    ptp_offset_window: tuple[float, float] = DEFAULT_PTP_OFFSET_WINDOW_S,
+    rec_clock: RecClock | None = None,
+    epoch_slice: slice | None = None,
 ):
     """Get the timestamps for a position data file. Includes protocols for both ptp and non-ptp data.
+
+    With PTP, every frame of the camera file is checked against the host clock
+    time of its arrival (see :func:`compute_ptp_offsets`). Frames whose camera
+    clock is on PTP time keep it; the others are timed from the .rec clock
+    (see :func:`_get_ptp_frame_timestamps`).
 
     Parameters
     ----------
@@ -799,21 +1744,36 @@ def get_position_timestamps(
         path to the position timestamps file
     position_tracking_filepath : Path, optional
         path to the position tracking file, by default None
-    rec_dci_timestamps : np.ndarray, optional
-        system clock times from the rec file used for non-ptp data, by default None
+    rec_dci_timestamps : np.ndarray, shape (n_samples,)
+        system clock times (seconds) from the rec file. Required without PTP.
     dio_camera_timestamps : np.ndarray, optional
         Timestamps of the dio camera ticks used for non-ptp data, by default None
-    sample_count : np.ndarray, optional
-        trodes timestamps from the rec file used for non-ptp data, by default None
+    sample_count : np.ndarray, shape (n_samples,)
+        trodes timestamps from the rec file. Required without PTP.
     ptp_enabled : bool, optional
         whether ptp was enabled for position tracking, by default True
-    epoch_interval : list[float] optional
-        the timeinterval for the epoch used for non-ptp data, by default None
+    epoch_interval : list[float]
+        the time interval (seconds) of the camera's epoch. Required without PTP.
+    ptp_offset_window : tuple[float, float], optional
+        Valid ``(min, max)`` camera minus .rec clock offset in seconds, by
+        default ``DEFAULT_PTP_OFFSET_WINDOW_S``. Only used with PTP.
+    rec_clock : RecClock, optional
+        The session's packets. Required with PTP.
+    epoch_slice : slice, optional
+        The camera's epoch's packets (:meth:`RecClock.epoch_slice`). Required
+        with PTP.
 
     Returns
     -------
-    np.ndarray
-        timestamps for the position data
+    pd.DataFrame
+        position data indexed by time (seconds). With PTP, ``attrs["camera_timing"]``
+        is the :class:`CameraTiming` of every frame of the camera file.
+
+    Raises
+    ------
+    ValueError
+        With PTP, if frames cannot be timed (see
+        :func:`_get_ptp_frame_timestamps`) or there is no timing pause.
     """
     logger = logging.getLogger("convert")
 
@@ -870,7 +1830,33 @@ def get_position_timestamps(
         pass
 
     if ptp_enabled:
-        return _get_position_timestamps_ptp(video_timestamps, logger)
+        if rec_clock is None or epoch_slice is None:
+            raise ValueError(
+                "rec_clock and epoch_slice are required to check the PTP camera "
+                f"time in {position_timestamps_filepath}"
+            )
+        # position and video both use these times
+        summary, camera_timing = _get_camera_timing(
+            position_timestamps_filepath,
+            rec_clock=rec_clock,
+            epoch_slice=epoch_slice,
+            offset_window=ptp_offset_window,
+            camera_data=datafile["data"],
+        )
+        # without a check (counter restart), find the pause on the camera
+        # clock, as before the check
+        arrival_time = (
+            summary.rec_time if summary is not None else camera_timing.frame_timestamps
+        )
+        position_df = _get_position_timestamps_ptp(
+            video_timestamps,
+            camera_timing,
+            arrival_time,
+            position_timestamps_filepath,
+            logger,
+        )
+        position_df.attrs["camera_timing"] = camera_timing
+        return position_df
     else:
         return _get_position_timestamps_no_ptp(
             rec_dci_timestamps,
@@ -1095,7 +2081,10 @@ def add_position(
     ptp_enabled: bool = True,
     rec_dci_timestamps: np.ndarray | None = None,
     sample_count: np.ndarray | None = None,
-) -> None:
+    *,
+    ptp_offset_window: tuple[float, float] = DEFAULT_PTP_OFFSET_WINDOW_S,
+    rec_clock: RecClock | None = None,
+) -> dict[str, "CameraTiming"]:
     """Add position data to an NWBFile.
 
     Parameters
@@ -1108,12 +2097,26 @@ def add_position(
         A DataFrame containing information about the session.
     ptp_enabled : bool, optional
         Whether PTP was enabled, by default True.
-    rec_dci_timestamps : np.ndarray, optional
-        The recording timestamps, by default None. Only used if ptp not enabled.
-    sample_count : np.ndarray, optional
-        The trodes sample count, by default None. Only used if ptp not enabled.
+    rec_dci_timestamps : np.ndarray, shape (n_samples,)
+        The recording timestamps (seconds). Required without PTP.
+    sample_count : np.ndarray, shape (n_samples,)
+        The trodes sample count. Required without PTP.
+    ptp_offset_window : tuple[float, float], optional
+        Valid ``(min, max)`` PTP camera time minus .rec time, in seconds, by
+        default ``DEFAULT_PTP_OFFSET_WINDOW_S``. Only used with PTP; see
+        :func:`get_position_timestamps`.
+    rec_clock : RecClock, optional
+        The session's packets. Required with PTP.
+
+    Returns
+    -------
+    dict[str, CameraTiming]
+        With PTP, the timing of every frame of each camera file used, keyed by
+        the .cameraHWSync path; for :func:`add_associated_video_files` and
+        :func:`add_camera_timing_fallback_intervals`. Empty without PTP.
     """
     logger = logging.getLogger("convert")
+    camera_timing = {}
 
     LED_POS_NAMES = [
         [
@@ -1208,7 +2211,17 @@ def add_position(
             dio_camera_timestamps=dio_camera_timestamps_epoch,
             sample_count=sample_count,
             epoch_interval=epoch_interval,
+            ptp_offset_window=ptp_offset_window,
+            rec_clock=rec_clock,
+            epoch_slice=(
+                rec_clock.epoch_slice(_get_epoch_rec_filepaths(session_df, epoch))
+                if ptp_enabled and rec_clock is not None
+                else None
+            ),
         )
+        timing = position_df.attrs.get("camera_timing")
+        if timing is not None:
+            camera_timing[position_timestamps_filepath] = timing
 
         # TODO: Doesn't handle multiple cameras currently
         camera_id = epoch_to_camera_ids.loc[epoch].camera_id[0]
@@ -1222,7 +2235,7 @@ def add_position(
                 if len(key_set) > 0:
                     position.create_spatial_series(
                         name=f"led_{led_number}_series_{epoch}",
-                        description=", ".join(["xloc", "yloc"]),
+                        description=_describe(", ".join(["xloc", "yloc"]), timing),
                         data=np.asarray(position_df[key_set]),
                         conversion=meters_per_pixel,
                         reference_frame="Upper left corner of video frame",
@@ -1261,6 +2274,7 @@ def add_position(
                 timestamps=np.asarray(position_df.index),
             )
         )
+    return camera_timing
 
 
 def convert_h264_to_mp4(file: str, video_directory: str) -> str:
@@ -1362,16 +2376,23 @@ def add_associated_video_files(
     ptp_enabled: bool = True,
     rec_dci_timestamps: np.ndarray | None = None,
     sample_count: np.ndarray | None = None,
-) -> None:
+    rec_clock: RecClock | None = None,
+    ptp_offset_window: tuple[float, float] = DEFAULT_PTP_OFFSET_WINDOW_S,
+    camera_timing: dict[str, CameraTiming] | None = None,
+    on_ptp_mismatch: str = "fallback",
+) -> dict[str, CameraTiming]:
     """
     Adds associated video files mentioned in metadata as ImageSeries to the NWB file.
     Copies or converts video files to the specified video directory.
 
-    With PTP, video timestamps are the camera's ``HWTimestamp``. Without PTP
-    they come from :func:`get_video_timestamps_no_ptp`, which maps the camera
-    clock onto system time with a linear fit to the frames aligned as the
-    non-PTP position timestamps are. Non-PTP sessions therefore need
-    the epochs and camera DIO channels added first.
+    Without PTP, video timestamps come from :func:`get_video_timestamps_no_ptp`,
+    which maps the camera clock onto system time with a linear fit to the
+    frames aligned as the non-PTP position timestamps are. Non-PTP sessions
+    therefore need the epochs and camera DIO channels added first. With PTP,
+    they are the same per-frame times as the position (see
+    :func:`get_position_timestamps`): taken from ``camera_timing`` (the output
+    of :func:`add_position`) or, for a camera file not in it, computed here.
+    All timing is computed before any video is copied or converted.
 
     Parameters
     ----------
@@ -1394,27 +2415,46 @@ def add_associated_video_files(
         enabled.
     sample_count : np.ndarray, shape (n_samples,), optional
         Trodes sample count of each rec sample. Only used if PTP is not enabled.
+    rec_clock : RecClock, optional
+        The session's packets. Required with PTP for camera files not in
+        ``camera_timing``.
+    ptp_offset_window : tuple[float, float], optional
+        Valid ``(min, max)`` PTP camera time minus .rec time, in seconds, by
+        default ``DEFAULT_PTP_OFFSET_WINDOW_S``.
+    camera_timing : dict[str, CameraTiming], optional
+        With PTP, frame timing already computed by :func:`add_position`, keyed
+        by .cameraHWSync path.
+    on_ptp_mismatch : {"fallback", "raise"}, optional
+        With ``"raise"``, raise before copying any video if any camera file
+        (here or in ``camera_timing``) has frames whose camera clock is not on
+        PTP time (see :func:`raise_on_ptp_mismatch`). By default ``"fallback"``.
+
+    Returns
+    -------
+    dict[str, CameraTiming]
+        With PTP, the timing of each camera file used for a video, keyed by
+        .cameraHWSync path. Empty without PTP.
 
     Raises
     ------
     FileNotFoundError
         If a video file cannot be found in session_df.
     ValueError
-        If no .cameraHWSync file matches a video, or (without PTP) if a video
-        cannot be placed in time; see :func:`get_video_timestamps_no_ptp`.
+        If no .cameraHWSync file matches a video, if (without PTP) a video
+        cannot be placed in time (see :func:`get_video_timestamps_no_ptp`),
+        or, with PTP, if frames cannot be timed (see
+        :func:`_get_ptp_frame_timestamps`) or ``on_ptp_mismatch="raise"`` and a
+        camera clock is not on PTP time.
     """
     if not ptp_enabled and not nwb_file.epochs:
         raise ValueError(
             "add_epochs() must be run before add_associated_video_files() for "
             "non-ptp data"
         )
-    # make processing module for video files
-    nwb_file.create_processing_module(
-        name="video_files", description="Contains all associated video files data"
-    )
-    # make a behavioral Event object to hold videos
-    video = BehavioralEvents(name="video")
-    # add the video file data
+    camera_timing = dict(camera_timing or {})
+    video_camera_timing = {}
+    # find every video and its timing before copying or converting any
+    videos = []
     for video_metadata in metadata["associated_video_files"]:
         epoch = video_metadata["task_epochs"][0]
         # get the video file path
@@ -1456,11 +2496,8 @@ def add_associated_video_files(
             )
         video_timestamps_filepath = video_timestamps_filepaths[0]
         # get the timestamps
-        if ptp_enabled:
-            video_timestamps = np.squeeze(
-                get_video_timestamps(video_timestamps_filepath)
-            )
-        else:
+        timing = None
+        if not ptp_enabled:
             video_timestamps = get_video_timestamps_no_ptp(
                 video_timestamps_filepath,
                 nwb_file,
@@ -1468,7 +2505,37 @@ def add_associated_video_files(
                 rec_dci_timestamps,
                 sample_count,
             )
+        else:
+            if video_timestamps_filepath not in camera_timing:
+                if rec_clock is None:
+                    raise ValueError(
+                        "rec_clock is required to check the PTP camera time in "
+                        f"{video_timestamps_filepath}"
+                    )
+                _, camera_timing[video_timestamps_filepath] = _get_camera_timing(
+                    video_timestamps_filepath,
+                    rec_clock=rec_clock,
+                    epoch_slice=rec_clock.epoch_slice(
+                        _get_epoch_rec_filepaths(session_df, epoch)
+                    ),
+                    offset_window=ptp_offset_window,
+                )
+            timing = camera_timing[video_timestamps_filepath]
+            video_camera_timing[video_timestamps_filepath] = timing
+            video_timestamps = timing.frame_timestamps
+        videos.append((video_metadata, video_path, video_timestamps, timing))
 
+    if ptp_enabled and on_ptp_mismatch == "raise":
+        raise_on_ptp_mismatch(camera_timing)
+
+    # make processing module for video files
+    nwb_file.create_processing_module(
+        name="video_files", description="Contains all associated video files data"
+    )
+    # make a behavioral Event object to hold videos
+    video = BehavioralEvents(name="video")
+    # add the video file data
+    for video_metadata, video_path, video_timestamps, timing in videos:
         if convert_video:
             video_file_name = convert_h264_to_mp4(video_path, video_directory)
         else:
@@ -1484,10 +2551,11 @@ def add_associated_video_files(
                 external_file=[video_file_name.split("/")[-1]],
                 format="external",
                 starting_frame=[0],
-                description="video of animal behavior from epoch",
+                description=_describe("video of animal behavior from epoch", timing),
             )
         )
     if video_metadata is None:
         raise KeyError(f"Missing video metadata for epoch {epoch}")
 
     nwb_file.processing["video_files"].add(video)
+    return video_camera_timing

@@ -7,6 +7,7 @@ and final NWB file writing and validation.
 
 import logging
 from pathlib import Path
+from typing import Literal
 
 import nwbinspector
 import pandas as pd
@@ -19,7 +20,14 @@ from trodes_to_nwb.convert_dios import add_dios
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
 from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_optogenetics import add_optogenetic_epochs, add_optogenetics
-from trodes_to_nwb.convert_position import add_associated_video_files, add_position
+from trodes_to_nwb.convert_position import (
+    DEFAULT_PTP_OFFSET_WINDOW_S,
+    RecClock,
+    add_associated_video_files,
+    add_camera_timing_fallback_intervals,
+    add_position,
+    report_camera_timing,
+)
 from trodes_to_nwb.convert_rec_header import (
     add_header_device,
     detect_ptp_from_header,
@@ -196,6 +204,9 @@ def create_nwbs(
     query_expression: str | None = None,
     disable_ptp: bool = False,
     behavior_only: bool = False,
+    *,
+    ptp_offset_window: tuple[float, float] = DEFAULT_PTP_OFFSET_WINDOW_S,
+    on_ptp_mismatch: Literal["fallback", "raise"] = "fallback",
 ):
     """
     Convert SpikeGadgets data to NWB format.
@@ -227,9 +238,40 @@ def create_nwbs(
     behavior_only : bool, optional
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
-
+    ptp_offset_window : tuple[float, float], optional
+        With PTP, the ``(min, max)`` difference in seconds between a camera
+        frame's camera clock time and its arrival time at the recording
+        computer (the .rec file's raw SysClock at the frame's packet, on the
+        same host clock as PTP camera time) for the camera clock to count as
+        on PTP time, by
+        default ``(-0.25, 0.10)``. The header's PTP flag does not mean the
+        camera clock was on PTP time, so every frame is checked. Frames that
+        are not on PTP time (camera clock in 1970 or outside this window) are
+        timed from the .rec clock: their arrival time plus the camera's latency
+        (the median difference of the file's frames on PTP time), accurate to a
+        few ms. A camera file with too few frames on PTP time to estimate its
+        latency is timed by arrival time alone, 40-100 ms late. These frames
+        are listed in ``nwbfile.intervals["camera_timing_fallback"]`` and noted
+        in the descriptions of the camera's position and video series. On
+        2,733 lab camera files with a steady offset, 2,615 form one band from
+        0 to -200 ms (frame-arrival lag; peak -40 to -60 ms, median spread
+        within a file 3 ms); no file falls between -200 and -300 ms, and the
+        rest are 0.5 s to hours off (91) or more than +20 ms ahead (23). The
+        upper bound leaves room for jitter above zero; a positive offset of
+        more than a few tens of ms is physically impossible as latency.
+    on_ptp_mismatch : {"fallback", "raise"}, optional
+        What to do with PTP camera files whose camera clock is not on PTP time
+        for some frames, by default ``"fallback"``: time those frames from the
+        .rec clock as described above and log one warning per camera file.
+        ``"raise"`` checks all camera files of a session and then raises one
+        error listing every affected file, before copying any video or writing
+        the NWB file.
     """
 
+    if on_ptp_mismatch not in ("fallback", "raise"):
+        raise ValueError(
+            f"on_ptp_mismatch must be 'fallback' or 'raise', not {on_ptp_mismatch!r}"
+        )
     if not isinstance(path, Path):
         path = Path(path)
 
@@ -258,6 +300,8 @@ def create_nwbs(
                     fs_gui_dir,
                     disable_ptp,
                     behavior_only=behavior_only,
+                    ptp_offset_window=ptp_offset_window,
+                    on_ptp_mismatch=on_ptp_mismatch,
                 )
                 return True
             except Exception as e:
@@ -288,6 +332,8 @@ def create_nwbs(
                 fs_gui_dir,
                 disable_ptp,
                 behavior_only=behavior_only,
+                ptp_offset_window=ptp_offset_window,
+                on_ptp_mismatch=on_ptp_mismatch,
             )
 
 
@@ -302,6 +348,9 @@ def _create_nwb(
     fs_gui_dir: str = "",
     disable_ptp: bool = False,
     behavior_only: bool = False,
+    *,
+    ptp_offset_window: tuple[float, float] = DEFAULT_PTP_OFFSET_WINDOW_S,
+    on_ptp_mismatch: Literal["fallback", "raise"] = "fallback",
 ):
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
@@ -405,23 +454,21 @@ def _create_nwb(
     sample_count = (
         nwb_file.processing["sample_count"].data_interfaces["sample_count"].data
     )
-    if ptp_enabled:
-        add_position(
-            nwb_file,
-            metadata,
-            session_df,
-        )
-    else:
-        add_position(
-            nwb_file,
-            metadata,
-            session_df,
-            ptp_enabled=ptp_enabled,
-            rec_dci_timestamps=rec_dci_timestamps,
-            sample_count=sample_count,
-        )
-    # without PTP, video timestamps are aligned with the epochs and DIO above
-    add_associated_video_files(
+    rec_clock = RecClock(rec_dci.neo_io, sample_count, rec_dci_timestamps)
+    camera_timing = add_position(
+        nwb_file,
+        metadata,
+        session_df,
+        ptp_enabled=ptp_enabled,
+        rec_dci_timestamps=rec_dci_timestamps,
+        sample_count=sample_count,
+        ptp_offset_window=ptp_offset_window,
+        rec_clock=rec_clock,
+    )
+    # without PTP, video timestamps are aligned with the epochs and DIO above;
+    # with PTP, video uses the frame times computed for position, and strict
+    # mode raises there, before any video is copied
+    camera_timing |= add_associated_video_files(
         nwb_file,
         metadata,
         session_df,
@@ -430,7 +477,14 @@ def _create_nwb(
         ptp_enabled=ptp_enabled,
         rec_dci_timestamps=rec_dci_timestamps,
         sample_count=sample_count,
+        rec_clock=rec_clock,
+        ptp_offset_window=ptp_offset_window,
+        camera_timing=camera_timing,
+        on_ptp_mismatch=on_ptp_mismatch,
     )
+    if ptp_enabled:
+        add_camera_timing_fallback_intervals(nwb_file, camera_timing, ptp_offset_window)
+        report_camera_timing(camera_timing, logger)
 
     # write file
     output_path = Path(f"{output_dir}/{session[1]}{session[0]}.nwb")

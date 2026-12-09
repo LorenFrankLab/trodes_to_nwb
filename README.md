@@ -108,5 +108,39 @@ Developers should install from source.
     + `convert_video`: Converts the .h264 video file to .mp4. This requires `ffmpeg` to be installed on your system.
     + `n_workers`: Number of workers to use for parallel processing. Defaults to 1.
     + `query_expression`: A query expression to select which files to convert. For example, if you have several animals in your folder, you could write `"animal == 'sample'"` to select only the sample animal. Defaults to `None` which converts all files in the directory.
+    + `disable_ptp`: Align position and video to the camera DIO ticks instead of the camera clock's PTP time, even if the `.rec` header says PTP was enabled. Defaults to `False`. See [Video and position timing](#video-and-position-timing).
+    + `ptp_offset_window`: With PTP, the `(min, max)` difference in seconds between a frame's camera clock time and the `.rec` clock time of its arrival for the camera clock to count as on PTP time. Defaults to `(-0.25, 0.10)`. See [Video and position timing](#video-and-position-timing).
+    + `on_ptp_mismatch`: `"fallback"` (default) times camera frames that are not on PTP time from the `.rec` clock; `"raise"` stops with one error listing every affected camera file of the session. See [Video and position timing](#video-and-position-timing).
 
     For complete example code of the conversion, see the [tutorial notebook](notebooks/conversion_tutorial.ipynb)
+
+## Video and position timing
+
+With PTP (Precision Time Protocol), the cameras and the recording computer share one clock, and Trodes stores each camera frame's exposure time on the camera clock (`HWTimestamp` in the `.cameraHWSync` file). The `.rec` header says whether PTP was enabled. When it was, the converter uses the camera clock for the position and video timestamps; otherwise it aligns the camera frames to the camera DIO ticks, and maps each video's camera clock onto the recording's system time with a linear fit to those aligned frames (the camera clock itself is never used as the time).
+
+The header flag does not mean that the camera clock was on PTP time: a camera can record with its clock counting from power-on (1970), lock to PTP time partway through a recording, or run seconds to hours off. So with PTP, the converter checks every frame. It compares the frame's camera clock time with the frame's arrival time at the recording computer: the `.rec` file's raw SysClock at the frame's packet. PTP camera time and SysClock are both on the recording computer's clock, so they are compared directly (SysClock has a few ms of jitter because packets arrive in USB/ethernet blocks). A frame's camera clock is on PTP time if the difference is within `ptp_offset_window`, by default -0.25 to +0.10 s: on lab data, frames arrive 0-200 ms after exposure (typically 40-60 ms).
+
+Frames whose camera clock is not on PTP time are timed from the `.rec` clock instead, in both position and video:
+
+- If the camera file has enough frames on PTP time (at least 30), the other frames get their arrival time plus that file's camera latency (the median difference over its frames on PTP time). These times are accurate to a few ms: the latency varies by a median of 3 ms within a camera file on lab data.
+- Otherwise every frame of the camera file gets its arrival time, which is late by the camera's frame latency, typically 40-100 ms. The session's other cameras keep their PTP times.
+
+Each affected camera file is logged as one warning, the session's conversion ends with a camera timing summary, and the descriptions of the camera's position and video series say how much of it was timed from the `.rec` clock. The frames are listed in the NWB file's `camera_timing_fallback` intervals table, one row per stretch of consecutive frames (from the first frame's time to one frame interval after the last frame's, sorted by start time), with columns `start_time`, `stop_time`, `camera_file`, `reason` (`clock_1970`: camera clock counting from power-on; `clock_offset`: camera clock outside the window), `method` (`rec_time_plus_latency`, `camera_steps_from_anchor` for frames that arrived while the `.rec` clock was paused or stopped, or `rec_time_at_arrival`) and `latency` (seconds added to the arrival time; NaN for `rec_time_at_arrival`). A `rec_time_at_arrival` row covers the whole camera file, so it can include a few frames whose camera clock was within the window. The table is only there if some frames were timed from the `.rec` clock:
+
+```python
+from pynwb import NWBHDF5IO
+
+with NWBHDF5IO("/path/to/output/file.nwb", "r") as io:
+    fallback = io.read().intervals["camera_timing_fallback"].to_dataframe()
+```
+
+To exclude these times from an analysis, drop the samples between each row's `start_time` and `stop_time` (for example, only the `rec_time_at_arrival` rows if a few ms of error is acceptable). Spyglass imports only the `epochs` intervals table, so it does not import this one (Spyglass support: follow-up).
+
+To stop instead of falling back, call `create_nwbs(..., on_ptp_mismatch="raise")`: it checks all camera files of a session and then raises one error listing every affected file, before copying any video or writing the NWB file. To ignore PTP for a recording and align all its cameras to the camera DIO ticks, use `disable_ptp=True`. This needs a `camera ticks` DIO channel in the metadata.
+
+The conversion raises, naming the camera file, if timing frames from the `.rec` clock would make a camera's frame times go backwards (its latency varies too much within the file), or if the camera clock jumps by more than 1 s at frames that arrived while the `.rec` clock was paused or stopped next to such frames. Use `disable_ptp=True` for these recordings.
+
+Known limitations:
+
+- If the `.rec` counter restarts within an epoch (an epoch split across `.rec` files whose counter starts over), frames cannot be matched to packets: the check does not run for that epoch's cameras, their camera clock times are used as before, and a warning names the file.
+- An epoch's camera files can only be checked if the epoch has a `.rec` file; with PTP, a camera file in an epoch without one raises an error.
