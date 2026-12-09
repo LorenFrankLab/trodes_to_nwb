@@ -110,11 +110,6 @@ def _counter_step_tail(clean: np.ndarray, step: int, n_packets: int = 11) -> np.
         ("sc157", lambda clean: _sc157_tail(5_000).tobytes()),
         # SC92 20250218 06_r3: the counter steps back 11 ticks
         ("sc92", lambda clean: _counter_step_tail(clean, -11).tobytes()),
-        # the counter jumps ~1 h ahead while SysClock moves 33 us
-        (
-            "counter jumps ahead",
-            lambda clean: _counter_step_tail(clean, 10**8).tobytes(),
-        ),
         ("zero bytes", lambda clean: bytes(3_000 * clean.dtype.itemsize)),
         # SC85 20241121 r2 style: framing intact, counter and SysClock zero
         (
@@ -174,6 +169,9 @@ def test_counter_wrap_in_last_packets_is_kept(tmp_path, with_sysclock):
         (134.0, 72.0),  # SC127 20250923 r3: the two clocks jump different amounts
         (0.1, 0.0),  # counter-only jump of ~0.1 s
         (0.0, 0.5),  # SysClock-only step (late stamping)
+        # Marcus 20260727 09_s9: heavy packet loss, the counter jumps ~125 s
+        # between packets 1 ms apart in SysClock; real data, not garbage
+        (125.0, 0.001),
     ],
 )
 def test_pause_in_last_packets_is_kept(tmp_path, counter_jump_s, sysclock_jump_s):
@@ -272,7 +270,6 @@ def test_scan_reads_only_the_tail(tmp_path):
         packets,
         timestamp_byte=9,
         sysclock_byte=1,
-        sampling_rate=SAMPLING_RATE,
         system_time_at_creation_ms=CREATION_MS,
         filename="x.rec",
     )

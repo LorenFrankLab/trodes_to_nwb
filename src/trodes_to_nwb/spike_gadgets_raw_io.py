@@ -43,13 +43,10 @@ NANOSECONDS_PER_DAY = 86_400 * 10**9
 # at most 65 h after it; garbage SysClock values are 0, negative or decades off.
 SYSCLOCK_MAX_NS_BEFORE_CREATION = NANOSECONDS_PER_DAY
 SYSCLOCK_MAX_NS_AFTER_CREATION = 30 * NANOSECONDS_PER_DAY
-# Between consecutive packets, the counter step (ticks / header sampling rate)
-# and the SysClock step must agree within a factor of 10 plus 1 s. Real files
-# show pauses where the two clocks jump by amounts differing about 2-fold, header
-# sampling rates off by 1.5-fold, ~0.1 s counter-only jumps and ~1 ms SysClock
-# steps per packet; garbage steps differ by hours to decades.
-CLOCK_STEP_MAX_RATIO = 10.0
-CLOCK_STEP_SLACK_S = 1.0
+# Steps between packets are not checked for agreement between the counter and
+# SysClock: real data with heavy packet loss or a pause has steps that disagree
+# by large factors (Marcus 20260727 09_s9), and disagreeing clocks are not
+# garbage (#260).
 # The valid data must end in a run of at least this many consecutive valid
 # packets (33 ms at 30 kHz), so a few garbage packets that look valid by chance,
 # or a short replayed buffer (2-11 packets in lab files), cannot end the scan.
@@ -185,13 +182,11 @@ def _is_plausible_packet(
 def _is_valid_step(
     trodes_timestamp: np.ndarray,
     sysclock: np.ndarray | None,
-    sampling_rate: float,
 ) -> np.ndarray:
     """Check each step between consecutive packets.
 
-    The Trodes counter must step forward (1 to 2**31 - 1 ticks, modulo 2**32). With
-    SysClock, SysClock must increase, and the two steps, in seconds, must agree
-    within a factor of `CLOCK_STEP_MAX_RATIO` plus `CLOCK_STEP_SLACK_S`.
+    The Trodes counter must step forward (1 to 2**31 - 1 ticks, modulo 2**32), and
+    SysClock, if any, must increase.
 
     Parameters
     ----------
@@ -199,8 +194,6 @@ def _is_valid_step(
         Trodes counter of consecutive packets, int64.
     sysclock : np.ndarray or None, shape (n,)
         SysClock of the same packets, Unix ns; None without SysClock.
-    sampling_rate : float
-        Header sampling rate, Hz.
 
     Returns
     -------
@@ -213,20 +206,7 @@ def _is_valid_step(
         # garbage SysClock steps may overflow int64; such packets are implausible
         # and rejected by _is_plausible_packet
         with np.errstate(over="ignore"):
-            sysclock_step = np.diff(sysclock)
-        counter_step_s = counter_step / sampling_rate
-        sysclock_step_s = sysclock_step / 1e9
-        valid &= (
-            (sysclock_step > 0)
-            & (
-                counter_step_s
-                <= CLOCK_STEP_MAX_RATIO * sysclock_step_s + CLOCK_STEP_SLACK_S
-            )
-            & (
-                sysclock_step_s
-                <= CLOCK_STEP_MAX_RATIO * counter_step_s + CLOCK_STEP_SLACK_S
-            )
-        )
+            valid &= np.diff(sysclock) > 0
     return valid
 
 
@@ -237,7 +217,6 @@ def _last_valid_run_end(
     *,
     timestamp_byte: int,
     sysclock_byte: int | bool,
-    sampling_rate: float,
     first_trodes_timestamp: int,
     sysclock_bounds_ns: tuple[int, int] | None,
     min_run: int,
@@ -255,8 +234,6 @@ def _last_valid_run_end(
         Packets to read.
     timestamp_byte, sysclock_byte : int
         See `_read_packet_fields`.
-    sampling_rate : float
-        Header sampling rate, Hz.
     first_trodes_timestamp, sysclock_bounds_ns
         See `_is_plausible_packet`.
     min_run : int
@@ -281,9 +258,7 @@ def _last_valid_run_end(
     # continues[i]: packet start + i is valid and follows a valid packet
     continues = np.zeros(stop - start, dtype=bool)
     continues[1:] = (
-        plausible[1:]
-        & plausible[:-1]
-        & _is_valid_step(trodes_timestamp, sysclock, sampling_rate)
+        plausible[1:] & plausible[:-1] & _is_valid_step(trodes_timestamp, sysclock)
     )
     if start == 0:
         continues[0] = plausible[0]  # the file's first packet starts a run
@@ -306,7 +281,6 @@ def find_valid_packet_count(
     *,
     timestamp_byte: int,
     sysclock_byte: int | bool,
-    sampling_rate: float,
     system_time_at_creation_ms: int,
     filename: str,
     min_run: int = MIN_VALID_RUN_PACKETS,
@@ -329,8 +303,6 @@ def find_valid_packet_count(
         Byte offset of the uint32 Trodes counter in a packet.
     sysclock_byte : int or False
         Byte offset of the int64 SysClock in a packet, or False if absent.
-    sampling_rate : float
-        Header sampling rate, Hz.
     system_time_at_creation_ms : int
         Header systemTimeAtCreation, Unix ms.
     filename : str
@@ -396,7 +368,6 @@ def find_valid_packet_count(
                 min(int(candidate) + min_run, n_packets),
                 timestamp_byte=timestamp_byte,
                 sysclock_byte=sysclock_byte,
-                sampling_rate=sampling_rate,
                 first_trodes_timestamp=first_trodes_timestamp,
                 sysclock_bounds_ns=sysclock_bounds_ns,
                 min_run=min_run,
@@ -620,7 +591,6 @@ class SpikeGadgetsRawIO(BaseRawIO):
             self._raw_memmap,
             timestamp_byte=self._timestamp_byte,
             sysclock_byte=self.sysClock_byte,
-            sampling_rate=self._sampling_rate,
             system_time_at_creation_ms=int(self.system_time_at_creation),
             filename=self.filename,
         )
