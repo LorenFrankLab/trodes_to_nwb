@@ -60,12 +60,17 @@ MIN_FIT_SECONDS = 1.0
 MIN_OUTLIER_RESIDUAL_S = 1e-4
 _MAX_FIT_ITERATIONS = 10
 # A camera clock segment is also split where the median arrival time minus
-# camera clock of the comparable frames in this many seconds after a frame
-# differs from that of the same number before it by more than half a frame
-# period (see `_arrival_steps`): a shift must last more than half of it,
-# 5 s, about 20 times the longest delivery stall seen on lab data (0.27 s);
-# the one hidden camera clock step seen lasted 208 s
+# camera clock of the comparable frames in ARRIVAL_STEP_WINDOW_S after a
+# frame differs from that of the same time before it by more than
+# ARRIVAL_STEP_MIN_S (see `_arrival_steps`). A shift must last more than
+# half the window, 5 s, about 20 times the longest delivery stall seen on
+# lab data (0.27 s); the one hidden camera clock step seen lasted 208 s.
+# The smallest step is 3 times below the 0.1 s steps of the .rec time base
+# seen on lab data (SC127 20250923 epoch 4) and about 8 times above what a
+# camera clock slewed by 390 ppm (slopes 0.99977-1.00039 there) drifts in
+# 10 s, 3.9 ms.
 ARRIVAL_STEP_WINDOW_S = 10.0
+ARRIVAL_STEP_MIN_S = 0.030
 # Ends the errors raised for PTP camera files whose frames cannot be timed
 UNEXPECTED_CAMERA_TIMING = (
     "This is unexpected; please report it as an issue at "
@@ -1345,10 +1350,11 @@ def _camera_clock_segments(
       first), or
     - the camera clock crosses into or out of 1970 (before 2000), or
     - the comparable frames' arrival time minus camera clock steps by more
-      than half a frame period and stays there (:func:`_arrival_steps`):
+      than ``ARRIVAL_STEP_MIN_S`` and stays there (:func:`_arrival_steps`):
       the clock stepped while acquisition stalled by as much, so its step
       per frame looks normal (20240823_SC79 epoch 9, camera 1: back 0.27 s
-      at frame 19153, under a 0.27 s stall).
+      at frame 19153, under a 0.27 s stall), or the arrival times' clock
+      stepped.
 
     The frame period is the median camera clock step over steps of one
     frame. A segment with no comparable frame (all arrived while the .rec
@@ -1449,7 +1455,7 @@ def _camera_clock_segments(
         arrival_minus_hw = rec_time[comparable] - hw_timestamps[comparable]
         for seg in np.unique(segment[comparable]):
             is_seg = segment[comparable] == seg
-            steps = _arrival_steps(arrival_minus_hw[is_seg], window, frame_period / 2)
+            steps = _arrival_steps(arrival_minus_hw[is_seg], window, ARRIVAL_STEP_MIN_S)
             is_split[comparable[is_seg][steps] - 1] = True
         segment = segment_of(is_split)
     return segment
@@ -1461,11 +1467,12 @@ def _arrival_steps(
     """Find persistent steps in a camera clock segment's arrival times.
 
     A step of the camera clock shows as a step of arrival time minus camera
-    clock that persists. A delivery stall followed by a burst makes only the
-    few frames exposed during the stall late (on lab data by up to
-    0.24-0.27 s, so about 8 frames at 30 Hz), after which arrival minus
-    camera clock returns to its level. A free-running camera clock drifts
-    slowly (ms per minute). So at each comparable frame the median over the
+    clock that persists, as does a step of the .rec time base. A delivery
+    stall followed by a burst makes only the few frames exposed during the
+    stall late (on lab data by up to 0.24-0.27 s, so about 8 frames at
+    30 Hz), after which arrival minus camera clock returns to its level. A
+    free-running or slewed camera clock drifts slowly (up to 390 ppm, 3.9 ms
+    in 10 s, on lab data). So at each comparable frame the median over the
     ``window`` comparable frames from it is compared with the median over
     the ``window`` before it: late frames fewer than half the window do not
     move either median, a drift moves them apart by its rate times the
@@ -1475,7 +1482,8 @@ def _arrival_steps(
     is placed by fitting two levels with a step between them to the frames
     within ``window`` of the run's middle, by least absolute deviation,
     starting from the two medians there and alternating between placing
-    the step and taking each side's median. Steps within about ``window``
+    the step and taking each side's median; steps placed fewer than
+    ``MIN_FIT_FRAMES`` apart are one. Steps within about ``window``
     comparable frames of the segment's ends are not found.
 
     Parameters
@@ -1525,7 +1533,9 @@ def _arrival_steps(
             level_before = np.median(values[:step])
             level_after = np.median(values[step:])
         steps.append(first + step)
-    return np.unique(np.asarray(steps, dtype=int))
+    steps = np.unique(np.asarray(steps, dtype=int))
+    # a run broken by noise is one step, placed at nearly the same frame
+    return steps[np.diff(steps, prepend=-MIN_FIT_FRAMES) >= MIN_FIT_FRAMES]
 
 
 def _dejittered_offsets(

@@ -1984,6 +1984,43 @@ def test_ptp_clock_step_hidden_by_acquisition_stall():
     ]
 
 
+def test_ptp_arrival_time_step_splits_slewed_clock():
+    """Real case: 20250923_SC127 epoch 4 (non-PTP, the same signature):
+    the .rec time base steps by 0.1 s where the Trodes counter advances
+    without SysClock, while the camera clock is slewed (segment slopes
+    0.99977-1.00039). Here the frames' arrival times step 0.1 s later
+    halfway through 5 min of a camera clock drifting 390 ppm, with one-sided
+    jitter. One line through both sides would leave them about 50 ms off;
+    the segment is split at the step and not elsewhere, and every frame is
+    within a few ms of its side's line."""
+    n_frames, step_frame = 9000, 4500
+    rng = np.random.default_rng(127)
+    lag = CAMERA_LAG_S + rng.uniform(0, 0.002, n_frames)
+    truth = T0 + 1 + np.arange(n_frames) * FRAME_TICKS / FS
+    step_time = truth[step_frame] + CAMERA_LAG_S - FRAME_TICKS / FS / 2
+
+    def packet_clock(packet_time):
+        return (
+            np.ones(len(packet_time), dtype=bool),
+            packet_time + 0.1 * (packet_time >= step_time),
+        )
+
+    summary, timing, _, hw_s, _ = _synthetic_session(
+        lag,
+        n_frames,
+        camera_offset_s=390e-6 * (truth - truth[0]),
+        packet_clock=packet_clock,
+    )
+    np.testing.assert_array_equal(summary.segment, np.arange(n_frames) >= step_frame)
+    # arrival time minus the segment's line
+    residual = summary.rec_time - (hw_s - summary.offset_s)
+    print(
+        f"arrival minus line: {residual.min() * 1e3:.2f} to {residual.max() * 1e3:.2f} ms"
+    )
+    assert np.max(np.abs(residual)) < 0.003
+    assert timing.action == "none"
+
+
 def test_ptp_stale_arrival_before_pause_keeps_camera_clock(caplog):
     """Real case: 20260914_James epoch 6, camera 1 (frame period 40.8 ms).
     Frames 1-104 repeat frame 0's PosTimestamp (the .rec counter was frozen),
