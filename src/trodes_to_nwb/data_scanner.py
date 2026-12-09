@@ -174,7 +174,10 @@ def get_file_info(path: Path) -> pd.DataFrame:
             f"'{SESSION_FILENAME_CONVENTION}' (date YYYYMMDD, animal without '_', "
             "epoch an integer). Converting would leave out their recording, "
             "video or position data. Rename them to the convention, or move them "
-            f"out of {path}:\n{listing}"
+            f"out of {path}. Every file under {path} is checked, before "
+            "`query_expression` is applied, so to convert some sessions without "
+            "renaming these files, point `path` at a folder holding only those "
+            f"sessions:\n{listing}"
         )
 
     if skipped:
