@@ -150,6 +150,10 @@ def drop_same_file_duplicates(file_info: pd.DataFrame) -> pd.DataFrame:
     return file_info[~drop]
 
 
+# extensions whose files the converter never looks up by session key
+_NOT_CHECKED_FOR_DUPLICATES = [".yml", ".trackgeometry"]
+
+
 def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
     """Raise if more than one file maps to the same session file.
 
@@ -159,6 +163,10 @@ def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
     epoch ``1`` and ``01``). The converters would then silently mix files from
     both. Metadata ``.yml`` files are excluded; their names do not encode a
     unique key, and exactly one per session is required during conversion.
+    ``.trackgeometry`` files are excluded too: the converter never reads them
+    from the session file list (optogenetics opens the geometry file named in
+    the metadata), and Trodes can leave both ``X.trackgeometry`` and
+    ``X.trackgeometry.trackgeometry``, which parse to the same key.
 
     Parameters
     ----------
@@ -171,7 +179,9 @@ def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
         If two or more files share the same date, animal, epoch, tag,
         tag index and file extension. The message lists their paths.
     """
-    data_files = file_info[file_info.file_extension != ".yml"]
+    data_files = file_info[
+        ~file_info.file_extension.isin(_NOT_CHECKED_FOR_DUPLICATES)
+    ]
     duplicates = data_files[data_files.duplicated(SESSION_FILE_KEY, keep=False)]
     if duplicates.empty:
         return

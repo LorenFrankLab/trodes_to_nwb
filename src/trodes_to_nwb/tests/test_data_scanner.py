@@ -39,6 +39,21 @@ def test_duplicate_files_in_subdirectory_raise(tmp_path):
     assert "h264" not in message
 
 
+def test_duplicate_trackgeometry_files_pass(tmp_path):
+    # Trodes can leave both names; they parse to the same session key, but the
+    # converter never reads .trackgeometry files from the session file list
+    _touch(
+        tmp_path,
+        SESSION_FILES
+        + [
+            "20250618_rat_01_r1.1.trackgeometry",
+            "20250618_rat_01_r1.1.trackgeometry.trackgeometry",
+        ],
+    )
+
+    check_for_duplicate_files(get_file_info(tmp_path))
+
+
 def test_all_duplicate_groups_are_reported(tmp_path):
     duplicated = ["20250618_rat_01_r1.rec", "20250618_rat_01_r1.1.h264"]
     _touch(tmp_path / "a", duplicated)
