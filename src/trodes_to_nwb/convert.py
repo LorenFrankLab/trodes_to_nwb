@@ -258,11 +258,15 @@ def create_nwbs(
         The arrival time compared is de-jittered: each camera file is split
         into camera clock segments where its camera clock is discontinuous
         (PTP lock or unlock steps the clock, so the state can only change
-        there), and the difference is taken from a straight line fitted to
+        there), or where the difference steps by more than 30 ms and stays
+        there for more than 5 s (a clock step hidden by an acquisition stall,
+        or a step of the .rec time base), and the difference is taken from a straight line fitted to
         each segment's arrival times against its camera clock, robust to late
         arrivals. Frames delivered late to the computer, or whose arrival
-        time is unknown because the .rec file was paused, therefore do not
-        count as off PTP time. Frames that are not on PTP time (camera clock
+        time is unknown because the .rec file was paused (every frame of a
+        run sharing one PosTimestamp, the first included), therefore do not
+        count as off PTP time. A segment with no known arrival time before
+        the acquisition timing pause keeps its camera clock times unchecked. Frames that are not on PTP time (camera clock
         in 1970 or outside this window) are timed from the .rec clock: their
         segment's line plus the camera's latency (the median difference of
         the file's frames on PTP time), accurate to under 1 ms plus the
