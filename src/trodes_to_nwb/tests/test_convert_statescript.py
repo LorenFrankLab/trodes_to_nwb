@@ -30,7 +30,7 @@ def sample_log_content():
 100078 counter_handlePoke = 1
 100078 4 0
 100559 LEFT_PORT 1
-Executing this line without timestamp
+Executing trigger function 22
 115030 center_poke
 115030 65536 0
 115040 0 0
@@ -229,7 +229,13 @@ def test_parse_statescript_line_dispatching():
         ("100559 LEFT_PORT 1", "ts_str_int", 100559),
         ("100078 counter_handlePoke = 1", "ts_str_equals_int", 100078),
         ("76566 center_poke", "ts_str", 76566),
-        ("Executing trigger function 22", "unknown", None),  # No timestamp
+        ("Executing trigger function 22", "controller_message", None),
+        ("~~~", "controller_message", None),
+        ("garbage here", "unknown", None),
+        ("12.5 UP 2", "unknown", None),  # timestamp not an integer
+        ("-5 UP 2", "unknown", None),  # negative timestamp
+        ("123", "unknown", None),  # timestamp alone
+        ("200 1 2 3", "unknown", None),  # integers, but not exactly two
         ("# comment", "comment_or_empty", None),
         ("", "comment_or_empty", None),
         ("   ", "comment_or_empty", None),
@@ -251,7 +257,7 @@ def test_parse_statescript_line_dispatching():
         assert parsed["raw_line"] == line.strip(), f"Line: {line}"
         assert parsed["line_num"] == i, f"Line: {line}"
         # Check timestamp presence/value based on type
-        if expected_type not in ["unknown", "comment_or_empty"]:
+        if expected_type not in ["unknown", "comment_or_empty", "controller_message"]:
             assert "timestamp" in parsed, f"Line: {line}"
             assert parsed["timestamp"] == expected_ts, f"Line: {line}"
         else:
@@ -294,33 +300,33 @@ def test_parse_raw_events(processor, sample_log_content):
     assert len(events) == num_lines
 
     # Check specific lines based on fixture content
-    # Line 0: # Test log started
+    # Line 1: # Test log started
     assert events[0]["type"] == "comment_or_empty"
-    assert events[0]["line_num"] == 0
+    assert events[0]["line_num"] == 1
     assert events[0]["timestamp"] is None
-    # Line 1: 76504 0 0
+    # Line 2: 76504 0 0
     assert events[1]["type"] == "ts_int_int"
     assert events[1]["timestamp"] == 76504
     assert events[1]["value1"] == 0
-    assert events[1]["line_num"] == 1
+    assert events[1]["line_num"] == 2
     assert events[1]["raw_line"] == "76504 0 0"
-    # Line 7: Executing this line without timestamp
-    assert events[7]["type"] == "unknown"
-    assert events[7]["raw_line"] == "Executing this line without timestamp"
-    assert events[7]["line_num"] == 7
+    # Line 8: controller message
+    assert events[7]["type"] == "controller_message"
+    assert events[7]["raw_line"] == "Executing trigger function 22"
+    assert events[7]["line_num"] == 8
     assert events[7]["timestamp"] is None
-    # Line 11: # Test log ended
+    # Line 12: # Test log ended
     assert events[11]["type"] == "comment_or_empty"
-    assert events[11]["line_num"] == 11
+    assert events[11]["line_num"] == 12
     assert events[11]["timestamp"] is None
 
 
 def test_get_events_dataframe_defaults(processor):
-    """Test default behavior: exclude comments/unknown."""
+    """Test default behavior: exclude non-event lines."""
     df = processor.get_events_dataframe()
     assert processor.processed_events_df is df  # Check internal storage
     assert isinstance(df, pd.DataFrame)
-    # Expected: 12 lines total - 2 comments - 1 unknown = 9 valid events
+    # Expected: 12 lines total - 2 comments - 1 controller message = 9 events
     assert len(df) == 9
     assert df.index.name == "line_num"  # Index should be line_num
 
@@ -338,49 +344,49 @@ def test_get_events_dataframe_defaults(processor):
 
     # --- Check Content and Types (spot check first few rows) ---
     # Row index corresponds to line_num
-    # Line 1: 76504 0 0 (type: ts_int_int) -> line_num 1
-    assert df.loc[1, "type"] == "ts_int_int"
-    assert df.loc[1, "raw_line"] == "76504 0 0"
-    assert df.loc[1, "trodes_timestamp"] == 76504
-    assert df.loc[1, "trodes_timestamp_sec"] == pytest.approx(76.504)
-    assert pd.isna(df.loc[1, "text"])
-    assert pd.isna(df.loc[1, "value"])
-    assert df.loc[1, "active_DIO_inputs_bitmask"] == 0
-    assert df.loc[1, "active_DIO_outputs_bitmask"] == 0
-    assert df.loc[1, "active_DIO_inputs"] == []
-    assert df.loc[1, "active_DIO_outputs"] == []
-
-    # Line 2: 76566 center_poke (type: ts_str) -> line_num 2
-    assert df.loc[2, "type"] == "ts_str"
-    assert df.loc[2, "trodes_timestamp"] == 76566
-    assert df.loc[2, "text"] == "center_poke"
+    # Line 2: 76504 0 0 (type: ts_int_int) -> line_num 2
+    assert df.loc[2, "type"] == "ts_int_int"
+    assert df.loc[2, "raw_line"] == "76504 0 0"
+    assert df.loc[2, "trodes_timestamp"] == 76504
+    assert df.loc[2, "trodes_timestamp_sec"] == pytest.approx(76.504)
+    assert pd.isna(df.loc[2, "text"])
     assert pd.isna(df.loc[2, "value"])
-    assert pd.isna(df.loc[2, "active_DIO_inputs_bitmask"])
-    assert pd.isna(df.loc[2, "active_DIO_outputs_bitmask"])
-    assert df.loc[2, "active_DIO_inputs"] == []  # Should be empty list from NA mask
-    assert df.loc[2, "active_DIO_outputs"] == []  # Should be empty list from NA mask
+    assert df.loc[2, "active_DIO_inputs_bitmask"] == 0
+    assert df.loc[2, "active_DIO_outputs_bitmask"] == 0
+    assert df.loc[2, "active_DIO_inputs"] == []
+    assert df.loc[2, "active_DIO_outputs"] == []
 
-    # Line 3: 76566 65536 0 (type: ts_int_int) -> line_num 3
-    assert df.loc[3, "type"] == "ts_int_int"
+    # Line 3: 76566 center_poke (type: ts_str) -> line_num 3
+    assert df.loc[3, "type"] == "ts_str"
     assert df.loc[3, "trodes_timestamp"] == 76566
-    assert df.loc[3, "active_DIO_inputs_bitmask"] == 65536  # DIO 17
-    assert df.loc[3, "active_DIO_outputs_bitmask"] == 0
-    assert df.loc[3, "active_DIO_inputs"] == [17]  # Check interpretation
-    assert df.loc[3, "active_DIO_outputs"] == []
+    assert df.loc[3, "text"] == "center_poke"
+    assert pd.isna(df.loc[3, "value"])
+    assert pd.isna(df.loc[3, "active_DIO_inputs_bitmask"])
+    assert pd.isna(df.loc[3, "active_DIO_outputs_bitmask"])
+    assert df.loc[3, "active_DIO_inputs"] == []  # Should be empty list from NA mask
+    assert df.loc[3, "active_DIO_outputs"] == []  # Should be empty list from NA mask
 
-    # Line 4: 100078 counter_handlePoke = 1 (type: ts_str_equals_int) -> line_num 4
-    assert df.loc[4, "type"] == "ts_str_equals_int"
-    assert df.loc[4, "trodes_timestamp"] == 100078
-    assert df.loc[4, "text"] == "counter_handlePoke"
-    assert df.loc[4, "value"] == 1
-    assert pd.isna(df.loc[4, "active_DIO_inputs_bitmask"])
+    # Line 4: 76566 65536 0 (type: ts_int_int) -> line_num 4
+    assert df.loc[4, "type"] == "ts_int_int"
+    assert df.loc[4, "trodes_timestamp"] == 76566
+    assert df.loc[4, "active_DIO_inputs_bitmask"] == 65536  # DIO 17
+    assert df.loc[4, "active_DIO_outputs_bitmask"] == 0
+    assert df.loc[4, "active_DIO_inputs"] == [17]  # Check interpretation
+    assert df.loc[4, "active_DIO_outputs"] == []
 
-    # Line 6: 100559 LEFT_PORT 1 (type: ts_str_int) -> line_num 6
-    assert df.loc[6, "type"] == "ts_str_int"
-    assert df.loc[6, "trodes_timestamp"] == 100559
-    assert df.loc[6, "text"] == "LEFT_PORT"
-    assert df.loc[6, "value"] == 1
-    assert pd.isna(df.loc[6, "active_DIO_inputs_bitmask"])
+    # Line 5: 100078 counter_handlePoke = 1 (type: ts_str_equals_int) -> line_num 5
+    assert df.loc[5, "type"] == "ts_str_equals_int"
+    assert df.loc[5, "trodes_timestamp"] == 100078
+    assert df.loc[5, "text"] == "counter_handlePoke"
+    assert df.loc[5, "value"] == 1
+    assert pd.isna(df.loc[5, "active_DIO_inputs_bitmask"])
+
+    # Line 7: 100559 LEFT_PORT 1 (type: ts_str_int) -> line_num 7
+    assert df.loc[7, "type"] == "ts_str_int"
+    assert df.loc[7, "trodes_timestamp"] == 100559
+    assert df.loc[7, "text"] == "LEFT_PORT"
+    assert df.loc[7, "value"] == 1
+    assert pd.isna(df.loc[7, "active_DIO_inputs_bitmask"])
 
     # --- Check Dtypes ---
     assert df["trodes_timestamp"].dtype == pd.Int64Dtype()  # Nullable int
@@ -394,38 +400,38 @@ def test_get_events_dataframe_defaults(processor):
 
 
 def test_get_events_dataframe_include_all(processor, sample_log_content):
-    """Test including comments and unknown lines."""
-    df = processor.get_events_dataframe(exclude_comments_unknown=False)
+    """Test including non-event lines."""
+    df = processor.get_events_dataframe(exclude_non_events=False)
     assert isinstance(df, pd.DataFrame)
     num_lines = len(sample_log_content.strip().splitlines())
     assert len(df) == num_lines  # All lines included (12)
     assert df.index.name == "line_num"
 
     # Check specific lines
-    # Line 0: Comment
-    assert df.loc[0, "type"] == "comment_or_empty"
-    assert df.loc[0, "raw_line"] == "# Test log started"
-    assert pd.isna(df.loc[0, "trodes_timestamp"])  # Should be NA (Int64Dtype)
-    assert np.isnan(df.loc[0, "trodes_timestamp_sec"])  # Should be NaN (float)
-    assert pd.isna(df.loc[0, "text"])  # Should be NA
-    assert df.loc[0, "active_DIO_inputs"] == []  # Should be empty list for comment
+    # Line 1: Comment
+    assert df.loc[1, "type"] == "comment_or_empty"
+    assert df.loc[1, "raw_line"] == "# Test log started"
+    assert pd.isna(df.loc[1, "trodes_timestamp"])  # Should be NA (Int64Dtype)
+    assert np.isnan(df.loc[1, "trodes_timestamp_sec"])  # Should be NaN (float)
+    assert pd.isna(df.loc[1, "text"])  # Should be NA
+    assert df.loc[1, "active_DIO_inputs"] == []  # Should be empty list for comment
 
-    # Line 7: Unknown
-    assert df.loc[7, "type"] == "unknown"
-    assert df.loc[7, "raw_line"] == "Executing this line without timestamp"
-    assert pd.isna(df.loc[7, "trodes_timestamp"])
-    assert np.isnan(df.loc[7, "trodes_timestamp_sec"])
-    assert pd.isna(df.loc[7, "text"])
-    assert df.loc[7, "active_DIO_inputs"] == []
+    # Line 8: controller message
+    assert df.loc[8, "type"] == "controller_message"
+    assert df.loc[8, "raw_line"] == "Executing trigger function 22"
+    assert pd.isna(df.loc[8, "trodes_timestamp"])
+    assert np.isnan(df.loc[8, "trodes_timestamp_sec"])
+    assert pd.isna(df.loc[8, "text"])
+    assert df.loc[8, "active_DIO_inputs"] == []
 
-    # Line 11: Comment
-    assert df.loc[11, "type"] == "comment_or_empty"
-    assert df.loc[11, "raw_line"] == "# Test log ended"
-    assert pd.isna(df.loc[11, "trodes_timestamp"])
+    # Line 12: Comment
+    assert df.loc[12, "type"] == "comment_or_empty"
+    assert df.loc[12, "raw_line"] == "# Test log ended"
+    assert pd.isna(df.loc[12, "trodes_timestamp"])
 
     # Check a valid line still looks right
-    assert df.loc[1, "type"] == "ts_int_int"
-    assert df.loc[1, "trodes_timestamp"] == 76504
+    assert df.loc[2, "type"] == "ts_int_int"
+    assert df.loc[2, "trodes_timestamp"] == 76504
 
 
 def test_empty_log(empty_processor):
@@ -453,9 +459,7 @@ def test_comment_only_log(comment_only_processor):
     assert df_excluded.index.name is None
 
     # Include comments -> DataFrame with only comment entries
-    df_included = comment_only_processor.get_events_dataframe(
-        exclude_comments_unknown=False
-    )
+    df_included = comment_only_processor.get_events_dataframe(exclude_non_events=False)
     assert isinstance(df_included, pd.DataFrame)
     assert len(df_included) == 4
     assert df_included.index.name == "line_num"
@@ -506,3 +510,29 @@ def test_from_file_keeps_utf8_text(tmp_path):
     log.write_bytes("100 café 2\n".encode())
     df = StateScriptLogProcessor.from_file(log).get_events_dataframe()
     assert df["text"].tolist() == ["café"]
+
+
+@pytest.mark.parametrize(
+    "bad_line", ["garbage line here", "12.5 UP 2", "200 1 2 3", "-5 UP 2", "123"]
+)
+def test_malformed_line_raises_naming_file_and_line(tmp_path, bad_line):
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_text(f"# script\n100 UP 1\n{bad_line}\n300 DOWN 1\n")
+    with pytest.raises(ValueError) as excinfo:
+        StateScriptLogProcessor.from_file(log).get_events_dataframe()
+    message = str(excinfo.value)
+    assert str(log) in message
+    assert "line 3" in message
+    assert repr(bad_line) in message
+
+
+def test_controller_messages_and_comments_are_accepted():
+    """Lines Trodes writes that are not events (script echo, controller
+    messages, blank lines) are accepted and produce no rows."""
+    processor = StateScriptLogProcessor(
+        "#<wTrack0.sc>\n#% comment\n\n1753533 UP 2\r\n~~~\r\n"
+        "Executing trigger function 22\n1753558 animal = 0\n"
+    )
+    df = processor.get_events_dataframe()
+    assert df.index.tolist() == [4, 7]
+    assert df["type"].tolist() == ["ts_str_int", "ts_str_equals_int"]

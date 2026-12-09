@@ -43,24 +43,33 @@ Log Line Formats:
         Example: ``1678886401 LOCKEND``
 
     ``comment_or_empty`` : Lines starting with `#` or completely empty lines.
-        Lines starting with '#' are treated as comments. Empty lines may also occur.
-        These are typically ignored during data extraction.
+        Trodes writes the StateScript program source at the top of the log as
+        `#`-prefixed lines. These are not events and are ignored.
         Example: ``# Starting new trial block``
 
-    ``unknown`` : Lines that do not conform to the patterns listed above.
-        These might include initial header lines, formatting variations, or unexpected entries.
-        Example: ``initiated``
+    ``controller_message`` : Untimestamped messages from the StateScript
+        controller: a line of only ``~`` characters, or
+        ``Executing trigger function <int>``. These are not events and are ignored.
+        Example: ``~~~``
+
+    ``unknown`` : Any other line, e.g. one whose first field is not a
+        non-negative integer timestamp (``12.5 UP 2``, ``garbage``), a timestamp
+        alone, or a timestamp followed by an integer that is not exactly two
+        integers (``200 1 2 3``). `StateScriptLogProcessor` raises a ValueError
+        naming the file and line for these.
 
 Component Definitions:
-    - ``<timestamp_int>``: 64-bit integer; milliseconds since session start (Trodes timestamp).
+    - ``<timestamp_int>``: non-negative integer (ASCII digits only); milliseconds on the
+      Trodes hardware clock.
     - ``<int>``: Integer value; often used as a bitwise mask for DIO pin states.
     - ``<str>``: String value; can represent an event name, variable name, message component, etc.
     - ``<str...>``: Denotes one or more space-separated strings.
 
 """
 
-import pathlib
 import logging
+import pathlib
+import re
 from typing import Any, Dict, List, Optional, Type, TypeVar, Union
 
 import numpy as np
@@ -71,6 +80,11 @@ from pynwb import NWBFile
 from .spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 logger = logging.getLogger("convert")
+
+# A log timestamp: non-negative integer milliseconds, written with ASCII digits.
+_TIMESTAMP_RE = re.compile(r"[0-9]+")
+# Untimestamped messages the StateScript controller writes into the log.
+_CONTROLLER_MESSAGE_RE = re.compile(r"~+|Executing trigger function [0-9]+")
 
 T_StateScriptLogProcessor = TypeVar(
     "T_StateScriptLogProcessor", bound="StateScriptLogProcessor"
@@ -270,15 +284,18 @@ def parse_statescript_line(line: str, line_num: int = 0) -> Optional[Dict[str, A
     3. `<ts> <str> <int>` ('ts_str_int', where <str> is not an int)
     4. `<ts> <str...>` ('ts_str', where first <str> is not an int)
 
-    Lines starting with '#' or empty lines are marked as 'comment_or_empty'.
-    Lines that do not match any known pattern are marked as 'unknown'.
+    Lines starting with '#' or empty lines are marked as 'comment_or_empty',
+    controller messages (``~~~``, ``Executing trigger function <int>``) as
+    'controller_message'. The timestamp must be a non-negative integer written
+    with ASCII digits. Lines that do not match any known pattern are marked as
+    'unknown'.
 
     Parameters
     ----------
     line : str
         A single line (string) from the StateScript log file.
     line_num : int, optional
-        The line number in the file (for reference), by default 0.
+        The 1-based line number in the file (for reference), by default 0.
 
     Returns
     -------
@@ -286,7 +303,7 @@ def parse_statescript_line(line: str, line_num: int = 0) -> Optional[Dict[str, A
         A dictionary describing the parsed line. It always contains:
         - 'type': A string indicating the matched pattern
                   ('ts_str_equals_int', 'ts_int_int', 'ts_str_int', 'ts_str',
-                   'comment_or_empty', 'unknown').
+                   'comment_or_empty', 'controller_message', 'unknown').
         - 'raw_line': The original input line string.
         For successfully parsed types, it includes additional keys like
         'timestamp', 'text', 'value', 'value1', 'value2' as appropriate.
@@ -297,6 +314,14 @@ def parse_statescript_line(line: str, line_num: int = 0) -> Optional[Dict[str, A
     if not line or line.startswith("#"):
         return {
             "type": "comment_or_empty",
+            "raw_line": line,
+            "line_num": line_num,
+            "timestamp": None,
+        }
+
+    if _CONTROLLER_MESSAGE_RE.fullmatch(line):
+        return {
+            "type": "controller_message",
             "raw_line": line,
             "line_num": line_num,
             "timestamp": None,
@@ -313,13 +338,14 @@ def parse_statescript_line(line: str, line_num: int = 0) -> Optional[Dict[str, A
     parts = line.split()  # Split line into parts based on whitespace
 
     # Iterate through parsers and return the first successful match
-    for parser in parsers:
-        parsed = parser(parts)
-        if parsed:
-            # Add the original line to the parsed result
-            parsed["raw_line"] = line
-            parsed["line_num"] = line_num  # Include line number for reference
-            return parsed
+    if _TIMESTAMP_RE.fullmatch(parts[0]):
+        for parser in parsers:
+            parsed = parser(parts)
+            if parsed:
+                # Add the original line to the parsed result
+                parsed["raw_line"] = line
+                parsed["line_num"] = line_num  # Include line number for reference
+                return parsed
 
     return {
         "type": "unknown",
@@ -527,19 +553,34 @@ class StateScriptLogProcessor:
         -------
         List[Dict[str, Any]]
             The list of parsed event dictionaries stored in `self.raw_events`.
-            Each dictionary represents one line from the log.
+            Each dictionary represents one line from the log; line numbers are
+            1-based.
+
+        Raises
+        ------
+        ValueError
+            If a line matches none of the known formats (see the module
+            docstring), naming the source and the line number.
         """
         lines = self.log_content.splitlines()
-        # Use list comprehension for concise parsing of all lines
-        self.raw_events = [
+        raw_events = [
             parse_statescript_line(line, line_num)
-            for line_num, line in enumerate(lines)
+            for line_num, line in enumerate(lines, start=1)
         ]
+        for event in raw_events:
+            if event["type"] == "unknown":
+                raise ValueError(
+                    f"StateScript log ({self.source_description}), line "
+                    f"{event['line_num']}: unrecognized line {event['raw_line']!r}. "
+                    "Expected a comment ('#...'), a controller message ('~~~', "
+                    "'Executing trigger function <n>') or '<timestamp_ms> <fields...>'."
+                )
+        self.raw_events = raw_events
         return self.raw_events
 
     def get_events_dataframe(
         self,
-        exclude_comments_unknown: bool = True,
+        exclude_non_events: bool = True,
         exclude_int_int: bool = False,
         max_DIOs: int = 32,
     ) -> pd.DataFrame:
@@ -547,10 +588,10 @@ class StateScriptLogProcessor:
 
         Parameters
         ----------
-        exclude_comments_unknown : bool, optional
-            If True (default), lines parsed as 'comment_or_empty' or 'unknown'
-            are excluded from the DataFrame. If False, all entries from
-            `raw_events` are included (potentially useful for debugging parsing).
+        exclude_non_events : bool, optional
+            If True (default), lines that are not events ('comment_or_empty',
+            'controller_message') are excluded from the DataFrame. If False, all
+            entries from `raw_events` are included (useful for debugging parsing).
         exclude_int_int : bool, optional
             If True, lines parsed as 'ts_int_int' are excluded from
             the DataFrame. These are often used for DIO state changes and may not
@@ -587,8 +628,8 @@ class StateScriptLogProcessor:
 
         # Determine which event types to filter out
         exclude_types = []
-        if exclude_comments_unknown:
-            exclude_types += ["comment_or_empty", "unknown"]
+        if exclude_non_events:
+            exclude_types += ["comment_or_empty", "controller_message"]
         if exclude_int_int:
             exclude_types += ["ts_int_int"]
 
@@ -712,7 +753,7 @@ _STATESCRIPT_COLUMN_ORDER = (
 )
 _STATESCRIPT_COLUMN_DESCRIPTIONS = {
     "epoch": "the session epoch the event belongs to",
-    "line_num": "line number of the event in the source .stateScriptLog file",
+    "line_num": "1-based line number of the event in the source .stateScriptLog file",
     "trodes_timestamp": "event time from the log: integer milliseconds on the Trodes hardware clock that also stamps the .rec samples",
     "trodes_timestamp_sec": "trodes_timestamp in seconds (trodes_timestamp / 1000)",
     "timestamp_sync": "event time in the NWB timebase (seconds): trodes_timestamp converted to a Trodes sample count (x sampling_rate / 1000) and mapped to system time with the same mapping as the epoch's .rec ephys and DIO timestamps (SysClock regression, or the header-anchored formula without a SysClock)",
@@ -920,7 +961,7 @@ def add_statescript(nwbfile: NWBFile, session_df: pd.DataFrame) -> None:
         # degrade to "this epoch missing" on an unreadable/unparseable log.
         try:
             processor = StateScriptLogProcessor.from_file(log_path)
-            events_df = processor.get_events_dataframe(exclude_comments_unknown=True)
+            events_df = processor.get_events_dataframe()
         except (OSError, UnicodeDecodeError, pd.errors.ParserError) as err:
             logger.error(
                 f"StateScript epoch {epoch}: failed to read/parse "
