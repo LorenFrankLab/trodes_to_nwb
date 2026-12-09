@@ -1565,7 +1565,7 @@ def test_ptp_backwards_at_fallback_boundary_raises():
     with pytest.raises(
         ValueError,
         match=r"a.cameraHWSync: timing the frames .* go backwards at \d+ frame.*"
-        "first from frame 26999 to 27000",
+        r"first from frame 26999 to 27000 .*This is unexpected; please report it",
     ):
         _get_camera_timing(
             "a.cameraHWSync",

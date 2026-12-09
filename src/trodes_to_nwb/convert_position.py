@@ -59,6 +59,13 @@ MIN_FIT_SECONDS = 1.0
 # Arrival time residuals up to this (seconds) are never outliers of the fit
 MIN_OUTLIER_RESIDUAL_S = 1e-4
 _MAX_FIT_ITERATIONS = 10
+# Ends the errors raised for PTP camera files whose frames cannot be timed
+UNEXPECTED_CAMERA_TIMING = (
+    "This is unexpected; please report it as an issue at "
+    "https://github.com/LorenFrankLab/trodes_to_nwb/issues with this message. "
+    "As a last resort only, disable_ptp=True converts the whole session "
+    "without PTP, aligning all its cameras with the camera DIO ticks."
+)
 
 
 def find_wrap_point(t: np.ndarray) -> int | None:
@@ -692,9 +699,7 @@ def _find_first_frame_after_pause(
             f"{DEFAULT_MIN_PTP_PAUSE_S}-{DEFAULT_MAX_PTP_PAUSE_S} s gap between "
             "frame arrival times on the .rec clock) in the first 100 frames, so "
             "the frames before the camera's timing sync cannot be dropped from "
-            "the position. Check that the video was recorded with Trodes' timing "
-            "pause, or convert with disable_ptp=True to align the camera with "
-            "the camera DIO ticks instead."
+            f"the position. {UNEXPECTED_CAMERA_TIMING}"
         )
     return int(pause_start_ind[0] + 1)
 
@@ -1328,7 +1333,7 @@ def _camera_clock_segments(
             "or stopped, or inside a gap of the .rec file), and the camera clock "
             "jumps, or its frame counter restarts with a gap, before and after "
             "them, so whether their camera clock is on PTP time cannot be "
-            "checked. Convert with disable_ptp=True to align the camera with the camera DIO ticks instead."
+            f"checked. {UNEXPECTED_CAMERA_TIMING}"
         )
     return segment
 
@@ -1384,7 +1389,7 @@ def _dejittered_offsets(
                 f"{frame_ind[start]} to {frame_ind[stop - 1]} do not increase "
                 f"with their camera clock (fitted slope {slope:.3g}), so whether "
                 "their camera clock is on PTP time cannot be checked. "
-                "Convert with disable_ptp=True to align the camera with the camera DIO ticks instead."
+                f"{UNEXPECTED_CAMERA_TIMING}"
             )
         offset_s[frames] = hw_timestamps[frames] - (
             intercept + slope * (hw_timestamps[frames] - fit_hw[0])
@@ -1620,7 +1625,7 @@ def _get_ptp_frame_timestamps(
             f"{int(is_backwards.sum())} frame(s), first from frame "
             f"{summary.frame_ind[i]} to {summary.frame_ind[i + 1]} "
             f"({frame_timestamps[i]:.3f} s then {frame_timestamps[i + 1]:.3f} s). "
-            "Convert with disable_ptp=True to align the camera with the camera DIO ticks instead."
+            f"{UNEXPECTED_CAMERA_TIMING}"
         )
 
     # runs of consecutive fallback frames within one camera clock segment

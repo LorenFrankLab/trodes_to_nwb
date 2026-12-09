@@ -140,7 +140,7 @@ To exclude these times from an analysis, drop the samples between each row's `st
 
 To stop instead of falling back, call `create_nwbs(..., on_ptp_mismatch="raise")`: it checks all camera files of a session and then raises one error listing every affected file, before copying any video or writing the NWB file. To ignore PTP for a recording and align all its cameras to the camera DIO ticks, use `disable_ptp=True`. This needs a `camera ticks` DIO channel in the metadata.
 
-The conversion raises, naming the camera file and frames, if timing frames from the `.rec` clock would make a camera's frame times go backwards (where they meet frames on PTP time; for example, a camera clock that drifts out through the window's upper edge), if a camera clock segment has no frame whose arrival time is known and the clock steps at both of its ends (a segment that only follows a frame counter restart, with the clock advancing by one frame, is checked with the segment before or after it). Use `disable_ptp=True` for these recordings.
+The conversion raises, naming the camera file and frames, if timing frames from the `.rec` clock would make a camera's frame times go backwards (where they meet frames on PTP time; for example, a camera clock that drifts out through the window's upper edge), if a camera clock segment has no frame whose arrival time is known and the clock steps at both of its ends (a segment that only follows a frame counter restart, with the clock advancing by one frame, is checked with the segment before or after it), or if there is no timing pause. These are unexpected; please report them as an issue. As a last resort only, `disable_ptp=True` converts the session without PTP.
 
 Known limitations:
 
