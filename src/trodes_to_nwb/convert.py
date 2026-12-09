@@ -248,7 +248,8 @@ def create_nwbs(
         The arrival time compared is de-jittered: each camera file is split
         into camera clock segments where its camera clock is discontinuous
         (PTP lock or unlock steps the clock, so the state can only change
-        there), and the difference is taken from a straight line fitted to
+        there), or where the difference steps and stays there for more than
+        5 s (a clock step hidden by an acquisition stall), and the difference is taken from a straight line fitted to
         each segment's arrival times against its camera clock, robust to late
         arrivals. Frames delivered late to the computer, or whose arrival
         time is unknown because the .rec file was paused (every frame of a

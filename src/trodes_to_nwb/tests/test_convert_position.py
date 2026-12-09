@@ -1939,6 +1939,51 @@ def test_ptp_drifting_clock_crosses_window_edge():
     np.testing.assert_array_equal(times[:first_bad], _hw_read_back(hw_s)[:first_bad])
 
 
+def test_ptp_clock_step_hidden_by_acquisition_stall():
+    """Real case: 20240823_SC79 epoch 9, camera 1 (8.3 Hz). At frame 17425 the
+    camera clock steps 0.27 s ahead (a visible step: one frame count, 0.39 s
+    of camera clock). At frame 19153 it steps back exactly while acquisition
+    stalls 0.27 s, so the camera clock advances by one frame period and only
+    the arrival times show the step: arrival minus camera clock goes from
+    -0.13 s back to +0.14 s and stays there. The segment from 17425 is split
+    at 19153, so exactly frames 17425-19152 are off PTP time and timed from
+    the .rec clock, close to their true time, and the frames from 19153 keep
+    their HWTimestamp. A late-delivery stall (0.24 s, then a burst) in the
+    last segment does not split it."""
+    n_frames, ahead, back, stall = 22_426, 17_425, 19_153, 21_000
+    frame_s = 0.12038
+    rng = np.random.default_rng(79)
+    truth = T0 + 1 + np.arange(n_frames) * frame_s
+    truth[back:] += 0.27  # acquisition stalls before frame 19153
+    camera_offset_s = np.zeros(n_frames)
+    camera_offset_s[ahead:back] = 0.27
+    lag = 0.14 + rng.uniform(0, 0.002, n_frames)
+    is_late = rng.random(n_frames) < 0.1
+    lag[is_late] += rng.uniform(0, 0.030, is_late.sum())
+    lag[stall : stall + 2] += [0.24, 0.24 - frame_s + 0.001]
+    summary, timing, truth, hw_s, _ = _synthetic_session(
+        lag, camera_offset_s=camera_offset_s, truth=truth
+    )
+    np.testing.assert_allclose(
+        np.diff(hw_s)[[ahead - 1, back - 1]], [frame_s + 0.27, frame_s], atol=1e-6
+    )
+    np.testing.assert_array_equal(
+        np.flatnonzero(np.diff(summary.segment)) + 1, [ahead, back]
+    )
+    is_ahead = (np.arange(n_frames) >= ahead) & (np.arange(n_frames) < back)
+    np.testing.assert_array_equal(summary.is_bad, is_ahead)
+    times = timing.frame_timestamps
+    fit_error = np.max(np.abs(times - truth)[is_ahead])
+    print(f"max error of the frames ahead: {fit_error * 1e3:.3f} ms")
+    assert fit_error < 0.001
+    np.testing.assert_array_equal(times[~is_ahead], _hw_read_back(hw_s)[~is_ahead])
+    assert timing.action == "partial_fallback"
+    runs = timing.fallback_runs
+    assert list(zip(runs.start_frame, runs.stop_frame, strict=True)) == [
+        (ahead, back - 1)
+    ]
+
+
 def test_ptp_stale_arrival_before_pause_keeps_camera_clock(caplog):
     """Real case: 20260914_James epoch 6, camera 1 (frame period 40.8 ms).
     Frames 1-104 repeat frame 0's PosTimestamp (the .rec counter was frozen),

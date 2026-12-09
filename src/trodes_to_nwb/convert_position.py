@@ -16,7 +16,7 @@ from pynwb import NWBFile, TimeSeries
 from pynwb.behavior import BehavioralEvents, Position
 from pynwb.epoch import TimeIntervals
 from pynwb.image import ImageSeries
-from scipy.ndimage import label
+from scipy.ndimage import label, median_filter
 from scipy.stats import linregress
 
 from trodes_to_nwb.spike_gadgets_raw_io import SYSCLOCK_SIZE_BYTES
@@ -59,6 +59,13 @@ MIN_FIT_SECONDS = 1.0
 # Arrival time residuals up to this (seconds) are never outliers of the fit
 MIN_OUTLIER_RESIDUAL_S = 1e-4
 _MAX_FIT_ITERATIONS = 10
+# A camera clock segment is also split where the median arrival time minus
+# camera clock of the comparable frames in this many seconds after a frame
+# differs from that of the same number before it by more than half a frame
+# period (see `_arrival_steps`): a shift must last more than half of it,
+# 5 s, about 20 times the longest delivery stall seen on lab data (0.27 s);
+# the one hidden camera clock step seen lasted 208 s
+ARRIVAL_STEP_WINDOW_S = 10.0
 # Ends the errors raised for PTP camera files whose frames cannot be timed
 UNEXPECTED_CAMERA_TIMING = (
     "This is unexpected; please report it as an issue at "
@@ -1155,7 +1162,9 @@ def compute_ptp_offsets(
     is discontinuous: locking to or unlocking from PTP time steps it. A late
     delivery of frames to the recording computer moves only their arrival
     times. So the frames are split into camera clock segments where the
-    camera clock is discontinuous (:func:`_camera_clock_segments`), and a
+    camera clock is discontinuous, or where their arrival time minus camera
+    clock steps and stays there (a clock step hidden by an acquisition stall
+    of the same size; :func:`_camera_clock_segments`), and a
     robust line through each segment's arrival times against its camera
     clock (:func:`_fit_camera_clock`) gives every frame of the segment a
     de-jittered offset, ``HWTimestamp`` minus the line. A frame is off PTP
@@ -1284,6 +1293,7 @@ def compute_ptp_offsets(
         frame_ind,
         hw_timestamps,
         frame_count,
+        rec_time,
         is_comparable,
         camera_filepath=camera_filepath,
         first_frame_after_pause=0 if pause is None else int(new_time_frames[pause]),
@@ -1316,6 +1326,7 @@ def _camera_clock_segments(
     frame_ind: np.ndarray,
     hw_timestamps: np.ndarray,
     frame_count: np.ndarray,
+    rec_time: np.ndarray,
     is_comparable: np.ndarray,
     *,
     camera_filepath: Path | str,
@@ -1332,7 +1343,12 @@ def _camera_clock_segments(
     - the frame count does not increase (the camera restarted acquisition,
       as at the acquisition timing pause; the 65535 to 1 wrap is unwrapped
       first), or
-    - the camera clock crosses into or out of 1970 (before 2000).
+    - the camera clock crosses into or out of 1970 (before 2000), or
+    - the comparable frames' arrival time minus camera clock steps by more
+      than half a frame period and stays there (:func:`_arrival_steps`):
+      the clock stepped while acquisition stalled by as much, so its step
+      per frame looks normal (20240823_SC79 epoch 9, camera 1: back 0.27 s
+      at frame 19153, under a 0.27 s stall).
 
     The frame period is the median camera clock step over steps of one
     frame. A segment with no comparable frame (all arrived while the .rec
@@ -1353,6 +1369,8 @@ def _camera_clock_segments(
         Camera ``HWTimestamp`` of each frame, in seconds.
     frame_count : np.ndarray, shape (n_frames,)
         Camera ``HWframeCount`` of each frame.
+    rec_time : np.ndarray, shape (n_frames,)
+        Arrival time (seconds) of each frame on the host clock.
     is_comparable : np.ndarray of bool, shape (n_frames,)
         Frames whose arrival time can be compared with their camera clock.
     camera_filepath : Path or str
@@ -1424,7 +1442,90 @@ def _camera_clock_segments(
             "them, so whether their camera clock is on PTP time cannot be "
             f"checked. {UNEXPECTED_CAMERA_TIMING}"
         )
+    if is_one_frame.any():
+        # odd, so the medians are centred on frames
+        window = int(np.ceil(ARRIVAL_STEP_WINDOW_S / frame_period)) // 2 * 2 + 1
+        comparable = np.flatnonzero(is_comparable)
+        arrival_minus_hw = rec_time[comparable] - hw_timestamps[comparable]
+        for seg in np.unique(segment[comparable]):
+            is_seg = segment[comparable] == seg
+            steps = _arrival_steps(arrival_minus_hw[is_seg], window, frame_period / 2)
+            is_split[comparable[is_seg][steps] - 1] = True
+        segment = segment_of(is_split)
     return segment
+
+
+def _arrival_steps(
+    arrival_minus_hw: np.ndarray, window: int, min_step: float
+) -> np.ndarray:
+    """Find persistent steps in a camera clock segment's arrival times.
+
+    A step of the camera clock shows as a step of arrival time minus camera
+    clock that persists. A delivery stall followed by a burst makes only the
+    few frames exposed during the stall late (on lab data by up to
+    0.24-0.27 s, so about 8 frames at 30 Hz), after which arrival minus
+    camera clock returns to its level. A free-running camera clock drifts
+    slowly (ms per minute). So at each comparable frame the median over the
+    ``window`` comparable frames from it is compared with the median over
+    the ``window`` before it: late frames fewer than half the window do not
+    move either median, a drift moves them apart by its rate times the
+    window, and a step that lasts more than half the window moves them
+    apart by its size, at the ``window`` frames around it. Each run of
+    frames whose medians differ by more than ``min_step`` is one step. It
+    is placed by fitting two levels with a step between them to the frames
+    within ``window`` of the run's middle, by least absolute deviation,
+    starting from the two medians there and alternating between placing
+    the step and taking each side's median. Steps within about ``window``
+    comparable frames of the segment's ends are not found.
+
+    Parameters
+    ----------
+    arrival_minus_hw : np.ndarray, shape (n_comparable,)
+        Arrival time minus camera clock (seconds) of the segment's
+        comparable frames, in frame order.
+    window : int
+        Number of comparable frames compared on each side, odd.
+    min_step : float
+        Smallest step (seconds) found.
+
+    Returns
+    -------
+    np.ndarray of int, shape (n_steps,)
+        Position in ``arrival_minus_hw`` of the first frame after each step,
+        increasing, each at least 1.
+    """
+    n_frames = len(arrival_minus_hw)
+    if n_frames < 2 * window:
+        return np.array([], dtype=int)
+    half = window // 2
+    # median of arrival_minus_hw[i - half : i + half + 1]
+    centred = median_filter(arrival_minus_hw, size=window, mode="nearest")
+    ind = np.arange(window, n_frames - window + 1)
+    after, before = centred[ind + half], centred[ind - half - 1]
+    is_step = np.abs(after - before) > min_step
+    edges = np.diff(np.concatenate(([0], is_step.astype(np.int8), [0])))
+    steps = []
+    for start, stop in zip(
+        np.flatnonzero(edges == 1), np.flatnonzero(edges == -1), strict=True
+    ):
+        middle = (start + stop - 1) // 2
+        first = max(ind[middle] - window, 0)
+        values = arrival_minus_hw[first : ind[middle] + window]
+        # two levels, with the step before values[step], fitted by least
+        # absolute deviation, alternating between the step and the levels
+        level_before, level_after, step = before[middle], after[middle], 0
+        for _ in range(_MAX_FIT_ITERATIONS):
+            cost_before = np.cumsum(np.abs(values - level_before))
+            cost_after = np.cumsum(np.abs(values - level_after)[::-1])[::-1]
+            # cost of a step before values[k]: cost_before[k - 1] + cost_after[k]
+            new_step = 1 + int(np.argmin(cost_before[:-1] + cost_after[1:]))
+            if new_step == step:
+                break
+            step = new_step
+            level_before = np.median(values[:step])
+            level_after = np.median(values[step:])
+        steps.append(first + step)
+    return np.unique(np.asarray(steps, dtype=int))
 
 
 def _dejittered_offsets(
