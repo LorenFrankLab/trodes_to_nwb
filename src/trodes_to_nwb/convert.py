@@ -243,14 +243,20 @@ def create_nwbs(
         frame's camera clock time and its arrival time at the recording
         computer (the .rec file's raw SysClock at the frame's packet, on the
         same host clock as PTP camera time) for the camera clock to count as
-        on PTP time, by
-        default ``(-0.25, 0.10)``. The header's PTP flag does not mean the
-        camera clock was on PTP time, so every frame is checked. Frames that
-        are not on PTP time (camera clock in 1970 or outside this window) are
-        timed from the .rec clock: a straight line through their arrival
-        times against their camera clock, robust to late arrivals, plus the
-        camera's latency (the median difference of the file's frames on PTP
-        time), accurate to under 1 ms plus the latency's error. A camera file
+        on PTP time, by default ``(-0.25, 0.10)``. The header's PTP flag does
+        not mean the camera clock was on PTP time, so every frame is checked.
+        The arrival time compared is de-jittered: each camera file is split
+        into camera clock segments where its camera clock is discontinuous
+        (PTP lock or unlock steps the clock, so the state can only change
+        there), and the difference is taken from a straight line fitted to
+        each segment's arrival times against its camera clock, robust to late
+        arrivals. Frames delivered late to the computer, or whose arrival
+        time is unknown because the .rec file was paused, therefore do not
+        count as off PTP time. Frames that are not on PTP time (camera clock
+        in 1970 or outside this window) are timed from the .rec clock: their
+        segment's line plus the camera's latency (the median difference of
+        the file's frames on PTP time), accurate to under 1 ms plus the
+        latency's error. A camera file
         with too few frames on PTP time to estimate its latency is timed by the
         line alone, 40-100 ms late. These frames
         are listed in ``nwbfile.intervals["camera_timing_fallback"]`` and noted
