@@ -1,0 +1,283 @@
+"""Garbage tails at the end of .rec files are detected and dropped (#235)."""
+
+import logging
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from trodes_to_nwb.convert import check_file_timing
+from trodes_to_nwb.spike_gadgets_raw_io import (
+    MIN_VALID_RUN_PACKETS,
+    SpikeGadgetsRawIO,
+    find_valid_packet_count,
+)
+
+SAMPLING_RATE = 30000.0
+CREATION_MS = 1_700_000_000_000  # header systemTimeAtCreation, Unix ms
+FIRST_SYSCLOCK_NS = CREATION_MS * 10**6 + 2 * 10**9
+NS_PER_TICK = 1e9 / SAMPLING_RATE
+N_CLEAN = 20_000
+RNG_SEED = 235
+
+
+def _header(with_sysclock: bool) -> bytes:
+    device = (
+        '<Device name="SysClock" numBytes="8" available="1"/>' if with_sysclock else ""
+    )
+    return (
+        '<?xml version="1.0"?>\n<Configuration>\n'
+        f'<GlobalConfiguration systemTimeAtCreation="{CREATION_MS}" timestampAtCreation="0"/>\n'
+        f'<HardwareConfiguration samplingRate="{SAMPLING_RATE:.0f}" numChannels="0">'
+        f"{device}</HardwareConfiguration>\n"
+        "<SpikeConfiguration/>\n</Configuration>\n"
+    ).encode()
+
+
+def _packets(
+    trodes_timestamp: np.ndarray,
+    sysclock: np.ndarray | None = None,
+    sync: np.ndarray | int = 0x55,
+) -> np.ndarray:
+    """Packets of a .rec file without channels: sync byte, [SysClock], counter."""
+    fields = [("sync", "u1")]
+    if sysclock is not None:
+        fields.append(("sysclock", "<i8"))
+    fields.append(("trodes_timestamp", "<u4"))
+    packets = np.zeros(len(trodes_timestamp), dtype=np.dtype(fields))
+    packets["sync"] = sync
+    packets["trodes_timestamp"] = np.asarray(trodes_timestamp) % 2**32
+    if sysclock is not None:
+        packets["sysclock"] = sysclock
+    return packets
+
+
+def _clean_packets(
+    n_packets: int = N_CLEAN, first_timestamp: int = 1_000_000, with_sysclock=True
+) -> np.ndarray:
+    """Contiguous valid packets; SysClock follows the counter with ms jitter."""
+    ticks = np.arange(n_packets)
+    sysclock = None
+    if with_sysclock:
+        jitter = np.random.default_rng(RNG_SEED).integers(0, 20_000, n_packets)
+        sysclock = FIRST_SYSCLOCK_NS + (ticks * NS_PER_TICK).astype(np.int64) + jitter
+        sysclock = np.maximum.accumulate(sysclock) + ticks  # strictly increasing
+    return _packets(first_timestamp + ticks, sysclock)
+
+
+def _write_rec(path: Path, packets: np.ndarray, garbage: bytes = b"") -> Path:
+    """Write a .rec file: XML header, packets, then raw garbage bytes."""
+    with open(path, "wb") as f:
+        f.write(_header("sysclock" in packets.dtype.names))
+        f.write(packets.tobytes())
+        f.write(garbage)
+    return path
+
+
+def _read(path: Path) -> SpikeGadgetsRawIO:
+    io = SpikeGadgetsRawIO(filename=str(path))
+    io.parse_header()
+    return io
+
+
+def _sc157_tail(n_packets: int) -> np.ndarray:
+    """Counters near 0 and near 2**32, SysClock in 1973 (as in SC157 20261011)."""
+    rng = np.random.default_rng(RNG_SEED)
+    near_zero = rng.integers(0, 1_000_000, n_packets)
+    near_top = 2**32 - 1 - rng.integers(0, 1_000_000, n_packets)
+    trodes_timestamp = np.where(rng.random(n_packets) < 0.5, near_zero, near_top)
+    sysclock_1973 = 100_000_000 * 10**9 + rng.integers(0, 10**12, n_packets)
+    return _packets(trodes_timestamp, sysclock_1973)
+
+
+def _counter_step_tail(clean: np.ndarray, step: int, n_packets: int = 11) -> np.ndarray:
+    """The counter steps by `step` ticks and goes on; SysClock keeps increasing."""
+    last = clean[-1]
+    ticks = np.arange(n_packets)
+    return _packets(
+        int(last["trodes_timestamp"]) + step + ticks,
+        int(last["sysclock"]) + 10_000 + ticks * int(NS_PER_TICK),
+    )
+
+
+@pytest.mark.parametrize(
+    "tail_name, make_tail",
+    [
+        ("sc157", lambda clean: _sc157_tail(5_000).tobytes()),
+        # SC92 20250218 06_r3: the counter steps back 11 ticks
+        ("sc92", lambda clean: _counter_step_tail(clean, -11).tobytes()),
+        # the counter jumps ~1 h ahead while SysClock moves 33 us
+        (
+            "counter jumps ahead",
+            lambda clean: _counter_step_tail(clean, 10**8).tobytes(),
+        ),
+        ("zero bytes", lambda clean: bytes(3_000 * clean.dtype.itemsize)),
+        # SC85 20241121 r2 style: framing intact, counter and SysClock zero
+        (
+            "zero fields",
+            lambda clean: _packets(np.zeros(3_000), np.zeros(3_000)).tobytes(),
+        ),
+        (
+            "random bytes",
+            lambda clean: np.random.default_rng(RNG_SEED)
+            .integers(0, 256, 3_000 * clean.dtype.itemsize, dtype=np.uint8)
+            .tobytes(),
+        ),
+    ],
+)
+def test_garbage_tail_is_dropped(tmp_path, caplog, tail_name, make_tail):
+    clean = _clean_packets()
+    garbage = make_tail(clean)
+    path = _write_rec(tmp_path / "tail.rec", clean, garbage)
+    n_in_file = N_CLEAN + len(garbage) // clean.dtype.itemsize
+
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        io = _read(path)
+
+    assert io._raw_memmap.shape[0] == N_CLEAN
+    tail = io.garbage_tail
+    assert tail.n_packets_in_file == n_in_file
+    assert tail.n_packets_kept == N_CLEAN
+    assert tail.last_kept_trodes_timestamp == clean["trodes_timestamp"][-1]
+    assert tail.last_kept_sysclock_ns == clean["sysclock"][-1]
+    assert str(path) in caplog.text and f"of {n_in_file} packets" in caplog.text
+
+    # every reader sees only the kept packets
+    np.testing.assert_array_equal(
+        io.get_analogsignal_timestamps(0, None), clean["trodes_timestamp"]
+    )
+    np.testing.assert_array_equal(io.get_sys_clock(0, None), clean["sysclock"])
+    assert np.all(np.diff(io.get_regressed_systime(0, None)) > 0)
+
+
+@pytest.mark.parametrize("with_sysclock", [True, False])
+def test_counter_wrap_in_last_packets_is_kept(tmp_path, with_sysclock):
+    """A uint32 counter wrap (#169) 300 packets before the end is data."""
+    clean = _clean_packets(
+        first_timestamp=2**32 - (N_CLEAN - 300), with_sysclock=with_sysclock
+    )
+    assert np.diff(clean["trodes_timestamp"].astype(np.int64)).min() < 0  # wraps
+    io = _read(_write_rec(tmp_path / "wrap.rec", clean))
+    assert io.garbage_tail is None
+    assert io._raw_memmap.shape[0] == N_CLEAN
+
+
+@pytest.mark.parametrize(
+    "counter_jump_s, sysclock_jump_s",
+    [
+        (5.0, 5.0),  # pause: both clocks jump together
+        (7.5, 5.0),  # header sampling rate off 1.5-fold
+        (134.0, 72.0),  # SC127 20250923 r3: the two clocks jump different amounts
+        (0.1, 0.0),  # counter-only jump of ~0.1 s
+        (0.0, 0.5),  # SysClock-only step (late stamping)
+    ],
+)
+def test_pause_in_last_packets_is_kept(tmp_path, counter_jump_s, sysclock_jump_s):
+    clean = _clean_packets()
+    after = slice(N_CLEAN - 400, None)
+    clean["trodes_timestamp"][after] += np.uint32(round(counter_jump_s * SAMPLING_RATE))
+    clean["sysclock"][after] += round(sysclock_jump_s * 1e9)
+    io = _read(_write_rec(tmp_path / "pause.rec", clean))
+    assert io.garbage_tail is None
+    assert io._raw_memmap.shape[0] == N_CLEAN
+
+
+@pytest.mark.parametrize("n_packets", [N_CLEAN, 300])
+@pytest.mark.parametrize("with_sysclock", [True, False])
+def test_clean_file_is_unchanged(tmp_path, caplog, n_packets, with_sysclock):
+    clean = _clean_packets(n_packets, with_sysclock=with_sysclock)
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        io = _read(_write_rec(tmp_path / "clean.rec", clean))
+    assert io.garbage_tail is None
+    assert io._raw_memmap.shape[0] == n_packets
+    assert "garbage" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "tail_name, make_tail",
+    [
+        (
+            "counter steps back",
+            lambda clean: _packets(clean["trodes_timestamp"][-1] - 11 + np.arange(11)),
+        ),
+        (
+            "random bytes",
+            lambda clean: _packets(
+                np.random.default_rng(RNG_SEED).integers(0, 2**32, 2_000),
+                sync=np.random.default_rng(RNG_SEED + 1).integers(0, 256, 2_000),
+            ),
+        ),
+    ],
+)
+def test_garbage_tail_without_sysclock(tmp_path, tail_name, make_tail):
+    clean = _clean_packets(with_sysclock=False)
+    tail = make_tail(clean)
+    io = _read(_write_rec(tmp_path / "nosys.rec", clean, tail.tobytes()))
+    assert io._raw_memmap.shape[0] == N_CLEAN
+    assert io.garbage_tail.n_packets_in_file == N_CLEAN + len(tail)
+    assert io.garbage_tail.last_kept_sysclock_ns is None
+    np.testing.assert_array_equal(
+        io.get_analogsignal_timestamps(0, None), clean["trodes_timestamp"]
+    )
+
+
+def test_replayed_old_packets_are_garbage(tmp_path):
+    """Old packets replayed at the end are internally consistent but too early."""
+    clean = _clean_packets()
+    replay = clean[: 2 * MIN_VALID_RUN_PACKETS]
+    io = _read(_write_rec(tmp_path / "replay.rec", clean, replay.tobytes()))
+    assert io._raw_memmap.shape[0] == N_CLEAN
+
+
+def test_short_valid_run_after_garbage_is_dropped(tmp_path):
+    """Valid-looking packets after garbage count only if they form a long run."""
+    # the counter ran on during the 100 garbage packets, so the resumed packets
+    # pass every per-packet check
+    clean = _clean_packets(N_CLEAN + 100 + MIN_VALID_RUN_PACKETS // 2)
+    head, resumed = clean[:N_CLEAN], clean[N_CLEAN + 100 :]
+    tail = np.concatenate([_sc157_tail(100), resumed])
+    io = _read(_write_rec(tmp_path / "resume.rec", head, tail.tobytes()))
+    assert io._raw_memmap.shape[0] == N_CLEAN
+
+
+def test_too_much_garbage_raises(tmp_path):
+    clean = _clean_packets()
+    path = _write_rec(
+        tmp_path / "mostly_garbage.rec", clean, _sc157_tail(N_CLEAN).tobytes()
+    )
+    with pytest.raises(ValueError, match="mostly_garbage.rec"):
+        _read(path)
+
+
+def test_scan_reads_only_the_tail(tmp_path):
+    """A clean file is decided from about 2 * MIN_VALID_RUN_PACKETS packets."""
+
+    class CountingPackets:
+        def __init__(self, packets):
+            self.packets, self.n_read, self.shape = packets, 0, packets.shape
+
+        def __getitem__(self, rows):
+            block = self.packets[rows]
+            self.n_read += len(block)
+            return block
+
+    clean = _clean_packets(200_000)
+    raw = np.frombuffer(clean.tobytes(), dtype=np.uint8).reshape(len(clean), -1)
+    packets = CountingPackets(raw)
+    n_valid = find_valid_packet_count(
+        packets,
+        timestamp_byte=9,
+        sysclock_byte=1,
+        sampling_rate=SAMPLING_RATE,
+        system_time_at_creation_ms=CREATION_MS,
+        filename="x.rec",
+    )
+    assert n_valid == len(clean)
+    assert packets.n_read <= 2 * MIN_VALID_RUN_PACKETS + 2
+
+
+def test_check_file_timing_uses_kept_packets(tmp_path):
+    """The end time check reads the last kept packet, not the 1973 garbage."""
+    clean = _clean_packets()
+    path = _write_rec(tmp_path / "tail.rec", clean, _sc157_tail(5_000).tobytes())
+    check_file_timing([str(path)], logging.getLogger("test"))
