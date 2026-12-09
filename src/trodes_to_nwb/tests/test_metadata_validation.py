@@ -90,7 +90,22 @@ def test_validate_metadata_references_tolerates_partial_sections():
     # string-where-list, a scalar camera_id) must degrade to "nothing to
     # cross-check" rather than crashing -- the checker reports broken references
     # as messages, it does not re-validate field *types* (the schema does that,
-    # and runs first). So this returns a list, never a stack trace (#147).
+    # and runs first). So malformed sections contribute nothing, and only real
+    # broken references are reported (#147).
+    assert validate_metadata_references({}) == []
+    assert (
+        validate_metadata_references(
+            {
+                "electrode_groups": None,
+                "ntrode_electrode_group_channel_map": None,
+                "cameras": None,
+                "tasks": None,
+                "associated_video_files": None,
+                "fs_gui_yamls": None,
+            }
+        )
+        == []
+    )
     partial = {
         "electrode_groups": ["not-a-dict"],
         "ntrode_electrode_group_channel_map": "oops",
@@ -98,8 +113,10 @@ def test_validate_metadata_references_tolerates_partial_sections():
         "tasks": [{"task_name": "t", "camera_id": 0}],
         "associated_video_files": None,
     }
-    result = validate_metadata_references(partial)
-    assert isinstance(result, list)  # did not raise on partial / non-dict shapes
+    # cameras has no dict entry, so the task's camera 0 is genuinely undefined
+    assert validate_metadata_references(partial) == [
+        "task 't' references camera_id 0 not defined in cameras."
+    ]
 
 
 def test_validate_metadata_references_sorts_ids_numerically():
@@ -120,6 +137,16 @@ def test_validate_metadata_references_sorts_mixed_id_types():
     metadata["electrode_groups"] += [{"id": "b"}, {"id": 10}, {"id": 2}, {}]
     errors = validate_metadata_references(metadata)
     assert any("[2, 10, 'b', None] have no entry" in e for e in errors)
+
+
+def test_validate_metadata_references_on_valid_optional_arrays_fixture():
+    # the schema-validation fixture should also be internally consistent
+    assert (
+        validate_metadata_references(
+            test_metadata_dict_samples.basic_data_with_optional_arrays
+        )
+        == []
+    )
 
 
 @pytest.mark.parametrize(
