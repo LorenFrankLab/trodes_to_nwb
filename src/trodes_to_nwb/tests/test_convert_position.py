@@ -1016,7 +1016,10 @@ def test_ptp_fallback(ptp_session, tmp_path, bad_frames, shift_ns, reason):
     assert (row.reason, row.method) == (reason, "rec_time_plus_latency")
     assert row.latency == latency
     assert row.start_time == times[bad[0]]
-    assert row.stop_time == times[bad[-1]] + frame_interval
+    assert row.stop_time == min(
+        times[bad[-1]] + frame_interval,
+        times[bad[-1] + 1] if bad[-1] + 1 < len(times) else np.inf,
+    )
 
     note = (
         f"Timestamps for {timing.fallback_seconds:.1f} s of this camera's frames "
@@ -1143,6 +1146,10 @@ def test_ptp_whole_file_reason_is_dominant(ptp_session, tmp_path):
     timing = camera_timing[_camera_file(session_df)]
     assert list(timing.fallback_runs.start_frame) == [0, 5, 10, 20]
     assert timing.n_stretches == 1
+    # contiguous rows end no later than the next row starts, and have length
+    runs = timing.fallback_runs
+    assert np.all(runs.stop_time.to_numpy()[:-1] <= runs.start_time.to_numpy()[1:])
+    assert np.all(runs.stop_time > runs.start_time)
 
 
 def test_ptp_camera_not_on_ptp_video_only(ptp_session, tmp_path):
