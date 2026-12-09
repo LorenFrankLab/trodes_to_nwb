@@ -94,13 +94,20 @@ def test_lazy_timestamps_non_sysclock_fallback_matches():
 
 def test_lazy_timestamps_chunk_iterator_roundtrip(tmp_path):
     # The chunked writer is the component whose whole purpose is the #47 memory
-    # win; round-trip it through a real HDF5 write and confirm the on-disk dataset
-    # equals the lazy array exactly.
+    # win; round-trip it through a real HDF5 write in many small buffers (the
+    # default 1 GB buffer would hold the sample data in one) and confirm the
+    # on-disk dataset equals the lazy array exactly.
     from datetime import datetime
 
     neo_io = _sample_neo_io()
     lazy = _LazyTimestamps(neo_io, use_sysclock=True)
     expected = np.asarray(lazy)
+    buffer = 50_000
+    assert len(lazy) > 10 * buffer  # many buffers, one crossing the file boundary
+    iterator = lazy.as_data_chunk_iterator(
+        chunk_shape=(buffer,), buffer_shape=(buffer,)
+    )
+    assert iterator.num_buffers > 10
 
     nwbfile = pynwb.NWBFile(
         session_description="roundtrip",
@@ -110,7 +117,7 @@ def test_lazy_timestamps_chunk_iterator_roundtrip(tmp_path):
     nwbfile.add_acquisition(
         pynwb.TimeSeries(
             name="lazy_ts",
-            data=lazy.as_data_chunk_iterator(),
+            data=iterator,
             rate=30000.0,
             unit="seconds",
         )
