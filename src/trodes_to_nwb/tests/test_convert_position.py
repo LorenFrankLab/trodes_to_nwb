@@ -2463,18 +2463,21 @@ def test_ptp_arrival_time_step_splits_slewed_clock(ptp):
 
 
 @pytest.mark.parametrize(
-    "transition_s, step_s, expected_split",
+    "transition_s, step_s, expected_split, ptp",
     [
         # as SC127 20250923 epoch 4, frames 33,537-33,542, scaled to a 0.1 s
         # step: the transition frames are 33-80 ms above the old level
-        ([0.033, 0.080, 0.069, 0.072], 0.1, 1500),
+        ([0.033, 0.080, 0.069, 0.072], 0.1, 1500, True),
         # the .rec time base steps back: 20-70 ms below the old level
-        ([-0.020, -0.045, -0.040, -0.070], -0.1, 1496),
+        ([-0.020, -0.045, -0.040, -0.070], -0.1, 1496, True),
+        # without PTP or camera DIO, as SC127 (a step back would make the
+        # frame times go backwards, which raises)
+        ([0.033, 0.080, 0.069, 0.072], 0.1, 1500, False),
     ],
-    ids=["up", "down"],
+    ids=["up", "down", "up-no-ptp"],
 )
 def test_ptp_arrival_time_step_transition_goes_to_lower_level(
-    transition_s, step_s, expected_split
+    transition_s, step_s, expected_split, ptp
 ):
     """Real case: 20250923_SC127 epoch 4 (non-PTP). Around a 0.1 s step of
     the .rec time base, four frames' arrival times minus camera clock lie
@@ -2483,7 +2486,8 @@ def test_ptp_arrival_time_step_transition_goes_to_lower_level(
     for a step up, or at the first frame off the old level for a step down,
     and no comparable frame's time on its segment's line (the time a frame
     timed from the .rec clock gets) is after its arrival time by more than
-    the jitter (2 ms, plus up to 1 ms to the next packet)."""
+    the jitter (2 ms, plus up to 1 ms to the next packet). Without PTP (or
+    camera DIO), the frames are timed on those lines."""
     n_frames, first_transition = 3000, 1496
     rng = np.random.default_rng(127)
     lag = CAMERA_LAG_S + rng.uniform(0, 0.002, n_frames)
@@ -2503,7 +2507,7 @@ def test_ptp_arrival_time_step_transition_goes_to_lower_level(
         )
 
     summary, timing, _, hw_s, _ = _synthetic_session(
-        lag, n_frames, packet_clock=packet_clock
+        lag, n_frames, packet_clock=packet_clock, ptp=ptp
     )
     split = np.flatnonzero(np.diff(summary.segment)) + 1
     # time on the segment's line minus arrival time
@@ -2511,7 +2515,11 @@ def test_ptp_arrival_time_step_transition_goes_to_lower_level(
     print(f"split at {split}; line minus arrival up to {late_s.max() * 1e3:.2f} ms")
     np.testing.assert_array_equal(split, [expected_split])
     assert late_s.max() < 0.003
-    assert timing.action == "none"
+    if ptp:
+        assert timing.action == "none"
+    else:
+        assert timing.action == "no_camera_dio"
+        np.testing.assert_array_equal(timing.frame_timestamps, hw_s - summary.offset_s)
 
 
 def test_ptp_stale_arrival_before_pause_keeps_camera_clock(caplog):
