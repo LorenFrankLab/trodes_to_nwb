@@ -1074,12 +1074,32 @@ class SpikeGadgetsRawIO(BaseRawIO):
         -------
         np.ndarray, shape (n_samples,)
             Unix time in seconds of each sample.
+
+        Raises
+        ------
+        ValueError
+            If the first sample is not plausibly after ``timestampAtCreation``
+            (half a counter period or more after it, modulo ``2**32``).
         """
         MILLISECONDS_PER_SECOND = 1e3
         COUNTER_PERIOD = 2**32  # the uint32 Trodes timestamp wraps here
         creation_to_first = (
             int(first_trodestime) - int(self.timestamp_at_creation)
         ) % COUNTER_PERIOD
+        # A first sample that precedes timestampAtCreation is indistinguishable
+        # from a wrap and would show up here as a delay of nearly one period.
+        # Real files start their first sample seconds after creation (at most
+        # ~67 s in the test data), so a delay of half a period (~19.9 h at
+        # 30 kHz) or more can only mean a header inconsistent with the data.
+        if creation_to_first >= COUNTER_PERIOD // 2:
+            raise ValueError(
+                f"{self.filename}: the first Trodes timestamp ({int(first_trodestime)})"
+                f" is not plausibly after timestampAtCreation"
+                f" ({int(self.timestamp_at_creation)}); it is"
+                f" {creation_to_first} samples later modulo 2**32, more than half"
+                " the counter period. The header's creation time cannot anchor"
+                " this recording's times."
+            )
         # uint32 subtraction wraps modulo 2**32
         first_to_sample = np.asarray(
             trodestime - np.uint32(first_trodestime), dtype=np.uint32

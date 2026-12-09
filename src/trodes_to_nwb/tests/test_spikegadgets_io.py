@@ -759,6 +759,7 @@ def _io_with_timestamps(cls, timestamps, timestamp_at_creation):
     """A real reader instance whose Trodes timestamps come from ``timestamps``
     instead of a .rec file (``__init__`` is skipped: there is no file)."""
     io = cls.__new__(cls)
+    io.filename = "synthetic.rec"
     timestamps = np.asarray(timestamps, dtype=np.uint32)
     io.get_analogsignal_timestamps = lambda i_start, i_stop: timestamps[i_start:i_stop]
     io._sampling_rate = WRAP_SAMPLING_RATE
@@ -810,3 +811,15 @@ def test_partial_systime_from_trodes_timestamps_across_uint32_wrap(case):
         rtol=0,
         atol=1e-6,
     )
+
+
+@pytest.mark.parametrize("cls", [SpikeGadgetsRawIO, SpikeGadgetsRawIOPartial])
+def test_systime_from_trodes_timestamps_first_sample_before_creation_raises(cls):
+    """A first sample that precedes timestampAtCreation looks like a creation
+    delay of almost one counter period; it must raise, naming the file."""
+    first = 5_000
+    io = _io_with_timestamps(cls, first + np.arange(100), first + 10_000)
+    io.full_initial_trodestime = np.uint32(first)  # used by the partial only
+
+    with pytest.raises(ValueError, match="synthetic.rec"):
+        io.get_systime_from_trodes_timestamps(0, None)
