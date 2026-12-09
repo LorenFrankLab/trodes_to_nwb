@@ -177,11 +177,14 @@ def test_get_systime_from_trodes_timestamps(raw_io):
     assert np.all(systime_s >= 0)
     assert np.all(np.diff(systime_s) >= -1e-9)  # Allow for small float inaccuracies
 
-    # Check if start time roughly matches systemTimeAtCreation from header
-    expected_start_s = float(raw_io.system_time_at_creation) / 1000.0
-    assert systime_s[0] == pytest.approx(
-        expected_start_s, abs=1.0
-    )  # Allow some tolerance
+    # The header's systemTimeAtCreation is the time at timestampAtCreation,
+    # which precedes the first sample
+    first_timestamp = int(raw_io.get_analogsignal_timestamps(0, 1)[0])
+    expected_start_s = (
+        float(raw_io.system_time_at_creation) / 1000.0
+        + (first_timestamp - int(raw_io.timestamp_at_creation)) / raw_io._sampling_rate
+    )
+    assert systime_s[0] == pytest.approx(expected_start_s, abs=1e-6)
 
 
 # --- Data Chunk Tests ---
@@ -501,6 +504,10 @@ class _MockPartial:
         # step the counter by 1 per row from 0, so subtracting start_index
         # recovers it; the dropped-packet test sets the anchor explicitly.
         self.full_initial_trodestime = self._timestamps[0] - self.start_index
+        # File created at the first sample (no creation-to-first-sample
+        # delay), so these tests isolate the partial offset; the delay is
+        # covered by the creation-anchor tests below.
+        self.timestamp_at_creation = str(self.full_initial_trodestime)
 
     def get_analogsignal_timestamps(self, i_start, i_stop):
         if i_stop is None:
@@ -511,6 +518,7 @@ class _MockPartial:
     get_systime_from_trodes_timestamps = (
         SpikeGadgetsRawIOPartial.get_systime_from_trodes_timestamps.__wrapped__
     )
+    _trodes_timestamps_to_systime = SpikeGadgetsRawIO._trodes_timestamps_to_systime
 
 
 def test_partial_systime_first_partial_continuous():
@@ -629,6 +637,7 @@ def test_partials_monotonic_across_dropped_packets():
     # (what the real SpikeGadgetsRawIOPartial reads from the full raw memmap).
     p1.full_initial_trodestime = file_first
     p2.full_initial_trodestime = file_first
+    p1.timestamp_at_creation = p2.timestamp_at_creation = str(file_first)
 
     combined = np.concatenate(
         [
@@ -669,3 +678,135 @@ def test_real_partial_matches_full_file(raw_io):
 
     np.testing.assert_array_equal(combined, full)
     assert np.all(np.diff(combined) > 0)
+
+
+# ---------------------------------------------------------------------------
+# Anchoring Trodes-timestamp time at the header's creation clock pair
+# ---------------------------------------------------------------------------
+
+# Every test .rec has a SysClock channel, whose per-sample Unix time is the
+# reference the timestamp-based (no-SysClock) conversion must reproduce.
+SYSCLOCK_REC_FILES = [
+    "20230622_sample_01_a1.rec",
+    "20230622_sample_02_a1.rec",
+    "20210710_j16_02_r1.rec",
+    "20220224_Banner_02_wtrackBan77mWlockout80mstheta90.rec",
+    "behavior_only.rec",
+]
+# SysClock and the header's systemTimeAtCreation/timestampAtCreation pair agree
+# to within 1 ms on these files; the creation-to-first-sample delay the anchor
+# must account for is 1.8 s to 66.5 s.
+SYSCLOCK_TOLERANCE_S = 2e-3
+
+
+def _parsed_io(filename):
+    path = data_path / filename
+    if not path.exists():
+        pytest.skip(f"Test data file not found: {path}")
+    io = SpikeGadgetsRawIO(filename=str(path))
+    io.parse_header()
+    if not io.sysClock_byte:
+        pytest.skip(f"{filename} has no SysClock to compare against")
+    return io
+
+
+@pytest.mark.parametrize("filename", SYSCLOCK_REC_FILES)
+def test_systime_from_trodes_timestamps_matches_sysclock(filename):
+    """Times from Trodes timestamps match SysClock at the first, middle and last
+    samples, which requires anchoring at timestampAtCreation (the counter value
+    paired with systemTimeAtCreation) rather than at the first sample."""
+    io = _parsed_io(filename)
+    n_rows = io._raw_memmap.shape[0]
+    rows = np.array([0, n_rows // 2, n_rows - 1])
+
+    systime = io.get_systime_from_trodes_timestamps(0, None)[rows]
+    sysclock = io.get_sys_clock(0, None)[rows] / 1e9
+
+    np.testing.assert_allclose(systime, sysclock, rtol=0, atol=SYSCLOCK_TOLERANCE_S)
+
+
+@pytest.mark.parametrize("filename", SYSCLOCK_REC_FILES)
+def test_partial_systime_from_trodes_timestamps_matches_sysclock(filename):
+    """A split (partial) reader shares the full file's anchor, so its first
+    sample also matches SysClock."""
+    io = _parsed_io(filename)
+    n_rows = io._raw_memmap.shape[0]
+    start = n_rows // 2
+
+    partial = SpikeGadgetsRawIOPartial(io, start_index=start, stop_index=n_rows)
+    systime = partial.get_systime_from_trodes_timestamps(0, None)[0]
+    sysclock = io.get_sys_clock(start, start + 1)[0] / 1e9
+
+    assert systime == pytest.approx(sysclock, abs=SYSCLOCK_TOLERANCE_S)
+
+
+UINT32_PERIOD = 2**32
+WRAP_SAMPLING_RATE = 30_000.0
+WRAP_SYSTEM_TIME_MS = 1_575_309_000_000
+
+# (counter at creation, counter at first sample) as true, unwrapped values; the
+# file stores them modulo 2**32. Later samples follow the first at 1 tick each.
+WRAP_CASES = {
+    "wrap_between_creation_and_first_sample": (
+        UINT32_PERIOD - 3_000,
+        UINT32_PERIOD + 3_000,
+    ),
+    "wrap_during_data": (UINT32_PERIOD - 6_000, UINT32_PERIOD - 3_000),
+}
+
+
+def _io_with_timestamps(cls, timestamps, timestamp_at_creation):
+    """A real reader instance whose Trodes timestamps come from ``timestamps``
+    instead of a .rec file (``__init__`` is skipped: there is no file)."""
+    io = cls.__new__(cls)
+    timestamps = np.asarray(timestamps, dtype=np.uint32)
+    io.get_analogsignal_timestamps = lambda i_start, i_stop: timestamps[i_start:i_stop]
+    io._sampling_rate = WRAP_SAMPLING_RATE
+    io.system_time_at_creation = str(WRAP_SYSTEM_TIME_MS)
+    io.timestamp_at_creation = str(timestamp_at_creation)
+    return io
+
+
+@pytest.mark.parametrize("case", WRAP_CASES)
+def test_systime_from_trodes_timestamps_across_uint32_wrap(case):
+    """The anchor holds when the uint32 counter wraps between creation and the
+    first sample, or during the data."""
+    true_creation, true_first = WRAP_CASES[case]
+    true_counter = true_first + np.arange(6_000, dtype=np.int64)
+    io = _io_with_timestamps(
+        SpikeGadgetsRawIO,
+        true_counter % UINT32_PERIOD,
+        true_creation % UINT32_PERIOD,
+    )
+
+    expected = (true_counter - true_creation) / WRAP_SAMPLING_RATE + (
+        WRAP_SYSTEM_TIME_MS / 1e3
+    )
+    np.testing.assert_allclose(
+        io.get_systime_from_trodes_timestamps(0, None), expected, rtol=0, atol=1e-6
+    )
+
+
+@pytest.mark.parametrize("case", WRAP_CASES)
+def test_partial_systime_from_trodes_timestamps_across_uint32_wrap(case):
+    """A partial anchored at the full file's first sample gives the full file's
+    times, across a uint32 wrap."""
+    true_creation, true_first = WRAP_CASES[case]
+    start = 4_000
+    true_counter = true_first + np.arange(6_000, dtype=np.int64)
+    partial = _io_with_timestamps(
+        SpikeGadgetsRawIOPartial,
+        true_counter[start:] % UINT32_PERIOD,
+        true_creation % UINT32_PERIOD,
+    )
+    partial.full_initial_trodestime = np.uint32(true_first % UINT32_PERIOD)
+
+    expected = (true_counter[start:] - true_creation) / WRAP_SAMPLING_RATE + (
+        WRAP_SYSTEM_TIME_MS / 1e3
+    )
+    np.testing.assert_allclose(
+        partial.get_systime_from_trodes_timestamps(0, None),
+        expected,
+        rtol=0,
+        atol=1e-6,
+    )
