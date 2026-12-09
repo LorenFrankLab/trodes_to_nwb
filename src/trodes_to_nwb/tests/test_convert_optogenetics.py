@@ -21,7 +21,11 @@ from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.convert_intervals import add_epochs
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import (
+    data_path,
+    read_rec_clocks,
+    regressed_sys_clock,
+)
 
 
 def test_add_optogenetic_devices():
@@ -75,8 +79,14 @@ def test_add_optogenetic_epochs():
     # test added info
     assert isinstance(nwbfile.intervals["optogenetic_epochs"], OptogeneticEpochsTable)
     opto_df = nwbfile.intervals["optogenetic_epochs"].to_dataframe()
-    np.allclose(opto_df.start_time.values, np.array([1.68747480e09, 1.68747482e09]))
-    np.allclose(opto_df.stop_time.values, np.array([1.68747481e09, 1.68747484e09]))
+    # one fsgui protocol per epoch (metadata fs_gui_yamls), each row bounded by
+    # the epoch it ran in
+    epochs_df = nwbfile.epochs.to_dataframe()
+    np.testing.assert_array_equal(opto_df.epoch_number, [1, 2])
+    np.testing.assert_array_equal(
+        opto_df[["start_time", "stop_time"]],
+        epochs_df[["start_time", "stop_time"]].iloc[opto_df.epoch_number - 1],
+    )
     assert opto_df.stimulation_on.values[0]
     assert opto_df.spatial_filter_region_node_coordinates_in_pixels.values[0].shape == (
         3,
@@ -89,5 +99,17 @@ def test_add_optogenetic_epochs():
     stim_obj = opto_df.stimulus_signal.values[0]
     assert isinstance(stim_obj, TimeSeries)
     assert stim_obj.name == "Light_1"
-    assert np.allclose(stim_obj.timestamps, np.array([1.68747480e09, 1.68747483e09]))
-    assert np.allclose(opto_df.wavelength_in_nm.values, np.array([488.0, 500.0]))
+    assert stim_obj is nwbfile.processing["behavior"]["behavioral_events"]["Light_1"]
+    # Light_1 never turns on in these files, so its only entries are its
+    # initial (off) state at each file's first packet. Its times are the
+    # SysClock regressed on the Trodes timestamp, recomputed here from the raw
+    # .rec bytes. 5 us is well under one 33 us sample and above float64
+    # rounding at Unix time (0.24 us).
+    np.testing.assert_array_equal(stim_obj.data[:], [0, 0])
+    first_packet_times = [
+        regressed_sys_clock(read_rec_clocks(path))[0] for path in recfile
+    ]
+    np.testing.assert_allclose(
+        stim_obj.timestamps[:], first_packet_times, rtol=0, atol=5e-6
+    )
+    np.testing.assert_array_equal(opto_df.wavelength_in_nm, [488.0, 500.0])

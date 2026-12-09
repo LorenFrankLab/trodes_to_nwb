@@ -8,7 +8,7 @@ from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_yaml import initialize_nwb, load_metadata
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, read_rec_clocks, regressed_sys_clock
 
 NANOSECONDS_PER_SECOND = 1e9
 
@@ -36,7 +36,17 @@ def test_add_epochs():
     assert len(epochs_df) == 2
     assert list(epochs_df.index) == [0, 1]
     assert list(epochs_df.tags) == [["01_a1"], ["02_a1"]]
-    assert list(epochs_df.start_time) == [1687474797.888, 1687474821.109]
+    # An epoch starts no earlier than its file's creation (header
+    # systemTimeAtCreation) and no later than its first sample (SysClock
+    # regressed on the Trodes timestamp, recomputed from the raw .rec bytes;
+    # 5 us covers float64 rounding at Unix time). This holds whether the start
+    # is anchored at file creation or at the first sample (#215).
+    rec_files = file_info[file_info.file_extension == ".rec"].sort_values("epoch")
+    clocks = [read_rec_clocks(path) for path in rec_files.full_path]
+    creation_times = [c["system_time_at_creation_s"] for c in clocks]
+    first_sample_times = [regressed_sys_clock(c)[0] for c in clocks]
+    assert np.all(epochs_df.start_time >= creation_times)
+    assert np.all(epochs_df.start_time <= np.add(first_sample_times, 5e-6))
     assert list(epochs_df.stop_time) == list(old_epochs_df.stop_time)
 
 
