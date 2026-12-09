@@ -239,8 +239,11 @@ def _inside_file_hint(
     file_start = reader_starts[in_file.index(True)]
     file_stop = reader_starts[len(in_file) - in_file[::-1].index(True)]
     slope = reader.regressed_systime_parameters.get("slope")
-    if (counter_after - counter_before) % TRODES_TIMESTAMP_PERIOD < (
-        reader._sampling_rate
+    # the counter itself drops at a wrap; with a negative slope it can step
+    # forward by one tick where time steps back
+    if counter_after < counter_before and (
+        (counter_after - counter_before) % TRODES_TIMESTAMP_PERIOD
+        < reader._sampling_rate
     ):
         hint += " The counter wrapped past 2**32 (issue #169)."
     elif file_stop - (first + 1) <= GARBAGE_TAIL_FRACTION * (file_stop - file_start):

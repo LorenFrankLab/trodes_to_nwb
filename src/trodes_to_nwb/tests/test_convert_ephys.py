@@ -405,7 +405,29 @@ def test_negative_sys_clock_slope_names_wrap(tmp_path):
     assert f"inside {path}" in message
     assert "sample 0 is at" in message
     assert "negative slope" in message
+    assert "wrapped past" not in message
     assert "#169" in message
+
+
+def test_negative_slope_with_one_tick_steps_is_not_called_a_wrap(tmp_path):
+    # as in lab files: consecutive packets one tick apart, hours of recording
+    # (2**31 ticks) between the packets before and after the wrap. The fit's
+    # slope is about -3.3e-5 s per tick, so time steps back between packets
+    # whose counter steps forward by one tick: that is not where it wrapped.
+    half = N_PACKETS // 2
+    true_counter = np.concatenate(
+        [2**32 - 2**30 + np.arange(half), 2**32 + 2**30 + np.arange(half)]
+    )
+    path = tmp_path / "20230622_sample_01_a1.rec"
+    _write_rec(path, true_counter % 2**32, sys_clock_true_counter=true_counter)
+
+    with pytest.raises(ValueError) as error:
+        _iterator([str(path)])
+
+    message = str(error.value)
+    assert f"goes from {2**32 - 2**30} to {2**32 - 2**30 + 1} there" in message
+    assert "negative slope" in message
+    assert "wrapped past" not in message
 
 
 def test_garbage_tail_names_garbage(tmp_path):
