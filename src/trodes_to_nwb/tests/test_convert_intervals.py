@@ -1,5 +1,3 @@
-import os
-
 import numpy as np
 from pynwb import NWBHDF5IO
 
@@ -40,7 +38,7 @@ def test_add_epochs():
     assert list(epochs_df.stop_time) == list(old_epochs_df.stop_time)
 
 
-def test_add_sample_count():
+def test_add_sample_count(tmp_path):
     metadata_path = data_path / "20230622_sample_metadata.yml"
     metadata, _ = load_metadata(metadata_path, [])
     nwbfile = initialize_nwb(metadata, default_test_xml_tree())
@@ -58,7 +56,7 @@ def test_add_sample_count():
 
     assert "sample_count" in nwbfile.processing
 
-    filename = "test_add_sample_count.nwb"
+    filename = tmp_path / "test_add_sample_count.nwb"
     with NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
     with NWBHDF5IO(filename, "r", load_namespaces=True) as io:
@@ -77,4 +75,3 @@ def test_add_sample_count():
                 rtol=0,
                 atol=(1.0 / 30000) * 1e9,
             )
-    os.remove(filename)

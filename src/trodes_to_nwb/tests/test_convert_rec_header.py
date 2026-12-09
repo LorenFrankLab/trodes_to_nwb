@@ -70,8 +70,8 @@ def test_add_header_device():
         convert_rec_header.read_header(recfile)
 
 
-def test_detect_ptp():
-    convert.setup_logger("convert", "testing.log")
+def test_detect_ptp(tmp_path):
+    convert.setup_logger("convert", str(tmp_path / "testing.log"))
     assert convert_rec_header.detect_ptp_from_header(default_test_xml_tree())
 
 
