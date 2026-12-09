@@ -184,7 +184,9 @@ def get_trodes_camera_names(metadata: dict, session_df: pd.DataFrame) -> dict[in
     plus an identifier) into the ``.videoTimeStamps`` and ``.cameraHWSync``
     files of each video. Each video in ``metadata["associated_video_files"]``
     links those files to a camera id. Older Trodes versions do not write the
-    setting; camera ids with no such file or setting are left out.
+    setting; camera ids with no such file or setting are left out. A setting
+    that is not printable text (some recordings hold uninitialized memory
+    there) is ignored with a warning.
 
     Parameters
     ----------
@@ -203,6 +205,7 @@ def get_trodes_camera_names(metadata: dict, session_df: pd.DataFrame) -> dict[in
     ValueError
         If the files of one camera id name different cameras.
     """
+    logger = logging.getLogger("convert")
     paths_by_name = {Path(path).name: path for path in session_df.full_path}
     names = {}  # camera_id -> {camera_name: first file reporting it}
     for video in metadata["associated_video_files"]:
@@ -213,6 +216,13 @@ def get_trodes_camera_names(metadata: dict, session_df: pd.DataFrame) -> dict[in
                 continue
             with open(path, "rb") as file:
                 camera_name = read_trodes_settings(file).get("camera_name")
+            if camera_name and not camera_name.isprintable():
+                # some Trodes recordings wrote uninitialized memory here
+                logger.warning(
+                    f"{path}: ignoring Camera_name setting that is not text: "
+                    f"{camera_name!r}"
+                )
+                continue
             if camera_name:
                 names.setdefault(video["camera_id"], {}).setdefault(camera_name, path)
 

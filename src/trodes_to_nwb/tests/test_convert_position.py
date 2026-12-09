@@ -1,3 +1,4 @@
+import logging
 import os
 
 import numpy as np
@@ -361,11 +362,13 @@ def test_add_position_non_ptp():
 
 
 def _write_camera_file(path, camera_name=None):
-    lines = ["<Start settings>", "Clock rate: 30000"]
+    lines = [b"<Start settings>", b"Clock rate: 30000"]
     if camera_name is not None:
-        lines.append(f"Camera_name: {camera_name}")
-    lines.append("<End settings>")
-    path.write_bytes(("\n".join(lines) + "\n").encode() + b"\x00\x01binary")
+        if isinstance(camera_name, str):
+            camera_name = camera_name.encode()
+        lines.append(b"Camera_name: " + camera_name)
+    lines.append(b"<End settings>")
+    path.write_bytes(b"\n".join(lines) + b"\n" + b"\x00\x01binary")
     return str(path)
 
 
@@ -425,3 +428,20 @@ def test_get_trodes_camera_names_conflict_raises(tmp_path):
     )
     with pytest.raises(ValueError, match=r"camera_id 0.*Cam A \(1\).*Cam B \(2\)"):
         get_trodes_camera_names(metadata, session_df)
+
+
+def test_get_trodes_camera_names_ignores_garbage_name(tmp_path, caplog):
+    # bytes from SC115 20250828_SC115_01_s1.2.videoTimeStamps: Trodes wrote
+    # uninitialized memory as the camera name
+    garbage = (
+        b"\xe6\xad\xb0\xc6\xa5\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00"
+        b"\xc7\xb7\x00\xc7\xaa\x00\x00\x00\x00\x00\xc7\xb7\x00"
+    )
+    path = _write_camera_file(
+        tmp_path / "20250101_rat_01_s1.2.videoTimeStamps", garbage
+    )
+    session_df = pd.DataFrame({"full_path": [path]})
+    metadata = _video_metadata(("20250101_rat_01_s1.2.h264", 0))
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        assert get_trodes_camera_names(metadata, session_df) == {}
+    assert path in caplog.text
