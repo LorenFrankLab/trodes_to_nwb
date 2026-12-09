@@ -181,6 +181,55 @@ def test_generate_reconfig_header_supports_differing_contact_counts():
         assert _hwchans(produced) == expected
 
 
+def _j16_header() -> ElementTree.Element:
+    """Header whose ntrode ids are not contiguous: 1-24, then 33-96."""
+    return convert_rec_header.read_header(data_path / "20210710_j16_02_r1.rec")
+
+
+def test_generate_reconfig_header_identity_grouping_keeps_ids():
+    """Issue #113 review #189: single-ntrode groups keep their source id. A
+    metadata YAML is keyed on ntrode ids, so renumbering j16's ids 33-96 to
+    25-88 would stop it matching. The identity grouping must reproduce the
+    SpikeConfiguration exactly."""
+    raw = _j16_header()
+    source = list(raw.find("SpikeConfiguration"))
+    groups = [[int(nt.attrib["id"])] for nt in source]
+
+    produced = list(
+        convert_rec_header.generate_reconfig_header(raw, groups).find(
+            "SpikeConfiguration"
+        )
+    )
+
+    assert len(produced) == len(source) == 88
+    for got, expected in zip(produced, source, strict=True):
+        assert got.attrib == expected.attrib
+        assert [ch.attrib for ch in got] == [ch.attrib for ch in expected]
+
+
+def test_generate_reconfig_header_merged_ids_fill_lowest_free_ids():
+    """Issue #113 review #189: pass-through (single-ntrode) groups keep their
+    source id; merged groups take, in order, the lowest positive ids that no
+    pass-through ntrode uses. On j16, merging ids 33-96 into 8 shanks while
+    keeping tetrodes 1-24 gives the shanks ids 25-32, whatever their position in
+    ntrode_groups."""
+    raw = _j16_header()
+    shanks = [list(range(start, start + 8)) for start in range(33, 97, 8)]
+    tetrodes = [[i] for i in range(1, 25)]
+
+    new_ntrodes = list(
+        convert_rec_header.generate_reconfig_header(raw, shanks + tetrodes).find(
+            "SpikeConfiguration"
+        )
+    )
+
+    ids = [nt.attrib["id"] for nt in new_ntrodes]
+    assert ids == [str(i) for i in range(25, 33)] + [str(i) for i in range(1, 25)]
+    assert [len(nt) for nt in new_ntrodes] == [32] * 8 + [4] * 24
+    # Every j16 ntrode references ntrode 3 (a kept tetrode), channel 1.
+    assert {_refs(nt) for nt in new_ntrodes} == {("3", "1")}
+
+
 def test_write_reconfig_trodesconf_roundtrips_and_validates(tmp_path):
     """Issue #113: a generated reconfig .trodesconf must be re-readable and pass
     the conversion's own header/metadata validation."""

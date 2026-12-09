@@ -5,6 +5,7 @@ electrode mappings, and other essential metadata.
 
 from collections import Counter
 import copy
+from itertools import count
 import logging
 from pathlib import Path
 from xml.etree import ElementTree
@@ -111,7 +112,7 @@ def generate_reconfig_header(
     ntrodes in each group into a single new ntrode.
 
     Each merged ntrode inherits the reference of its first source ntrode. Because
-    the merged ntrodes are renumbered, its ``refNTrodeID`` (the referenced
+    ntrodes are merged and renumbered, its ``refNTrodeID`` (the referenced
     ntrode's id) is repointed at the merged ntrode that now holds the referenced
     channel, and ``refChan`` (1-based within the referenced ntrode) is shifted by
     that channel's offset within the merged ntrode. ``refNTrodeID <= 0`` means
@@ -126,10 +127,19 @@ def generate_reconfig_header(
     ntrode_groups : list[list[int]]
         Each inner list gives the source ``SpikeNTrode`` ids to merge, in order,
         into one new ntrode. Inner lists may have different lengths to support
-        probes with differing contact counts. New ntrodes are numbered
-        ``1..len(ntrode_groups)``. Every referenced id must exist in the header,
-        and ``ntrode_groups`` must be a partition of the source ntrodes -- each
-        used exactly once.
+        probes with differing contact counts. Every referenced id must exist in
+        the header, and ``ntrode_groups`` must be a partition of the source
+        ntrodes -- each used exactly once. Output ntrodes appear in the order of
+        ``ntrode_groups`` and are numbered as follows:
+
+        - a single-ntrode group keeps its source id, so an identity grouping
+          reproduces the header and pass-through ntrodes still match a metadata
+          YAML keyed on the original ids;
+        - a merged group (two or more source ntrodes) takes, in order, the
+          lowest positive id that no single-ntrode group keeps. When every group
+          is merged the ids are ``1..len(ntrode_groups)``; e.g. keeping ntrodes
+          1-24 as they are and merging ntrodes 33-96 into eight groups gives the
+          merged ntrodes ids 25-32.
 
     Returns
     -------
@@ -196,11 +206,17 @@ def generate_reconfig_header(
     # retargeted to the merged ntrode/channel that now holds that channel.
     source_to_merged = {}
     merged_ntrodes = []
-    for new_id, group in enumerate(ntrode_groups, start=1):
+    # A single-ntrode group keeps its source id, so metadata keyed on the original
+    # ids still matches. Merged groups take, in order, the lowest positive ids no
+    # single-ntrode group keeps; when every group is merged that is 1..N.
+    kept_ids = {str(group[0]) for group in ntrode_groups if len(group) == 1}
+    free_ids = (str(i) for i in count(1) if str(i) not in kept_ids)
+    for group in ntrode_groups:
+        new_id = str(group[0]) if len(group) == 1 else next(free_ids)
         # Base the merged ntrode on the first source ntrode so it keeps the
         # group-level attributes (scaling, reference settings, ...).
         merged = copy.deepcopy(source_by_id[str(group[0])])
-        merged.attrib["id"] = str(new_id)
+        merged.attrib["id"] = new_id
         for channel in list(merged):
             merged.remove(channel)
         offset = 0
@@ -254,7 +270,7 @@ def generate_reconfig_header(
                 f"reference ntrode {src_ref_id} has only {n_ref_channels} "
                 "channels (refChan is 1-based)."
             )
-        attrib["refNTrodeID"] = str(new_ref_id)
+        attrib["refNTrodeID"] = new_ref_id
         if "refChan" in attrib:
             # refChan is 1-based within the referenced source ntrode; shift it by
             # that ntrode's channel offset within its merged ntrode.
