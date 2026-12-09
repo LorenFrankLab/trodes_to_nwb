@@ -15,7 +15,10 @@
   physical units in `nwbfile.acquisition` (one per sensor type:
   `accelerometer`, `gyroscope`, `magnetometer`, `analog_input`, `analog_output`,
   and `other` for unrecognized channels), replacing the single combined
-  `processing["analog"]["analog"]["analog"]` stream. Headstage accelerometer
+  `processing["analog"]["analog"]["analog"]` stream. Spyglass (0.6.0 and
+  earlier) reads `SensorData` only from that old stream, so it ingests no sensor
+  data from files with this layout until Spyglass supports it.
+  Headstage accelerometer
   and gyroscope data now carry physical units in SI (`m/s^2`, `rad/s`, the NWB
   convention) via each `TimeSeries.conversion` factor; the native sensor scale
   (±2 g, ±2000 deg/s) is noted in each stream's description. Stored values are
