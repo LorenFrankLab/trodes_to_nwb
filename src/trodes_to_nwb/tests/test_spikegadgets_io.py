@@ -473,3 +473,31 @@ def test_produce_ephys_channel_ids():
     with pytest.raises(ValueError) as excinfo:
         SpikeGadgetsRawIO._produce_ephys_channel_ids(64, 63, 16, ["1", "2", "3"])
     assert "hw_channels_recorded must be provided" in str(excinfo.value)
+
+
+# --- Stream selection ---
+
+SAMPLE_REC_FILE = data_path / "20230622_sample_01_a1.rec"
+
+
+@pytest.mark.parametrize(
+    "selected_streams", ["trodes", ["trodes"], ["ECU_digital", "trodes"]]
+)
+def test_selected_streams(selected_streams):
+    """Selecting streams keeps exactly those streams and their channels."""
+    full_io = SpikeGadgetsRawIO(filename=str(SAMPLE_REC_FILE))
+    full_io.parse_header()
+    io = SpikeGadgetsRawIO(
+        filename=str(SAMPLE_REC_FILE), selected_streams=selected_streams
+    )
+    io.parse_header()
+
+    expected = (
+        [selected_streams] if isinstance(selected_streams, str) else selected_streams
+    )
+    assert sorted(io.header["signal_streams"]["id"]) == sorted(expected)
+    full_channels = full_io.header["signal_channels"]
+    np.testing.assert_array_equal(
+        io.header["signal_channels"],
+        full_channels[np.isin(full_channels["stream_id"], expected)],
+    )

@@ -8,6 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Replace `np.in1d`, removed in NumPy 2.4, with `np.isin` so `SpikeGadgetsRawIO(selected_streams=...)` works #227
 
 ### Optogenetics
 
