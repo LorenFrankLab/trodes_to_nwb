@@ -1482,9 +1482,20 @@ def _arrival_steps(
     is placed by fitting two levels with a step between them to the frames
     within ``window`` of the run's middle, by least absolute deviation,
     starting from the two medians there and alternating between placing
-    the step and taking each side's median; steps placed fewer than
-    ``MIN_FIT_FRAMES`` apart are one. Steps within about ``window``
-    comparable frames of the segment's ends are not found.
+    the step and taking each side's median. Frames only arrive late, so
+    arrival minus camera clock is a level plus one-sided jitter, and frames
+    between the two levels (a transition) belong with the lower one: a step
+    up is then moved forward to the first frame at or above the higher
+    level minus ``min_step / 2``, and a step down back over the frames just
+    before it that are below the higher level minus ``min_step / 2``. Half
+    the smallest step keeps this threshold between the two levels, and is
+    several times how far frames on a level fall below its median (a few
+    ms of drift and packet rounding). On lab data (SC127 20250923 epoch 4,
+    a 0.1 s step of the .rec time base) the fit alone put frames
+    33,538-33,542 on the higher level, timing them 20-102 ms after they
+    arrived. Steps placed fewer than ``MIN_FIT_FRAMES`` apart are one.
+    Steps within about ``window`` comparable frames of the segment's ends
+    are not found.
 
     Parameters
     ----------
@@ -1532,6 +1543,16 @@ def _arrival_steps(
             step = new_step
             level_before = np.median(values[:step])
             level_after = np.median(values[step:])
+        tol = min_step / 2
+        if level_after > level_before:
+            # forward to the first frame on the new level (one exists: at
+            # least half of values[step:] are at or above its median)
+            step += int(np.argmax(values[step:] >= level_after - tol))
+        else:
+            # back over the frames before it that have left the old level
+            # (values[:step] are not all off it: their median is the level)
+            is_off = values[:step] < level_before - tol
+            step -= int(np.argmin(is_off[::-1]))
         steps.append(first + step)
     steps = np.unique(np.asarray(steps, dtype=int))
     # a run broken by noise is one step, placed at nearly the same frame
