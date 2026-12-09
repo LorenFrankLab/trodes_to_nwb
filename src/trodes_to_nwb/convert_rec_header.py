@@ -3,9 +3,9 @@ information embedded within Trodes .rec files. Extracts hardware configuration,
 electrode mappings, and other essential metadata.
 """
 
+from collections import Counter
 import copy
 import logging
-from collections import Counter
 from pathlib import Path
 from xml.etree import ElementTree
 

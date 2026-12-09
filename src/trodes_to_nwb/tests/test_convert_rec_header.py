@@ -141,12 +141,14 @@ def test_generate_reconfig_header_reproduces_handmade_reconfig():
             data_path / "reconfig_probeDevice.trodesconf"
         ).find("SpikeConfiguration")
     )
-    for produced, expected in zip(new_ntrodes, reference):
+    for produced, expected in zip(new_ntrodes, reference, strict=True):
         assert produced.attrib == expected.attrib
         produced_channels = list(produced)
         expected_channels = list(expected)
         assert len(produced_channels) == len(expected_channels)
-        for produced_ch, expected_ch in zip(produced_channels, expected_channels):
+        for produced_ch, expected_ch in zip(
+            produced_channels, expected_channels, strict=True
+        ):
             assert produced_ch.attrib == expected_ch.attrib
 
     # The input header must not be mutated.
@@ -174,7 +176,7 @@ def test_generate_reconfig_header_supports_differing_contact_counts():
 
     assert [len(nt) for nt in new_ntrodes] == [16, 48, 48, 16]
     # Each merged ntrode is the in-order concatenation of its source ntrodes.
-    for produced, group in zip(new_ntrodes, ntrode_groups):
+    for produced, group in zip(new_ntrodes, ntrode_groups, strict=True):
         expected = [h for src in group for h in _hwchans(raw_ntrodes[src - 1])]
         assert _hwchans(produced) == expected
 
