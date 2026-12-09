@@ -77,6 +77,7 @@ def _find_single_dropped_packet_indices(
     start_index: int = 0,
     stop_index: int | None = None,
     source: str | None = None,
+    chunk_size: int = 1 << 20,
 ) -> np.ndarray:
     """Return pre-interpolation indices whose next packet skips one sample.
 
@@ -87,29 +88,44 @@ def _find_single_dropped_packet_indices(
     jump, and a clean wrap is a diff of 1). Multi-packet gaps are NOT
     interpolated: the timestamps stay correct (the regression maps the actual
     counter to time) but the ephys data is discontinuous there.
+
+    The counter is scanned ``chunk_size`` packets at a time (each chunk reads
+    one extra packet for the diff across its end), so memory stays bounded
+    however long the recording is (#47).
     """
     if stop_index is None:
         stop_index = raw_memmap.shape[0]
-    if stop_index - start_index < 2:
-        return np.empty(0, dtype=np.int64)
-    raw_uint8 = raw_memmap[
-        start_index:stop_index,
-        timestamp_byte : timestamp_byte + TIMESTAMP_SIZE_BYTES,
-    ]
-    raw_uint32 = raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
-    diffs = np.diff(raw_uint32)
-    if source is not None:
-        multi = diffs[
-            (diffs > EXPECTED_TIMESTAMP_DIFF_DROP) & (diffs < UINT32_WRAP // 2)
+    single_drops = []
+    n_multi = 0
+    largest_multi = 0
+    for chunk_start in range(start_index, stop_index - 1, chunk_size):
+        chunk_stop = min(chunk_start + chunk_size + 1, stop_index)
+        raw_uint8 = raw_memmap[
+            chunk_start:chunk_stop,
+            timestamp_byte : timestamp_byte + TIMESTAMP_SIZE_BYTES,
         ]
-        if multi.size:
-            warn(
-                f"{multi.size} multi-packet gap(s) in the timestamp counter of "
-                f"{source} (largest {int(multi.max()) - 1} samples) are not "
-                "interpolated; the ephys data is discontinuous at those times.",
-                stacklevel=2,
-            )
-    return np.where(diffs == EXPECTED_TIMESTAMP_DIFF_DROP)[0] + start_index
+        raw_uint32 = raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
+        diffs = np.diff(raw_uint32)
+        if source is not None:
+            multi = diffs[
+                (diffs > EXPECTED_TIMESTAMP_DIFF_DROP) & (diffs < UINT32_WRAP // 2)
+            ]
+            if multi.size:
+                n_multi += multi.size
+                largest_multi = max(largest_multi, int(multi.max()))
+        single_drops.append(
+            np.flatnonzero(diffs == EXPECTED_TIMESTAMP_DIFF_DROP) + chunk_start
+        )
+    if n_multi:
+        warn(
+            f"{n_multi} multi-packet gap(s) in the timestamp counter of "
+            f"{source} (largest {largest_multi - 1} samples) are not "
+            "interpolated; the ephys data is discontinuous at those times.",
+            stacklevel=2,
+        )
+    if not single_drops:
+        return np.empty(0, dtype=np.int64)
+    return np.concatenate(single_drops).astype(np.int64)
 
 
 # Exact integer accumulation for the streaming regression fit. Each int64 value

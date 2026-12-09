@@ -8,6 +8,7 @@ from trodes_to_nwb.spike_gadgets_raw_io import (
     UINT32_WRAP,
     InsertedMemmap,
     SpikeGadgetsRawIO,
+    _find_single_dropped_packet_indices,
     _fit_systime_regression_streaming,
     _unwrap_uint32,
 )
@@ -638,3 +639,30 @@ def test_interpolated_reads_at_an_inserted_sample_match_full_read(tmp_path):
         np.testing.assert_array_equal(
             io.get_regressed_systime(start, stop), timestamps[start:stop]
         )
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 7, 50, 10**6])
+def test_dropped_packet_scan_is_chunk_independent(chunk_size):
+    # The scan reads the counter in chunks (#47). Single drops (diff 2) and
+    # multi-packet gaps must be found wherever chunk boundaries fall, including
+    # a drop straddling a boundary, and a uint32 wrap (diff 1 mod 2**32) is
+    # neither.
+    steps = np.ones(100, dtype=np.int64)
+    steps[[7, 8, 49, 50, 98]] = 2  # single drops, several adjacent to boundaries
+    steps[30] = 5  # a 4-packet gap
+    counter = (2**32 - 60 + np.cumsum(steps)) % UINT32_WRAP  # wraps once
+    packets = np.zeros((100, 10), dtype=np.uint8)
+    packets[:, 3:7] = counter.astype("<u4").view(np.uint8).reshape(-1, 4)
+    expected = np.flatnonzero(np.diff(counter) == 2)
+
+    with pytest.warns(UserWarning, match="1 multi-packet gap.*largest 4 samples"):
+        found = _find_single_dropped_packet_indices(
+            packets, 3, source="test.rec", chunk_size=chunk_size
+        )
+    np.testing.assert_array_equal(found, expected)
+    np.testing.assert_array_equal(
+        _find_single_dropped_packet_indices(
+            packets, 3, start_index=8, stop_index=51, chunk_size=chunk_size
+        ),
+        expected[(expected >= 8) & (expected < 50)],
+    )
