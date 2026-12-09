@@ -8,6 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Skip the nwbinspector `check_regular_timestamps` check, which loads every full timestamps array into memory #246
 
 ### Optogenetics
 
