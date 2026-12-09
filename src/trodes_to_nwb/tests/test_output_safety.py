@@ -1,13 +1,16 @@
 """Output-safety tests for create_nwbs (#174)."""
 
+import errno
 import os
 import stat
 
 import pandas as pd
 import pytest
+from pynwb import NWBHDF5IO
 
 from trodes_to_nwb import convert
 from trodes_to_nwb.convert import create_nwbs
+from trodes_to_nwb.tests.utils import data_path
 
 # Permission bits are advisory for the superuser, so a read-only directory is
 # still writable when the suite runs as root (common in CI containers).
@@ -82,3 +85,105 @@ def test_create_nwbs_refuses_non_writable_output_dir(tmp_path):
             create_nwbs(path=tmp_path, output_dir=str(out))
     finally:
         os.chmod(out, stat.S_IRWXU)
+
+
+def test_create_nwbs_refuses_output_dir_that_is_a_file(tmp_path, two_sessions):
+    out = tmp_path / "not_a_dir"
+    out.write_text("")
+
+    with pytest.raises(NotADirectoryError, match="not a directory") as excinfo:
+        create_nwbs(path=tmp_path, output_dir=str(out))
+
+    assert str(out) in str(excinfo.value)
+    assert out.read_text() == ""  # untouched
+
+
+def test_create_nwbs_reports_uncreatable_output_dir(tmp_path, two_sessions, mocker):
+    # e.g. a path on a read-only filesystem: mkdir raises a bare OSError (EROFS),
+    # which must surface as the documented PermissionError naming the path.
+    out = tmp_path / "new"
+    mocker.patch.object(
+        convert.Path,
+        "mkdir",
+        side_effect=OSError(errno.EROFS, "Read-only file system", str(out)),
+    )
+
+    with pytest.raises(PermissionError, match="not writable") as excinfo:
+        create_nwbs(path=tmp_path, output_dir=str(out))
+
+    assert str(out) in str(excinfo.value)
+
+
+# --- end-to-end on the sample session: the file only appears once complete ---
+
+_SAMPLE_OUTPUT = "sample20230622.nwb"
+
+
+def _convert_sample(output_dir, **kwargs):
+    exclude_reconfig_yaml = data_path / "20230622_sample_metadataProbeReconfig.yml"
+    create_nwbs(
+        path=data_path,
+        output_dir=str(output_dir),
+        fs_gui_dir=data_path,
+        n_workers=1,
+        query_expression=(
+            f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
+        ),
+        **kwargs,
+    )
+
+
+def _assert_no_partial_files(output_dir):
+    leftovers = [p.name for p in output_dir.iterdir() if p.name.startswith(".")]
+    assert leftovers == []
+
+
+def test_failed_write_leaves_no_output_and_rerun_succeeds(tmp_path, mocker):
+    real_write = NWBHDF5IO.write
+
+    def write_then_crash(self, *args, **kwargs):
+        real_write(self, *args, **kwargs)  # bytes are on disk...
+        raise OSError(errno.ENOSPC, "No space left on device")  # ...then it fails
+
+    patch = mocker.patch.object(NWBHDF5IO, "write", write_then_crash)
+    with pytest.raises(RuntimeError, match="1 of 1 session"):
+        _convert_sample(tmp_path)
+
+    assert not (tmp_path / _SAMPLE_OUTPUT).exists()
+    _assert_no_partial_files(tmp_path)
+
+    # The rerun must not be blocked by the failed attempt (overwrite=False).
+    mocker.stop(patch)
+    _convert_sample(tmp_path)
+
+    with NWBHDF5IO(tmp_path / _SAMPLE_OUTPUT, "r") as io:
+        assert io.read().subject is not None
+    assert (tmp_path / "sample20230622_nwbinspector_report.txt").exists()
+    _assert_no_partial_files(tmp_path)
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_output_created_by_another_job_mid_conversion(tmp_path, mocker, overwrite):
+    # The up-front existence check passes, then another job writes the same output
+    # while this one is still converting.
+    output_path = tmp_path / _SAMPLE_OUTPUT
+    real_add_position = convert.add_position
+
+    def other_job_writes_output(*args, **kwargs):
+        output_path.write_text("other job")
+        return real_add_position(*args, **kwargs)
+
+    mocker.patch.object(convert, "add_position", other_job_writes_output)
+
+    if overwrite:
+        _convert_sample(tmp_path, overwrite=True)
+        with NWBHDF5IO(output_path, "r") as io:
+            assert io.read().subject is not None
+    else:
+        with pytest.raises(RuntimeError) as excinfo:
+            _convert_sample(tmp_path)
+        cause = excinfo.value.__cause__
+        assert isinstance(cause, FileExistsError)
+        assert str(output_path) in str(cause)
+        assert output_path.read_text() == "other job"  # not replaced
+    _assert_no_partial_files(tmp_path)

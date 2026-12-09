@@ -7,13 +7,16 @@ and final NWB file writing and validation.
 
 import functools
 import logging
+import os
 import tempfile
+import uuid
+import warnings
 from pathlib import Path
 
 import nwbinspector
 import pandas as pd
 from dask.distributed import Client
-from pynwb import NWBHDF5IO
+from pynwb import NWBHDF5IO, NWBFile
 from datetime import datetime
 
 from trodes_to_nwb.convert_analog import add_analog_data
@@ -238,9 +241,11 @@ def create_nwbs(
 
     Raises
     ------
+    NotADirectoryError
+        If ``output_dir`` exists but is not a directory.
     PermissionError
-        If ``output_dir`` cannot be written to. Checked before any session is
-        converted.
+        If ``output_dir`` cannot be created or written to. Checked before any
+        session is converted.
     FileExistsError
         If any session's output ``.nwb`` file already exists and ``overwrite``
         is False. Checked before any session is converted; lists every
@@ -248,7 +253,17 @@ def create_nwbs(
     RuntimeError
         If any session fails to convert. Successful sessions are still written;
         the error summarizes every failed session (it does not abort on the
-        first failure).
+        first failure). A failed session leaves no ``.nwb`` file behind. If a
+        session's output file is created by someone else while it converts and
+        ``overwrite`` is False, that session fails with a chained
+        ``FileExistsError`` instead of replacing the file.
+
+    Notes
+    -----
+    Each session is written to a hidden temporary file in ``output_dir``
+    (``.<name>.nwb.<id>.partial``) and moved to its final name only once the
+    write has succeeded. A temporary file can remain only if the process is
+    killed mid-write; it is safe to delete.
 
     """
 
@@ -272,8 +287,10 @@ def create_nwbs(
 
     # Fail before a (possibly hours-long) conversion, not after it. mkdir alone
     # succeeds on an existing read-only directory, so probe with a real file.
-    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    if Path(output_dir).exists() and not Path(output_dir).is_dir():
+        raise NotADirectoryError(f"Output directory is not a directory: {output_dir}")
     try:
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=output_dir, prefix=".write_probe_"):
             pass
     except OSError as e:
@@ -299,6 +316,7 @@ def create_nwbs(
         fs_gui_dir=fs_gui_dir,
         disable_ptp=disable_ptp,
         behavior_only=behavior_only,
+        overwrite=overwrite,
     )
 
     if n_workers > 1:
@@ -406,6 +424,7 @@ def _create_nwb(
     fs_gui_dir: str = "",
     disable_ptp: bool = False,
     behavior_only: bool = False,
+    overwrite: bool = False,
 ):
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
@@ -530,8 +549,7 @@ def _create_nwb(
     # write file
     output_path = _output_path(output_dir, session)
     logger.info(f"WRITING: {output_path}")
-    with NWBHDF5IO(output_path, "w") as io:
-        io.write(nwb_file)
+    _write_nwb(nwb_file, output_path, overwrite)
 
     # run NWB Inspector to validate file for best practices before upload to DANDI
     logger.info("RUNNING NWB INSPECTOR")
@@ -540,6 +558,54 @@ def _create_nwb(
     logger.info("DONE")
 
     return output_path
+
+
+def _write_nwb(nwb_file: NWBFile, output_path: Path, overwrite: bool) -> None:
+    """Write ``nwb_file`` so that ``output_path`` only ever holds a complete file.
+
+    The file is written to a hidden ``.partial`` file next to ``output_path`` and
+    moved into place with :func:`os.replace` (atomic: same directory, so same
+    filesystem) only after the write succeeds. On any failure the temporary
+    file is removed and ``output_path`` is left as it was.
+
+    Parameters
+    ----------
+    nwb_file : NWBFile
+        The in-memory NWB file to write.
+    output_path : Path
+        Final location of the NWB file.
+    overwrite : bool
+        Whether to replace ``output_path`` if it exists when the write finishes.
+
+    Raises
+    ------
+    FileExistsError
+        If ``overwrite`` is False and ``output_path`` was created (e.g. by
+        another job) while this file was being written.
+    """
+    # Not ".nwb"-suffixed and hidden, so neither users nor the existence check
+    # mistake it for a finished file; unique so concurrent writers don't collide.
+    temp_path = output_path.with_name(
+        f".{output_path.name}.{uuid.uuid4().hex[:8]}.partial"
+    )
+    try:
+        with warnings.catch_warnings():
+            # The temporary name deliberately lacks the ".nwb" extension.
+            warnings.filterwarnings(
+                "ignore", message=r".*does not end in '\.nwb'", category=UserWarning
+            )
+            io = NWBHDF5IO(temp_path, "x")
+        with io:
+            io.write(nwb_file)
+        if not overwrite and output_path.exists():
+            raise FileExistsError(
+                f"Output file was created while converting: {output_path}; "
+                "pass overwrite=True to create_nwbs to replace it"
+            )
+        os.replace(temp_path, output_path)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
 
 
 def _inspect_nwb(nwbfile_path: Path, logger: logging.Logger):
