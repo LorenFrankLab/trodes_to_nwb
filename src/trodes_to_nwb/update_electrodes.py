@@ -169,7 +169,12 @@ def build_electrodes_from_config(
     )
 
     convert_yaml.add_electrode_groups(
-        tmp_nwbfile, metadata, probe_metadata, hw_channel_map, ref_electrode_map
+        tmp_nwbfile,
+        metadata,
+        probe_metadata,
+        hw_channel_map,
+        ref_electrode_map,
+        metadata_path=metadata_path,
     )
 
     # Read the electrode table from the temporary NWBFile
