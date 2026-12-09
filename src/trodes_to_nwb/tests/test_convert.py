@@ -466,3 +466,18 @@ def test_create_nwb_checks_metadata_before_reading_rec_files(tmp_path, monkeypat
             tmp_path, monkeypatch, break_reference, behavior_only=False
         )
     assert str(tmp_path / "20230622_sample_metadata.yml") in str(error.value)
+
+
+def test_create_nwb_passes_behavior_only_to_metadata_checks(tmp_path, monkeypatch):
+    def empty_ntrode_map(metadata):
+        metadata["ntrode_electrode_group_channel_map"] = []
+
+    with pytest.raises(ValueError, match="have no entry in ntrode_electrode"):
+        _run_create_nwb_with_metadata(
+            tmp_path, monkeypatch, empty_ntrode_map, behavior_only=False
+        )
+    # behavior-only: the metadata passes and conversion proceeds to the rec files
+    with pytest.raises(RuntimeError, match="rec processing started"):
+        _run_create_nwb_with_metadata(
+            tmp_path, monkeypatch, empty_ntrode_map, behavior_only=True
+        )

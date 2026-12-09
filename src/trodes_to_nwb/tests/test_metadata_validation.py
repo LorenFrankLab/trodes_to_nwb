@@ -139,6 +139,34 @@ def test_validate_metadata_references_sorts_mixed_id_types():
     assert any("[2, 10, 'b', None] have no entry" in e for e in errors)
 
 
+def _sample_metadata() -> dict:
+    with open(data_path / "20230622_sample_metadata.yml") as stream:
+        return yaml.safe_load(stream)
+
+
+def test_validate_metadata_references_behavior_only_allows_unmapped_groups():
+    # A behavior-only .rec header has 0 ntrodes, so its ntrode map must be empty,
+    # and electrode groups are never added to the file in that mode.
+    metadata = _sample_metadata()
+    metadata["ntrode_electrode_group_channel_map"] = []
+    assert any(
+        "have no entry in ntrode_electrode_group_channel_map" in e
+        for e in validate_metadata_references(metadata)
+    )
+    assert validate_metadata_references(metadata, behavior_only=True) == []
+
+
+def test_validate_metadata_references_behavior_only_keeps_other_checks():
+    metadata = _reference_metadata()
+    metadata["ntrode_electrode_group_channel_map"] = []
+    metadata["electrode_groups"].append({"id": 0})
+    metadata["tasks"][0]["camera_id"] = [7]
+    errors = validate_metadata_references(metadata, behavior_only=True)
+    assert len(errors) == 2
+    assert any("Duplicate electrode_groups id" in e for e in errors)
+    assert any("camera_id 7" in e for e in errors)
+
+
 def test_validate_metadata_references_on_valid_optional_arrays_fixture():
     # the schema-validation fixture should also be internally consistent
     assert (

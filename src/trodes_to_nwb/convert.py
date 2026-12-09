@@ -324,7 +324,9 @@ def _create_nwb(
     logger.info(f"\tmetadata_filepath: {metadata_filepaths}")
 
     metadata, device_metadata = load_metadata(
-        metadata_filepaths, device_metadata_paths=device_metadata_paths
+        metadata_filepaths,
+        device_metadata_paths=device_metadata_paths,
+        behavior_only=behavior_only,
     )
 
     check_file_timing(rec_filepaths, logger)

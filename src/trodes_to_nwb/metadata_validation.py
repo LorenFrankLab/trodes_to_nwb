@@ -120,7 +120,9 @@ def _sort_key(value) -> tuple:
     return (value is None, not is_number, value if is_number else 0, str(value))
 
 
-def validate_metadata_references(metadata: dict) -> list[str]:
+def validate_metadata_references(
+    metadata: dict, behavior_only: bool = False
+) -> list[str]:
     """Check cross-references *within* the metadata that the JSON schema cannot
     express, so broken references surface as clear errors up front instead of as
     cryptic failures deep in conversion (issue #147).
@@ -128,10 +130,11 @@ def validate_metadata_references(metadata: dict) -> list[str]:
     Checks performed:
 
     - electrode group ids are unique;
-    - every electrode group has at least one
+    - unless ``behavior_only``, every electrode group has at least one
       ``ntrode_electrode_group_channel_map`` entry (an unmapped group otherwise
-      crashes ``add_electrode_groups`` with a ``NoneType`` error), and every
-      ntrode map entry references an electrode group that exists;
+      fails later, in the yaml/header ntrode check or with a ``NoneType`` error
+      in ``add_electrode_groups``), and every ntrode map entry references an
+      electrode group that exists;
     - ``ntrode_id`` values are unique;
     - camera ids are unique, and every ``camera_id`` referenced by ``tasks``,
       ``associated_video_files``, or ``fs_gui_yamls`` is defined in ``cameras``.
@@ -154,6 +157,10 @@ def validate_metadata_references(metadata: dict) -> list[str]:
     ----------
     metadata : dict
         Parsed, schema-valid session metadata.
+    behavior_only : bool, optional
+        If True, skip the electrode group <-> ntrode map cross-check: a
+        behavior-only .rec header has no ntrodes, so the ntrode map is empty,
+        and electrode groups are not added to the file. By default False.
 
     Returns
     -------
@@ -170,22 +177,23 @@ def validate_metadata_references(metadata: dict) -> list[str]:
     electrode_group_id_set = set(electrode_group_ids)
 
     ntrode_map = _dict_items(metadata.get("ntrode_electrode_group_channel_map"))
-    mapped_group_ids = [entry.get("electrode_group_id") for entry in ntrode_map]
-    dangling = sorted(
-        {gid for gid in mapped_group_ids if gid not in electrode_group_id_set},
-        key=_sort_key,
-    )
-    if dangling:
-        errors.append(
-            "ntrode_electrode_group_channel_map references electrode_group_id(s) "
-            f"{dangling} not defined in electrode_groups."
+    if not behavior_only:
+        mapped_group_ids = [entry.get("electrode_group_id") for entry in ntrode_map]
+        dangling = sorted(
+            {gid for gid in mapped_group_ids if gid not in electrode_group_id_set},
+            key=_sort_key,
         )
-    unmapped = sorted(electrode_group_id_set - set(mapped_group_ids), key=_sort_key)
-    if unmapped:
-        errors.append(
-            f"electrode_groups id(s) {unmapped} have no entry in "
-            "ntrode_electrode_group_channel_map (each electrode group needs one)."
-        )
+        if dangling:
+            errors.append(
+                "ntrode_electrode_group_channel_map references electrode_group_id(s) "
+                f"{dangling} not defined in electrode_groups."
+            )
+        unmapped = sorted(electrode_group_id_set - set(mapped_group_ids), key=_sort_key)
+        if unmapped:
+            errors.append(
+                f"electrode_groups id(s) {unmapped} have no entry in "
+                "ntrode_electrode_group_channel_map (each electrode group needs one)."
+            )
     duplicate_ntrode_ids = _duplicates([entry.get("ntrode_id") for entry in ntrode_map])
     if duplicate_ntrode_ids:
         errors.append(

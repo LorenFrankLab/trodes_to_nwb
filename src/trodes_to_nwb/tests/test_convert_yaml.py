@@ -427,3 +427,18 @@ def test_load_metadata_raises_on_broken_references(tmp_path):
     assert metadata_path in message
     assert "camera_id 42" in message
     assert "camera_id 43" in message
+
+
+def test_load_metadata_behavior_only_allows_empty_ntrode_map(tmp_path):
+    # A behavior-only .rec has no ntrodes, so the ntrode map is empty while the
+    # yaml may still list electrode groups (which are not added in that mode).
+    def empty_ntrode_map(metadata):
+        metadata["ntrode_electrode_group_channel_map"] = []
+
+    metadata_path = _write_sample_metadata(tmp_path, empty_ntrode_map)
+
+    with pytest.raises(ValueError, match="have no entry in ntrode_electrode"):
+        convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [], behavior_only=True)
+    assert metadata["ntrode_electrode_group_channel_map"] == []
+    assert len(metadata["electrode_groups"]) > 0

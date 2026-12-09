@@ -33,6 +33,7 @@ from trodes_to_nwb import __version__
 def load_metadata(
     metadata_path: str,
     device_metadata_paths: list[str],
+    behavior_only: bool = False,
 ) -> tuple[dict, list[dict]]:
     """Loads metadata files as dictionaries.
 
@@ -43,6 +44,9 @@ def load_metadata(
     device_metadata_paths : list[str]
         List of paths to yaml files with information on standard devices (e.g. probes,
         optical fibers, viruses).
+    behavior_only : bool, optional
+        If True, the session has no ephys, so electrode groups need no ntrode map
+        entries. By default False.
 
     Returns
     -------
@@ -61,12 +65,12 @@ def load_metadata(
         logger.exception("".join(metadata_errors))
     else:
         # Schema is valid; check the cross-references the schema cannot express
-        # (issue #147) so a broken reference fails here -- early, before any
-        # conversion work and regardless of behavior_only -- with a clear message
-        # rather than crashing deep in conversion (e.g. an unmapped electrode
-        # group later hits a NoneType error).
+        # (issue #147) so a broken reference fails here, before any conversion
+        # work, with a clear message rather than crashing deep in conversion.
         reference_errors = (
-            trodes_to_nwb.metadata_validation.validate_metadata_references(metadata)
+            trodes_to_nwb.metadata_validation.validate_metadata_references(
+                metadata, behavior_only=behavior_only
+            )
         )
         if reference_errors:
             raise ValueError(
