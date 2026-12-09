@@ -445,3 +445,19 @@ def test_get_trodes_camera_names_ignores_garbage_name(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger="convert"):
         assert get_trodes_camera_names(metadata, session_df) == {}
     assert path in caplog.text
+
+
+def test_get_trodes_camera_names_empty_name_is_absent(tmp_path):
+    path = _write_camera_file(tmp_path / "20250101_rat_01_s1.1.videoTimeStamps", "")
+    session_df = pd.DataFrame({"full_path": [path]})
+    metadata = _video_metadata(("20250101_rat_01_s1.1.h264", 0))
+    assert get_trodes_camera_names(metadata, session_df) == {}
+
+
+def test_get_trodes_camera_names_unreadable_file_names_path(tmp_path):
+    path = tmp_path / "20250101_rat_01_s1.1.videoTimeStamps"
+    path.write_bytes(b"")  # no settings block
+    session_df = pd.DataFrame({"full_path": [str(path)]})
+    metadata = _video_metadata(("20250101_rat_01_s1.1.h264", 0))
+    with pytest.raises(ValueError, match=str(path)):
+        get_trodes_camera_names(metadata, session_df)

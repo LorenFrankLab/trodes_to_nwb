@@ -167,8 +167,8 @@ def read_trodes_settings(file: BinaryIO) -> dict[str, str]:
         line = line.decode().strip()
         if line == "<End settings>":
             break
-        settings_name, setting = line.split(": ", 1)
-        settings[settings_name.lower()] = setting
+        settings_name, setting = line.split(":", 1)
+        settings[settings_name.lower()] = setting.strip()
     return settings
 
 
@@ -203,7 +203,8 @@ def get_trodes_camera_names(metadata: dict, session_df: pd.DataFrame) -> dict[in
     Raises
     ------
     ValueError
-        If the files of one camera id name different cameras.
+        If a camera file's settings block cannot be read, or if the files of
+        one camera id name different cameras.
     """
     logger = logging.getLogger("convert")
     paths_by_name = {Path(path).name: path for path in session_df.full_path}
@@ -214,8 +215,13 @@ def get_trodes_camera_names(metadata: dict, session_df: pd.DataFrame) -> dict[in
             path = paths_by_name.get(stem + suffix)
             if path is None:
                 continue
-            with open(path, "rb") as file:
-                camera_name = read_trodes_settings(file).get("camera_name")
+            try:
+                with open(path, "rb") as file:
+                    camera_name = read_trodes_settings(file).get("camera_name")
+            except Exception as e:  # bare Exception from read_trodes_settings
+                raise ValueError(
+                    f"{path}: could not read the Trodes settings block: {e}"
+                ) from e
             if camera_name and not camera_name.isprintable():
                 # some Trodes recordings wrote uninitialized memory here
                 logger.warning(

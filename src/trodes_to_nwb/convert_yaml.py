@@ -128,17 +128,19 @@ def add_subject(nwbfile: NWBFile, metadata: dict) -> None:
 def parse_trodes_camera_name(camera_name: str) -> tuple[str | None, str | None]:
     """Split a Trodes ``Camera_name`` setting into camera model and serial number.
 
-    The Trodes camera module writes one of two formats, depending on the
-    Allied Vision driver it used:
+    The Trodes camera module writes one of these formats, depending on the
+    camera driver it used:
 
     - Vimba: ``"Allied Vision <model> <serial number>"``, e.g.
-      ``"Allied Vision Manta G-158C (E0022756) 50-0503429241"``.
-    - PvAPI: ``"<model> (<UniqueId>)"``, e.g. ``"Manta G-158C (5099802)"``.
-      The UniqueId is the driver's camera id, not necessarily the serial
-      number on the camera, so no serial number is returned.
-
-    Other camera backends (e.g. webcams) write a free-form description, which
-    is not parsed.
+      ``"Allied Vision Manta G-158C (E0022756) 50-0503429241"``. The serial
+      number is empty if the driver could not read it.
+    - PvAPI: ``"<camera name> (<UniqueId>)"``, e.g. ``"Manta G-158C (5099802)"``.
+      The camera name is user-settable but is usually the model (part) name,
+      so it is returned as the model. The UniqueId is the driver's camera id,
+      not necessarily the serial number on the camera, so no serial number is
+      returned.
+    - Webcam: ``"<description> (<device id>)"``. Not parsed unless the device
+      id is all digits, in which case it reads like PvAPI.
 
     Parameters
     ----------
@@ -154,9 +156,12 @@ def parse_trodes_camera_name(camera_name: str) -> tuple[str | None, str | None]:
     """
     vimba_prefix = "Allied Vision "
     if camera_name.startswith(vimba_prefix):
-        model, _, serial_number = camera_name.removeprefix(vimba_prefix).rpartition(" ")
-        if model:
-            return model, serial_number
+        rest = camera_name.removeprefix(vimba_prefix)
+        model, _, serial_number = rest.rpartition(" ")
+        # without a serial number the last word is the model's "(...)" suffix
+        if not model or serial_number.startswith("("):
+            return rest, None
+        return model, serial_number
     pvapi = re.fullmatch(r"(.+) \((\d+)\)", camera_name)
     if pvapi is not None:
         return pvapi.group(1), None

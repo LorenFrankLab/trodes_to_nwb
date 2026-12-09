@@ -76,8 +76,11 @@ def test_camera_creation():
             "Allied Vision Manta G-158C (E0022756) 50-0503429241",
             ("Manta G-158C (E0022756)", "50-0503429241"),
         ),
-        # any other backend (e.g. a webcam description): not parsed
-        ("FaceTime HD Camera", (None, None)),
+        # Vimba when the serial number could not be read: trailing space,
+        # stripped when the settings line is read
+        ("Allied Vision Manta G-158C (E0022756)", ("Manta G-158C (E0022756)", None)),
+        # webcam: "<description> (<device id>)"; not parsed
+        ("FaceTime HD Camera (0x8020000005ac8514)", (None, None)),
     ],
 )
 def test_parse_trodes_camera_name(camera_name, expected):
