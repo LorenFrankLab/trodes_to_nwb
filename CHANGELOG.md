@@ -26,6 +26,8 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Non-PTP position: keep the sample at an epoch's start time when selecting
+  the epoch's samples; epochs now start exactly on their first sample #215
 
 ### Optogenetics
 
