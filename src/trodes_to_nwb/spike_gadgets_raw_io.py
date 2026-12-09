@@ -27,6 +27,13 @@ TIMESTAMP_SIZE_BYTES = 4  # uint32
 SYSCLOCK_SIZE_BYTES = 8  # int64
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
+PACKET_SYNC_BYTE = 0x55  # first byte of every valid packet
+UINT32_PERIOD = 2**32  # the Trodes timestamp is a uint32 counter that wraps
+# Assumed upper bound on the error of one SysClock stamp. The host stamps packets
+# as it reads them in blocks, so a stamp lags the packet by up to a few ms.
+SYSCLOCK_STAMP_ERROR_SECONDS = 0.01
+# Intervals whose rate is within this fraction of the median rate are pooled.
+RATE_INLIER_FRACTION = 0.1
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -710,6 +717,81 @@ class SpikeGadgetsRawIO(BaseRawIO):
         ]
         raw_uint64 = raw_uint8.view(dtype=np.int64).reshape(-1)
         return raw_uint64
+
+    def estimate_timestamp_rate(self, n_samples: int = 201) -> tuple[float, float]:
+        """Measure how fast the Trodes timestamp counts per second of SysClock.
+
+        Reads `n_samples` packets spread evenly over the file. Packets without
+        the sync byte or with a SysClock <= 0 (garbage) are dropped. The rate of
+        each interval between consecutive kept packets is the counter step
+        (modulo 2**32, so a wrap is harmless) over the SysClock step. Intervals
+        within `RATE_INLIER_FRACTION` of the median rate, plus the slack that
+        `SYSCLOCK_STAMP_ERROR_SECONDS` at both ends allows, are pooled; the
+        others (counter resets, garbage that passed the filter, clock steps)
+        are left out. Pauses advance both clocks and stay in. The pooled rate
+        is the summed counter steps over the summed SysClock steps.
+
+        Parameters
+        ----------
+        n_samples : int, optional
+            Number of packets to read, by default 201.
+
+        Returns
+        -------
+        rate : float
+            Trodes timestamp counts per second of SysClock; NaN if no interval
+            could be measured.
+        relative_error : float
+            Upper bound on the relative error of `rate` from SysClock stamp
+            error at the ends of each run of pooled intervals; inf if no
+            interval could be measured.
+
+        Raises
+        ------
+        ValueError
+            If the file has no SysClock.
+        """
+        if not self.sysClock_byte:
+            raise ValueError("sysClock not available")
+        n_packets = self._raw_memmap.shape[0]
+        sample_index = np.unique(
+            np.linspace(0, n_packets - 1, min(n_samples, n_packets)).astype(np.int64)
+        )
+        packets = np.asarray(self._raw_memmap[sample_index])
+        ts_byte, sys_byte = self._timestamp_byte, self.sysClock_byte
+        counter = np.ascontiguousarray(
+            packets[:, ts_byte : ts_byte + TIMESTAMP_SIZE_BYTES]
+        ).view("<u4")[:, 0]
+        sys_clock_ns = np.ascontiguousarray(
+            packets[:, sys_byte : sys_byte + SYSCLOCK_SIZE_BYTES]
+        ).view("<i8")[:, 0]
+        valid = (packets[:, 0] == PACKET_SYNC_BYTE) & (sys_clock_ns > 0)
+        counter_step = np.diff(counter[valid].astype(np.int64)) % UINT32_PERIOD
+        sys_clock_step_ns = np.diff(sys_clock_ns[valid])
+
+        measurable = sys_clock_step_ns > 0
+        if not np.any(measurable):
+            return np.nan, np.inf
+        interval_rate = np.full(counter_step.shape, np.nan)
+        interval_rate[measurable] = (
+            counter_step[measurable] / sys_clock_step_ns[measurable] * 1e9
+        )
+        median_rate = np.median(interval_rate[measurable])
+        # short intervals get extra slack for the stamp error at their two ends
+        allowed_fraction = RATE_INLIER_FRACTION + 2 * SYSCLOCK_STAMP_ERROR_SECONDS / (
+            np.maximum(sys_clock_step_ns, 1) / 1e9
+        )
+        pooled = measurable & (
+            np.abs(interval_rate - median_rate) <= allowed_fraction * median_rate
+        )
+        if not np.any(pooled):
+            return np.nan, np.inf
+        pooled_seconds = sys_clock_step_ns[pooled].sum() / 1e9
+        rate = counter_step[pooled].sum() / pooled_seconds
+        # stamp errors cancel inside a run of adjacent pooled intervals
+        n_runs = int(pooled[0]) + int(np.sum(pooled[1:] & ~pooled[:-1]))
+        relative_error = 2 * n_runs * SYSCLOCK_STAMP_ERROR_SECONDS / pooled_seconds
+        return float(rate), float(relative_error)
 
     @functools.lru_cache(maxsize=2)
     def get_analogsignal_multiplexed(

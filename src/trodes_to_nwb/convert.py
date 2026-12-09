@@ -43,6 +43,9 @@ from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 NANOSECONDS_PER_SECOND = 1e9
 MILLISECONDS_PER_SECOND = 1e3
+# Largest allowed relative difference between the header samplingRate and the
+# Trodes timestamp rate measured against SysClock.
+SAMPLING_RATE_TOLERANCE = 0.01
 
 
 def setup_logger(name_logfile: str, path_logfile: str) -> logging.Logger:
@@ -107,8 +110,46 @@ def _get_file_paths(df: pd.DataFrame, file_extension: str) -> list[str]:
     return df.loc[df.file_extension == file_extension].full_path.to_list()
 
 
+def check_header_sampling_rate(io: SpikeGadgetsRawIO) -> None:
+    """Check the header samplingRate against the Trodes timestamp rate.
+
+    The Trodes timestamp counts one per packet at the hardware sampling rate.
+    Its rate is measured against SysClock with
+    `SpikeGadgetsRawIO.estimate_timestamp_rate`. The two must agree within
+    `SAMPLING_RATE_TOLERANCE`, or within the measurement's own error bound
+    when that is larger (very short files). A file whose rate cannot be
+    measured (no two valid packets) is not flagged.
+
+    Parameters
+    ----------
+    io : SpikeGadgetsRawIO
+        Parsed reader of a .rec file with SysClock.
+
+    Raises
+    ------
+    ValueError
+        If the header samplingRate and the measured timestamp rate disagree.
+    """
+    header_rate = io._sampling_rate
+    measured_rate, relative_error = io.estimate_timestamp_rate()
+    tolerance = max(SAMPLING_RATE_TOLERANCE, relative_error)
+    if abs(measured_rate / header_rate - 1) > tolerance:
+        raise ValueError(
+            f"File {io._raw_memmap.filename}: the header samplingRate is "
+            f"{header_rate:g} Hz, but the Trodes timestamp runs at "
+            f"{measured_rate:.1f} counts per second of SysClock. "
+            "The header is wrong, so times computed from it would be wrong. "
+            "Reconfigure the .rec header with the correct samplingRate before "
+            "converting this file (the header_reconfig_path option of "
+            "create_nwbs does not change the sampling rate)."
+        )
+
+
 def check_file_timing(filepaths: list[str], logger: logging.Logger):
     """Check that the timing of the given files is consistent
+
+    For files with SysClock, also checks the header samplingRate against the
+    measured Trodes timestamp rate (see `check_header_sampling_rate`).
 
     Parameters
     ----------
@@ -120,7 +161,8 @@ def check_file_timing(filepaths: list[str], logger: logging.Logger):
     Raises
     ------
     ValueError
-        If the timing of the files is not consistent or if files cannot be correctly parsed
+        If the timing of the files is not consistent, if files cannot be correctly
+        parsed, or if a header samplingRate disagrees with the measured rate
     """
     if len(filepaths) == 0:
         return
@@ -182,6 +224,7 @@ def check_file_timing(filepaths: list[str], logger: logging.Logger):
                 + f"end time ({datetime.fromtimestamp(en_time)})"
             )
         end_times.append(en_time)
+        check_header_sampling_rate(io)
 
 
 def create_nwbs(
