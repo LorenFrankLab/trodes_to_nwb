@@ -1,15 +1,18 @@
+import logging
 import os
 import shutil
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import nwbinspector
 import pytest
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
 
 from trodes_to_nwb.convert import (
+    _inspect_nwb,
     check_file_timing,
     create_nwbs,
     get_included_device_metadata_paths,
@@ -426,3 +429,56 @@ def test_create_nwbs_convert_video_without_ffmpeg_raises_before_conversion(mocke
 
     with pytest.raises(FileNotFoundError, match="ffmpeg"):
         create_nwbs(path=data_path, output_dir=str(data_path), convert_video=True)
+
+
+def test_inspect_nwb_logs_summary_and_keeps_full_report(tmp_path, mocker, caplog):
+    nwbfile_path = tmp_path / "sample20230622.nwb"
+
+    def make_message(text, importance, check_function_name, object_name):
+        return nwbinspector.InspectorMessage(
+            message=text,
+            importance=importance,
+            check_function_name=check_function_name,
+            object_type="TimeSeries",
+            object_name=object_name,
+            location=f"/acquisition/{object_name}",
+            file_path=str(nwbfile_path),
+        )
+
+    suggestions = [
+        make_message(
+            f"Description of series_{i} is missing.",
+            nwbinspector.Importance.BEST_PRACTICE_SUGGESTION,
+            "check_description",
+            f"series_{i}",
+        )
+        for i in range(3)
+    ]
+    critical = make_message(
+        "Subject is missing.",
+        nwbinspector.Importance.CRITICAL,
+        "check_subject_exists",
+        "root",
+    )
+    mocker.patch(
+        "nwbinspector.inspect_nwbfile", return_value=iter([*suggestions, critical])
+    )
+
+    logger = logging.getLogger("convert")
+    with caplog.at_level(logging.INFO, logger="convert"):
+        _inspect_nwb(nwbfile_path, logger)
+
+    # the log has counts per importance and check, not every message's repr
+    assert "InspectorMessage(" not in caplog.text
+    assert "NWB Inspector found 4 issue(s)" in caplog.text
+    assert "BEST_PRACTICE_SUGGESTION check_description: 3" in caplog.text
+    assert "CRITICAL check_subject_exists: 1" in caplog.text
+    assert "is missing." not in caplog.text.replace("Subject is missing.", "")
+    # CRITICAL messages are logged in full
+    assert "Subject is missing." in caplog.text
+    assert "/acquisition/root" in caplog.text
+
+    # the report file keeps every message
+    report = (tmp_path / "sample20230622_nwbinspector_report.txt").read_text()
+    for message in [*suggestions, critical]:
+        assert message.message in report
