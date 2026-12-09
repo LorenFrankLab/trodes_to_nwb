@@ -1,4 +1,6 @@
 import os
+import shutil
+import subprocess
 
 import numpy as np
 import pandas as pd
@@ -10,6 +12,7 @@ from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import (
     add_position,
     convert_datafile_to_pandas,
+    convert_h264_to_mp4,
     correct_timestamps_for_camera_to_mcu_lag,
     detect_repeat_timestamps,
     detect_trodes_time_repeats_or_frame_jumps,
@@ -18,6 +21,7 @@ from trodes_to_nwb.convert_position import (
     find_acquisition_timing_pause,
     find_large_frame_jumps,
     get_framerate,
+    get_video_timestamps,
     parse_dtype,
     read_trodes_datafile,
     remove_acquisition_timing_pause_non_ptp,
@@ -357,3 +361,33 @@ def test_add_position_non_ptp():
                         validated = True
                         break
             assert validated, f"Could not find matching series for {series}"
+
+
+def _decoded_frame_md5s(video_path) -> list[str]:
+    """MD5 of each decoded video frame, in order (ffmpeg framemd5 muxer)."""
+    out = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(video_path), "-f", "framemd5", "-"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return [
+        line.split(",")[-1].strip()
+        for line in out.splitlines()
+        if line and not line.startswith("#")
+    ]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH")
+def test_convert_h264_to_mp4_keeps_frames(tmp_path):
+    h264_path = data_path / "20230622_sample_01_a1.1.h264"
+    hw_sync_path = data_path / "20230622_sample_01_a1.1.videoTimeStamps.cameraHWSync"
+
+    mp4_path = convert_h264_to_mp4(str(h264_path), str(tmp_path))
+
+    assert mp4_path == str(tmp_path / "20230622_sample_01_a1.1.mp4")
+    source_md5s = _decoded_frame_md5s(h264_path)
+    # video timestamps are matched to frames by index
+    assert len(source_md5s) == len(get_video_timestamps(hw_sync_path))
+    # stream is copied, not re-encoded: every decoded frame is identical
+    assert _decoded_frame_md5s(mp4_path) == source_md5s

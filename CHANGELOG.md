@@ -8,6 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- `convert_video=True` remuxes the .h264 into .mp4 with `ffmpeg -c copy` instead of re-encoding it (lossless, much faster) #248
 - Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
 
 ### Optogenetics
