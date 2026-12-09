@@ -74,33 +74,6 @@ def comment_only_processor(comment_only_log_content):
     )
 
 
-@pytest.fixture(scope="module")
-def external_times():
-    """Provides sample external times for offset calculation tests."""
-    # These correspond to the '65536 0' events (ts_int_int) in sample_log_content
-    # 76566 ms -> 76.566 s
-    # 115030 ms -> 115.030 s
-    # Let's assume a base time (e.g., Unix timestamp) for the external system
-    base_time = 1678880000.0
-    return np.array([base_time + 76.566, base_time + 115.030])
-
-
-@pytest.fixture(scope="module")
-def external_times_for_str_int():
-    """Provides sample external times for offset calculation tests using ts_str_int."""
-    # These correspond to the 'LEFT_PORT 1' event in sample_log_content
-    # 100559 ms -> 100.559 s
-    base_time = 1678880000.0
-    return np.array(
-        [
-            base_time + 100.559,
-            base_time + 110.0,
-            base_time + 120.0,
-            base_time + 130.0,
-        ]
-    )
-
-
 @pytest.fixture
 def temp_log_file(sample_log_content):
     """Creates a temporary log file with standard content and yields its path."""
@@ -294,7 +267,6 @@ def test_init_from_string(processor, sample_log_content):
     assert processor.log_content == sample_log_content
     assert processor.source_description == "from string"
     assert processor.raw_events == []
-    assert processor.time_offset is None
     assert processor.processed_events_df is None
 
 
@@ -343,150 +315,9 @@ def test_parse_raw_events(processor, sample_log_content):
     assert events[11]["timestamp"] is None
 
 
-def test_find_reference_events(processor):
-    """Test the internal _find_reference_events method."""
-    # Case 1: Find 'ts_str' events ('center_poke' appears twice)
-    ref_df_str = processor._find_reference_events(
-        event_type="ts_str", conditions={"text": "center_poke"}
-    )
-    assert isinstance(ref_df_str, pd.DataFrame)
-    assert len(ref_df_str) == 2
-    # Check raw timestamp column (renamed from 'timestamp' in raw_events)
-    pd.testing.assert_series_equal(
-        ref_df_str["timestamp"],  # Raw integer timestamp
-        pd.Series([76566, 115030], name="timestamp", dtype=int),
-        check_names=True,
-        check_dtype=True,
-    )
-    # Check calculated seconds column
-    assert "trodes_timestamp_sec" in ref_df_str.columns
-    pd.testing.assert_series_equal(
-        ref_df_str["trodes_timestamp_sec"],
-        pd.Series([76.566, 115.030], name="trodes_timestamp_sec", dtype=float),
-        check_names=True,
-        check_dtype=True,
-    )
-    assert ref_df_str["text"].tolist() == ["center_poke", "center_poke"]
-
-    # Case 2: Find 'ts_int_int' events with specific values (appears twice)
-    ref_df_int = processor._find_reference_events(
-        event_type="ts_int_int", conditions={"value1": 65536, "value2": 0}
-    )
-    assert len(ref_df_int) == 2
-    assert ref_df_int["timestamp"].tolist() == [76566, 115030]
-    assert ref_df_int["value1"].tolist() == [65536, 65536]
-    assert ref_df_int["value2"].tolist() == [0, 0]
-    assert ref_df_int["trodes_timestamp_sec"].tolist() == [76.566, 115.030]
-
-    # Case 3: Find 'ts_str_equals_int' (appears once)
-    ref_df_eq = processor._find_reference_events(
-        event_type="ts_str_equals_int", conditions={"text": "counter_handlePoke"}
-    )
-    assert len(ref_df_eq) == 1
-    assert ref_df_eq["timestamp"].iloc[0] == 100078
-    assert ref_df_eq["text"].iloc[0] == "counter_handlePoke"
-    assert ref_df_eq["value"].iloc[0] == 1
-    assert ref_df_eq["trodes_timestamp_sec"].iloc[0] == pytest.approx(100.078)
-
-    # Case 4: No matching events found
-    ref_df_none = processor._find_reference_events(
-        event_type="ts_str", conditions={"text": "nonexistent"}
-    )
-    assert ref_df_none.empty
-    assert isinstance(ref_df_none, pd.DataFrame)  # Should still return DF
-    # Check expected columns exist even if empty
-    assert "trodes_timestamp" in ref_df_none.columns
-    assert "trodes_timestamp_sec" in ref_df_none.columns
-    assert "text" in ref_df_none.columns  # From conditions
-
-    # Case 5: Ensure processor parses if raw_events is empty
-    processor.raw_events = []  # Reset raw events
-    assert processor.raw_events == []
-    ref_df_reparse = processor._find_reference_events(
-        event_type="ts_str", conditions={"text": "center_poke"}
-    )
-    assert len(processor.raw_events) > 0  # Should have re-parsed
-    assert len(ref_df_reparse) == 2  # Should find the events
-
-
-def test_calculate_time_offset_success(processor, external_times):
-    """Test successful time offset calculation."""
-    # Use the 'ts_int_int' events matching external_times fixture
-    offset = processor.calculate_time_offset(
-        external_reference_times=external_times,
-        log_event_type="ts_int_int",
-        # Use the keys from the raw parsed dict ('value1', 'value2')
-        log_event_conditions={"value1": 65536, "value2": 0},
-        check_n_events=2,  # Use both available matching events
-    )
-    assert offset is not None
-    assert processor.time_offset == offset  # Check internal storage
-    # Expected offset = external_base_time = 1678880000.0
-    # external_times[0] = base + 76.566; log_times_sec[0] = 76.566
-    # offset = external - log = base
-    assert offset == pytest.approx(1678880000.0)
-
-
-def test_calculate_time_offset_fail_not_enough_log(
-    processor, external_times_for_str_int
-):
-    """Test offset calculation failure due to insufficient log events."""
-    # 'LEFT_PORT 1' only appears once in the log, but default check_n_events=4
-    offset = processor.calculate_time_offset(
-        external_reference_times=external_times_for_str_int,  # Has 4 times
-        log_event_type="ts_str_int",
-        log_event_conditions={"text": "LEFT_PORT", "value": 1},
-        # check_n_events=4, # Default
-    )
-    assert offset is None
-    assert processor.time_offset is None  # Should remain None
-
-
-def test_calculate_time_offset_fail_not_enough_external(processor):
-    """Test offset calculation failure due to insufficient external times."""
-    # Log has 2 '65536 0' events, provide only 1 external time, default check=4
-    offset = processor.calculate_time_offset(
-        external_reference_times=np.array([1678880076.566]),  # Only 1 time
-        log_event_type="ts_int_int",
-        log_event_conditions={"value1": 65536, "value2": 0},
-        # check_n_events=4, # Default
-    )
-    assert offset is None
-    assert processor.time_offset is None
-
-    # Test again with check_n_events=2 (should still fail, need 2 external)
-    offset_check2 = processor.calculate_time_offset(
-        external_reference_times=np.array([1678880076.566]),  # Only 1 time
-        log_event_type="ts_int_int",
-        log_event_conditions={"value1": 65536, "value2": 0},
-        check_n_events=2,
-    )
-    assert offset_check2 is None
-    assert processor.time_offset is None
-
-
-def test_calculate_time_offset_fail_mismatch(processor, external_times):
-    """Test offset calculation failure due to exceeding mismatch threshold."""
-    # Shift external times enough to exceed default threshold (0.1) on
-    # the second event
-    shifted_external_times = external_times
-    # External times are not a good stable reference
-    # because the second one is shifted
-    shifted_external_times[1] += 0.2  # Shift the second time by 0.2 seconds
-    offset = processor.calculate_time_offset(
-        external_reference_times=shifted_external_times,
-        log_event_type="ts_int_int",
-        log_event_conditions={"value1": 65536, "value2": 0},
-        check_n_events=2,
-        match_threshold=0.1,  # Explicitly set default for clarity
-    )
-    assert offset is None
-    assert processor.time_offset is None
-
-
 def test_get_events_dataframe_defaults(processor):
-    """Test default behavior: exclude comments/unknown, no offset applied yet."""
-    df = processor.get_events_dataframe(apply_offset=False)
+    """Test default behavior: exclude comments/unknown."""
+    df = processor.get_events_dataframe()
     assert processor.processed_events_df is df  # Check internal storage
     assert isinstance(df, pd.DataFrame)
     # Expected: 12 lines total - 2 comments - 1 unknown = 9 valid events
@@ -504,7 +335,6 @@ def test_get_events_dataframe_defaults(processor):
     assert "active_DIO_outputs_bitmask" in df.columns
     assert "active_DIO_inputs" in df.columns  # List column
     assert "active_DIO_outputs" in df.columns  # List column
-    assert "timestamp_sync" not in df.columns  # Offset not applied
 
     # --- Check Content and Types (spot check first few rows) ---
     # Row index corresponds to line_num
@@ -565,9 +395,7 @@ def test_get_events_dataframe_defaults(processor):
 
 def test_get_events_dataframe_include_all(processor, sample_log_content):
     """Test including comments and unknown lines."""
-    df = processor.get_events_dataframe(
-        apply_offset=False, exclude_comments_unknown=False
-    )
+    df = processor.get_events_dataframe(exclude_comments_unknown=False)
     assert isinstance(df, pd.DataFrame)
     num_lines = len(sample_log_content.strip().splitlines())
     assert len(df) == num_lines  # All lines included (12)
@@ -600,66 +428,6 @@ def test_get_events_dataframe_include_all(processor, sample_log_content):
     assert df.loc[1, "trodes_timestamp"] == 76504
 
 
-def test_get_events_dataframe_with_offset(processor):
-    """Test applying offset and check sync timestamp calculation."""
-    # Simulate successful offset calculation
-    test_offset = 1678880000.0
-    processor.time_offset = test_offset
-    df = processor.get_events_dataframe(apply_offset=True)  # Default exclude=True
-    assert isinstance(df, pd.DataFrame)
-    assert len(df) == 9  # Excludes comments/unknown
-    assert df.index.name == "line_num"
-    assert "timestamp_sync" in df.columns
-    assert df["timestamp_sync"].dtype == "float64"
-
-    # Check calculation for a few events
-    # Line 1: 76504 ms
-    expected_sync_1 = (76504 / 1000.0) + test_offset
-    assert df.loc[1, "timestamp_sync"] == pytest.approx(expected_sync_1)
-
-    # Line 3: 76566 ms
-    expected_sync_3 = (76566 / 1000.0) + test_offset
-    assert df.loc[3, "timestamp_sync"] == pytest.approx(expected_sync_3)
-
-    # Line 9: 115030 ms
-    expected_sync_9 = (115030 / 1000.0) + test_offset
-    assert df.loc[9, "timestamp_sync"] == pytest.approx(expected_sync_9)
-
-    # Check NA value handling in other columns remains correct
-    assert pd.isna(df.loc[1, "text"])
-    assert df.loc[1, "active_DIO_inputs_bitmask"] == 0
-    assert df.loc[3, "active_DIO_inputs"] == [17]
-
-
-def test_get_events_dataframe_apply_offset_not_calculated(processor, capsys):
-    """Test applying offset when offset is None generates warning and no column."""
-    processor.time_offset = None  # Ensure no offset is set
-    df = processor.get_events_dataframe(apply_offset=True)  # Request offset application
-    assert isinstance(df, pd.DataFrame)
-    assert "timestamp_sync" not in df.columns  # Sync column should be absent
-    assert len(df) == 9  # Should still return the dataframe without the column
-    assert df.index.name == "line_num"
-
-    # Check that the warning was printed
-    captured = capsys.readouterr()
-    assert (
-        "Warning: Time offset application requested" in captured.out
-        or "Warning: Time offset application requested" in captured.err
-    )
-
-
-def test_get_events_dataframe_no_apply_offset_calculated(processor):
-    """Test apply_offset=False ignores existing offset."""
-    processor.time_offset = 1000.0  # Set an offset
-    df = processor.get_events_dataframe(
-        apply_offset=False
-    )  # Request NO offset application
-    assert isinstance(df, pd.DataFrame)
-    assert "timestamp_sync" not in df.columns  # Sync column should be absent
-    assert len(df) == 9
-    assert df.index.name == "line_num"
-
-
 def test_empty_log(empty_processor):
     """Test processing an empty log file."""
     events = empty_processor.parse_raw_events()
@@ -679,14 +447,14 @@ def test_comment_only_log(comment_only_processor):
     assert all(e["timestamp"] is None for e in events)
 
     # Default: exclude comments -> empty DataFrame
-    df_excluded = comment_only_processor.get_events_dataframe(apply_offset=False)
+    df_excluded = comment_only_processor.get_events_dataframe()
     assert isinstance(df_excluded, pd.DataFrame)
     assert df_excluded.empty
     assert df_excluded.index.name is None
 
     # Include comments -> DataFrame with only comment entries
     df_included = comment_only_processor.get_events_dataframe(
-        apply_offset=False, exclude_comments_unknown=False
+        exclude_comments_unknown=False
     )
     assert isinstance(df_included, pd.DataFrame)
     assert len(df_included) == 4
@@ -703,7 +471,6 @@ def test_repr(processor):
     assert isinstance(initial_repr, str)
     assert "<StateScriptLogProcessor" in initial_repr
     assert "status=not parsed" in initial_repr
-    assert "no offset calculated" in initial_repr
     assert "DataFrame not generated" in initial_repr
     assert "source='from string'" in initial_repr
 
@@ -713,17 +480,9 @@ def test_repr(processor):
     parsed_repr = repr(processor)
     assert "status=parsed" in parsed_repr
     assert f"raw_events={num_raw}" in parsed_repr
-    assert "no offset calculated" in parsed_repr
     assert "DataFrame not generated" in parsed_repr
-
-    # After offset calculation
-    processor.time_offset = 1234.5678
-    offset_repr = repr(processor)
-    assert "offset=1234.5678s" in offset_repr  # Check formatting
-    assert "DataFrame not generated" in offset_repr
 
     # After DataFrame generation
     processor.get_events_dataframe()
     df_repr = repr(processor)
     assert "DataFrame generated" in df_repr
-
