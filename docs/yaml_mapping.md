@@ -38,7 +38,7 @@
 | Name | names file in nwb | |_str_|
 | Description | file.processing['associated_files'][Name].description | description of the file|_str_|
 | Path | used to open and load content in nwbfile.processing['associated_files'][Name].content | |_str_|
-| Task Epoch | file.processing['associated_files'][Name].task_epochs | what tasks/epochs was this code run for | _str_|
+| Task Epoch | file.processing['associated_files'][Name].task_epochs | what tasks/epochs was this code run for. The YAML value is a single integer epoch number, stored as a string with no spaces or trailing comma, e.g. `1` -> `"1"` | _int -> str_|
 |__Associated Video Files__|
 | Name |
 | Camera ID | | what camera recorded this video | _str_ |
