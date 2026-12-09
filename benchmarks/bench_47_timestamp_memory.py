@@ -5,9 +5,10 @@ Two things, run together:
 
 1. **Baseline + regression of speed and memory.** Runs the real end-to-end
    conversion on the bundled sample data and reports wall time and peak RSS, plus
-   a synthetic at-scale probe of the `sample_count` materialisation (the
-   conflict-free #47 surface in ``convert_intervals.add_sample_count``) so the
-   memory win is visible even though the sample data is tiny.
+   a synthetic at-scale probe of ``convert_intervals.add_sample_count`` *and the
+   NWB write that follows it* (the streamed sample counts are only read during
+   ``io.write``), so the memory win is visible even though the sample data is
+   tiny.
 
 2. **"Don't change the answer" guard.** Fingerprints the key datasets of the
    produced NWB (sha1 of the raw bytes). The first run writes
@@ -21,7 +22,8 @@ Usage::
     python benchmarks/bench_47_timestamp_memory.py --scale 1e8 --skip-full   # memory probe only
 
 This is a developer tool, not part of the test suite (it is slow and its
-absolute numbers are machine-dependent).
+absolute numbers are machine-dependent). It needs ``psutil`` (in the ``dev``
+extra: ``pip install -e .[dev]``).
 """
 
 from __future__ import annotations
@@ -31,8 +33,10 @@ import hashlib
 import json
 import os
 import shutil
+import tempfile
 import threading
 import time
+import tracemalloc
 from pathlib import Path
 
 import numpy as np
@@ -40,9 +44,7 @@ import psutil
 
 HERE = Path(__file__).resolve().parent
 BASELINE_PATH = HERE / "bench_47_baseline.json"
-SECONDS_PER_HOUR = 3600
 EPHYS_RATE_HZ = 30_000
-REFERENCE_HOURS = 17.0  # the duration called out in issue #47
 
 
 class PeakRSS:
@@ -106,17 +108,22 @@ class _DiskBackedIO:
 
 
 def probe_sample_count_memory(n_samples: int, n_files: int = 2) -> dict:
-    """Measure the *extra* resident memory the real ``add_sample_count`` brings.
+    """Measure the extra memory ``add_sample_count`` plus the NWB write brings.
 
     Calls the actual function (so it auto-reflects the refactor) with a rec_dci
     whose ``timestamps`` is the already-resident ephys array and whose Trodes
-    sample counts are generated on demand (simulating the on-disk memmap). The
-    measured delta is everything ``add_sample_count`` adds on top of the shared
-    timestamps — i.e. exactly what #47 is about.
-    """
-    from datetime import datetime
+    sample counts are generated on demand (simulating the on-disk memmap), then
+    writes the file. The write must be measured too: a streamed
+    ``GenericDataChunkIterator`` is only read inside ``io.write``, one buffer at
+    a time (hdmf's default ``buffer_gb=1.0``), so measuring ``add_sample_count``
+    alone would miss that transient.
 
-    from pynwb import NWBFile
+    Peaks are reported from ``tracemalloc`` (numpy registers its buffers with
+    it), which excludes the pre-allocated shared timestamps, and as an RSS delta.
+    """
+    from datetime import datetime, timezone
+
+    from pynwb import NWBHDF5IO, NWBFile
 
     from trodes_to_nwb.convert_intervals import add_sample_count
 
@@ -134,19 +141,28 @@ def probe_sample_count_memory(n_samples: int, n_files: int = 2) -> dict:
     nwbfile = NWBFile(
         session_description="bench",
         identifier="bench",
-        session_start_time=datetime(2023, 1, 1),
+        session_start_time=datetime(2023, 1, 1, tzinfo=timezone.utc),
     )
-    with PeakRSS() as rss:
-        start = time.perf_counter()
-        add_sample_count(nwbfile, _RecDci())
-        wall = time.perf_counter() - start
+    with tempfile.TemporaryDirectory() as tmp:
+        tracemalloc.start()
+        try:
+            with PeakRSS() as rss:
+                start = time.perf_counter()
+                add_sample_count(nwbfile, _RecDci())
+                _, add_peak = tracemalloc.get_traced_memory()
+                with NWBHDF5IO(str(Path(tmp) / "probe.nwb"), "w") as io:
+                    io.write(nwbfile)
+                wall = time.perf_counter() - start
+            _, total_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
 
-    extra = rss.delta
     return {
         "n_samples": n_samples,
         "wall_s": wall,
-        "extra_rss_bytes": extra,
-        "extra_rss_gib": _gib(extra),
+        "add_peak_gib": _gib(add_peak),
+        "add_and_write_peak_gib": _gib(total_peak),
+        "extra_rss_gib": _gib(rss.delta),
     }
 
 
@@ -265,15 +281,21 @@ def main() -> int:
     # --- synthetic at-scale memory probe -------------------------------------
     n = int(args.scale)
     probe = probe_sample_count_memory(n)
-    factor = (REFERENCE_HOURS * SECONDS_PER_HOUR * EPHYS_RATE_HZ) / n
     print(f"\n[sample_count memory probe]  N = {n:,} samples")
     print(
-        f"  add_sample_count extra RSS : {probe['extra_rss_gib']:.3f} GiB"
-        f"  ({probe['wall_s'] * 1e3:.0f} ms)"
+        f"  tracemalloc peak, add_sample_count only : {probe['add_peak_gib']:.3f} GiB"
     )
     print(
-        f"  extrapolated to {REFERENCE_HOURS:g} h @ {EPHYS_RATE_HZ // 1000} kHz "
-        f"({factor:.1f}x): {probe['extra_rss_gib'] * factor:.1f} GiB"
+        f"  tracemalloc peak, add + NWB write       : "
+        f"{probe['add_and_write_peak_gib']:.3f} GiB"
+    )
+    print(
+        f"  extra RSS, add + NWB write              : {probe['extra_rss_gib']:.3f} GiB"
+        f"  ({probe['wall_s']:.1f} s)"
+    )
+    print(
+        "  (the streamed path is bounded by hdmf's write buffer, so it does not\n"
+        "   scale linearly with N: compare several --scale values, don't extrapolate)"
     )
 
     result: dict = {"scale_probe": {k: v for k, v in probe.items() if k != "_held"}}
