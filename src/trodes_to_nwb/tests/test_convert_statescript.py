@@ -486,3 +486,23 @@ def test_repr(processor):
     processor.get_events_dataframe()
     df_repr = repr(processor)
     assert "DataFrame generated" in df_repr
+
+
+def test_from_file_non_utf8_raises_naming_file_and_byte(tmp_path):
+    """Bytes that are not UTF-8 raise a ValueError naming the file, line and byte
+    offset rather than being carried into the NWB file."""
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_bytes(b"# ok\n100 caf\xe9 2\n200 UP 1\n")
+    with pytest.raises(ValueError) as excinfo:
+        StateScriptLogProcessor.from_file(log)
+    message = str(excinfo.value)
+    assert str(log) in message
+    assert "byte offset 12" in message
+    assert "line 2" in message
+
+
+def test_from_file_keeps_utf8_text(tmp_path):
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_bytes("100 café 2\n".encode())
+    df = StateScriptLogProcessor.from_file(log).get_events_dataframe()
+    assert df["text"].tolist() == ["café"]

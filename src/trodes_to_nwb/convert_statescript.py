@@ -464,33 +464,30 @@ class StateScriptLogProcessor:
         ------
         FileNotFoundError
             If the file specified by `file_path` does not exist.
-        IOError
+        OSError
             If an error occurs during file reading (e.g., permissions).
-        UnicodeDecodeError
-            If the file cannot be decoded using UTF-8 encoding (with fallback).
+        ValueError
+            If the file is not valid UTF-8. The message names the file, the
+            line and the byte offset of the first invalid byte.
+
+        Notes
+        -----
+        Logs are decoded as UTF-8 (which includes plain ASCII, the encoding of
+        the timestamped lines StateScript writes). Undecodable bytes are not
+        replaced or escaped, so that no altered text reaches the NWB file.
         """
         file_path = pathlib.Path(file_path)  # Ensure Path object for consistency
-        source_info = f"from file: {file_path}"
+        data = file_path.read_bytes()
         try:
-            # Read the file content. Using 'surrogateescape' allows reading
-            # potentially mixed/invalid encodings, preserving problematic bytes.
-            # UTF-8 is a common default for logs.
-            content = file_path.read_text(encoding="utf-8", errors="surrogateescape")
-            # Create and return an instance of the class
-            return cls(log_content=content, source_info=source_info)
-        except FileNotFoundError:
-            print(f"Error: File not found at {file_path}")
-            raise  # Re-raise to signal failure
-        except IOError as e:
-            print(f"Error reading file at {file_path}: {e}")
-            raise  # Re-raise
-        except UnicodeDecodeError as e:
-            print(f"Error decoding file {file_path} using utf-8: {e}")
-            print("Consider checking file encoding if errors persist.")
-            raise  # Re-raise
-        except Exception as e:
-            print(f"Unexpected error reading file {file_path}: {e}")
-            raise
+            content = data.decode("utf-8")
+        except UnicodeDecodeError as err:
+            line_num = data.count(b"\n", 0, err.start) + 1
+            raise ValueError(
+                f"StateScript log {file_path} is not valid UTF-8: byte offset "
+                f"{err.start} (line {line_num}) is "
+                f"{data[err.start : err.start + 1]!r}."
+            ) from err
+        return cls(log_content=content, source_info=f"from file: {file_path}")
 
     def __repr__(self) -> str:
         """Provides a concise, unambiguous string representation of the processor.
