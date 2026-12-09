@@ -27,11 +27,21 @@ class _TrodesSampleCountIterator(GenericDataChunkIterator):
     ``np.concatenate([io.get_analogsignal_timestamps(0, None) for io in neo_io])``.
 
     Construct only from ``neo_io`` whose memmaps are already in their final
-    (post-interpolation) state -- e.g. the ``neo_io`` of a
-    ``RecFileDataChunkIterator`` after its timestamps have been built. Per-file
-    lengths are read once from ``io._raw_memmap.shape[0]``; if dropped-packet
-    interpolation is resolved *after* construction those lengths (and every
-    subsequent read) would silently misalign with the written timestamps.
+    state -- e.g. the ``neo_io`` of a ``RecFileDataChunkIterator`` after its
+    timestamps have been built. Per-file lengths are read once from
+    ``io._raw_memmap.shape[0]``; if dropped-packet interpolation is resolved
+    *after* construction those lengths (and every subsequent read) would
+    silently misalign with the written timestamps.
+
+    Limitation: chunked reads are only reliable for non-interpolated inputs
+    (``interpolate_dropped_packets=False``, which is what ``create_nwbs`` uses).
+    With ``interpolate_dropped_packets=True`` the memmap is an
+    ``InsertedMemmap``, and ``SpikeGadgetsRawIO.get_analogsignal_timestamps``
+    fails when a read boundary falls at an inserted sample: a read ending at the
+    inserted location returns one sample too few (broadcast ``ValueError``), and
+    a read starting just after it raises "assignment destination is read-only".
+    Reads that span an inserted sample, or that avoid those boundaries, return
+    the same values as the concatenation.
     """
 
     def __init__(self, neo_io: list[SpikeGadgetsRawIO], **kwargs):
