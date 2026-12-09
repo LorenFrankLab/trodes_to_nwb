@@ -1114,8 +1114,9 @@ def add_position(
 
 def convert_h264_to_mp4(file: str, video_directory: str) -> str:
     """
-    Converts an H.264 file to MP4 format using ffmpeg.
-    Assumes ffmpeg is installed and accessible in the system path.
+    Remuxes an H.264 file into an MP4 container using ffmpeg.
+    The video stream is copied (``-c copy``), not re-encoded, so frames are
+    unchanged. Assumes ffmpeg is installed and accessible in the system path.
 
     Parameters
     ----------
@@ -1147,7 +1148,7 @@ def convert_h264_to_mp4(file: str, video_directory: str) -> str:
 
     try:
         # Construct the ffmpeg command
-        subprocess.run(["ffmpeg", "-i", file, new_file_name], check=True)
+        subprocess.run(["ffmpeg", "-i", file, "-c", "copy", new_file_name], check=True)
         logger.info(
             f"Video conversion completed. {file} has been converted to {new_file_name}"
         )
