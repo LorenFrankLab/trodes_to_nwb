@@ -915,6 +915,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
             (inserted_locations >= 0) & (inserted_locations < i_stop - i_start)
         ]
         if len(inserted_locations) != 0:
+            # A slice that starts just after an inserted sample does not contain
+            # it, so InsertedMemmap returns a read-only view of the memmap; copy
+            # before the in-place fix (#217).
+            raw_uint32 = np.array(raw_uint32)
             raw_uint32[inserted_locations] += 1
         return raw_uint32
 

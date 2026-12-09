@@ -595,3 +595,46 @@ def test_produce_ephys_channel_ids():
     with pytest.raises(ValueError) as excinfo:
         SpikeGadgetsRawIO._produce_ephys_channel_ids(64, 63, 16, ["1", "2", "3"])
     assert "hw_channels_recorded must be provided" in str(excinfo.value)
+
+
+def test_interpolated_reads_at_an_inserted_sample_match_full_read(tmp_path):
+    # Chunked reads of an interpolated (InsertedMemmap) file whose boundary falls
+    # at / just after the inserted sample must equal the full read (#217). The
+    # lazy timestamps (#47) read in such chunks, so a crash or a short slice here
+    # breaks conversion of any recording with a single dropped packet.
+    source = data_path / "20230622_sample_01_a1.rec"
+    io = SpikeGadgetsRawIO(filename=str(source))
+    io.parse_header()
+    packet_size = io._raw_memmap.shape[1]
+    with open(source, "rb") as f:
+        while b"</Configuration>" not in f.readline():
+            pass
+        header_size = f.tell()
+        f.seek(0)
+        content = f.read(header_size + 3000 * packet_size)
+    drop = 1000  # remove one packet -> a single dropped packet (counter diff 2)
+    rec = tmp_path / source.name
+    rec.write_bytes(
+        content[: header_size + drop * packet_size]
+        + content[header_size + (drop + 1) * packet_size :]
+    )
+
+    io = SpikeGadgetsRawIO(filename=str(rec), interpolate_dropped_packets=True)
+    io.parse_header()
+    counter = np.array(io.get_analogsignal_timestamps(0, None))
+    timestamps = np.array(io.get_regressed_systime(0, None))
+    (inserted,) = io._raw_memmap.inserted_locations
+    assert np.all(np.diff(counter.astype(np.int64)) == 1)  # the gap is filled
+
+    for start, stop in [
+        (inserted - 7, inserted),  # ends at the inserted sample
+        (inserted, inserted + 8),  # starts at it
+        (inserted + 1, inserted + 9),  # starts just after it
+        (inserted - 3, inserted + 3),  # spans it
+    ]:
+        np.testing.assert_array_equal(
+            io.get_analogsignal_timestamps(start, stop), counter[start:stop]
+        )
+        np.testing.assert_array_equal(
+            io.get_regressed_systime(start, stop), timestamps[start:stop]
+        )
