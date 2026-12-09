@@ -9,7 +9,7 @@
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
 - Raise an error when the same session file name exists in more than one subfolder, instead of silently using one of them #204
-- Add `describe_sessions` to list the files a conversion would use per session epoch, without converting, and warn during conversion when an epoch combines several `.rec` files
+- Add `describe_sessions` to list the files a conversion would use per session epoch, without converting, and warn during conversion when an epoch has several `.rec` files
 
 ### Optogenetics
 

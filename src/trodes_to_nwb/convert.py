@@ -108,19 +108,21 @@ def _get_file_paths(df: pd.DataFrame, file_extension: str) -> list[str]:
 
 
 def _warn_combined_rec_files(session_df: pd.DataFrame, logger: logging.Logger) -> None:
-    """Warn for each epoch whose recording combines several .rec files.
+    """Warn for each epoch that has several .rec files.
 
-    That is expected for a recording split across files, but it is also what
-    happens to a stray or aborted recording left in the data folder under a
-    different tag, so make it visible.
+    Every .rec file of the session is added to its recording, and an epoch
+    spans all of its .rec files. That is expected for a recording split across
+    files, but it is also what happens to a stray or aborted recording left in
+    the data folder under a different tag, so make it visible.
     """
     rec_files = session_df[session_df.file_extension == ".rec"]
     for epoch, epoch_files in rec_files.groupby("epoch"):
         if len(epoch_files) > 1:
             logger.warning(
-                f"WARNING: epoch {epoch} combines {len(epoch_files)} .rec files "
-                "into one recording. This is expected only for a recording split "
-                "across files; move any other recording out of the data folder:\n"
+                f"WARNING: epoch {epoch} has {len(epoch_files)} .rec files; all "
+                "are added to the session's recording and the epoch spans them. "
+                "This is expected only for a recording split across files; move "
+                "any other recording out of the data folder:\n"
                 + "\n".join(f"  {path}" for path in epoch_files.full_path)
             )
 

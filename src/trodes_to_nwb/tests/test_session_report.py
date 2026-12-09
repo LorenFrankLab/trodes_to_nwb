@@ -71,7 +71,7 @@ def test_warn_combined_rec_files(tmp_path, caplog):
 
     assert len(caplog.records) == 1  # epoch 1 has a single .rec
     message = caplog.records[0].getMessage()
-    assert message.startswith("WARNING: epoch 2 combines 2 .rec files")
+    assert message.startswith("WARNING: epoch 2 has 2 .rec files")
     assert "20250618_rat_02_r1bad.rec" in message
 
 

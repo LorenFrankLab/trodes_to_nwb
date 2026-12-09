@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import yaml
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
@@ -134,6 +135,50 @@ def test_convert_full_with_inspector_error(mocker):
     os.remove(output_file_path)
     os.remove(output_report_path)
     shutil.rmtree(video_directory)
+
+
+def test_convert_epoch_split_across_rec_files(tmp_path, monkeypatch, caplog):
+    # epoch 1 recorded as two .rec files, the second in a subfolder; this must
+    # convert, with a warning naming both files
+    monkeypatch.chdir(tmp_path)  # conversion writes its log to the cwd
+    data = tmp_path / "data"
+    (data / "sub").mkdir(parents=True)
+    for file in data_path.glob("20230622_sample_01_a1*"):
+        (data / file.name).symlink_to(file)
+    second_rec = data / "sub" / "20230622_sample_01_b1.rec"
+    second_rec.symlink_to(data_path / "20230622_sample_02_a1.rec")
+
+    # metadata without the entries for epoch 2, which has no files of its own
+    with open(data_path / "20230622_sample_metadata.yml") as f:
+        metadata = yaml.safe_load(f)
+    metadata["associated_video_files"] = [
+        video
+        for video in metadata["associated_video_files"]
+        if video["task_epochs"] != 2
+    ]
+    metadata["fs_gui_yamls"] = [
+        fs_gui for fs_gui in metadata["fs_gui_yamls"] if 2 not in fs_gui["epochs"]
+    ]
+    with open(data / "20230622_sample_metadata.yml", "w") as f:
+        yaml.safe_dump(metadata, f)
+
+    create_nwbs(
+        path=data,
+        output_dir=str(tmp_path),
+        video_directory=str(tmp_path),
+        fs_gui_dir=data_path,
+    )
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("WARNING: epoch 1 has 2 .rec files")
+    ]
+    assert len(warnings) == 1
+    assert str(data / "20230622_sample_01_a1.rec") in warnings[0]
+    assert str(second_rec) in warnings[0]
+    with NWBHDF5IO(tmp_path / "sample20230622.nwb") as io:
+        assert list(io.read().epochs.tags[:]) == ["01_a1"]
 
 
 def check_module_entries(test, reference):
