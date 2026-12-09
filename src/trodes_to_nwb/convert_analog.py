@@ -164,35 +164,6 @@ def _categorize_sensor_channels(channel_names: list[str]) -> dict[str, list[str]
     return categorized
 
 
-def _resolve_sensor_unit(
-    sensor_type: str, default_unit: str, metadata: dict | None
-) -> str:
-    """Resolve the unit *label* for a sensor type.
-
-    Returns ``metadata["sensor_units"][sensor_type]`` when present, otherwise
-    ``default_unit``. The override changes only the label string; it does not
-    change the numeric ``conversion`` factor (that always comes from
-    ``SENSOR_TYPE_CONFIG``).
-
-    Parameters
-    ----------
-    sensor_type : str
-        Bare sensor type key (e.g. ``"accelerometer"``, ``"analog_input"``).
-    default_unit : str
-        Unit to use when no override is supplied.
-    metadata : dict or None
-        Metadata dictionary that may contain a ``"sensor_units"`` mapping.
-
-    Returns
-    -------
-    str
-        The resolved unit label.
-    """
-    if metadata and sensor_type in metadata.get("sensor_units", {}):
-        return metadata["sensor_units"][sensor_type]
-    return default_unit
-
-
 class _AnalogChannelSubsetIterator(GenericDataChunkIterator):
     """Lazily yield a fixed subset of channel columns from a shared analog iterator.
 
@@ -251,20 +222,6 @@ def _warn_other_channels(channel_names: list[str], logger: logging.Logger) -> No
     )
 
 
-def _warn_unknown_sensor_units(metadata: dict | None, logger: logging.Logger) -> None:
-    """Warn if metadata['sensor_units'] names a sensor type that does not exist."""
-    if metadata and "sensor_units" in metadata:
-        valid = set(SENSOR_TYPE_CONFIG) | {"other"}
-        unknown = set(metadata["sensor_units"]) - valid
-        if unknown:
-            logger.warning(
-                "metadata['sensor_units'] has unrecognized sensor type(s) %s; "
-                "those unit overrides are ignored. Valid keys: %s",
-                sorted(unknown),
-                sorted(valid),
-            )
-
-
 def _unique_acquisition_name(
     nwbfile: NWBFile, base: str, logger: logging.Logger
 ) -> str:
@@ -313,7 +270,6 @@ def add_analog_data(
     rec_file_path: list[str],
     timestamps: np.ndarray = None,
     behavior_only: bool = False,
-    metadata: dict | None = None,
     **kwargs,
 ) -> None:
     """Adds analog streams as separate acquisition TimeSeries with physical units.
@@ -351,9 +307,6 @@ def add_analog_data(
         Array of timestamps for the analog data.
     behavior_only : bool, optional
         Whether to process only behavior data, by default False.
-    metadata : dict, optional
-        Metadata dictionary. A ``"sensor_units"`` mapping may override the unit
-        *label* of any sensor type (it does not change the numeric conversion).
     **kwargs
         Additional keyword arguments.
     """
@@ -393,8 +346,6 @@ def add_analog_data(
         )
         return
 
-    _warn_unknown_sensor_units(metadata, logger)
-
     # --- ECU analog inputs: continuous, lazy, full acquisition rate ---
     if ecu_analog_ids:
         chunk_time_dim = min(DEFAULT_CHUNK_TIME_DIM, rec_dci.maxshape[0])
@@ -419,7 +370,7 @@ def add_analog_data(
                 name=_unique_acquisition_name(nwbfile, sensor_type, logger),
                 description=f"{config.description}: {', '.join(channel_names)}",
                 data=data_io,
-                unit=_resolve_sensor_unit(sensor_type, config.unit, metadata),
+                unit=config.unit,
                 conversion=config.conversion,
                 timestamps=(
                     first_ecu_ts if first_ecu_ts is not None else shared_timestamps
@@ -481,7 +432,7 @@ def add_analog_data(
                         name=_unique_acquisition_name(nwbfile, sensor_type, logger),
                         description=f"{config.description}: {', '.join(group)}",
                         data=np.concatenate(data_parts),
-                        unit=_resolve_sensor_unit(sensor_type, config.unit, metadata),
+                        unit=config.unit,
                         conversion=config.conversion,
                         timestamps=sensor_timestamps,
                     )

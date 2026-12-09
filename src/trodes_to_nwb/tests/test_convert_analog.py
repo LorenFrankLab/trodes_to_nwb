@@ -17,7 +17,6 @@ from trodes_to_nwb.convert_analog import (
     SENSOR_TYPE_CONFIG,
     SensorConfig,
     _categorize_sensor_channels,
-    _resolve_sensor_unit,
     _unique_acquisition_name,
     add_analog_data,
     update_analog_data,
@@ -169,7 +168,7 @@ def test_add_analog_data():
     rec_to_nwb_file = data_path / "20230622_155936.nwb"  # reference (old layout)
     rec_header = convert_rec_header.read_header(rec_file)
     nwbfile = convert_yaml.initialize_nwb(metadata, rec_header)
-    add_analog_data(nwbfile, [rec_file], metadata=metadata)
+    add_analog_data(nwbfile, [rec_file])
 
     assert "analog" not in nwbfile.processing
     imu_names = {"accelerometer", "gyroscope", "magnetometer"}
@@ -310,9 +309,9 @@ def test_add_analog_data_multifile_longer_than_single():
     rec_header = convert_rec_header.read_header(rec1)
 
     nwb_single = convert_yaml.initialize_nwb(metadata, rec_header)
-    add_analog_data(nwb_single, [rec1], metadata=metadata)
+    add_analog_data(nwb_single, [rec1])
     nwb_multi = convert_yaml.initialize_nwb(metadata, rec_header)
-    add_analog_data(nwb_multi, [rec1, rec2], metadata=metadata)
+    add_analog_data(nwb_multi, [rec1, rec2])
 
     # ECU full-rate stream spans both files
     ecu_name = next(
@@ -373,18 +372,34 @@ def test_add_analog_data_multifile_decimation_synthetic(monkeypatch):
     assert np.all(np.diff(acc.timestamps[:]) > 0)
 
 
-def test_sensor_unit_metadata_override(monkeypatch):
-    """Synthetic: metadata overrides the unit label only, not the conversion."""
-    ecu_ids = ["ECU_Ain1"]
-    combined = np.zeros((10, 1), dtype=np.int16)
-    _patch_analog_source(monkeypatch, ecu_ids, [], combined, np.arange(10, dtype=float))
+def test_metadata_cannot_relabel_scaled_sensor(monkeypatch):
+    """Synthetic: metadata cannot change a stream's unit label.
+
+    The stored int16 counts times ``conversion`` are in the configured unit; a
+    label-only override (e.g. ``"g"`` for data scaled to m/s^2) would mislabel
+    the values, so units always come from ``SENSOR_TYPE_CONFIG``.
+    """
+    accel = ["Headstage_AccelX", "Headstage_AccelY", "Headstage_AccelZ"]
+    decimated = {tuple(accel): (np.ones((2, 3), dtype=np.int16), np.array([1, 4]))}
+    _patch_analog_source(
+        monkeypatch,
+        ["ECU_Ain1"],
+        accel,
+        np.zeros((10, 1), dtype=np.int16),
+        np.arange(10, dtype=float),
+        decimated,
+    )
     nwbfile = _make_minimal_nwbfile()
     add_analog_data(
-        nwbfile, ["fake.rec"], metadata={"sensor_units": {"analog_input": "V"}}
+        nwbfile,
+        ["fake.rec"],
+        metadata={"sensor_units": {"accelerometer": "g", "analog_input": "V"}},
     )
+    acc = nwbfile.acquisition["accelerometer"]
+    assert acc.unit == SENSOR_TYPE_CONFIG["accelerometer"].unit
+    assert acc.conversion == SENSOR_TYPE_CONFIG["accelerometer"].conversion
     analog_input = nwbfile.acquisition["analog_input"]
-    assert analog_input.unit == "V"
-    assert analog_input.conversion == 1.0
+    assert analog_input.unit == SENSOR_TYPE_CONFIG["analog_input"].unit
 
 
 def test_other_channels_logged(monkeypatch, caplog):
@@ -752,7 +767,7 @@ def test_old_and_new_layouts_agree_at_aligned_timepoints():
     )
     header = convert_rec_header.read_header(rec)
     new_nwb = convert_yaml.initialize_nwb(metadata, header)
-    add_analog_data(new_nwb, [rec], metadata=metadata)
+    add_analog_data(new_nwb, [rec])
     accel_ts = new_nwb.acquisition["accelerometer"]
     accel = ["Headstage_AccelX", "Headstage_AccelY", "Headstage_AccelZ"]
 
@@ -771,20 +786,6 @@ def test_old_and_new_layouts_agree_at_aligned_timepoints():
     old_raw_at_aligned = held[np.ix_(idx, cols)]
     assert np.array_equal(new_raw, old_raw_at_aligned)
     assert accel_ts.conversion == pytest.approx(0.000061 * 9.80665)
-
-
-def test_unknown_sensor_units_key_warns(monkeypatch, caplog):
-    """A misspelled sensor_units key is warned about, not silently ignored."""
-    ecu_ids = ["ECU_Ain1"]
-    combined = np.zeros((5, 1), dtype=np.int16)
-    _patch_analog_source(monkeypatch, ecu_ids, [], combined, np.arange(5, dtype=float))
-    nwbfile = _make_minimal_nwbfile()
-    with caplog.at_level(logging.WARNING, logger="convert"):
-        add_analog_data(
-            nwbfile, ["fake.rec"], metadata={"sensor_units": {"accel": "g"}}
-        )
-    assert "accel" in caplog.text
-    assert "unrecognized" in caplog.text.lower()
 
 
 def test_add_analog_data_short_session_writes(monkeypatch, tmp_path):
@@ -1114,14 +1115,3 @@ def test_unique_acquisition_name_dedups_and_warns(caplog):
         pynwb.TimeSeries(name="analog_input_2", data=[0], unit="unspecified", rate=1.0)
     )
     assert _unique_acquisition_name(nwbfile, "analog_input", logger) == "analog_input_3"
-
-
-def test_resolve_unit_default():
-    assert _resolve_sensor_unit("accelerometer", "g", None) == "g"
-    assert _resolve_sensor_unit("accelerometer", "g", {}) == "g"
-    assert _resolve_sensor_unit("accelerometer", "g", {"sensor_units": {}}) == "g"
-
-
-def test_resolve_unit_override():
-    metadata = {"sensor_units": {"analog_input": "V"}}
-    assert _resolve_sensor_unit("analog_input", "unspecified", metadata) == "V"
