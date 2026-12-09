@@ -1629,6 +1629,7 @@ def _synthetic_session(
     packet_clock=None,
     counter=None,
     truth=None,
+    ptp=True,
 ):
     """A camera, every frame exposed at its true time `truth` (default: 30 Hz
     from 1 s after the first packet) and arriving `lag_s` (per frame) later;
@@ -1638,7 +1639,8 @@ def _synthetic_session(
     packet. `packet_clock(packet_time)` gives the .rec packets kept and their
     SysClock from their true time (default: every packet, SysClock = true
     time); `counter(time)` the Trodes counter, in ticks from the first packet
-    (default: the true time at 30 kHz). Returns the PTPOffsetSummary, the
+    (default: the true time at 30 kHz). `ptp=False` times it as a camera
+    without PTP or camera DIO. Returns the PTPOffsetSummary, the
     CameraTiming, `truth`, the camera clock and the PosTimestamps."""
     counter = counter or _true_counter
     if truth is None:
@@ -1666,6 +1668,7 @@ def _synthetic_session(
         epoch_slice=slice(0, len(sample_count)),
         offset_window=WINDOW,
         camera_data=_camera_frames(hw_s, pos, frame_count),
+        ptp=ptp,
     )
     return summary, timing, truth, hw_s, pos
 
@@ -2412,7 +2415,8 @@ def test_ptp_clock_step_hidden_by_acquisition_stall():
     ]
 
 
-def test_ptp_arrival_time_step_splits_slewed_clock():
+@pytest.mark.parametrize("ptp", [True, False])
+def test_ptp_arrival_time_step_splits_slewed_clock(ptp):
     """Real case: 20250923_SC127 epoch 4 (non-PTP, the same signature):
     the .rec time base steps by 0.1 s where the Trodes counter advances
     without SysClock, while the camera clock is slewed (segment slopes
@@ -2420,7 +2424,9 @@ def test_ptp_arrival_time_step_splits_slewed_clock():
     halfway through 5 min of a camera clock drifting 390 ppm, with one-sided
     jitter. One line through both sides would leave them about 50 ms off;
     the segment is split at the step and not elsewhere, and every frame is
-    within a few ms of its side's line."""
+    within a few ms of its side's line. Without PTP (or camera DIO), the
+    frames are timed on those lines: within 3 ms of exposure plus the
+    arrival lag, plus the step after it."""
     n_frames, step_frame = 9000, 4500
     rng = np.random.default_rng(127)
     lag = CAMERA_LAG_S + rng.uniform(0, 0.002, n_frames)
@@ -2438,15 +2444,22 @@ def test_ptp_arrival_time_step_splits_slewed_clock():
         n_frames,
         camera_offset_s=390e-6 * (truth - truth[0]),
         packet_clock=packet_clock,
+        ptp=ptp,
     )
-    np.testing.assert_array_equal(summary.segment, np.arange(n_frames) >= step_frame)
+    is_after = np.arange(n_frames) >= step_frame
+    np.testing.assert_array_equal(summary.segment, is_after)
     # arrival time minus the segment's line
     residual = summary.rec_time - (hw_s - summary.offset_s)
     print(
         f"arrival minus line: {residual.min() * 1e3:.2f} to {residual.max() * 1e3:.2f} ms"
     )
     assert np.max(np.abs(residual)) < 0.003
-    assert timing.action == "none"
+    if ptp:
+        assert timing.action == "none"
+    else:
+        assert timing.action == "no_camera_dio"
+        error = timing.frame_timestamps - (truth + CAMERA_LAG_S + 0.1 * is_after)
+        assert np.max(np.abs(error)) < 0.003
 
 
 def test_ptp_stale_arrival_before_pause_keeps_camera_clock(caplog):
