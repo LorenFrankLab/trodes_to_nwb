@@ -364,8 +364,10 @@ def add_tasks(nwbfile: NWBFile, metadata: dict) -> None:
     All tasks are stored as rows of a single ``tasks`` ``DynamicTable`` (one row
     per task) with an explicit ``task_id`` column, rather than one table per
     task. ``camera_id`` and ``task_epochs`` are ragged (indexed) columns since
-    they vary in length across tasks. Spyglass ingests this single multi-row
-    table (requires the spyglass#1278 layout; see #8).
+    they vary in length across tasks (see #8). Spyglass reads this multi-row
+    table only from version 0.6.0 (spyglass#1433); older Spyglass versions
+    fail on it. Files written with the earlier one-table-per-task layout
+    still read on every Spyglass version.
 
     Parameters
     ----------
