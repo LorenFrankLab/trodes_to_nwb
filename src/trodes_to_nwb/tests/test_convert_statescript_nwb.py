@@ -111,7 +111,7 @@ def test_add_statescript_split_epoch_uses_each_files_mapping(tmp_path):
     first_b_ms, last_b_ms = ts_b[0] // 30, ts_b[-1] // 30
     log_ms = np.array(
         [
-            first_a_ms - 1000,  # before file A
+            first_a_ms - 500,  # before file A
             ts_a[i_a] // SAMPLES_PER_MS,  # recorded in file A
             last_a_ms + 10,  # gap, nearer A
             first_b_ms - 10,  # gap, nearer B
@@ -151,6 +151,37 @@ def test_add_statescript_events_after_recording_end_are_extrapolated():
     _, sample_nwb_times = _sample_times(SAMPLE_REC_2)
     assert np.isfinite(table_df["timestamp_sync"]).all()
     assert table_df["timestamp_sync"].iloc[-1] > sample_nwb_times[-1]
+
+
+@pytest.mark.parametrize(
+    "side, offset_ms, within",
+    [
+        ("before", 990, True),
+        ("after", 990, True),
+        ("before", 1010, False),
+        ("after", 1010, False),
+    ],
+)
+def test_add_statescript_extrapolation_is_bounded(tmp_path, side, offset_ms, within):
+    """Log times up to 1 s outside the epoch's recorded range are extrapolated;
+    farther ones (a log paired with the wrong .rec) raise, naming the log."""
+    trodes_ts, _ = _sample_times(SAMPLE_REC)
+    first_ms = -(-int(trodes_ts[0]) // SAMPLES_PER_MS)  # first whole ms inside
+    last_ms = int(trodes_ts[-1]) // SAMPLES_PER_MS  # last whole ms inside
+    outlier_ms = first_ms - offset_ms if side == "before" else last_ms + offset_ms
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_text(
+        f"{min(outlier_ms, first_ms)} UP 1\n{max(outlier_ms, last_ms)} UP 1\n"
+    )
+    session_df = _session_df((1, log), (1, SAMPLE_REC))
+
+    if within:
+        nwbfile = _empty_nwb()
+        add_statescript(nwbfile, session_df)
+        assert np.isfinite(_statescript_df(nwbfile)["timestamp_sync"]).all()
+    else:
+        with pytest.raises(ValueError, match=log.name):
+            add_statescript(_empty_nwb(), session_df)
 
 
 def test_add_statescript_epoch_without_rec_raises():

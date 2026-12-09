@@ -81,6 +81,13 @@ from .spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 logger = logging.getLogger("convert")
 
+# How far (seconds) a log time may lie outside its epoch's recorded range and
+# still be mapped by extrapolating the .rec clock mapping. StateScript stops
+# logging within a few packets of the recording (the sample epoch-2 log ends 15
+# ms after its .rec), whereas a log paired with the wrong epoch's .rec is off by
+# minutes to hours; 1 s separates the two with a wide margin either way.
+_MAX_EXTRAPOLATION_SECONDS = 1.0
+
 # A log timestamp: non-negative integer milliseconds, written with ASCII digits.
 _TIMESTAMP_RE = re.compile(r"[0-9]+")
 # Untimestamped messages the StateScript controller writes into the log.
@@ -862,7 +869,9 @@ def _statescript_times_to_nwb(
     with the file whose recorded sample-count range contains it. A log time
     outside every file's range (StateScript keeps running before and after a
     recording) is mapped with the nearest file: the clock is continuous and the
-    mapping is linear in the sample count, so it extends beyond the samples.
+    mapping is linear in the sample count, so it extends beyond the samples. That
+    extrapolation is limited to `_MAX_EXTRAPOLATION_SECONDS` before the epoch's
+    first or after its last recorded sample.
 
     Parameters
     ----------
@@ -881,8 +890,9 @@ def _statescript_times_to_nwb(
     Raises
     ------
     ValueError
-        If the epoch has no .rec file, or its .rec files have different
-        sampling rates.
+        If the epoch has no .rec file, its .rec files have different sampling
+        rates, or a log time lies more than `_MAX_EXTRAPOLATION_SECONDS` before
+        or after the epoch's recorded range.
     """
     if not rec_paths:
         raise ValueError(
@@ -920,6 +930,21 @@ def _statescript_times_to_nwb(
         trodes_samples - last_sample, 0
     )
     file_index = np.argmin(distance, axis=0)
+
+    # distance outside the epoch's whole recorded range (gaps between the files
+    # of a split epoch are inside it), shape (n_events,)
+    outside_epoch = np.maximum(first_sample.min() - trodes_samples, 0) + np.maximum(
+        trodes_samples - last_sample.max(), 0
+    )
+    max_outside_seconds = outside_epoch.max() / samples_per_ms / 1000
+    if max_outside_seconds > _MAX_EXTRAPOLATION_SECONDS:
+        raise ValueError(
+            f"StateScript log {log_path}: {np.sum(outside_epoch > 0)} events lie "
+            f"up to {max_outside_seconds:.1f} s outside the recorded range of its "
+            f"epoch's .rec file(s) {rec_paths} (allowed: "
+            f"{_MAX_EXTRAPOLATION_SECONDS} s). The log probably belongs to another "
+            "epoch or recording; check the file names."
+        )
 
     nwb_times = np.empty_like(trodes_samples)
     for i, io in enumerate(neo_io):
