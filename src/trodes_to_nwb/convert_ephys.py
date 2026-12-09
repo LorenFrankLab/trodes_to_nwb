@@ -105,6 +105,24 @@ def _first_packet_clocks(neo_io: SpikeGadgetsRawIO) -> tuple[int, int | str]:
     return trodes_timestamp, neo_io.system_time_at_creation
 
 
+def _format_step(seconds: float) -> str:
+    """Format a time step in s, or in ns if it is below 1 us.
+
+    Parameters
+    ----------
+    seconds : float
+        Positive time step in seconds.
+
+    Returns
+    -------
+    str
+        The step with its unit.
+    """
+    if seconds < 1e-6:
+        return f"{seconds * 1e9:.3g} ns"
+    return f"{seconds:.6f} s"
+
+
 def _check_timestamps_increase(
     timestamps: np.ndarray,
     neo_io: list[SpikeGadgetsRawIO],
@@ -112,8 +130,9 @@ def _check_timestamps_increase(
 ) -> None:
     """Raise if the concatenated timestamps ever step backward.
 
-    Equal consecutive timestamps only warn: they come from a repeated Trodes
-    timestamp, which the acquisition software does not discard.
+    Equal consecutive timestamps only warn. They come from a repeated Trodes
+    timestamp, which the acquisition software does not discard, or from a
+    SysClock fit whose slope is too small to resolve at float64 precision.
 
     Parameters
     ----------
@@ -157,7 +176,7 @@ def _check_timestamps_increase(
         f"Timestamps must increase, but they step backward {n_backward} time(s). "
         f"The first backward step is {where}: sample {first} is at "
         f"{time_before:.6f} s and sample {first + 1} is at {time_after:.6f} s, "
-        f"{time_before - time_after:.6f} s earlier."
+        f"{_format_step(time_before - time_after)} earlier."
     )
 
     # the first reader of each file starts at that file's first packet

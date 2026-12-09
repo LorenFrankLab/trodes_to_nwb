@@ -490,6 +490,23 @@ def test_garbage_tail_that_flips_the_fit_names_garbage(
     assert "#169" not in message
 
 
+def test_sub_microsecond_step_is_printed_in_ns(tmp_path):
+    path = _write_rec(
+        tmp_path / "20230622_sample_01_a1.rec", 1000 + np.arange(N_PACKETS)
+    )
+    timestamps = _iterator([path]).timestamps.copy()
+    # sample 200 is 0.3 us before sample 199
+    timestamps[200:] -= timestamps[200] - timestamps[199] + 3e-7
+
+    with pytest.raises(ValueError) as error:
+        _iterator([path], timestamps=timestamps)
+
+    message = str(error.value)
+    print(message)
+    step_ns = (timestamps[199] - timestamps[200]) * 1e9
+    assert f"{step_ns:.3g} ns earlier" in message
+
+
 def test_partial_copy_joined_into_session_raises(tmp_path):
     # 15_h1 is a partial copy of 16_h1 saved under the wrong epoch, so it is
     # joined before 15_s8, which was recorded earlier
