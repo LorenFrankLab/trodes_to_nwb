@@ -32,6 +32,230 @@ MAXIMUM_ITERATOR_SIZE = int(
 DEFAULT_CHUNK_TIME_DIM = 16384
 DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
 
+# samples compared per pass when checking that timestamps increase; bounds the
+# temporary boolean arrays to this many bytes each
+TIMESTAMP_CHECK_CHUNK_SIZE = 2**24
+# a backward step in this last fraction of a file's samples is read as
+# garbage packets at the end of the file
+GARBAGE_TAIL_FRACTION = 0.01
+TRODES_TIMESTAMP_PERIOD = 2**32  # the uint32 Trodes counter wraps here
+
+
+def _count_timestamp_steps(
+    timestamps: np.ndarray, chunk_size: int = TIMESTAMP_CHECK_CHUNK_SIZE
+) -> tuple[int, int | None, int]:
+    """Count backward and repeated steps between consecutive timestamps.
+
+    Compares neighbors in chunks so that memory use does not grow with the
+    length of ``timestamps``.
+
+    Parameters
+    ----------
+    timestamps : np.ndarray, shape (n_time,)
+        Timestamps in seconds.
+    chunk_size : int, optional
+        Number of consecutive pairs compared per pass.
+
+    Returns
+    -------
+    n_backward : int
+        Number of samples whose next timestamp is smaller.
+    first_backward : int or None
+        Index of the first such sample, or None if there is none.
+    n_repeated : int
+        Number of samples whose next timestamp is equal.
+    """
+    n_backward = 0
+    first_backward = None
+    n_repeated = 0
+    n_pairs = len(timestamps) - 1
+    for start in range(0, n_pairs, chunk_size):
+        stop = min(start + chunk_size, n_pairs)
+        current = timestamps[start:stop]
+        following = timestamps[start + 1 : stop + 1]
+        backward = following < current
+        n_chunk_backward = int(np.count_nonzero(backward))
+        if n_chunk_backward and first_backward is None:
+            first_backward = start + int(np.argmax(backward))
+        n_backward += n_chunk_backward
+        del backward
+        n_repeated += int(np.count_nonzero(following == current))
+    return n_backward, first_backward, n_repeated
+
+
+def _first_packet_clocks(neo_io: SpikeGadgetsRawIO) -> tuple[int, int | str]:
+    """Return the clocks at a .rec file's first packet.
+
+    Parameters
+    ----------
+    neo_io : SpikeGadgetsRawIO
+        Reader whose first row is the first packet of its file.
+
+    Returns
+    -------
+    trodes_timestamp : int
+        Trodes timestamp (hardware counter) of the first packet.
+    system_time : int or str
+        SysClock (ns) of the first packet, or the header's
+        ``systemTimeAtCreation`` if the file has no SysClock.
+    """
+    trodes_timestamp = int(neo_io.get_analogsignal_timestamps(0, 1)[0])
+    if neo_io.sysClock_byte:
+        return trodes_timestamp, int(neo_io.get_sys_clock(0, 1)[0])
+    return trodes_timestamp, neo_io.system_time_at_creation
+
+
+def _check_timestamps_increase(
+    timestamps: np.ndarray,
+    neo_io: list[SpikeGadgetsRawIO],
+    n_time: list[int],
+) -> None:
+    """Raise if the concatenated timestamps ever step backward.
+
+    Equal consecutive timestamps only warn: they come from a repeated Trodes
+    timestamp, which the acquisition software does not discard.
+
+    Parameters
+    ----------
+    timestamps : np.ndarray, shape (n_time,)
+        Timestamps in seconds of all readers, concatenated in order.
+    neo_io : list of SpikeGadgetsRawIO
+        Readers in the order their samples appear in ``timestamps``. A large
+        file can be split into several consecutive readers.
+    n_time : list of int
+        Number of samples of each reader.
+
+    Raises
+    ------
+    ValueError
+        If any timestamp is smaller than the one before it. The message names
+        the .rec file(s) at the first backward step and suggests a likely cause.
+    """
+    n_backward, first, n_repeated = _count_timestamp_steps(timestamps)
+    if n_repeated:
+        warn(
+            f"{n_repeated} samples have the same timestamp as the sample before "
+            "them. This may cause problems with some software or data analysis.",
+            stacklevel=3,
+        )
+    if not n_backward:
+        return
+
+    reader_ends = np.cumsum(n_time)
+    before = int(np.searchsorted(reader_ends, first, side="right"))
+    after = int(np.searchsorted(reader_ends, first + 1, side="right"))
+    file_before = str(neo_io[before].filename)
+    file_after = str(neo_io[after].filename)
+    time_before = float(timestamps[first])
+    time_after = float(timestamps[first + 1])
+
+    if file_before == file_after:
+        where = f"inside {file_before}"
+    else:
+        where = f"at the seam between {file_before} and {file_after}"
+    message = (
+        f"Timestamps must increase, but they step backward {n_backward} time(s). "
+        f"The first backward step is {where}: sample {first} is at "
+        f"{time_before:.6f} s and sample {first + 1} is at {time_after:.6f} s, "
+        f"{time_before - time_after:.6f} s earlier."
+    )
+
+    # the first reader of each file starts at that file's first packet
+    first_readers = {}
+    for reader in neo_io:
+        first_readers.setdefault(str(reader.filename), reader)
+    files_by_start = {}
+    for filename, reader in first_readers.items():
+        files_by_start.setdefault(_first_packet_clocks(reader), []).append(filename)
+    same_start = [files for files in files_by_start.values() if len(files) > 1]
+    for files in same_start:
+        message += (
+            f"\n{' and '.join(files)} start at the same Trodes timestamp and "
+            "system time, so all but one are probably duplicates or partial "
+            "copies. Remove the copies from the session folder."
+        )
+    if file_before == file_after:
+        message += _inside_file_hint(neo_io, n_time, first, before, after)
+    elif not same_start:
+        message += (
+            "\nThe two files probably come from different sessions or "
+            "recordings in the same folder, or their epochs are numbered out "
+            "of time order. Move files that do not belong to this session out "
+            "of the folder, or renumber the epochs in recording order."
+        )
+    raise ValueError(message)
+
+
+def _inside_file_hint(
+    neo_io: list[SpikeGadgetsRawIO],
+    n_time: list[int],
+    first: int,
+    before: int,
+    after: int,
+) -> str:
+    """Describe a backward step between two samples of the same .rec file.
+
+    Parameters
+    ----------
+    neo_io : list of SpikeGadgetsRawIO
+        Readers in the order their samples appear in the timestamps.
+    n_time : list of int
+        Number of samples of each reader.
+    first : int
+        Index of the sample before the backward step.
+    before, after : int
+        Indices of the readers holding samples ``first`` and ``first + 1``.
+
+    Returns
+    -------
+    str
+        What the Trodes counter does at the step and, when the data match a
+        known cause, that cause.
+    """
+    reader = neo_io[before]
+    if before != after and not reader.sysClock_byte:
+        return (
+            "\nThe step is where the converter splits a long recording without "
+            "SysClock into parts. This is a converter bug (issue "
+            "#199), not a problem with the file."
+        )
+
+    reader_starts = np.cumsum([0] + list(n_time))
+    counter_before = int(
+        reader.get_analogsignal_timestamps(
+            first - reader_starts[before], first - reader_starts[before] + 1
+        )[0]
+    )
+    counter_after = int(
+        neo_io[after].get_analogsignal_timestamps(
+            first + 1 - reader_starts[after], first + 2 - reader_starts[after]
+        )[0]
+    )
+    hint = (
+        f"\nThe Trodes timestamp goes from {counter_before} to {counter_after} there."
+    )
+
+    in_file = [str(io.filename) == str(reader.filename) for io in neo_io]
+    file_start = reader_starts[in_file.index(True)]
+    file_stop = reader_starts[len(in_file) - in_file[::-1].index(True)]
+    slope = reader.regressed_systime_parameters.get("slope")
+    if (counter_after - counter_before) % TRODES_TIMESTAMP_PERIOD < (
+        reader._sampling_rate
+    ):
+        hint += " The counter wrapped past 2**32 (issue #169)."
+    elif file_stop - (first + 1) <= GARBAGE_TAIL_FRACTION * (file_stop - file_start):
+        hint += (
+            " The step is near the end of the file, which probably ends in "
+            "garbage packets (issue #235)."
+        )
+    elif reader.sysClock_byte and slope is not None and slope < 0:
+        hint += (
+            " Time runs backward through this file: the fit of SysClock "
+            "against the Trodes timestamp has a negative slope, as when the "
+            "counter wraps during the recording (issue #169)."
+        )
+    return hint
+
 
 class RecFileDataChunkIterator(GenericDataChunkIterator):
     """Data chunk iterator for SpikeGadgets rec files."""
@@ -216,12 +440,6 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             )
 
         logger.info("Reading timestamps COMPLETE")
-        is_timestamps_sequential = np.all(np.diff(self.timestamps))
-        if not is_timestamps_sequential:
-            warn(
-                "Timestamps are not sequential. This may cause problems with some software or data analysis.",
-                stacklevel=2,
-            )
 
         self.n_time = [
             neo_io.get_signal_size(
@@ -231,6 +449,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             )
             for neo_io in self.neo_io
         ]
+        _check_timestamps_increase(self.timestamps, self.neo_io, self.n_time)
 
         super().__init__(**kwargs)
 

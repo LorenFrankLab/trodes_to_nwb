@@ -1,10 +1,13 @@
 import os
+import re
 
 import numpy as np
 import pynwb
+import pytest
 
-from trodes_to_nwb import convert_rec_header, convert_yaml
-from trodes_to_nwb.convert_ephys import add_raw_ephys
+from trodes_to_nwb import convert_ephys, convert_rec_header, convert_yaml
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
+from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
 
@@ -250,3 +253,261 @@ def test_add_raw_ephys_two_epoch():
             )
 
     os.remove(filename)
+
+
+SAMPLE_REC = data_path / "20230622_sample_01_a1.rec"
+SAMPLING_RATE = 30_000
+SYS_CLOCK_START_NS = 1_687_474_800_000_000_000  # an arbitrary 2023 time
+N_PACKETS = 300
+
+
+def _write_rec(
+    path,
+    counter,
+    sys_clock_offset_s=0,
+    has_sys_clock=True,
+    sys_clock_true_counter=None,
+):
+    """Write a small .rec with the sample's header and first packets.
+
+    Each packet's Trodes timestamp is set to ``counter`` and its SysClock (ns)
+    to a clock exactly linear in it, so the regressed time of a packet is
+    ``SYS_CLOCK_START_NS / 1e9 + sys_clock_offset_s + counter / SAMPLING_RATE``.
+    Pass ``sys_clock_true_counter`` to make SysClock linear in it instead,
+    e.g. the unwrapped counter of a recording that wraps.
+    With ``has_sys_clock=False`` the header's SysClock device is renamed, so
+    the packet layout is unchanged but the converter sees no SysClock.
+    """
+    io = SpikeGadgetsRawIO(filename=str(SAMPLE_REC))
+    io.parse_header()
+    packet_size = io._raw_memmap.shape[1]
+    with open(SAMPLE_REC, "rb") as f:
+        while b"</Configuration>" not in f.readline():
+            pass
+        header_size = f.tell()
+        f.seek(0)
+        content = bytearray(f.read(header_size + len(counter) * packet_size))
+    packets = np.frombuffer(content, dtype=np.uint8, offset=header_size).reshape(
+        len(counter), packet_size
+    )
+    ts_byte, sys_byte = io._timestamp_byte, io.sysClock_byte
+    packets[:, ts_byte : ts_byte + 4] = (
+        np.asarray(counter, dtype="<u4").view(np.uint8).reshape(-1, 4)
+    )
+    sys_clock_ns = (
+        SYS_CLOCK_START_NS
+        + int(sys_clock_offset_s * 1e9)
+        + np.asarray(
+            counter if sys_clock_true_counter is None else sys_clock_true_counter,
+            dtype=np.int64,
+        )
+        * 1_000_000_000
+        // SAMPLING_RATE
+    )
+    packets[:, sys_byte : sys_byte + 8] = (
+        sys_clock_ns.astype("<i8").view(np.uint8).reshape(-1, 8)
+    )
+    if not has_sys_clock:
+        header = content[:header_size].replace(b'name="SysClock"', b'name="NoClock"')
+        content[:header_size] = header.ljust(header_size)
+    path.write_bytes(content)
+    return str(path)
+
+
+def _iterator(paths, **kwargs):
+    return RecFileDataChunkIterator(paths, stream_id="trodes", **kwargs)
+
+
+def test_backward_seam_between_files_raises(tmp_path):
+    # the second file starts while the first is still recording
+    first = _write_rec(
+        tmp_path / "20230622_sample_01_a1.rec", 1000 + np.arange(N_PACKETS)
+    )
+    second = _write_rec(
+        tmp_path / "20230622_sample_02_a1.rec", 1100 + np.arange(N_PACKETS)
+    )
+
+    with pytest.raises(ValueError) as error:
+        _iterator([first, second])
+
+    message = str(error.value)
+    print(message)
+    assert f"at the seam between {first} and {second}" in message
+    assert "step backward 1 time(s)" in message
+    assert f"sample {N_PACKETS - 1} is at" in message
+    assert f"{199 / SAMPLING_RATE:.6f} s earlier" in message
+    assert "different sessions" in message
+    assert "duplicates" not in message
+
+
+def test_backward_step_inside_file_raises(tmp_path):
+    counter = 1000 + np.arange(N_PACKETS)
+    counter[150:] -= 100
+    path = _write_rec(tmp_path / "20230622_sample_01_a1.rec", counter)
+
+    with pytest.raises(ValueError) as error:
+        _iterator([path])
+
+    message = str(error.value)
+    print(message)
+    assert f"inside {path}" in message
+    assert "step backward 1 time(s)" in message
+    assert "sample 149 is at" in message
+    assert f"{99 / SAMPLING_RATE:.6f} s earlier" in message
+    assert "goes from 1149 to 1050 there." in message
+    # no known cause matches, so no issue is named
+    assert "issue #" not in message
+
+
+def _wrapped_counter(n_before_jump, n_before_wrap, n_after_wrap):
+    """Trodes counter that jumps forward to just below 2**32, then wraps."""
+    return np.concatenate(
+        [
+            1000 + np.arange(n_before_jump),
+            2**32 - n_before_wrap + np.arange(n_before_wrap + n_after_wrap),
+        ]
+    )
+
+
+def test_counter_wrap_inside_file_names_wrap(tmp_path):
+    # with these sizes the SysClock fit keeps a positive slope, so time only
+    # steps back at the wrap
+    true_counter = _wrapped_counter(150, 100, 50)
+    path = tmp_path / "20230622_sample_01_a1.rec"
+    _write_rec(path, true_counter % 2**32, sys_clock_true_counter=true_counter)
+
+    with pytest.raises(ValueError) as error:
+        _iterator([str(path)])
+
+    message = str(error.value)
+    print(message)
+    assert f"inside {path}" in message
+    assert "step backward 1 time(s)" in message
+    assert f"goes from {2**32 - 1} to 0 there" in message
+    assert "wrapped past 2**32 (issue #169)" in message
+
+
+def test_negative_sys_clock_slope_names_wrap(tmp_path):
+    # a wrap in the middle of the file makes the SysClock fit's slope negative,
+    # so time runs backward through the whole file. Large counter steps (long
+    # gaps between packets) stand in for hours of recording on either side of
+    # the wrap, so that the backward steps are resolvable in float64 seconds.
+    step = 10_000_000
+    true_counter = 2**32 - 150 * step + step * np.arange(N_PACKETS)
+    path = tmp_path / "20230622_sample_01_a1.rec"
+    _write_rec(path, true_counter % 2**32, sys_clock_true_counter=true_counter)
+
+    with pytest.raises(ValueError) as error:
+        _iterator([str(path)])
+
+    message = str(error.value)
+    print(message)
+    assert f"inside {path}" in message
+    assert "sample 0 is at" in message
+    assert "negative slope" in message
+    assert "#169" in message
+
+
+def test_garbage_tail_names_garbage(tmp_path):
+    # the last two packets of the file hold a near-zero counter
+    counter = 1000 + np.arange(N_PACKETS)
+    counter[-2:] = [0, 7]
+    path = _write_rec(tmp_path / "20230622_sample_01_a1.rec", counter)
+
+    with pytest.raises(ValueError) as error:
+        _iterator([path])
+
+    message = str(error.value)
+    print(message)
+    assert f"inside {path}" in message
+    assert f"sample {N_PACKETS - 3} is at" in message
+    assert "garbage packets (issue #235)" in message
+
+
+def test_partial_copy_joined_into_session_raises(tmp_path):
+    # 15_h1 is a partial copy of 16_h1 saved under the wrong epoch, so it is
+    # joined before 15_s8, which was recorded earlier
+    later = 5000 + np.arange(N_PACKETS)
+    copy = _write_rec(tmp_path / "20230622_sample_15_h1.rec", later[:200])
+    earlier = _write_rec(
+        tmp_path / "20230622_sample_15_s8.rec", 1000 + np.arange(N_PACKETS)
+    )
+    original = _write_rec(tmp_path / "20230622_sample_16_h1.rec", later)
+
+    with pytest.raises(ValueError) as error:
+        _iterator([copy, earlier, original])
+
+    message = str(error.value)
+    print(message)
+    assert f"at the seam between {copy} and {earlier}" in message
+    assert "step backward 1 time(s)" in message
+    assert f"{copy} and {original} start at the same Trodes timestamp" in message
+    assert "duplicates or partial copies" in message
+    assert "different sessions" not in message
+
+
+@pytest.mark.parametrize(
+    "second_counter_start, second_offset_s",
+    [
+        # separate epochs: Trodes restarts its counter, the second file is later
+        pytest.param(500, 60.0, id="separate_epochs"),
+        # one epoch split across two files: the counter continues after a gap
+        pytest.param(1000 + N_PACKETS + 30, 0.0, id="split_epoch"),
+    ],
+)
+def test_increasing_sessions_do_not_raise(
+    tmp_path, second_counter_start, second_offset_s
+):
+    first = _write_rec(
+        tmp_path / "20230622_sample_01_a1.rec", 1000 + np.arange(N_PACKETS)
+    )
+    second = _write_rec(
+        tmp_path / "20230622_sample_01_a2.rec",
+        second_counter_start + np.arange(N_PACKETS),
+        sys_clock_offset_s=second_offset_s,
+    )
+
+    timestamps = _iterator([first, second]).timestamps
+
+    assert timestamps.shape == (2 * N_PACKETS,)
+    assert np.all(np.diff(timestamps) > 0)
+
+
+def test_passed_timestamps_are_checked(tmp_path):
+    path = _write_rec(
+        tmp_path / "20230622_sample_01_a1.rec", 1000 + np.arange(N_PACKETS)
+    )
+    timestamps = _iterator([path]).timestamps.copy()
+    timestamps[200:] -= 1.0
+
+    with pytest.raises(ValueError, match=re.escape(f"inside {path}")):
+        _iterator([path], timestamps=timestamps)
+
+
+def test_repeated_timestamp_warns(tmp_path):
+    counter = 1000 + np.arange(N_PACKETS)
+    counter[150:] -= 1
+    path = _write_rec(tmp_path / "20230622_sample_01_a1.rec", counter)
+
+    with pytest.warns(UserWarning, match="1 samples have the same timestamp"):
+        _iterator([path])
+
+
+def test_split_file_without_sys_clock_names_chunk_bug(tmp_path, monkeypatch):
+    # without SysClock each part of a split file restarts at the file's
+    # creation time (issue #199)
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", 100)
+    path = _write_rec(
+        tmp_path / "20230622_sample_01_a1.rec",
+        1000 + np.arange(N_PACKETS),
+        has_sys_clock=False,
+    )
+
+    with pytest.raises(ValueError) as error:
+        _iterator([path])
+
+    message = str(error.value)
+    print(message)
+    assert f"inside {path}" in message
+    assert "step backward 2 time(s)" in message
+    assert "#199" in message
