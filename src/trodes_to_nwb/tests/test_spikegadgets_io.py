@@ -1,3 +1,5 @@
+from xml.etree import ElementTree
+
 import numpy as np
 import pytest
 
@@ -11,14 +13,68 @@ from trodes_to_nwb.tests.utils import data_path
 TEST_REC_FILE = data_path / "20230622_sample_01_a1.rec"
 
 
+# The sample recording's headstage has 32-channel amplifier chips.
+CHANNELS_PER_CHIP = 32
+# Packets kept, and the packet removed, for the dropped-packet recording.
+N_PACKETS_DROP_TEST = 2000
+DROPPED_PACKET = 1000
+
+
+def _read_rec_packets(path):
+    """Split a .rec file into its header bytes and packets from the file format.
+
+    Deliberately independent of ``SpikeGadgetsRawIO``, to check it: the header
+    ends with the line holding ``</Configuration>``; each packet is a 0x55
+    sync byte, the bytes of every available device, a uint32 timestamp, then
+    an int16 sample for each ephys channel.
+
+    Returns
+    -------
+    header : bytes
+    packets : np.ndarray, shape (n_packets, packet_size), uint8
+    timestamp_byte : int
+    n_ephys_channels : int
+    """
+    with open(path, "rb") as f:
+        head = f.read(1_000_000)
+    end = head.index(b"</Configuration>")
+    header_size = head.index(b"\n", end) + 1
+    header = head[:header_size]
+    hardware = ElementTree.fromstring(header).find("HardwareConfiguration")
+    n_ephys_channels = int(hardware.attrib["numChannels"])
+    device_bytes = sum(
+        int(device.attrib["numBytes"])
+        for device in hardware.iter("Device")
+        if device.attrib.get("available", "1") == "1"
+    )
+    timestamp_byte = 1 + device_bytes
+    packet_size = timestamp_byte + 4 + 2 * n_ephys_channels
+    packets = np.memmap(path, dtype=np.uint8, mode="r", offset=header_size)
+    packets = packets.reshape(-1, packet_size)
+    return header, packets, timestamp_byte, n_ephys_channels
+
+
+@pytest.fixture(scope="module")
+def rec_packets():
+    """Header and packets of TEST_REC_FILE, decoded without the code under test."""
+    return _read_rec_packets(TEST_REC_FILE)
+
+
+@pytest.fixture(scope="module")
+def dropped_packet_rec(tmp_path_factory, rec_packets):
+    """The first packets of TEST_REC_FILE with one packet removed (a single drop)."""
+    header, packets, _, _ = rec_packets
+    kept = np.delete(np.arange(N_PACKETS_DROP_TEST), DROPPED_PACKET)
+    path = tmp_path_factory.mktemp("dropped") / TEST_REC_FILE.name
+    with open(path, "wb") as f:
+        f.write(header)
+        f.write(np.ascontiguousarray(packets[kept]).tobytes())
+    return path
+
+
 @pytest.fixture(scope="module")
 def raw_io():
     """Fixture to create and parse header for SpikeGadgetsRawIO instance."""
-    if not TEST_REC_FILE.exists():
-        pytest.skip(
-            f"Test data file not found: {TEST_REC_FILE}"
-        )  # Skip if file missing
-
     io = SpikeGadgetsRawIO(filename=str(TEST_REC_FILE))
     io._parse_header()  # Parse header once for the fixture
     # Add cleanup if necessary, e.g., io.close() if implemented
@@ -26,13 +82,14 @@ def raw_io():
 
 
 @pytest.fixture(scope="module")
-def raw_io_interpolated():
-    """Fixture for SpikeGadgetsRawIO instance with interpolation enabled."""
-    if not TEST_REC_FILE.exists():
-        pytest.skip(f"Test data file not found: {TEST_REC_FILE}")
+def raw_io_interpolated(dropped_packet_rec):
+    """Interpolating reader of a recording with one dropped packet.
 
+    TEST_REC_FILE itself has no dropped packets, so interpolation would be a
+    no-op on it.
+    """
     io = SpikeGadgetsRawIO(
-        filename=str(TEST_REC_FILE), interpolate_dropped_packets=True
+        filename=str(dropped_packet_rec), interpolate_dropped_packets=True
     )
     io._parse_header()
     # Trigger interpolation index calculation and memmap wrapping
@@ -209,6 +266,58 @@ def test_get_ephys_chunk(raw_io):
     assert data_chunk_subset.shape == (n_samples_to_read, len(channel_subset))
 
 
+def _expected_ephys(rec_packets, channel_ids, i_start, i_stop):
+    """Ephys samples for the given hwChan ids, decoded from the raw packets.
+
+    The ephys block interleaves the amplifier chips: channel 0 of each chip,
+    then channel 1 of each chip, and so on, so hwChan ``h`` sits at position
+    ``(h % CHANNELS_PER_CHIP) * n_chips + h // CHANNELS_PER_CHIP``.
+    """
+    _, packets, _, n_ephys = rec_packets
+    n_chips = n_ephys // CHANNELS_PER_CHIP
+    block = np.ascontiguousarray(packets[i_start:i_stop, -2 * n_ephys :])
+    samples = block.view("<i2")
+    positions = [
+        (h % CHANNELS_PER_CHIP) * n_chips + h // CHANNELS_PER_CHIP for h in channel_ids
+    ]
+    return samples[:, positions]
+
+
+def test_ephys_chunk_matches_raw_packets(raw_io, rec_packets):
+    """Each ephys column holds its hwChan's samples, as decoded from the bytes."""
+    stream_index = raw_io.get_stream_index_from_id("trodes")
+    channels = raw_io.header["signal_channels"]
+    channel_ids = [int(c) for c in channels[channels["stream_id"] == "trodes"]["id"]]
+    i_start, i_stop = 1000, 1100
+
+    data = raw_io._get_analogsignal_chunk(
+        0, 0, i_start, i_stop, stream_index, channel_indexes=None
+    )
+    np.testing.assert_array_equal(
+        data, _expected_ephys(rec_packets, channel_ids, i_start, i_stop)
+    )
+
+    subset = [0, 5, 127]
+    data_subset = raw_io._get_analogsignal_chunk(
+        0, 0, i_start, i_stop, stream_index, channel_indexes=subset
+    )
+    np.testing.assert_array_equal(
+        data_subset,
+        _expected_ephys(rec_packets, [channel_ids[i] for i in subset], i_start, i_stop),
+    )
+
+
+def test_timestamps_match_raw_packets(raw_io, rec_packets):
+    """Trodes timestamps equal the uint32 decoded from each packet."""
+    _, packets, timestamp_byte, _ = rec_packets
+    expected = (
+        np.ascontiguousarray(packets[:1000, timestamp_byte : timestamp_byte + 4])
+        .view("<u4")
+        .ravel()
+    )
+    np.testing.assert_array_equal(raw_io.get_analogsignal_timestamps(0, 1000), expected)
+
+
 def test_get_analog_chunk(raw_io):
     """Test reading a chunk of 'ECU_analog' data (includes multiplexed)."""
     n_samples_to_read = 100
@@ -278,89 +387,58 @@ def test_interpolation_memmap_wrapper(raw_io_interpolated):
     assert isinstance(raw_io_interpolated._raw_memmap, InsertedMemmap)
 
 
-def test_interpolation_signal_size(raw_io, raw_io_interpolated):
-    """Test that signal size increases correctly with interpolation."""
-    # Get original size
-    original_size = raw_io._raw_memmap.shape[0]
+def test_interpolation_restores_dropped_packet_count(
+    raw_io_interpolated, dropped_packet_rec
+):
+    """One row is inserted at the dropped packet, restoring the original count."""
+    uninterpolated = SpikeGadgetsRawIO(filename=str(dropped_packet_rec))
+    uninterpolated._parse_header()
+    assert uninterpolated._raw_memmap.shape[0] == N_PACKETS_DROP_TEST - 1
 
-    # Get interpolated size (interpolation already triggered in fixture)
-    interpolated_io = raw_io_interpolated
-    interpolated_size = interpolated_io._get_signal_size(
-        0, 0, stream_index=0
-    )  # Use correct indices
-
-    # Check the number of insertions made
-    num_insertions = len(interpolated_io._raw_memmap.inserted_locations)
-
-    # The new size should be the original size plus the number of insertions
-    assert interpolated_size == original_size + num_insertions
-    # Ensure size increased if drops were actually found (depends on test file)
-    if (
-        interpolated_io.interpolate_index is not None
-        and len(interpolated_io.interpolate_index) > 0
-    ):
-        assert num_insertions > 0
-        assert interpolated_size > original_size
-    else:
-        # If no drops were found, size should be the same
-        assert num_insertions == 0
-        assert interpolated_size == original_size
+    assert list(raw_io_interpolated.interpolate_index) == [DROPPED_PACKET - 1]
+    assert list(raw_io_interpolated._raw_memmap.inserted_locations) == [
+        DROPPED_PACKET - 1
+    ]
+    assert (
+        raw_io_interpolated._get_signal_size(0, 0, stream_index=0)
+        == N_PACKETS_DROP_TEST
+    )
 
 
-def test_interpolation_read_timestamps(raw_io_interpolated):
-    """Test reading timestamps with interpolation enabled."""
-    n_samples_to_read = 100
-    interpolated_size = raw_io_interpolated._get_signal_size(0, 0, stream_index=0)
-    n_samples_to_read = min(
-        n_samples_to_read, interpolated_size
-    )  # Adjust if file is too short
-
-    timestamps = raw_io_interpolated.get_analogsignal_timestamps(0, n_samples_to_read)
-
-    assert isinstance(timestamps, np.ndarray)
+def test_interpolation_read_timestamps(raw_io_interpolated, rec_packets):
+    """The inserted row gets the dropped packet's timestamp (previous + 1), so
+    the timestamps equal the original recording's."""
+    _, packets, timestamp_byte, _ = rec_packets
+    expected = (
+        np.ascontiguousarray(
+            packets[:N_PACKETS_DROP_TEST, timestamp_byte : timestamp_byte + 4]
+        )
+        .view("<u4")
+        .ravel()
+    )
+    timestamps = raw_io_interpolated.get_analogsignal_timestamps(0, N_PACKETS_DROP_TEST)
     assert timestamps.dtype == np.uint32
-    # Shape should match the number of samples requested from the *interpolated* size
-    assert timestamps.shape == (n_samples_to_read,)
-
-    # Check if timestamps are now strictly increasing (assuming interpolation fixes single drops)
-    # Note: This assumes the interpolation logic correctly handles the drops.
-    # If the test file has no drops, diffs >= 0 is still expected.
-    diffs = np.diff(timestamps)
-    if len(raw_io_interpolated._raw_memmap.inserted_locations) > 0:
-        # If drops were interpolated, expect strictly increasing or same timestamp
-        # (depending on how interpolation is done - adding 1 makes it increase)
-        assert np.all(diffs >= 0)
-        # We might expect diffs == 1 mostly, but could be 0 if original had duplicates
-    else:
-        # If no drops, same check as non-interpolated
-        assert np.all(diffs >= 0)
+    np.testing.assert_array_equal(timestamps, expected)
 
 
-def test_interpolation_read_data_chunk(raw_io_interpolated):
-    """Test reading a data chunk with interpolation enabled."""
-    n_samples_to_read = 100
-    stream_id = "trodes"
-    stream_index = raw_io_interpolated.get_stream_index_from_id(stream_id)
-    num_channels = raw_io_interpolated.header["signal_channels"][
-        raw_io_interpolated.header["signal_channels"]["stream_id"] == stream_id
-    ].shape[0]
+def test_interpolation_read_data_chunk(raw_io_interpolated, rec_packets):
+    """The inserted row repeats the previous packet's samples; every other row
+    equals the original recording's."""
+    stream_index = raw_io_interpolated.get_stream_index_from_id("trodes")
+    channels = raw_io_interpolated.header["signal_channels"]
+    channel_ids = [int(c) for c in channels[channels["stream_id"] == "trodes"]["id"]]
+    i_start, i_stop = DROPPED_PACKET - 5, DROPPED_PACKET + 5
 
-    interpolated_size = raw_io_interpolated._get_signal_size(
-        0, 0, stream_index=stream_index
-    )
-    n_samples_to_read = min(
-        n_samples_to_read, interpolated_size
-    )  # Adjust if file is too short
-
-    # Read data chunk
-    data_chunk = raw_io_interpolated._get_analogsignal_chunk(
-        0, 0, 0, n_samples_to_read, stream_index, channel_indexes=None
+    data = raw_io_interpolated._get_analogsignal_chunk(
+        0, 0, i_start, i_stop, stream_index, channel_indexes=None
     )
 
-    assert isinstance(data_chunk, np.ndarray)
-    assert data_chunk.dtype == np.int16
-    # Shape should match the number of samples requested from the *interpolated* size
-    assert data_chunk.shape == (n_samples_to_read, num_channels)
+    original = _expected_ephys(rec_packets, channel_ids, i_start, i_stop)
+    expected = original.copy()
+    held = DROPPED_PACKET - i_start
+    expected[held] = original[held - 1]
+    assert data.dtype == np.int16
+    np.testing.assert_array_equal(data, expected)
 
 
 def test_produce_ephys_channel_ids():
