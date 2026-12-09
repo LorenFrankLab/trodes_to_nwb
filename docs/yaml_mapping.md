@@ -28,12 +28,13 @@
 | model | file.devices[device_name].model | model of this camera|_str_|
 | lens | file.devices[device_name].len | info about lens in this camera |_str_|
 | Camera Name | file.devices[device_name].camera_name |name of this camera| _str_|
-|__Tasks__|
-| Task Name | file.processing['tasks']['task_#'].to_dataframe()['task_name'] | e.g. linear track, sleep| _str_|
-| Task Description | file.processing['tasks']['task_#'].to_dataframe()['task_description'] | |_str_|
-| Task Environment | file.processing['tasks']['task_#'].to_dataframe()['task_environment'] | where the task occurs (e.g. sleep box)| _str_|
-| Camera ID | file.processing['tasks']['task_#'].to_dataframe()['camera_id'] | Camera(s) recording this task| _array -> int_
-| Task Epochs | file.processing['tasks']['task_#'].to_dataframe()['task_epochs'] | what epochs this task is applied | _array -> int_|
+|__Tasks__| one table, one row per task |
+| Task ID | file.processing['tasks']['tasks'].to_dataframe()['task_id'] | position of the task in the yaml `tasks` list (0, 1, ...)| _int_|
+| Task Name | file.processing['tasks']['tasks'].to_dataframe()['task_name'] | e.g. linear track, sleep| _str_|
+| Task Description | file.processing['tasks']['tasks'].to_dataframe()['task_description'] | |_str_|
+| Task Environment | file.processing['tasks']['tasks'].to_dataframe()['task_environment'] | where the task occurs (e.g. sleep box)| _str_|
+| Camera ID | file.processing['tasks']['tasks'].to_dataframe()['camera_id'] | Camera(s) recording this task| _array -> int_
+| Task Epochs | file.processing['tasks']['tasks'].to_dataframe()['task_epochs'] | what epochs this task is applied | _array -> int_|
 |__Associated Files__|
 | Name | names file in nwb | |_str_|
 | Description | file.processing['associated_files'][Name].description | description of the file|_str_|
