@@ -102,6 +102,26 @@ def test_validate_metadata_references_tolerates_partial_sections():
     assert isinstance(result, list)  # did not raise on partial / non-dict shapes
 
 
+def test_validate_metadata_references_sorts_ids_numerically():
+    metadata = _reference_metadata()
+    metadata["electrode_groups"] += [{"id": 10}, {"id": 2}]
+    metadata["ntrode_electrode_group_channel_map"] += [
+        {"ntrode_id": 3, "electrode_group_id": 100},
+        {"ntrode_id": 4, "electrode_group_id": 20},
+    ]
+    errors = validate_metadata_references(metadata)
+    assert any("electrode_group_id(s) [20, 100] not defined" in e for e in errors)
+    assert any("electrode_groups id(s) [2, 10] have no entry" in e for e in errors)
+
+
+def test_validate_metadata_references_sorts_mixed_id_types():
+    # schema-invalid mixed types must still produce a message, not a TypeError
+    metadata = _reference_metadata()
+    metadata["electrode_groups"] += [{"id": "b"}, {"id": 10}, {"id": 2}, {}]
+    errors = validate_metadata_references(metadata)
+    assert any("[2, 10, 'b', None] have no entry" in e for e in errors)
+
+
 @pytest.mark.parametrize(
     "filename",
     ["20230622_sample_metadata.yml", "20230622_sample_metadataProbeReconfig.yml"],

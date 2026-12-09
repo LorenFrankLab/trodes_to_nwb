@@ -4,6 +4,7 @@ a predefined JSON schema to ensure completeness and correctness before NWB conve
 
 import copy
 import datetime
+import numbers
 from pathlib import Path
 
 import jsonschema
@@ -109,9 +110,14 @@ def _as_list(value) -> list:
     return [value]
 
 
-def _sort_key(value):
-    """Sort key that tolerates mixed/None reference values for error messages."""
-    return (value is None, str(value))
+def _sort_key(value) -> tuple:
+    """Sort key for reference ids in error messages.
+
+    Numbers sort numerically and come first; any other values (e.g. strings in
+    schema-invalid metadata) sort as text after them, and ``None`` sorts last.
+    """
+    is_number = isinstance(value, numbers.Real)
+    return (value is None, not is_number, value if is_number else 0, str(value))
 
 
 def validate_metadata_references(metadata: dict) -> list[str]:
