@@ -9,6 +9,7 @@ Intended as a temporary solution until official support is available in Neo.
 # see https://github.com/NeuralEnsemble/python-neo/pull/1303
 
 import functools
+from fractions import Fraction
 from warnings import warn
 from xml.etree import ElementTree
 
@@ -111,32 +112,76 @@ def _find_single_dropped_packet_indices(
     return np.where(diffs == EXPECTED_TIMESTAMP_DIFF_DROP)[0] + start_index
 
 
+# Exact integer accumulation for the streaming regression fit. Each int64 value
+# is split into signed base-2**21 limbs, so a limb product is < 2**42 in
+# magnitude and a chunk of up to 2**20 such products sums to < 2**62 -- the
+# per-chunk int64 dot products cannot overflow, and the chunk totals are
+# combined in Python ints.
+_LIMB_BITS = 21
+_LIMB_MASK = (1 << _LIMB_BITS) - 1
+_MAX_EXACT_CHUNK = 1 << 20
+
+
+def _int64_limbs(values: np.ndarray) -> list[np.ndarray]:
+    """Split int64 ``values`` into the fewest signed base-``2**21`` limbs.
+
+    ``values == sum(limb_k << (21 * k))``; every limb but the last is in
+    ``[0, 2**21)`` and the last in ``[-2**21, 2**21)`` (at most 3 limbs for int64).
+    """
+    limbs = []
+    rest = values
+    while rest.size and (
+        rest.max() >= (1 << _LIMB_BITS) or rest.min() < -(1 << _LIMB_BITS)
+    ):
+        limbs.append(rest & _LIMB_MASK)
+        rest = rest >> _LIMB_BITS  # arithmetic shift: floor division by 2**21
+    limbs.append(rest)
+    return limbs
+
+
+def _exact_sum(limbs: list[np.ndarray]) -> int:
+    """Exact ``sum(values)`` of the values split into ``limbs``."""
+    return sum(int(limb.sum()) << (_LIMB_BITS * k) for k, limb in enumerate(limbs))
+
+
+def _exact_dot(a_limbs: list[np.ndarray], b_limbs: list[np.ndarray]) -> int:
+    """Exact ``sum(a * b)`` of the values split into ``a_limbs`` / ``b_limbs``."""
+    return sum(
+        int(np.dot(a, b)) << (_LIMB_BITS * (i + j))
+        for i, a in enumerate(a_limbs)
+        for j, b in enumerate(b_limbs)
+    )
+
+
 def _fit_systime_regression_streaming(
     read_counter,
     read_sysclock,
     n_total: int,
-    chunk_size: int = 1 << 20,
+    chunk_size: int = 1 << 18,
 ) -> tuple[float, float]:
     """Fit the Trodes-counter -> system-clock regression in one streaming pass.
 
-    Computes the same result as
-    ``linregress(_unwrap_uint32(counter).astype(float64), sysclock)`` (#169),
-    but reads the data in ``chunk_size`` pieces via the
+    Ordinary least squares of the int64 system clock (ns) on the unwrapped
+    counter (#169), as ``linregress(_unwrap_uint32(counter), sysclock)`` would
+    compute it, but reading the data in ``chunk_size`` pieces via the
     ``read_counter(i_start, i_stop)`` / ``read_sysclock(i_start, i_stop)``
-    callbacks instead of materialising the full ~15 GB arrays (#47).
+    callbacks instead of materialising the full arrays (#47).
 
-    The slope/intercept are accumulated with West's online covariance algorithm.
-    Both axes are shifted by their first sample (in int64, exactly) before
-    accumulating, because the raw system clock is ~1.7e18 ns -- float64 there has
-    only ~256 ns resolution, and West's incremental mean would accrue that error
-    across chunks. Shifting keeps the accumulated values small, then the
-    references are added back once at the end. The uint32 unwrap state -- the
-    cumulative number of wraps and the counter value carried across each chunk
-    boundary -- is threaded between chunks so the unwrapped axis matches the
-    whole-array computation exactly. Because floating-point
-    summation is not associative, the fitted slope/intercept differ from the
-    whole-array ``linregress`` only at the ~1e-16 relative level (sub-nanosecond
-    in the resulting timestamps).
+    The sufficient statistics (n, sum x, sum y, sum x**2, sum x*y) are
+    accumulated **exactly** in integers, with both axes shifted by their first
+    sample. The returned slope is the exact OLS slope rounded once to float64,
+    and the intercept the exact ``mean(y) - slope * mean(x)`` (using that
+    rounded slope) rounded once. The result is therefore independent of
+    ``chunk_size``, of the platform and of BLAS. It is not bit-identical to
+    ``scipy.stats.linregress``, whose float64 means and BLAS ``np.dot`` carry
+    their own rounding error (which also differs between BLAS builds); on a
+    recording the resulting timestamps differ from ``linregress``'s by that
+    error, measured at a few microseconds at most (well below one 33 us
+    sample).
+
+    The uint32 unwrap state -- the cumulative number of wraps and the counter
+    value carried across each chunk boundary -- is threaded between chunks so
+    the unwrapped axis matches the whole-array computation exactly.
 
     Parameters
     ----------
@@ -146,19 +191,25 @@ def _fit_systime_regression_streaming(
     n_total : int
         Total number of samples to fit over.
     chunk_size : int, optional
-        Number of samples read per step. By default ``2**20`` (~28 MB/chunk).
+        Number of samples read per step, at most ``2**20``. By default ``2**18``.
 
     Returns
     -------
     tuple[float, float]
-        ``(slope, intercept)``.
+        ``(slope, intercept)``, in ns per counter tick and ns.
+
+    Raises
+    ------
+    ValueError
+        If there are fewer than 2 samples, if every unwrapped counter value is
+        the same, or if ``chunk_size`` is out of range.
     """
     if n_total < 2:
         raise ValueError("need at least 2 samples to fit the systime regression")
+    if not 1 <= chunk_size <= _MAX_EXACT_CHUNK:
+        raise ValueError(f"chunk_size must be in [1, {_MAX_EXACT_CHUNK}]")
 
-    n_acc = 0
-    mean_x = mean_y = 0.0
-    sum_sq_dev_x = co_moment = 0.0  # West's M2 for x and the x-y co-moment
+    n = sum_x = sum_y = sum_xx = sum_xy = 0
     wrap_offset = 0  # cumulative number of 2**32 wraps seen so far
     previous_last_counter = None  # final raw counter of the previous chunk
     counter_reference = sysclock_reference = None  # x0, y0 (shift origin, exact)
@@ -186,39 +237,30 @@ def _fit_systime_regression_streaming(
         wrap_offset += int(cumulative_wraps[-1]) if cumulative_wraps.size else 0
         previous_last_counter = int(counter[-1])
 
-        # Shift both axes by their first sample, in int64 (exact), before casting
-        # to float64 -- the raw sysclock (~1.7e18 ns) only has ~256 ns float64
-        # resolution, so accumulating it directly loses precision.
         if counter_reference is None:
             counter_reference = int(counter_index[0])
             sysclock_reference = int(sysclock[0])
-        x = (counter_index - counter_reference).astype(np.float64)
-        y = (sysclock - sysclock_reference).astype(np.float64)
+        x_limbs = _int64_limbs(counter_index - counter_reference)
+        y_limbs = _int64_limbs(sysclock - sysclock_reference)
+        n += counter.shape[0]
+        sum_x += _exact_sum(x_limbs)
+        sum_y += _exact_sum(y_limbs)
+        sum_xx += _exact_dot(x_limbs, x_limbs)
+        sum_xy += _exact_dot(x_limbs, y_limbs)
 
-        # West's online merge of this chunk's covariance statistics.
-        n_chunk = x.shape[0]
-        mean_x_chunk = float(x.mean())
-        mean_y_chunk = float(y.mean())
-        sum_sq_dev_x_chunk = float(((x - mean_x_chunk) ** 2).sum())
-        co_moment_chunk = float(((x - mean_x_chunk) * (y - mean_y_chunk)).sum())
-        if n_acc == 0:
-            n_acc = n_chunk
-            mean_x, mean_y = mean_x_chunk, mean_y_chunk
-            sum_sq_dev_x, co_moment = sum_sq_dev_x_chunk, co_moment_chunk
-        else:
-            n_new = n_acc + n_chunk
-            delta_x = mean_x_chunk - mean_x
-            delta_y = mean_y_chunk - mean_y
-            scale = n_acc * n_chunk / n_new
-            sum_sq_dev_x += sum_sq_dev_x_chunk + delta_x * delta_x * scale
-            co_moment += co_moment_chunk + delta_x * delta_y * scale
-            mean_x += delta_x * n_chunk / n_new
-            mean_y += delta_y * n_chunk / n_new
-            n_acc = n_new
-
-    slope = co_moment / sum_sq_dev_x
-    # Undo the shift: real means are the shifted means plus the references.
-    intercept = (mean_y + sysclock_reference) - slope * (mean_x + counter_reference)
+    denominator = n * sum_xx - sum_x * sum_x
+    if denominator == 0:
+        raise ValueError(
+            "cannot fit the systime regression: every Trodes counter value is "
+            "the same"
+        )
+    slope = float(Fraction(n * sum_xy - sum_x * sum_y, denominator))
+    # Undo the shift: the real means are the shifted means plus the references.
+    intercept = float(
+        Fraction(sum_y, n)
+        + sysclock_reference
+        - Fraction(slope) * (Fraction(sum_x, n) + counter_reference)
+    )
     return slope, intercept
 
 

@@ -1,3 +1,5 @@
+from fractions import Fraction
+
 import numpy as np
 import pytest
 from scipy.stats import linregress
@@ -12,55 +14,116 @@ from trodes_to_nwb.spike_gadgets_raw_io import (
 from trodes_to_nwb.tests.utils import data_path
 
 
-def _whole_array_fit(counter, sysclock):
-    """The pre-#47 whole-array fit, kept here as the reference to match."""
-    unwrapped = _unwrap_uint32(counter).astype(np.float64)
-    slope, intercept, *_ = linregress(unwrapped, sysclock.astype(np.float64))
+def _exact_ols(x, y):
+    """Exact OLS in Python integers, then rounded once (the fit's contract).
+
+    Independent of the streaming implementation: no shift, no limbs, no
+    chunking. Returns the exact slope rounded to float64 and the exact
+    ``mean(y) - slope * mean(x)`` for that rounded slope, rounded to float64.
+    """
+    x = np.asarray(x, dtype=np.int64).astype(object)
+    y = np.asarray(y, dtype=np.int64).astype(object)
+    n = len(x)
+    sx, sy = int(x.sum()), int(y.sum())
+    sxx, sxy = int((x * x).sum()), int((x * y).sum())
+    slope = float(Fraction(n * sxy - sx * sy, n * sxx - sx * sx))
+    intercept = float(Fraction(sy, n) - Fraction(slope) * Fraction(sx, n))
     return slope, intercept
 
 
-@pytest.mark.parametrize("chunk_size", [7919, 50_000, 10**9])
-def test_streaming_fit_matches_whole_array_no_wrap(chunk_size):
-    # On real (non-wrapping) data, the streaming fit must reproduce the resulting
-    # timestamps to well under one sample (#47).
+def _linregress_timestamp_tolerance(n, sysclock):
+    """Bound (s) on how far timestamps from ``linregress`` can sit from the exact fit.
+
+    ``linregress`` computes ``mean(sysclock)`` by summing float64 casts of the
+    ~1.7e18 ns values in 8192-element buffers whose partial sums are added
+    sequentially, and its co-moments through BLAS ``np.dot``; the rounding error
+    of that mean grows with ``n / 8192`` and shifts the intercept by the same
+    amount. A few float64 ulps cover evaluating ``intercept + slope * x``.
+    """
+    eps = np.finfo(np.float64).eps
+    scale_ns = float(np.max(np.abs(sysclock)))
+    mean_error_ns = eps * scale_ns * (n / 8192 + np.log2(8192) + 2)
+    return mean_error_ns / 1e9 + 4 * np.spacing(scale_ns / 1e9)
+
+
+def _timestamps(slope, intercept, unwrapped):
+    return (intercept + slope * unwrapped.astype(np.float64)) / 1e9
+
+
+@pytest.mark.parametrize("chunk_size", [7919, 50_000, 2**20])
+def test_streaming_fit_is_exact_on_real_data(chunk_size):
+    # On a real recording, the streaming fit equals the exact OLS fit bit for
+    # bit, for any chunking (#47) -- including chunk sizes that split the file
+    # into many pieces.
     io = SpikeGadgetsRawIO(filename=str(data_path / "20230622_sample_01_a1.rec"))
     io.parse_header()
     n = io._raw_memmap.shape[0]
-    counter = np.asarray(io.get_analogsignal_timestamps(0, None))
+    counter = _unwrap_uint32(np.asarray(io.get_analogsignal_timestamps(0, None)))
     sysclock = io.get_sys_clock(0, None)
-    slope_ref, intercept_ref = _whole_array_fit(counter, sysclock)
 
-    slope, intercept = _fit_systime_regression_streaming(
+    fit = _fit_systime_regression_streaming(
         io.get_analogsignal_timestamps, io.get_sys_clock, n, chunk_size
     )
-    unwrapped = _unwrap_uint32(counter).astype(np.float64)
-    ts_ref = (intercept_ref + slope_ref * unwrapped) / 1e9
-    ts = (intercept + slope * unwrapped) / 1e9
-    assert np.max(np.abs(ts - ts_ref)) < 1.0 / 30000  # < one 30 kHz sample
+
+    assert fit == _exact_ols(counter, sysclock)
 
 
 @pytest.mark.parametrize("offset_from_wrap", [-1, 0, 1, 1000])
 def test_streaming_fit_handles_uint32_wrap_across_chunks(offset_from_wrap):
     # Build a counter that wraps partway through; the chunk boundary is placed at
-    # / around the wrap to exercise the cross-chunk unwrap state. The fit must
-    # match regardless of where chunks fall (a missed wrap would be 2**32 off).
+    # / around the wrap to exercise the cross-chunk unwrap state. The fit must be
+    # exact regardless of where chunks fall (a missed wrap would be 2**32 off).
     n = 30_000
     raw = np.arange(n, dtype=np.int64) * 4 + 2**32 - 60_000
     counter = (raw % UINT32_WRAP).astype(np.uint32)
-    unwrapped = _unwrap_uint32(counter).astype(np.float64)
+    unwrapped = _unwrap_uint32(counter)
     sysclock = (123456789 + 33333.6 * unwrapped + np.sin(np.arange(n))).astype(np.int64)
-
-    slope_ref, intercept_ref = _whole_array_fit(counter, sysclock)
     wraps = np.flatnonzero(np.diff(counter.astype(np.int64)) < -(UINT32_WRAP // 2))
     assert wraps.size >= 1  # the test data really does wrap
     chunk_size = max(1, int(wraps[0]) + 1 + offset_from_wrap)
 
-    slope, intercept = _fit_systime_regression_streaming(
+    fit = _fit_systime_regression_streaming(
         lambda a, b: counter[a:b], lambda a, b: sysclock[a:b], n, chunk_size
     )
-    ts_ref = (intercept_ref + slope_ref * unwrapped) / 1e9
-    ts = (intercept + slope * unwrapped) / 1e9
-    assert np.max(np.abs(ts - ts_ref)) < 1.0 / 30000
+
+    assert fit == _exact_ols(unwrapped, sysclock)
+
+
+@pytest.mark.parametrize("n", [50_000, 400_000])
+def test_streaming_fit_matches_linregress_within_its_rounding(n):
+    # linregress is not reproducible bit for bit (float64 means of ~1.7e18 ns
+    # values, BLAS dot products), so the streaming fit can only match it within
+    # linregress's own rounding error, which grows with n. Many small chunks
+    # exercise the cross-chunk accumulation.
+    rng = np.random.default_rng(0)
+    counter = 1_234_567 + np.arange(n, dtype=np.int64)
+    counter[n // 2 :] += 1  # a dropped packet
+    relative = (counter - counter[0]).astype(np.float64)
+    sysclock = (
+        1_718_311_454_983_067_100
+        + np.round(relative * (1e9 / 29_999.7) + rng.normal(0, 3e3, n))
+    ).astype(np.int64)
+    raw_counter = counter.astype(np.uint32)
+
+    fit = _fit_systime_regression_streaming(
+        lambda a, b: raw_counter[a:b], lambda a, b: sysclock[a:b], n, 4096
+    )
+    reference = linregress(counter.astype(np.float64), sysclock)
+
+    difference = _timestamps(*fit, counter) - _timestamps(
+        reference.slope, reference.intercept, counter
+    )
+    assert np.max(np.abs(difference)) <= _linregress_timestamp_tolerance(n, sysclock)
+    assert fit == _exact_ols(counter, sysclock)
+
+
+def test_streaming_fit_rejects_a_constant_counter():
+    counter = np.full(10, 7, dtype=np.uint32)
+    sysclock = np.arange(10, dtype=np.int64)
+    with pytest.raises(ValueError, match="counter value is the same"):
+        _fit_systime_regression_streaming(
+            lambda a, b: counter[a:b], lambda a, b: sysclock[a:b], 10, 3
+        )
 
 
 # --- Fixture for SpikeGadgetsRawIO instance ---
