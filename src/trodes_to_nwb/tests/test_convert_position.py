@@ -652,9 +652,10 @@ def test_add_associated_video_files_non_ptp_two_cameras_one_epoch(non_ptp_sessio
 
 def test_add_associated_video_files_non_ptp_camera_clock_jump(non_ptp_session):
     """A camera clock that jumps 1 s mid-video while the frame count advances
-    by one cannot carry frames from pulse to pulse (1 s is 65.86 frames of the
-    66 Hz camera, so its line would land 0.14 periods from the wrong pulse):
-    raise naming the .cameraHWSync file rather than writing shifted times."""
+    by one (1 s is 65.86 frames of the 66 Hz camera, so the camera clock line
+    would land 0.14 periods from the wrong pulse): the frames after the jump
+    are paired with pulses by count from the last frame before it, so every
+    frame after the timing pause still gets its own pulse."""
     session_dir, metadata, video_dir = non_ptp_session
     stem = GINNY_VIDEOS[1]
     path = session_dir / f"{stem}{HW_SYNC_SUFFIX}"
@@ -664,18 +665,29 @@ def test_add_associated_video_files_non_ptp_camera_clock_jump(non_ptp_session):
     _write_camera_hw_sync(data_path / path.name, path, data)
     with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "r", load_namespaces=True) as io:
         nwbfile = io.read()
-        with pytest.raises(
-            ValueError,
-            match=rf"{stem}{HW_SYNC_SUFFIX}: from frame 48591 to 48592 the camera "
-            r"clock advances 1\.0152 s but the frame count 1 frame",
-        ):
-            add_associated_video_files(
-                nwbfile,
-                metadata,
-                get_file_info(session_dir),
-                str(video_dir),
-                **_non_ptp_kwargs(nwbfile),
-            )
+        add_associated_video_files(
+            nwbfile,
+            metadata,
+            get_file_info(session_dir),
+            str(video_dir),
+            **_non_ptp_kwargs(nwbfile),
+        )
+        timestamps = nwbfile.processing["video_files"]["video"][
+            f"{stem}.h264"
+        ].timestamps
+        pulses = find_camera_dio_channel_per_epoch(
+            nwbfile, *_epoch_interval(nwbfile, 1)
+        )
+    after_gap = np.flatnonzero(np.diff(pulses) > 0.4)[0] + 1
+    raw_count = data["HWframeCount"][:, 0].astype(np.int64)
+    # the first frame after the pause, where the frame counter restarts
+    first = int(np.flatnonzero(np.diff(raw_count) < 0)[0]) + 1
+    count = _unwrap_frame_count(raw_count[first:])
+    assert count[0] == 1
+    pulse_ind = after_gap + count[:-1] - 1  # the last frame has no pulse
+    assert first < len(data) // 2
+    np.testing.assert_array_equal(timestamps[first:-1], pulses[pulse_ind])
+    assert np.all(np.diff(timestamps) > 0)
 
 
 def test_non_ptp_camera_dio_frames_get_their_pulse_times(non_ptp_session):
@@ -2395,16 +2407,24 @@ def _camera_dio_session(
     tmp_path,
     minutes=10.0,
     *,
+    frame_rate=1 / DIO_FRAME_PERIOD,
     restarts=(),
     restart_gap_s=0.6,
     rec_pauses=(),
     time_base_steps=None,
+    split_rec_after_pause=None,
+    counter_restarts_at_split=False,
     drop_fraction=0.0,
+    drop_window=None,
     clock_curvature=0.0,
+    clock_steps=(),
+    hw_resolution_s=None,
+    late_fraction=0.1,
+    spurious_edges=(),
 ):
     """A non-PTP session whose camera DIO channel records the camera's pulses.
 
-    A 29.97 Hz camera exposes N_PRE_PAUSE frames, stops for
+    A `frame_rate` camera exposes N_PRE_PAUSE frames, stops for
     TIMING_PAUSE_GAP_S (the acquisition timing pause; its frame counter
     restarts at 1), then runs for `minutes`. At each of `restarts` (seconds
     after the pause) it restarts acquisition: it stops for `restart_gap_s`
@@ -2412,14 +2432,23 @@ def _camera_dio_session(
     DIO channel at the Trodes counter (30 kHz) of its true time, unless the
     .rec file has no packets then: `rec_pauses` are (start, stop) seconds
     after the pause. The Trodes counter, and so the NWB time base, steps
-    `time_base_steps[i]` seconds forward at the start of pause i. The camera
-    clock is 14 s behind the true time and drifts 10 ms/min, plus
+    `time_base_steps[i]` seconds forward at the start of pause i. If
+    `split_rec_after_pause` is i, the packets after pause i are in a second
+    .rec file of the epoch, whose Trodes counter starts over if
+    `counter_restarts_at_split` (its NWB time runs on). `spurious_edges` are
+    extra rising edges, seconds after the pause, from no exposure.
+
+    The camera clock is 14 s behind the true time and drifts 10 ms/min, plus
     `clock_curvature` (s^-1) times the time since the first frame times the
-    time to the last. `drop_fraction` of the frames after the pause, at
-    random, and then the first two of each run, are dropped on the way to
-    the computer: they have a pulse but no row in the .cameraHWSync file. Frames arrive CAMERA_LAG_S after exposure
-    plus 0-2 ms, 10% of them up to 30 ms later; a frame's PosTimestamp is
-    the Trodes counter at the next 1 ms packet.
+    time to the last; it jumps by `step` from `time` seconds after the pause
+    for each (time, step) of `clock_steps`, and is rounded to
+    `hw_resolution_s` if given. `drop_fraction` of the frames after the
+    pause, at random, and then the first two of each run, and every frame in
+    `drop_window` ((start, stop) seconds after the pause), are dropped on the
+    way to the computer: they have a pulse but no row in the .cameraHWSync
+    file. Frames arrive CAMERA_LAG_S after exposure plus 0-2 ms,
+    `late_fraction` of them up to 30 ms later; a frame's PosTimestamp is the
+    Trodes counter at the next 1 ms packet.
 
     Returns the NWB file (an epoch, the camera device and the DIO channel),
     metadata, session_df, keyword arguments for add_position and
@@ -2428,22 +2457,30 @@ def _camera_dio_session(
     NWB time base (the counter at its true time), and its camera clock.
     """
     rng = np.random.default_rng(261)
-    n_post = int(minutes * 60 / DIO_FRAME_PERIOD)
-    pause_end = T0 + 1 + (N_PRE_PAUSE - 1) * DIO_FRAME_PERIOD + TIMING_PAUSE_GAP_S
-    post = pause_end + np.arange(n_post) * DIO_FRAME_PERIOD
+    period = 1 / frame_rate
+    n_post = int(minutes * 60 / period)
+    pause_end = T0 + 1 + (N_PRE_PAUSE - 1) * period + TIMING_PAUSE_GAP_S
+    post = pause_end + np.arange(n_post) * period
     count = np.arange(1, n_post + 1)
     for restart in restarts:
         first = int(np.searchsorted(post, pause_end + restart))
-        post[first:] += restart_gap_s - DIO_FRAME_PERIOD
+        post[first:] += restart_gap_s - period
         count[first:] = np.arange(1, n_post - first + 1)
-    truth = np.concatenate((T0 + 1 + np.arange(N_PRE_PAUSE) * DIO_FRAME_PERIOD, post))
+    truth = np.concatenate((T0 + 1 + np.arange(N_PRE_PAUSE) * period, post))
     frame_count = np.concatenate((np.arange(1, N_PRE_PAUSE + 1), count))
     pauses = [(pause_end + start, pause_end + stop) for start, stop in rec_pauses]
     steps = time_base_steps or [0.0] * len(pauses)
+    split = None if split_rec_after_pause is None else pauses[split_rec_after_pause][1]
 
     def counter(time):
         step = sum(s * (time >= start) for (start, _), s in zip(pauses, steps))
         return np.round((time - T0 + step) * FS)
+
+    def trodes_timestamp(time):
+        ticks = counter(time)
+        if split is not None and counter_restarts_at_split:
+            ticks = np.where(time >= split, ticks - counter(split), ticks)
+        return (ticks + 1000).astype(np.uint32)
 
     def has_packets(time):
         is_kept = np.ones(np.shape(time), dtype=bool)
@@ -2459,21 +2496,34 @@ def _camera_dio_session(
         + 0.010 * (truth - truth[0]) / 60
         + clock_curvature * (truth - truth[0]) * (truth - truth[-1])
     )
+    for time, step in clock_steps:
+        hw_s += step * (truth >= pause_end + time)
+    if hw_resolution_s is not None:
+        hw_s = np.round(hw_s / hw_resolution_s) * hw_resolution_s
     lag = CAMERA_LAG_S + rng.uniform(0, 0.002, len(truth))
-    is_late = rng.random(len(truth)) < 0.1
+    is_late = rng.random(len(truth)) < late_fraction
     lag[is_late] += rng.uniform(0, 0.030, is_late.sum())
     arrival = np.maximum.accumulate(truth + lag)
     arrival_ticks = np.ceil((arrival - T0) * FS / PACKET_TICKS) * PACKET_TICKS
-    pos = (counter(T0 + arrival_ticks / FS) + 1000).astype(np.uint32)
+    pos = trodes_timestamp(T0 + arrival_ticks / FS)
 
     packet_ticks = np.arange(0, round((arrival[-1] + 1 - T0) * FS), PACKET_TICKS)
     packet_time = T0 + packet_ticks[has_packets(T0 + packet_ticks / FS)] / FS
-    ticks = counter(packet_time)
-    nwb_time = T0 + ticks / FS
-    sample_count = (ticks + 1000).astype(np.uint32)
-    rec_path = str(tmp_path / f"{DIO_STEM}.rec")
+    nwb_time = T0 + counter(packet_time) / FS
+    sample_count = trodes_timestamp(packet_time)
+    in_file = [np.ones(len(packet_time), dtype=bool)]
+    if split is not None:
+        in_file = [packet_time < split, packet_time >= split]
+    rec_paths = [
+        str(tmp_path / f"{DIO_STEM}{suffix}.rec")
+        for suffix in ("", "_b")[: len(in_file)]
+    ]
     rec_clock = _fake_rec_clock(
-        {rec_path: (sample_count, packet_time)}, regression=nwb_time
+        {
+            path: (sample_count[is_in], packet_time[is_in])
+            for path, is_in in zip(rec_paths, in_file)
+        },
+        regression=nwb_time,
     )
 
     keep = np.ones(len(truth), dtype=bool)
@@ -2481,6 +2531,10 @@ def _camera_dio_session(
     if drop_fraction:
         run_start = N_PRE_PAUSE + np.flatnonzero(count == 1)
         keep[np.concatenate((run_start, run_start + 1))] = False
+    if drop_window is not None:
+        keep &= (truth < pause_end + drop_window[0]) | (
+            truth >= pause_end + drop_window[1]
+        )
     camera_path = tmp_path / f"{DIO_STEM}.1{HW_SYNC_SUFFIX}"
     _write_camera_hw_sync(
         data_path / SAMPLE_HW_SYNC[1],
@@ -2506,18 +2560,10 @@ def _camera_dio_session(
     session_df = pd.DataFrame(
         {
             "epoch": 1,
-            "file_extension": [
-                ".rec",
-                ".cameraHWSync",
-                ".videoPositionTracking",
-                ".h264",
-            ],
-            "full_path": [
-                rec_path,
-                str(camera_path),
-                str(tracking_path),
-                str(video_path),
-            ],
+            "file_extension": [".rec"] * len(rec_paths)
+            + [".cameraHWSync", ".videoPositionTracking", ".h264"],
+            "full_path": rec_paths
+            + [str(camera_path), str(tracking_path), str(video_path)],
         }
     )
     metadata = {
@@ -2532,7 +2578,14 @@ def _camera_dio_session(
     nwbfile.create_device(name="camera_device 0")
     nwbfile.create_processing_module(name="behavior", description="behavior")
     events = BehavioralEvents(name="behavioral_events")
-    rising = pulse[~np.isnan(pulse)]
+    rising = np.sort(
+        np.concatenate(
+            (
+                pulse[~np.isnan(pulse)],
+                T0 + counter(pause_end + np.asarray(spurious_edges, dtype=float)) / FS,
+            )
+        )
+    )
     events.add_timeseries(
         TimeSeries(
             name="camera ticks",
@@ -2774,6 +2827,188 @@ def test_non_ptp_camera_dio_time_base_step_raises(tmp_path, n_periods, match):
         add_position(nwbfile, metadata, session_df, **kwargs)
 
 
+# SC127 20250923 04_r2: 32.885 ms frames whose one-frame camera clock steps
+# have a median of 32.8779 ms, and a 99.61 s (3,029 frame) delivery gap
+LONG_GAP_PERIOD = 0.032885
+
+
+def test_frame_count_runs_fitted_period():
+    """The frame period is fitted to the camera clock against the frame count,
+    not taken as the median one-frame step: with the camera clock rounded to
+    0.1 ms, the median step is 32.9 ms, 15 us off, which over a 3,029-frame
+    delivery gap adds up to 45 ms, more than half a frame period, and would
+    look like a camera clock step."""
+    count = np.concatenate((np.arange(1, 5001), np.arange(8030, 13001)))
+    hw = np.round((count - 1) * LONG_GAP_PERIOD / 1e-4) * 1e-4
+    assert np.median(np.diff(hw)[np.diff(count) == 1]) == pytest.approx(0.0329)
+    run, unwrapped, frame_period, is_clock_step = _frame_count_runs(count, hw, "a")
+    assert frame_period == pytest.approx(LONG_GAP_PERIOD, abs=1e-7)
+    np.testing.assert_array_equal(run, 0)
+    np.testing.assert_array_equal(unwrapped, count)
+    assert not is_clock_step.any()
+
+
+def test_non_ptp_camera_dio_long_delivery_gap(tmp_path):
+    """Like SC127 20250923 04_r2: no frame reaches the computer for 99.6 s
+    (their pulses are recorded) and the camera clock is rounded to 0.1 ms:
+    the camera clock is not taken to step across the gap, and every frame
+    gets its pulse."""
+    session = _camera_dio_session(
+        tmp_path,
+        frame_rate=1 / LONG_GAP_PERIOD,
+        drop_window=(200.0, 299.6),
+        hw_resolution_s=1e-4,
+    )
+    _, _, _, _, pulse, exposure, _ = session
+    _, times, frame_ind = _time_camera_dio_session(tmp_path, session)
+    _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind)
+
+
+@pytest.mark.parametrize("step_s", [1.5, -0.7])
+def test_non_ptp_camera_dio_camera_clock_step(tmp_path, step_s):
+    """Like SC157 20261015 03_r2: the camera clock jumps 1.5 s (or back
+    0.7 s) for one frame count within an acquisition run. Frames are paired
+    with pulses by count from the last matched frame before the jump, and the
+    camera clock line starts over there: every frame gets its pulse."""
+    session = _camera_dio_session(tmp_path, clock_steps=[(200.0, step_s)])
+    _, _, _, _, pulse, exposure, _ = session
+    _, times, frame_ind = _time_camera_dio_session(tmp_path, session)
+    _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind)
+
+
+def test_non_ptp_camera_dio_camera_clock_step_in_rec_pause_raises(tmp_path):
+    """The camera clock jumps 1.5 s during a .rec pause: the pulses of the
+    frames exposed during the pause are missing, so the frames after the
+    jump can be paired with pulses neither by count nor on the camera clock
+    line. Raise naming the file and frames."""
+    session = _camera_dio_session(
+        tmp_path, rec_pauses=[(120.0, 124.0)], clock_steps=[(122.0, 1.5)]
+    )
+    nwbfile, metadata, session_df, kwargs, *_ = session
+    with pytest.raises(
+        ValueError,
+        match=rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: the camera clock steps from frame "
+        r"\d+ to \d+ \(\+1\.500 s against the frame count\), and a camera DIO "
+        r"pulse is missing between frame \d+, the last frame matched to a "
+        r"pulse before it, and the step",
+    ):
+        add_position(nwbfile, metadata, session_df, **kwargs)
+
+
+@pytest.mark.parametrize("restart", [True, False])
+def test_non_ptp_camera_dio_short_stretch_after_rec_pause(tmp_path, restart):
+    """Like SC100 20250529 08_r4: after a 40.34 s .rec pause, during which no
+    frame reaches the computer, the pulses are 0.4 frame periods off the
+    camera clock line, and an extra edge follows the first pulse by 22 ms.
+    With the camera restarting acquisition 7 frames later, those 7 frames
+    (bounded by the pause and the end of their run) are not trusted: none
+    gets a pulse, the spurious edge included, and they are timed on the line
+    and listed as fallback, while the frames before the pause and after the
+    restart get their pulses. Without the restart, the stretch is long and
+    raises."""
+    pause = (100.0, 140.34)
+    session = _camera_dio_session(
+        tmp_path,
+        rec_pauses=[pause],
+        time_base_steps=[0.4 * DIO_FRAME_PERIOD],
+        drop_window=pause,
+        restarts=(pause[1] + 7 * DIO_FRAME_PERIOD,) if restart else (),
+        spurious_edges=(pause[1] + 0.4 * DIO_FRAME_PERIOD + 0.022,),
+    )
+    nwbfile, metadata, session_df, kwargs, pulse, exposure, _ = session
+    if not restart:
+        with pytest.raises(
+            ValueError,
+            match=rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: frame \d+'s camera DIO pulse "
+            r"is \+13\.\d ms from the time its camera clock predicts",
+        ):
+            add_position(nwbfile, metadata, session_df, **kwargs)
+        return
+    rising = np.asarray(
+        nwbfile.processing["behavior"]["behavioral_events"]["camera ticks"].timestamps
+    )[::2]
+    spurious = np.setdiff1d(rising, pulse)
+    assert len(spurious) == 1
+    camera_timing, times, frame_ind = _time_camera_dio_session(tmp_path, session)
+    # the frames between the .rec pause and the restart
+    _, rec_pause, restart_gap = np.flatnonzero(np.diff(exposure) > 0.3)
+    stretch = np.arange(rec_pause + 1, restart_gap + 1)
+    assert len(stretch) == 7
+    timing = camera_timing[session_df.full_path.iloc[1]]
+    assert list(timing.fallback_runs.start_frame) == [stretch[0]]
+    assert list(timing.fallback_runs.stop_frame) == [stretch[-1]]
+    assert list(timing.fallback_runs.reason) == ["no_dio_pulse"]
+    assert not np.isin(times, spurious).any()
+    error = times[stretch] - exposure[stretch]
+    print(f"stretch frames {error.min() * 1e3:+.1f} to {error.max() * 1e3:+.1f} ms")
+    assert np.max(np.abs(error)) < DIO_FRAME_PERIOD / 2
+    is_other = np.ones(len(times), dtype=bool)
+    is_other[:N_PRE_PAUSE] = False
+    is_other[stretch] = False
+    np.testing.assert_array_equal(times[is_other], pulse[is_other])
+
+
+def test_non_ptp_camera_dio_short_stretches_latency_noise(tmp_path):
+    """Like SC57 20240507: 94 .rec pauses leaving short stretches of pulses
+    between them (here 0.35 s, 10-23 frames, of a 65.6 Hz camera, the
+    fastest non-PTP camera in the lab's data), with half the frames
+    delivered up to 30 ms late (more than on lab data, where the medians of
+    SC57's 11-14 frame stretches vary by +-3 ms). The median arrival latency
+    of such a stretch varies by up to 8.9 ms, more than half the 15.2 ms
+    frame period, so it cannot tell a shift of whole frame periods: short
+    stretches are not compared, and every frame gets its pulse."""
+    rec_pauses = [(10.0 + 0.6 * k, 10.25 + 0.6 * k) for k in range(94)]
+    session = _camera_dio_session(
+        tmp_path,
+        minutes=2.0,
+        frame_rate=65.6,
+        rec_pauses=rec_pauses,
+        late_fraction=0.5,
+    )
+    _, _, _, _, pulse, exposure, _ = session
+    _, times, frame_ind = _time_camera_dio_session(tmp_path, session)
+    _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind)
+
+
+def test_non_ptp_camera_dio_epoch_split_across_rec_files(tmp_path):
+    """An epoch recorded in two .rec files, 5 s apart, while the camera runs
+    on (one acquisition run across both), with the Trodes counter running on
+    in the second file: every frame with a pulse gets it, and the frames
+    exposed between the files are fallback."""
+    session = _camera_dio_session(
+        tmp_path,
+        rec_pauses=[(200.0, 205.0)],
+        split_rec_after_pause=0,
+    )
+    _, _, session_df, _, pulse, exposure, _ = session
+    assert (session_df.file_extension == ".rec").sum() == 2
+    camera_timing, times, frame_ind = _time_camera_dio_session(tmp_path, session)
+    _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind)
+    timing = camera_timing[session_df.full_path.iloc[2]]
+    assert len(timing.fallback_runs) == 1
+
+
+def test_non_ptp_camera_dio_split_rec_counter_restart_raises(tmp_path):
+    """As above, but the Trodes counter starts over in the second .rec file:
+    a frame's PosTimestamp could then be a packet of either file, so its
+    arrival time, which anchors the frames to the pulses, is unknown. Raise
+    naming the file rather than fail in np.digitize."""
+    session = _camera_dio_session(
+        tmp_path,
+        rec_pauses=[(200.0, 205.0)],
+        split_rec_after_pause=0,
+        counter_restarts_at_split=True,
+    )
+    nwbfile, metadata, session_df, kwargs, *_ = session
+    with pytest.raises(
+        ValueError,
+        match=rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: the Trodes counter decreases at 1 "
+        r"packet\(s\) of the epoch .* \(an epoch split across .rec files whose "
+        "counter starts over\\)",
+    ):
+        add_position(nwbfile, metadata, session_df, **kwargs)
+
+
 def test_frame_count_runs_wrap_or_restart():
     """The 16-bit frame counter wraps from 65535 to 1 within a run (the camera
     clock advances one frame period), and restarts at 1 in a new run (the
@@ -2784,7 +3019,7 @@ def test_frame_count_runs_wrap_or_restart():
     hw = np.concatenate(
         (np.arange(11) * period, 10 * period + 0.6 + np.arange(3) * period)
     )
-    run, unwrapped, frame_period = _frame_count_runs(count, hw, "a")
+    run, unwrapped, frame_period, _ = _frame_count_runs(count, hw, "a")
     np.testing.assert_array_equal(run, [0] * 11 + [1] * 3)
     np.testing.assert_array_equal(
         unwrapped, np.concatenate((np.arange(65530, 65541), np.arange(1, 4)))
@@ -2792,7 +3027,7 @@ def test_frame_count_runs_wrap_or_restart():
     assert frame_period == pytest.approx(period)
     # a restart from 40000, not 65535: still a new run
     count[:6] = np.arange(39995, 40001)
-    run, unwrapped, _ = _frame_count_runs(
+    run, unwrapped, _, _ = _frame_count_runs(
         count, hw + np.where(np.arange(14) > 5, 0.6, 0), "a"
     )
     np.testing.assert_array_equal(run, [0] * 6 + [1] * 5 + [2] * 3)
