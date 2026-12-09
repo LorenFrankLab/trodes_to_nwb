@@ -357,6 +357,26 @@ def test_add_tasks_different_camera_counts_persist(tmp_path):
     _assert_tasks_round_trip(metadata, tmp_path / "tasks_two_cameras.nwb")
 
 
+def test_add_tasks_all_empty_camera_id_persists(tmp_path):
+    """The schema allows ``camera_id: []``. When every task has no camera the
+    ragged column holds no values, so its dtype must be set explicitly."""
+    metadata_path = data_path / "20230622_sample_metadata.yml"
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    for task in metadata["tasks"]:
+        task["camera_id"] = []
+    _assert_tasks_round_trip(metadata, tmp_path / "tasks_empty_camera_id.nwb")
+
+
+def test_add_tasks_all_empty_task_epochs_persists(tmp_path):
+    """The schema allows ``task_epochs: []``. When every task has no epochs the
+    ragged column holds no values, so its dtype must be set explicitly."""
+    metadata_path = data_path / "20230622_sample_metadata.yml"
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    for task in metadata["tasks"]:
+        task["task_epochs"] = []
+    _assert_tasks_round_trip(metadata, tmp_path / "tasks_empty_task_epochs.nwb")
+
+
 def test_add_tasks_empty_writes(tmp_path):
     """``tasks`` is optional metadata (schema default ``[]``, no ``minItems``).
     With zero tasks there are no rows to write, and an empty DynamicTable cannot

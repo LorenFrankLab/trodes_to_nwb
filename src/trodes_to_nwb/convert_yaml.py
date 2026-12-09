@@ -9,6 +9,7 @@ from copy import deepcopy
 from datetime import datetime
 from xml.etree import ElementTree
 
+import numpy as np
 import pandas as pd
 import yaml
 from dateutil.tz import tzutc
@@ -421,6 +422,13 @@ def add_tasks(nwbfile: NWBFile, metadata: dict) -> None:
             camera_id=[int(camera_id) for camera_id in task_metadata["camera_id"]],
             task_epochs=[int(epoch) for epoch in task_metadata["task_epochs"]],
             task_environment=task_metadata["task_environment"],
+        )
+    # The schema allows empty camera_id / task_epochs lists. If every task's list
+    # is empty, the ragged column has no values to infer a dtype from and cannot
+    # be written, so give both columns an explicit integer dtype.
+    for column in ("camera_id", "task_epochs"):
+        tasks_table[column].target.transform(
+            lambda data: np.asarray(data, dtype=np.int64)
         )
     nwbfile.processing["tasks"].add(tasks_table)
 
