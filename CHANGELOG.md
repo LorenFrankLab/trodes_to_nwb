@@ -8,6 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Unwrap the uint32 Trodes timestamp counter so sysClock-regressed timestamps stay correct past its ~39.77 h wrap, including in split iterators #169
 
 ### Optogenetics
 

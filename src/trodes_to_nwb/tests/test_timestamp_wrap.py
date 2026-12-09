@@ -11,6 +11,7 @@ fit across a wrap, and -- the subtle part -- that a post-wrap *partial* iterator
 import numpy as np
 import pytest
 
+from trodes_to_nwb import convert_ephys
 from trodes_to_nwb.spike_gadgets_raw_io import (
     InsertedMemmap,
     UINT32_WRAP,
@@ -89,6 +90,7 @@ def _make_io(raw, systime_ns, global_offset=0, params=None):
     # get_regressed_systime drives its streaming fit from _raw_memmap.shape[0]
     # (#47); for a real IO that equals the counter length, so mirror it here.
     io._raw_memmap = np.empty((len(raw), 0), dtype=np.uint8)
+    io.interpolate_dropped_packets = False
 
     def _ts(i_start, i_stop):
         stop = len(raw) if i_stop is None else i_stop
@@ -120,14 +122,12 @@ def test_full_file_regression_recovers_monotonic_time_across_wrap():
 
     assert np.all(np.diff(out) > 0), "regressed time must be monotonic across the wrap"
     np.testing.assert_allclose(out, expected, rtol=0, atol=1e-6)
-    # a wrap was recorded for partial iterators to use
-    assert list(io.regressed_systime_parameters["wrap_sample_indices"]) == [500]
 
 
 def test_partial_after_wrap_lands_on_same_axis_as_full():
     raw, systime_ns, expected = _wrapping_session()
     full = _make_io(raw, systime_ns)
-    full.get_regressed_systime(0, None)  # fit; populates wrap_sample_indices
+    full.get_regressed_systime(0, None)  # fit
 
     # a partial iterator covering a post-wrap sub-range [600, 800) inherits the
     # fitted params and reads only its (small, post-wrap) raw counter values
@@ -202,7 +202,6 @@ def test_multi_packet_drop_warns_and_is_not_interpolated():
         ts = io.get_regressed_systime(0, None)  # triggers the interpolation resolve
 
     assert list(io.interpolate_index) == []  # no single drops -> nothing inserted
-    assert list(io.regressed_systime_parameters["wrap_sample_indices"]) == []
     assert len(ts) == n  # the gap is NOT padded
     assert np.all(np.diff(ts) > 0)  # still strictly increasing
     # timestamps track the actual (gappy) counter, so the gap shows as a jump
@@ -225,23 +224,18 @@ def test_wrap_with_surrounding_gap_unwraps_to_monotonic_time():
         ts = io.get_regressed_systime(0, None)
 
     assert np.all(np.diff(ts) > 0)  # monotonic across the wrap-with-gap
-    assert len(io.regressed_systime_parameters["wrap_sample_indices"]) == 1
     expected = (1.7e18 + (1e9 / FS) * unwrapped_global) / 1e9
     np.testing.assert_allclose(ts, expected, rtol=0, atol=1e-6)
 
 
-def test_partial_offset_translates_to_post_interpolation_axis():
-    # A dropped-packet insertion BEFORE a uint32 wrap shifts the wrap onto the
-    # post-interpolation axis. A post-wrap partial inherits those (post-interp)
-    # wrap indices but its start_index is a pre-interpolation index; if the offset
-    # is not translated, prior_wraps is undercounted and the partial lands ~39.77 h
-    # off (one missed wrap). (#47 -- pre-existing interpolation x split x wrap bug.)
+def test_post_wrap_partial_after_drops_matches_full_file():
+    # Dropped-packet insertions BEFORE a uint32 wrap put the full file's rows on
+    # the post-interpolation axis, while a partial's start_index is a raw
+    # (pre-interpolation) row. A post-wrap partial must still count the prior
+    # wrap and match the full file exactly, not land ~39.77 h off.
     io = _synthetic_drop_before_wrap_io()
     full_ts = io.get_regressed_systime(0, None)
     assert np.all(np.diff(full_ts) > 0)  # monotonic across the drops and the wrap
-    # the wrap sits one sample later than its pre-interp index 300 (one insertion
-    # of the 5 drops is... all 5 are before it -> +5)
-    assert list(io.regressed_systime_parameters["wrap_sample_indices"]) == [305]
 
     start, stop = 302, 400  # a post-wrap partial; no drops in [start, stop)
     partial = SpikeGadgetsRawIOPartial(io, start_index=start, stop_index=stop)
@@ -306,14 +300,13 @@ def test_non_wrapping_session_is_unchanged():
     out = io.get_regressed_systime(0, None)
 
     np.testing.assert_allclose(out, true / FS, rtol=0, atol=1e-9)
-    assert list(io.regressed_systime_parameters["wrap_sample_indices"]) == []
 
 
 def _fit_then_partial(raw, systime_ns, start, stop):
     """Fit on the full recording, then read a [start, stop) partial that inherits
     the fit (mirrors how split iterators are created)."""
     full = _make_io(raw, systime_ns)
-    full.get_regressed_systime(0, None)  # fit; populates wrap_sample_indices
+    full.get_regressed_systime(0, None)  # fit
     partial = _make_io(
         raw[start:stop],
         systime_ns[start:stop],  # unused once params are set, kept aligned
@@ -332,30 +325,155 @@ def test_partial_straddling_the_wrap():
 
 
 def test_partial_starting_exactly_on_the_wrap():
-    # start == wrap_sample_index (500): the single case that distinguishes
-    # searchsorted side="right" (correct) from side="left" (off by one wrap).
+    # start == the first post-wrap sample (500): the boundary case for counting
+    # the wraps before a partial (off by one wrap if counted as pre-wrap).
     raw, systime_ns, expected = _wrapping_session()
     out = _fit_then_partial(raw, systime_ns, 500, 700)
     np.testing.assert_allclose(out, expected[500:700], rtol=0, atol=1e-6)
 
 
-def _multi_wrap_session(n=300):
-    # large per-sample step so the counter wraps several times within n samples
-    step = UINT32_WRAP // 100
-    true = np.arange(n, dtype=np.int64) * step
+def test_multi_wrap_full_file():
+    # large per-sample step so the counter wraps several times within 300 samples
+    true = np.arange(300, dtype=np.int64) * (UINT32_WRAP // 100)
+    raw = (true % UINT32_WRAP).astype(np.uint32)
+    assert np.count_nonzero(np.diff(raw.astype(np.int64)) < 0) >= 2
+    io = _make_io(raw, true.astype(np.float64) * 1e9 / FS)
+
+    out = io.get_regressed_systime(0, None)
+
+    assert np.all(np.diff(out) > 0)
+    np.testing.assert_allclose(out, true / FS, rtol=0, atol=1e-6)
+
+
+def test_partial_after_multiple_wraps():
+    # A recording past two wraps (> 2**33 samples) is too large to build, but a
+    # partial only reads its own rows and inherits the fit. Fit on the first
+    # 1000 samples (time is exactly linear in the counter, so the fit is that of
+    # the whole recording), then read a partial starting 2 wraps + 1000 samples in.
+    # The sysclock is int64 ns (as on disk) with an integer ns-per-tick, so it is
+    # exactly linear and the 2-wrap extrapolation stays exact.
+    ns_per_tick = 33_333
+    first_counter = UINT32_WRAP - 500
+    fit_counter = first_counter + np.arange(1000, dtype=np.int64)
+    full = _make_io(
+        (fit_counter % UINT32_WRAP).astype(np.uint32),
+        fit_counter * ns_per_tick,
+    )
+    full.get_regressed_systime(0, None)  # fit
+
+    start = 2 * UINT32_WRAP + 1000
+    partial_counter = first_counter + start + np.arange(200, dtype=np.int64)
+    partial = _make_io(
+        (partial_counter % UINT32_WRAP).astype(np.uint32),
+        partial_counter * ns_per_tick,
+        global_offset=start,
+        params=full.regressed_systime_parameters,
+    )
+
+    out = partial.get_regressed_systime(0, None)
+
+    np.testing.assert_allclose(
+        out, partial_counter * ns_per_tick / 1e9, rtol=0, atol=1e-6
+    )
+
+
+def test_partial_after_wrap_with_large_counter_gap():
+    # A 2**30-tick (~9.9 h) gap in the counter before the wrap: the counter at a
+    # partial's first row is 2**30 ahead of anchor + row. Prior wraps are still
+    # counted correctly because the gap is < 2**31 ticks.
+    n, gap_at, wrap_at = 1000, 100, 500
+    rows = np.arange(n, dtype=np.int64)
+    true = rows + np.where(rows >= gap_at, 2**30, 0)
+    true += UINT32_WRAP - true[wrap_at]
     raw = (true % UINT32_WRAP).astype(np.uint32)
     systime_ns = true.astype(np.float64) * 1e9 / FS
-    return raw, systime_ns, true / FS
+
+    out = _fit_then_partial(raw, systime_ns, 600, 800)
+
+    np.testing.assert_allclose(out, true[600:800] / FS, rtol=0, atol=1e-6)
 
 
-def test_multi_wrap_full_and_partial():
-    raw, systime_ns, expected = _multi_wrap_session()  # ~2 wraps within the file
-    full = _make_io(raw, systime_ns)
-    out_full = full.get_regressed_systime(0, None)
-    assert np.all(np.diff(out_full) > 0)
-    np.testing.assert_allclose(out_full, expected, rtol=0, atol=1e-6)
-    assert len(full.regressed_systime_parameters["wrap_sample_indices"]) >= 2
+# --------------------------------------------------------------------------- #
+# End to end: synthetic wrapping .rec through RecFileDataChunkIterator
+# --------------------------------------------------------------------------- #
+SAMPLE_REC = data_path / "20230622_sample_01_a1.rec"
+SYS_CLOCK_START_NS = 1_687_474_800_000_000_000  # an arbitrary 2023 epoch time
+N_PACKETS = 1_500
+SPLIT_SIZE = 500  # partial iterators start at raw rows 0, 500, 1000
+DROPPED_ROWS = [100, 200, 300]  # single dropped packet just before these rows
+WRAP_ROW = 998  # first raw row after the uint32 counter wraps
 
-    # a partial after several wraps (prior_wraps == 2) must land on the same axis
-    out = _fit_then_partial(raw, systime_ns, 250, 300)
-    np.testing.assert_allclose(out, expected[250:300], rtol=0, atol=1e-6)
+
+def _write_synthetic_rec(path, true_counter):
+    """Copy the sample .rec's header and first ``len(true_counter)`` packets to
+    ``path``, overwriting each packet's uint32 Trodes timestamp with
+    ``true_counter % 2**32`` and its int64 sysClock (ns) with a clock exactly
+    linear in ``true_counter``."""
+    io = SpikeGadgetsRawIO(filename=str(SAMPLE_REC))
+    io.parse_header()
+    packet_size = io._raw_memmap.shape[1]
+    n_packets = true_counter.size
+    with open(SAMPLE_REC, "rb") as f:
+        while b"</Configuration>" not in f.readline():
+            pass
+        header_size = f.tell()
+        f.seek(0)
+        content = bytearray(f.read(header_size + n_packets * packet_size))
+    packets = np.frombuffer(content, dtype=np.uint8, offset=header_size).reshape(
+        n_packets, packet_size
+    )
+    ts_byte, sys_byte = io._timestamp_byte, io.sysClock_byte
+    packets[:, ts_byte : ts_byte + 4] = (
+        (true_counter % UINT32_WRAP).astype("<u4").view(np.uint8).reshape(-1, 4)
+    )
+    packets[:, sys_byte : sys_byte + 8] = (
+        _sys_clock_ns(true_counter).astype("<i8").view(np.uint8).reshape(-1, 8)
+    )
+    path.write_bytes(content)
+
+
+def _sys_clock_ns(counter):
+    return SYS_CLOCK_START_NS + (counter * 1_000_000_000) // int(FS)
+
+
+@pytest.mark.skipif(not SAMPLE_REC.exists(), reason="sample .rec not available")
+@pytest.mark.parametrize("interpolate_dropped_packets", [True, False])
+def test_split_iterator_with_dropped_packets_before_wrap(
+    tmp_path, monkeypatch, interpolate_dropped_packets
+):
+    # k single dropped packets before the wrap make the full file's interpolated
+    # row index of the wrap (WRAP_ROW + k) differ from its raw row (WRAP_ROW).
+    # A split boundary at raw row 1000 lies in [WRAP_ROW, WRAP_ROW + k): the
+    # partial starting there is entirely post-wrap and must be unwrapped as such.
+    k = len(DROPPED_ROWS)
+    assert WRAP_ROW <= 2 * SPLIT_SIZE < WRAP_ROW + k
+    steps = np.ones(N_PACKETS, dtype=np.int64)
+    steps[0] = 0
+    steps[DROPPED_ROWS] = 2
+    true_counter = np.cumsum(steps)
+    true_counter += UINT32_WRAP - true_counter[WRAP_ROW]
+    rec = tmp_path / "wrap.rec"
+    _write_synthetic_rec(rec, true_counter)
+
+    if interpolate_dropped_packets:
+        # each single dropped packet is filled with an interpolated sample
+        drop_index = np.asarray(DROPPED_ROWS)
+        true_counter = np.insert(true_counter, drop_index, true_counter[drop_index] - 1)
+    expected = _sys_clock_ns(true_counter) / 1e9
+
+    def timestamps(max_iterator_size):
+        monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+        iterator = convert_ephys.RecFileDataChunkIterator(
+            [str(rec)],
+            interpolate_dropped_packets=interpolate_dropped_packets,
+            stream_id="trodes",
+        )
+        return len(iterator.neo_io), iterator.timestamps
+
+    n_unsplit, unsplit = timestamps(N_PACKETS)
+    n_split, split = timestamps(SPLIT_SIZE)
+
+    assert (n_unsplit, n_split) == (1, 3)
+    np.testing.assert_allclose(unsplit, expected, rtol=0, atol=1e-5)
+    assert np.all(np.diff(split) > 0)
+    np.testing.assert_array_equal(split, unsplit)
