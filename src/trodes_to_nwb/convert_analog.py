@@ -102,19 +102,19 @@ SENSOR_TYPE_CONFIG: dict[str, SensorConfig] = {
     ),
     "magnetometer": SensorConfig(
         conversion=1.0,  # no calibrated magnetometer scaling is defined
-        unit="unspecified",
+        unit="N/A",
         description="Headstage magnetometer",
         pattern=r"(?:Headstage_)?Mag[XYZ]$",
     ),
     "analog_input": SensorConfig(
         conversion=1.0,  # raw counts; no counts->volts factor is defined
-        unit="unspecified",
+        unit="N/A",
         description="ECU analog input",
         pattern=r"(?:ECU_)?Ain\d+$",
     ),
     "analog_output": SensorConfig(
         conversion=1.0,  # raw counts; no counts->volts factor is defined
-        unit="unspecified",
+        unit="N/A",
         description="ECU analog output",
         pattern=r"(?:ECU_)?Aout\d+$",
     ),
@@ -123,7 +123,7 @@ SENSOR_TYPE_CONFIG: dict[str, SensorConfig] = {
     # unambiguous: "analog_input" is always the full-rate ECU stream.
     "controller_analog_input": SensorConfig(
         conversion=1.0,  # raw counts; no counts->volts factor is defined
-        unit="unspecified",
+        unit="N/A",
         description="Controller analog input",
         pattern=r"Controller_Ain\d+$",
     ),
@@ -132,7 +132,7 @@ SENSOR_TYPE_CONFIG: dict[str, SensorConfig] = {
 # Used for channels matching no pattern (pattern=None marks the catch-all).
 _OTHER_CONFIG = SensorConfig(
     conversion=1.0,
-    unit="unspecified",
+    unit="N/A",
     description="Uncategorized analog channel",
 )
 
@@ -221,7 +221,7 @@ class _AnalogChannelSubsetIterator(GenericDataChunkIterator):
 def _warn_other_channels(channel_names: list[str], logger: logging.Logger) -> None:
     logger.warning(
         "Analog channels matched no known sensor pattern and are stored raw "
-        "(unit='unspecified') under acquisition['other']: %s",
+        "(unit='N/A') under acquisition['other']: %s",
         channel_names,
     )
 

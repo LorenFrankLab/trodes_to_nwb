@@ -20,9 +20,9 @@
   convention) via each `TimeSeries.conversion` factor; the native sensor scale
   (±2 g, ±2000 deg/s) is noted in each stream's description. Stored values are
   raw int16 and `ts.data[:]` returns raw counts — multiply by `ts.conversion`
-  to get the SI value. Magnetometer, ECU `analog_input`/`analog_output`, and
-  `other` streams have no calibrated conversion and remain `unit="unspecified"`
-  (raw counts, conversion 1.0). #19
+  to get the SI value. Magnetometer, ECU `analog_input`/`analog_output`,
+  `controller_analog_input` and `other` streams have no calibrated conversion
+  and use `unit="N/A"` (raw counts, conversion 1.0), as the DIO streams do. #19
 - Headstage IMU channel names are matched with or without the `Headstage_`
   prefix, so both modern (`Headstage_AccelX`) and bare Trodes (`AccelX`,
   `GyroX`, `MagX`) channel ids categorize correctly. ECU analog channels are

@@ -449,20 +449,38 @@ def test_analog_subset_iterator_rejects_bad_columns():
         convert_analog._AnalogChannelSubsetIterator(fake, [0, 5])
 
 
-def test_magnetometer_and_other_units(monkeypatch):
-    """Magnetometer and 'other' streams carry conversion 1.0 / unit 'unspecified'."""
-    ecu_ids = ["Mystery_Chan"]
+def test_unscaled_streams_units(monkeypatch):
+    """Streams without a physical scaling carry conversion 1.0 and unit 'N/A'.
+
+    'N/A' matches the DIO TimeSeries written by convert_dios.
+    """
+    ecu_ids = ["ECU_Ain1", "ECU_Aout1", "Mystery_Chan"]
     mag = ["Headstage_MagX", "Headstage_MagY", "Headstage_MagZ"]
-    combined = np.zeros((10, len(ecu_ids) + len(mag)), dtype=np.int16)
-    decimated = {tuple(mag): (np.ones((3, 3), dtype=np.int16), np.array([1, 4, 7]))}
+    controller = ["Controller_Ain1"]
+    combined = np.zeros((10, len(ecu_ids)), dtype=np.int16)
+    decimated = {
+        tuple(mag): (np.ones((3, 3), dtype=np.int16), np.array([1, 4, 7])),
+        tuple(controller): (np.ones((2, 1), dtype=np.int16), np.array([2, 5])),
+    }
     _patch_analog_source(
-        monkeypatch, ecu_ids, mag, combined, np.arange(10, dtype=float), decimated
+        monkeypatch,
+        ecu_ids,
+        mag + controller,
+        combined,
+        np.arange(10, dtype=float),
+        decimated,
     )
     nwbfile = _make_minimal_nwbfile()
     add_analog_data(nwbfile, ["fake.rec"])
-    for name in ("magnetometer", "other"):
+    for name in (
+        "analog_input",
+        "analog_output",
+        "other",
+        "magnetometer",
+        "controller_analog_input",
+    ):
         assert nwbfile.acquisition[name].conversion == 1.0
-        assert nwbfile.acquisition[name].unit == "unspecified"
+        assert nwbfile.acquisition[name].unit == "N/A"
 
 
 def test_disabled_sensor_omitted_and_logged(monkeypatch, caplog):
