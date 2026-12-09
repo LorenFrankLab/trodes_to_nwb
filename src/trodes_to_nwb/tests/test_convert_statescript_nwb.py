@@ -234,9 +234,9 @@ def test_add_statescript_multi_epoch():
     assert np.isfinite(table_df["timestamp_sync"]).all()
 
 
-def test_add_statescript_comment_only_log_does_not_abort(tmp_path):
-    """A comment-only / empty log must be skipped, not crash the conversion, even
-    when DIO alignment is requested (regression: KeyError on empty events)."""
+def test_add_statescript_comment_only_log_adds_no_rows(tmp_path):
+    """A log with only comments and blank lines is valid (a script was loaded but
+    no event happened): its epoch adds no rows and the conversion goes on."""
     empty_log = tmp_path / "20230622_sample_09_a1.stateScriptLog"
     empty_log.write_text("# only a comment\n\n# another comment\n")
 
@@ -246,27 +246,25 @@ def test_add_statescript_comment_only_log_does_not_abort(tmp_path):
     )
 
     table_df = _statescript_df(nwbfile)
-    # only the real epoch made it in; the comment-only epoch was skipped
     assert set(table_df["epoch"]) == {1}
 
 
-def test_add_statescript_missing_file_skips_epoch(caplog):
-    """An unreadable/missing log is logged and skipped, not fatal."""
-    import logging
-    from pathlib import Path
-
-    nwbfile = _nwb_with_dios()
-    session_df = _session_df(
-        (1, SAMPLE_LOG),
-        (1, SAMPLE_REC),
-        (9, Path("/nonexistent/does_not_exist.stateScriptLog")),
+def test_add_statescript_unreadable_file_raises():
+    """A log that cannot be read stops the conversion, naming the file."""
+    missing = "/nonexistent/20230622_sample_09_a1.stateScriptLog"
+    session_df = pd.DataFrame(
+        [
+            {
+                "epoch": 1,
+                "file_extension": ".stateScriptLog",
+                "full_path": str(SAMPLE_LOG),
+            },
+            {"epoch": 1, "file_extension": ".rec", "full_path": str(SAMPLE_REC)},
+            {"epoch": 9, "file_extension": ".stateScriptLog", "full_path": missing},
+        ]
     )
-    with caplog.at_level(logging.ERROR, logger="convert"):
-        add_statescript(nwbfile, session_df)  # must not raise
-
-    table_df = _statescript_df(nwbfile)
-    assert set(table_df["epoch"]) == {1}
-    assert "failed to read/parse" in caplog.text
+    with pytest.raises(FileNotFoundError, match=missing):
+        add_statescript(_nwb_with_dios(), session_df)
 
 
 def test_add_statescript_without_dio_state_lines_writes(tmp_path):

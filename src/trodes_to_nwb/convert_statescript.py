@@ -957,17 +957,7 @@ def add_statescript(nwbfile: NWBFile, session_df: pd.DataFrame) -> None:
     for _, file_row in statescript_rows.sort_values("epoch").iterrows():
         epoch = int(file_row["epoch"])
         log_path = file_row["full_path"]
-        # Parsing an optional auxiliary file must not abort the whole conversion:
-        # degrade to "this epoch missing" on an unreadable/unparseable log.
-        try:
-            processor = StateScriptLogProcessor.from_file(log_path)
-            events_df = processor.get_events_dataframe()
-        except (OSError, UnicodeDecodeError, pd.errors.ParserError) as err:
-            logger.error(
-                f"StateScript epoch {epoch}: failed to read/parse "
-                f"{log_path}: {err}; skipping this epoch."
-            )
-            continue
+        events_df = StateScriptLogProcessor.from_file(log_path).get_events_dataframe()
 
         if events_df.empty:
             logger.warning(
