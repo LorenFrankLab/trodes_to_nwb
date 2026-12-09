@@ -353,7 +353,9 @@ def _create_nwb(
         metadata, reconfig_header.find("SpikeConfiguration")
     )
     ref_electrode_map = make_ref_electrode_map(
-        metadata, reconfig_header.find("SpikeConfiguration")
+        metadata,
+        reconfig_header.find("SpikeConfiguration"),
+        header_path=header_reconfig_path or rec_filepaths[0],
     )
     logger.info("CREATING METADATA ENTRIES")
     # make the nwbfile with the basic entries

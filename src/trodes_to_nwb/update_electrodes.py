@@ -142,7 +142,9 @@ def build_electrodes_from_config(
     ------
     ValueError
         If the corrected configuration does not assign a unique hwChan to every
-        electrode (hwChan must be a unique key for the remap to be well-defined).
+        electrode (hwChan must be a unique key for the remap to be well-defined),
+        or an ntrode's reference (``refNTrodeID``/``refChan``) cannot be
+        resolved to an electrode.
 
     Notes
     -----
@@ -158,7 +160,7 @@ def build_electrodes_from_config(
 
     hw_channel_map = convert_rec_header.make_hw_channel_map(metadata, spike_config)
     ref_electrode_map = convert_rec_header.make_ref_electrode_map(
-        metadata, spike_config
+        metadata, spike_config, header_path=trodesconf_path
     )
 
     tmp_nwbfile = NWBFile(
