@@ -342,3 +342,16 @@ def test_add_statescript_without_dio_state_lines_writes(tmp_path):
         for column in ("active_DIO_inputs", "active_DIO_outputs"):
             assert table[column].target.data.dtype == np.int64
             assert [len(row) for row in table[column][:]] == [0, 0, 0]
+
+
+def test_add_statescript_drops_isolated_garbage_line(tmp_path):
+    """An isolated out-of-sequence line is dropped; the other events convert."""
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_text(
+        "1722349 DOWN 2\n1722349 0 4\n3288466688 0 128\n1722379 UP 2\n1722379 2 4\n"
+    )
+    nwbfile = _empty_nwb()
+    add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
+    table_df = _statescript_df(nwbfile)
+    assert table_df["line_num"].tolist() == [1, 2, 4, 5]
+    assert np.isfinite(table_df["timestamp_sync"]).all()

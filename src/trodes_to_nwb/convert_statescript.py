@@ -91,6 +91,13 @@ logger = logging.getLogger("convert")
 # minutes to hours; 1 s separates the two with a wide margin either way.
 _MAX_EXTRAPOLATION_SECONDS = 1.0
 
+# Largest step (ms) between consecutive timestamped log lines that is part of
+# the normal sequence when the time goes backwards, and the tolerance for an
+# isolated out-of-sequence line. In real logs back-steps are 1-10 ms (66% of
+# logs have some), while garbage lines and counter wraps jump by 2.3e9-3.3e9 ms
+# and ~1.4e8 ms.
+_MAX_TIME_STEP_MS = 1000
+
 # Trodes timestamp ticks per StateScript log millisecond. A fixed 30, not
 # sampling_rate / 1000: in a scan of real logs paired with their .rec, ms x 30
 # put 2,148 of 2,181 logs within 1 s of the recorded range, and all 460
@@ -610,7 +617,9 @@ class StateScriptLogProcessor:
         ------
         ValueError
             If a line matches none of the known formats (see the module
-            docstring), naming the source and the line number.
+            docstring), naming the source and the line number, or if the log
+            time decreases by more than `_MAX_TIME_STEP_MS` (see
+            `_check_time_sequence`).
         """
         lines = self.log_content.splitlines()
         raw_events = [
@@ -626,8 +635,68 @@ class StateScriptLogProcessor:
                     "'Executing trigger function <n>', 'Error: ...', ...) or "
                     "'<timestamp_ms> <fields...>'."
                 )
+        self._check_time_sequence(raw_events)
         self.raw_events = raw_events
         return self.raw_events
+
+    def _check_time_sequence(self, raw_events: List[Dict[str, Any]]) -> None:
+        """Drop isolated garbage timestamps and reject large time decreases.
+
+        Consecutive timestamped lines may step back by a few ms (common in real
+        logs) or forward by any amount (pauses). A line whose time differs from
+        the previous timestamped line by more than `_MAX_TIME_STEP_MS`, while
+        the next timestamped line is within `_MAX_TIME_STEP_MS` of the previous
+        one (and not of the odd line), is an isolated garbage line such as
+        ``3288466688 0 128`` between ``267400 ...`` and ``267458 0 0``: its
+        type is set to 'dropped_outlier' and a warning names the file, line
+        number and text. Any other decrease of more than `_MAX_TIME_STEP_MS`
+        (e.g. the uint32 Trodes counter wrapping, after which the log stays
+        low) raises.
+
+        Parameters
+        ----------
+        raw_events : List[Dict[str, Any]]
+            Parsed lines, in file order; modified in place.
+
+        Raises
+        ------
+        ValueError
+            If the log time decreases by more than `_MAX_TIME_STEP_MS` and the
+            line is not an isolated outlier, naming the source, both line
+            numbers and both times.
+        """
+        timed = [event for event in raw_events if event["timestamp"] is not None]
+        previous = None
+        for i, event in enumerate(timed):
+            if previous is not None:
+                time, previous_time = event["timestamp"], previous["timestamp"]
+                if abs(time - previous_time) > _MAX_TIME_STEP_MS:
+                    next_time = (
+                        timed[i + 1]["timestamp"] if i + 1 < len(timed) else None
+                    )
+                    if (
+                        next_time is not None
+                        and abs(next_time - previous_time) <= _MAX_TIME_STEP_MS
+                        and abs(next_time - time) > _MAX_TIME_STEP_MS
+                    ):
+                        logger.warning(
+                            f"StateScript log ({self.source_description}), line "
+                            f"{event['line_num']}: dropping out-of-sequence line "
+                            f"{event['raw_line']!r} (time {time} ms between "
+                            f"{previous_time} and {next_time} ms)."
+                        )
+                        event["type"] = "dropped_outlier"
+                        continue
+                    if time < previous_time:
+                        raise ValueError(
+                            f"StateScript log ({self.source_description}): the time "
+                            f"drops from {previous_time} ms (line "
+                            f"{previous['line_num']}) to {time} ms (line "
+                            f"{event['line_num']}) and does not return. A counter "
+                            "wrap within a recording is not supported (#169); "
+                            "otherwise the log is corrupt."
+                        )
+            previous = event
 
     def get_events_dataframe(
         self,
@@ -641,8 +710,9 @@ class StateScriptLogProcessor:
         ----------
         exclude_non_events : bool, optional
             If True (default), lines that are not events ('comment_or_empty',
-            'controller_message') are excluded from the DataFrame. If False, all
-            entries from `raw_events` are included (useful for debugging parsing).
+            'controller_message', 'dropped_outlier') are excluded from the
+            DataFrame. If False, all entries from `raw_events` are included
+            (useful for debugging parsing).
         exclude_int_int : bool, optional
             If True, lines parsed as 'ts_int_int' are excluded from
             the DataFrame. These are often used for DIO state changes and may not
@@ -679,7 +749,11 @@ class StateScriptLogProcessor:
         # Determine which event types to filter out
         exclude_types = []
         if exclude_non_events:
-            exclude_types += ["comment_or_empty", "controller_message"]
+            exclude_types += [
+                "comment_or_empty",
+                "controller_message",
+                "dropped_outlier",
+            ]
         if exclude_int_int:
             exclude_types += ["ts_int_int"]
 

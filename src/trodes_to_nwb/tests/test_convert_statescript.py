@@ -572,3 +572,40 @@ def test_from_file_complete_line_without_timestamp_raises(tmp_path):
     log.write_bytes(b"# script\n 0 8\n100 1 0\n")
     with pytest.raises(ValueError, match="line 2"):
         StateScriptLogProcessor.from_file(log).get_events_dataframe()
+
+
+@pytest.mark.parametrize("position", ["middle", "second_to_last"])
+def test_isolated_out_of_sequence_line_is_dropped(caplog, position):
+    """A garbage time between two in-sequence neighbours is dropped with a
+    warning; the other events (including small back-steps) are kept."""
+    import logging
+
+    lines = ["267400 UP 1", "267405 1 0", "267402 counter = 3", "267458 0 0"]
+    garbage = "3288466688 0 128"
+    at = 2 if position == "middle" else len(lines) - 1
+    lines.insert(at, garbage)
+    processor = StateScriptLogProcessor("\n".join(lines) + "\n", "from string")
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        df = processor.get_events_dataframe()
+    assert df["trodes_timestamp"].tolist() == [267400, 267405, 267402, 267458]
+    assert garbage not in df["raw_line"].tolist()
+    assert f"line {at + 1}" in caplog.text
+    assert repr(garbage) in caplog.text
+
+
+def test_time_drop_that_stays_low_raises():
+    """A drop of ~2**32/30 ms that stays low (a counter wrap) is not an isolated
+    outlier and raises, naming both lines and times."""
+    log = "143165540 UP 1\n143165547 1 0\n19 DOWN 1\n25 0 0\n"
+    with pytest.raises(ValueError) as excinfo:
+        StateScriptLogProcessor(log, "from string").get_events_dataframe()
+    message = str(excinfo.value)
+    assert "143165547 ms (line 2)" in message
+    assert "19 ms (line 3)" in message
+    assert "#169" in message
+
+
+def test_forward_jumps_and_small_back_steps_are_kept():
+    log = "1000 UP 1\n1003 1 0\n998 DOWN 1\n500000 UP 1\n500010 1 0\n"
+    df = StateScriptLogProcessor(log, "from string").get_events_dataframe()
+    assert df["trodes_timestamp"].tolist() == [1000, 1003, 998, 500000, 500010]
