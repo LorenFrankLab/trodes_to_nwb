@@ -8,6 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Remove the unrelated `ffmpeg` PyPI dependency (it never provided the ffmpeg executable); `create_nwbs(convert_video=True)` now raises `FileNotFoundError` before any conversion if `ffmpeg` is not on `PATH` #232
 
 ### Optogenetics
 

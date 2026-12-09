@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
@@ -414,3 +415,14 @@ def test_check_file_timing_parses_header():
         MockRawIO.return_value = mock_io
         check_file_timing(["file.rec"], logger=setup_logger("test", "test.log"))
         mock_io.parse_header.assert_called_once()
+
+
+def test_create_nwbs_convert_video_without_ffmpeg_raises_before_conversion(mocker):
+    mocker.patch("shutil.which", return_value=None)
+    mocker.patch(
+        "trodes_to_nwb.convert.get_file_info",
+        side_effect=AssertionError("files were scanned before checking for ffmpeg"),
+    )
+
+    with pytest.raises(FileNotFoundError, match="ffmpeg"):
+        create_nwbs(path=data_path, output_dir=str(data_path), convert_video=True)

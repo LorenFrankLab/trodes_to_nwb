@@ -7,6 +7,7 @@ and final NWB file writing and validation.
 
 import logging
 from pathlib import Path
+import shutil
 
 import nwbinspector
 import pandas as pd
@@ -213,7 +214,8 @@ def create_nwbs(
     video_directory : str, optional
         Directory containing the video files, by default "".
     convert_video : bool, optional
-        Whether to convert the video files, by default False.
+        Whether to convert the video files, by default False. Requires the
+        ``ffmpeg`` executable on ``PATH``; this is checked before any conversion.
     fs_gui_dir : str, optional
         Optional alternative directory to find optogenetic files, by default "".
     n_workers : int, optional
@@ -228,7 +230,19 @@ def create_nwbs(
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
 
+    Raises
+    ------
+    FileNotFoundError
+        If ``convert_video`` is True and the ``ffmpeg`` executable is not found.
+
     """
+
+    if convert_video and shutil.which("ffmpeg") is None:
+        raise FileNotFoundError(
+            "convert_video=True requires the ffmpeg executable, but it was not "
+            "found on PATH. Install ffmpeg (e.g. `conda install -c conda-forge "
+            "ffmpeg`) or pass convert_video=False."
+        )
 
     if not isinstance(path, Path):
         path = Path(path)

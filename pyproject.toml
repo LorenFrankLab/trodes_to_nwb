@@ -31,7 +31,6 @@ dependencies = [
     "pyyaml",
     "neo>=0.13.4",
     "dask[complete]",
-    "ffmpeg",
     "jsonschema<4.21.0",
 ]
 dynamic = ["version"]
