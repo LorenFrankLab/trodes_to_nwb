@@ -42,7 +42,7 @@ dynamic = ["version"]
 
 [project.optional-dependencies]
 test = ["pytest", "pytest-cov", "pytest-mock"]
-dev = ["black", "pytest", "pytest-cov", "pytest-mock", "mypy", "ruff"]
+dev = ["black", "pytest", "pytest-cov", "pytest-mock", "mypy", "ruff", "psutil"]
 lint = ["black", "ruff", "mypy"]
 docs = ["sphinx", "sphinx-rtd-theme", "myst-parser"]
 
