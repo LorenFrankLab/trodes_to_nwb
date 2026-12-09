@@ -132,7 +132,7 @@ def validate_metadata_references(
     - electrode group ids are unique;
     - unless ``behavior_only``, every electrode group has at least one
       ``ntrode_electrode_group_channel_map`` entry (an unmapped group otherwise
-      fails later, in the yaml/header ntrode check or with a ``NoneType`` error
+      fails later, in the yaml/header ntrode check or with a bare ``KeyError``
       in ``add_electrode_groups``), and every ntrode map entry references an
       electrode group that exists;
     - ``ntrode_id`` values are unique;

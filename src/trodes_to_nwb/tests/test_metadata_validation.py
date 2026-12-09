@@ -36,7 +36,7 @@ def test_validate_metadata_references_consistent_is_empty():
 def test_validate_metadata_references_unmapped_and_dangling_electrode_groups():
     metadata = _reference_metadata()
     # point one ntrode entry at a nonexistent group -> dangling ref AND leaves
-    # electrode group 1 with no map entry (the NoneType-crash case).
+    # electrode group 1 with no map entry.
     metadata["ntrode_electrode_group_channel_map"][1]["electrode_group_id"] = 99
     errors = validate_metadata_references(metadata)
     assert any("not defined in electrode_groups" in e and "99" in e for e in errors)
