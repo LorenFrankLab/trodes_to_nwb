@@ -25,7 +25,7 @@
 | Cmaera ID | names device (device name = "camera_device {Camera ID}") | typically a number| _str_|
 | Meters Per Pixel | file.devices[device_name].meters_per_pixel ||_float_|
 | Manufacturer | file.devices[device_name].manufacturer ||_str_|
-| model | file.devices[device_name].model | model of this camera|_str_|
+| model | file.devices[device_name].model.name | model of this camera. Replaced by the model in the `Camera_name` that newer Trodes versions write into the camera's `.videoTimeStamps`/`.cameraHWSync` files, which also fills `serial_number` (Vimba driver only) and `description`|_str_|
 | lens | file.devices[device_name].len | info about lens in this camera |_str_|
 | Camera Name | file.devices[device_name].camera_name |name of this camera| _str_|
 |__Tasks__|

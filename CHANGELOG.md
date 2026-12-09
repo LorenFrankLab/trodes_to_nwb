@@ -9,6 +9,7 @@
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
 - Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
+- Camera devices take their model, and serial number where Trodes records it, from the `Camera_name` setting in the `.videoTimeStamps`/`.cameraHWSync` files; the full string is kept in the device description. Conversion raises if one `camera_id` maps to videos from different cameras.
 
 ### Optogenetics
 

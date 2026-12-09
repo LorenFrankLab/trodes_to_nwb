@@ -8,6 +8,7 @@ from pynwb.behavior import Position
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import (
+    get_trodes_camera_names,
     add_position,
     convert_datafile_to_pandas,
     correct_timestamps_for_camera_to_mcu_lag,
@@ -357,3 +358,70 @@ def test_add_position_non_ptp():
                         validated = True
                         break
             assert validated, f"Could not find matching series for {series}"
+
+
+def _write_camera_file(path, camera_name=None):
+    lines = ["<Start settings>", "Clock rate: 30000"]
+    if camera_name is not None:
+        lines.append(f"Camera_name: {camera_name}")
+    lines.append("<End settings>")
+    path.write_bytes(("\n".join(lines) + "\n").encode() + b"\x00\x01binary")
+    return str(path)
+
+
+def _video_metadata(*videos):
+    return {
+        "associated_video_files": [
+            {"name": name, "camera_id": camera_id, "task_epochs": [epoch]}
+            for epoch, (name, camera_id) in enumerate(videos, start=1)
+        ]
+    }
+
+
+def test_get_trodes_camera_names(tmp_path):
+    session_df = pd.DataFrame(
+        {
+            "full_path": [
+                _write_camera_file(
+                    tmp_path / "20250101_rat_01_s1.1.videoTimeStamps", "Cam A (1)"
+                ),
+                _write_camera_file(
+                    tmp_path / "20250101_rat_01_s1.1.videoTimeStamps.cameraHWSync",
+                    "Cam A (1)",
+                ),
+                # second epoch, same camera: only the HWSync file exists
+                _write_camera_file(
+                    tmp_path / "20250101_rat_02_r1.1.videoTimeStamps.cameraHWSync",
+                    "Cam A (1)",
+                ),
+                # older Trodes: no Camera_name line
+                _write_camera_file(tmp_path / "20250101_rat_03_s2.1.videoTimeStamps"),
+            ]
+        }
+    )
+    metadata = _video_metadata(
+        ("20250101_rat_01_s1.1.h264", 0),
+        ("20250101_rat_02_r1.1.h264", 0),
+        ("20250101_rat_03_s2.1.h264", 1),
+    )
+    assert get_trodes_camera_names(metadata, session_df) == {0: "Cam A (1)"}
+
+
+def test_get_trodes_camera_names_conflict_raises(tmp_path):
+    session_df = pd.DataFrame(
+        {
+            "full_path": [
+                _write_camera_file(
+                    tmp_path / "20250101_rat_01_s1.1.videoTimeStamps", "Cam A (1)"
+                ),
+                _write_camera_file(
+                    tmp_path / "20250101_rat_02_r1.1.videoTimeStamps", "Cam B (2)"
+                ),
+            ]
+        }
+    )
+    metadata = _video_metadata(
+        ("20250101_rat_01_s1.1.h264", 0), ("20250101_rat_02_r1.1.h264", 0)
+    )
+    with pytest.raises(ValueError, match=r"camera_id 0.*Cam A \(1\).*Cam B \(2\)"):
+        get_trodes_camera_names(metadata, session_df)

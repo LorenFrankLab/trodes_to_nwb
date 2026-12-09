@@ -5,6 +5,7 @@ from datetime import datetime
 
 from hdmf.common.table import DynamicTable, VectorData
 from ndx_franklab_novela import CameraDevice, Probe, Shank, ShanksElectrode
+import pytest
 from pynwb.file import ProcessingModule, Subject
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
@@ -63,6 +64,58 @@ def test_camera_creation():
     assert cameras[name].model.name == "model1"
     assert cameras[name].lens == "lens1"
     assert cameras[name].model.manufacturer == "Allied Vision"
+
+
+@pytest.mark.parametrize(
+    "camera_name, expected",
+    [
+        # PvAPI: "<model> (<UniqueId>)"; the UniqueId is not the label serial
+        ("Manta G-158C (5099802)", ("Manta G-158C", None)),
+        # Vimba: "Allied Vision <modelName> <serialNumber>"
+        (
+            "Allied Vision Manta G-158C (E0022756) 50-0503429241",
+            ("Manta G-158C (E0022756)", "50-0503429241"),
+        ),
+        # any other backend (e.g. a webcam description): not parsed
+        ("FaceTime HD Camera", (None, None)),
+    ],
+)
+def test_parse_trodes_camera_name(camera_name, expected):
+    assert convert_yaml.parse_trodes_camera_name(camera_name) == expected
+
+
+def test_camera_creation_with_trodes_camera_names(caplog):
+    metadata_path = data_path / "20230622_sample_metadata.yml"
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    nwb_file = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    trodes_camera_names = {0: "Allied Vision Manta G-158C (E0022756) 50-0503429241"}
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        convert_yaml.add_cameras(nwb_file, metadata, trodes_camera_names)
+
+    camera = nwb_file.devices["camera_device 0"]
+    assert camera.model.name == "Manta G-158C (E0022756)"
+    assert camera.model.manufacturer == "Allied Vision"
+    assert camera.serial_number == "50-0503429241"
+    assert trodes_camera_names[0] in camera.description
+    assert "model1" in caplog.text  # YAML model was overridden
+
+    # camera 1 has no Trodes camera name: YAML values only
+    camera = nwb_file.devices["camera_device 1"]
+    assert camera.model.name == metadata["cameras"][1]["model"]
+    assert camera.serial_number is None
+    assert camera.description is None
+
+
+def test_camera_creation_pvapi_name_keeps_unique_id_out_of_serial():
+    metadata_path = data_path / "20230622_sample_metadata.yml"
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    nwb_file = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    convert_yaml.add_cameras(nwb_file, metadata, {0: "Manta G-158C (5099802)"})
+
+    camera = nwb_file.devices["camera_device 0"]
+    assert camera.model.name == "Manta G-158C"
+    assert camera.serial_number is None
+    assert "Manta G-158C (5099802)" in camera.description
 
 
 def test_acq_device_creation():
