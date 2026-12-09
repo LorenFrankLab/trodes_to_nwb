@@ -640,13 +640,15 @@ def test_produce_ephys_channel_ids():
     assert "hw_channels_recorded must be provided" in str(excinfo.value)
 
 
-def _write_minimal_rec(path, extra_available):
+def _write_minimal_rec(path, extra_available, extra_first=False):
     """Write a tiny .rec for testing the available-device packet layout.
 
     Always includes a 2-byte, available Controller_DIO device. An optional 4-byte
     "Extra" device's availability is parametrized (``"0"``, ``"1"``, or ``None``
-    to omit it). numChannels=0 and an empty SpikeConfiguration keep the ephys
-    path out of the way. Parses cleanly with no real binary data.
+    to omit it). If ``extra_first`` is True, the Extra device is listed before
+    Controller_DIO (so it precedes it in the packet layout); otherwise after.
+    numChannels=0 and an empty SpikeConfiguration keep the ephys path out of the
+    way. Parses cleanly with no real binary data.
     """
     if extra_available is None:
         extra_block = ""
@@ -660,10 +662,11 @@ def _write_minimal_rec(path, extra_available):
         "<Configuration>"
         '<GlobalConfiguration systemTimeAtCreation="1700000000000" timestampAtCreation="0"/>'
         '<HardwareConfiguration samplingRate="30000" numChannels="0">'
+        f"{extra_block if extra_first else ''}"
         '<Device name="Controller_DIO" numBytes="2" available="1">'
         '<Channel id="Din1" dataType="digital" startByte="0" bit="0"/>'
         "</Device>"
-        f"{extra_block}"
+        f"{'' if extra_first else extra_block}"
         "</HardwareConfiguration>"
         '<SpikeConfiguration chanPerChip="32"></SpikeConfiguration>'
         "</Configuration>"
@@ -691,6 +694,33 @@ def test_parse_header_skips_unavailable_devices(tmp_path):
     assert unavail._timestamp_byte == 3
     # an unavailable device is equivalent to the device being absent entirely
     assert unavail._timestamp_byte == absent._timestamp_byte
+
+
+def test_parse_header_unavailable_device_before_available_one(tmp_path):
+    # Extra (4 bytes) is listed BEFORE Controller_DIO (2 bytes), so whether
+    # Extra is counted decides where Controller_DIO's bytes start: at
+    # 1 (sync) + 4 = 5 if Extra is available, at 1 if it is not. Its Din1
+    # channel (startByte 0) is read from that byte.
+    avail = _write_minimal_rec(tmp_path / "avail.rec", "1", extra_first=True)
+    unavail = _write_minimal_rec(tmp_path / "unavail.rec", "0", extra_first=True)
+    absent = _write_minimal_rec(tmp_path / "absent.rec", None, extra_first=True)
+
+    def din1_byte(io):
+        stream = "Controller_DIO_digital"
+        idx = io._mask_channels_ids[stream].index("Din1")
+        return int(np.flatnonzero(io._mask_channels_bytes[stream][idx])[0])
+
+    assert din1_byte(avail) == 5
+    assert avail._timestamp_byte == 7
+    assert "Extra_digital" in avail.header["signal_streams"]["id"]
+
+    for io in (unavail, absent):
+        assert din1_byte(io) == 1
+        assert io._timestamp_byte == 3
+        assert list(io.header["signal_streams"]["id"]) == ["Controller_DIO_digital"]
+        assert list(io._mask_channels_ids["Controller_DIO_digital"]) == ["Din1"]
+        assert "Extra_digital" not in io._mask_channels_ids
+        assert list(io.header["signal_channels"]["id"]) == ["Din1"]
 
 
 def test_partial_iterator_handles_missing_multiplex_device(tmp_path):
