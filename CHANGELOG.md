@@ -14,6 +14,7 @@
   folder, or an epoch with no `.rec` file) previously got another epoch's
   times, or failed with an `IndexError`. An epoch with no row now raises a
   `ValueError` naming the epoch and the file it came from. #222
+- Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
 
 ### Optogenetics
 
