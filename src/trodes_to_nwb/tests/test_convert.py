@@ -1,14 +1,17 @@
+import logging
 import os
 import shutil
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from pynwb import NWBHDF5IO
+from pynwb import NWBHDF5IO, NWBFile, TimeSeries
 
 from unittest.mock import MagicMock
 
 from trodes_to_nwb.convert import (
+    _inspect_nwb,
     check_file_timing,
     create_nwbs,
     get_included_device_metadata_paths,
@@ -134,6 +137,33 @@ def test_convert_full_with_inspector_error(mocker):
     os.remove(output_file_path)
     os.remove(output_report_path)
     shutil.rmtree(video_directory)
+
+
+def test_inspect_nwb_skips_regular_timestamps_check(tmp_path, capsys):
+    """The memory-heavy check_regular_timestamps is skipped; other checks still run."""
+    nwbfile = NWBFile(
+        session_description="test",
+        identifier="test",
+        session_start_time=datetime(2023, 6, 22).astimezone(),
+    )  # no Subject -> CRITICAL check_subject_exists
+    nwbfile.add_acquisition(
+        TimeSeries(
+            name="regular",
+            data=np.arange(10.0),
+            unit="m",
+            timestamps=np.arange(10) / 30.0,  # regular -> check_regular_timestamps
+        )
+    )
+    nwbfile_path = tmp_path / "test.nwb"
+    with NWBHDF5IO(nwbfile_path, "w") as io:
+        io.write(nwbfile)
+
+    _inspect_nwb(nwbfile_path, logging.getLogger(__name__))
+
+    report = (tmp_path / "test_nwbinspector_report.txt").read_text()
+    assert "check_regular_timestamps" not in report
+    assert "Importance.CRITICAL: check_subject_exists" in report
+    assert "critical errors:" in capsys.readouterr().out
 
 
 def check_module_entries(test, reference):
