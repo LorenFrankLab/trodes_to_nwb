@@ -13,8 +13,7 @@ import pynwb
 from pynwb import NWBFile
 
 from trodes_to_nwb import convert_rec_header
-from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, concatenate_systime
-from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 
 DEFAULT_CHUNK_TIME_DIM = 16384
 DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
@@ -23,8 +22,10 @@ DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
 def _get_ecu_analog_channel_ids(rec_file_path: str) -> list[str]:
     """Returns the ordered list of ECU analog channel IDs from the rec file header.
 
-    Returns an empty list when the recording has no ECU device (e.g. a
-    headstage-only file), rather than raising.
+    Raises
+    ------
+    ValueError
+        If the rec file header has no ECU device.
     """
     root = convert_rec_header.read_header(rec_file_path)
     hconf = root.find("HardwareConfiguration")
@@ -34,7 +35,10 @@ def _get_ecu_analog_channel_ids(rec_file_path: str) -> list[str]:
             ecu_conf = conf
             break
     if ecu_conf is None:
-        return []
+        raise ValueError(
+            f"{rec_file_path}: the rec header has no ECU device; analog conversion "
+            "requires one."
+        )
     return [
         channel.attrib["id"]
         for channel in ecu_conf
@@ -244,27 +248,6 @@ def _unique_acquisition_name(
     return name
 
 
-def _open_headstage_only_sources(
-    rec_file_path: list[str], timestamps: np.ndarray | None
-) -> tuple[list, list[int], np.ndarray]:
-    """Open rec readers directly for files with multiplexed sensors but no ECU.
-
-    Returns ``(neo_ios, n_time, timestamps)`` providing the same handful of
-    attributes ``add_analog_data`` would otherwise read off a
-    ``RecFileDataChunkIterator`` (the readers, per-file packet counts, and the
-    shared timestamps vector), without requiring an ``ECU_analog`` stream.
-    Timestamps are derived (when not supplied) with the same clock-source rule
-    the iterator uses, via :func:`concatenate_systime`.
-    """
-    neo_ios = [SpikeGadgetsRawIO(filename=path) for path in rec_file_path]
-    for io in neo_ios:
-        io.parse_header()
-    n_time = [io._raw_memmap.shape[0] for io in neo_ios]
-    if timestamps is None:
-        timestamps = concatenate_systime(neo_ios)
-    return neo_ios, n_time, timestamps
-
-
 def add_analog_data(
     nwbfile: NWBFile,
     rec_file_path: list[str],
@@ -294,8 +277,7 @@ def add_analog_data(
     Every sensor type is written as its own ``TimeSeries`` in
     ``nwbfile.acquisition`` with the physical unit and scaling carried by
     ``TimeSeries.conversion``. Channels matching no known pattern go to an
-    ``"other"`` stream and are logged at WARNING. Files with no ECU device
-    (headstage-only recordings) write only the multiplexed sensor streams.
+    ``"other"`` stream and are logged at WARNING.
 
     Parameters
     ----------
@@ -315,70 +297,56 @@ def add_analog_data(
     ecu_analog_ids = _get_ecu_analog_channel_ids(rec_file_path[0])
 
     # ECU analog inputs and multiplexed headstage sensors are read through
-    # different paths. Build the continuous-rate ECU iterator only when ECU analog
-    # channels exist (headstage-only files have none); the multiplexed sensors are
-    # read straight off the rec readers either way. The ECU iterator is built with
-    # include_multiplexed=False so reading the physical ECU columns never
-    # materializes the whole-file sample-and-held multiplexed array.
-    rec_dci = None
-    if ecu_analog_ids:
-        rec_dci = RecFileDataChunkIterator(
-            rec_file_path,
-            nwb_hw_channel_order=ecu_analog_ids,
-            stream_id="ECU_analog",
-            is_analog=True,
-            timestamps=timestamps,
-            behavior_only=behavior_only,
-            include_multiplexed=False,
-        )
-        neo_ios = rec_dci.neo_io
-        n_time = rec_dci.n_time
-        shared_timestamps = rec_dci.timestamps
-    else:
-        neo_ios, n_time, shared_timestamps = _open_headstage_only_sources(
-            rec_file_path, timestamps
-        )
-
+    # different paths, but share the ECU iterator's readers (including its
+    # large-file split), per-file packet counts and timestamps. The iterator is
+    # built with include_multiplexed=False so reading the physical ECU columns
+    # never materializes the whole-file sample-and-held multiplexed array.
+    rec_dci = RecFileDataChunkIterator(
+        rec_file_path,
+        nwb_hw_channel_order=ecu_analog_ids,
+        stream_id="ECU_analog",
+        is_analog=True,
+        timestamps=timestamps,
+        behavior_only=behavior_only,
+        include_multiplexed=False,
+    )
+    neo_ios = rec_dci.neo_io
+    n_time = rec_dci.n_time
+    shared_timestamps = rec_dci.timestamps
     multiplexed_ids = list(neo_ios[0].multiplexed_channel_xml.keys())
-    if not ecu_analog_ids and not multiplexed_ids:
-        logger.info(
-            "No analog channels found in %s; skipping analog data.", rec_file_path[0]
-        )
-        return
 
     # --- ECU analog inputs: continuous, lazy, full acquisition rate ---
-    if ecu_analog_ids:
-        chunk_time_dim = min(DEFAULT_CHUNK_TIME_DIM, rec_dci.maxshape[0])
-        # shared_timestamps is rec_dci.timestamps here; all ECU streams link to it
-        ecu_column = {name: index for index, name in enumerate(ecu_analog_ids)}
-        first_ecu_ts = None
-        for sensor_type, channel_names in _categorize_sensor_channels(
-            ecu_analog_ids
-        ).items():
-            config = SENSOR_TYPE_CONFIG.get(sensor_type, _OTHER_CONFIG)
-            if sensor_type == "other":
-                _warn_other_channels(channel_names, logger)
-            column_indices = [ecu_column[name] for name in channel_names]
-            data_io = H5DataIO(
-                _AnalogChannelSubsetIterator(rec_dci, column_indices),
-                chunks=(
-                    chunk_time_dim,
-                    min(len(column_indices), DEFAULT_CHUNK_MAX_CHANNEL_DIM),
-                ),
-            )
-            ts = pynwb.TimeSeries(
-                name=_unique_acquisition_name(nwbfile, sensor_type, logger),
-                description=f"{config.description}: {', '.join(channel_names)}",
-                data=data_io,
-                unit=config.unit,
-                conversion=config.conversion,
-                timestamps=(
-                    first_ecu_ts if first_ecu_ts is not None else shared_timestamps
-                ),
-            )
-            nwbfile.add_acquisition(ts)
-            if first_ecu_ts is None:
-                first_ecu_ts = ts
+    chunk_time_dim = min(DEFAULT_CHUNK_TIME_DIM, rec_dci.maxshape[0])
+    # all ECU streams link to the first one's copy of shared_timestamps
+    ecu_column = {name: index for index, name in enumerate(ecu_analog_ids)}
+    first_ecu_ts = None
+    for sensor_type, channel_names in _categorize_sensor_channels(
+        ecu_analog_ids
+    ).items():
+        config = SENSOR_TYPE_CONFIG.get(sensor_type, _OTHER_CONFIG)
+        if sensor_type == "other":
+            _warn_other_channels(channel_names, logger)
+        column_indices = [ecu_column[name] for name in channel_names]
+        data_io = H5DataIO(
+            _AnalogChannelSubsetIterator(rec_dci, column_indices),
+            chunks=(
+                chunk_time_dim,
+                min(len(column_indices), DEFAULT_CHUNK_MAX_CHANNEL_DIM),
+            ),
+        )
+        ts = pynwb.TimeSeries(
+            name=_unique_acquisition_name(nwbfile, sensor_type, logger),
+            description=f"{config.description}: {', '.join(channel_names)}",
+            data=data_io,
+            unit=config.unit,
+            conversion=config.conversion,
+            timestamps=(
+                first_ecu_ts if first_ecu_ts is not None else shared_timestamps
+            ),
+        )
+        nwbfile.add_acquisition(ts)
+        if first_ecu_ts is None:
+            first_ecu_ts = ts
 
     # --- Headstage multiplexed sensors: decimate sample-and-hold to true rate ---
     if multiplexed_ids:
@@ -537,8 +505,7 @@ def get_analog_channel_names(header: ElementTree) -> list[str]:
     Returns
     -------
     list[str]
-        List of the names of the analog channels in the rec file. Empty if the
-        recording has no ECU device (e.g. a headstage-only file).
+        List of the names of the analog channels in the rec file
     """
     hconf = header.find("HardwareConfiguration")
     ecu_conf = None
@@ -547,8 +514,6 @@ def get_analog_channel_names(header: ElementTree) -> list[str]:
         if conf.attrib["name"] == "ECU":
             ecu_conf = conf
             break
-    if ecu_conf is None:
-        return []
     # get the names of the analog channels
     analog_channel_names = []
     for channel in ecu_conf:

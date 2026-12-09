@@ -45,8 +45,8 @@
   acquisition path reads only the physical ECU columns, gated by a new
   `include_multiplexed` flag on `RecFileDataChunkIterator` (the legacy combined
   layout used by `update_analog_data` keeps `include_multiplexed=True`).
-- Recordings with no ECU device (headstage-only) are supported: only the
-  multiplexed sensor streams are written, with no ECU iterator constructed.
+- Recordings with no ECU device are not supported; `add_analog_data` raises a
+  `ValueError` naming the file.
 
   Migration: code that read `nwbfile.processing["analog"]["analog"]["analog"]`
   must instead read the relevant `nwbfile.acquisition[...]` stream. Note IMU

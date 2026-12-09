@@ -124,10 +124,7 @@ def _patch_analog_source(
 ):
     """Patch add_analog_data's rec-file reads to serve synthetic data.
 
-    Patches both seams so the same harness works whether or not ECU analog
-    channels are present: ``RecFileDataChunkIterator`` (ECU path) and
-    ``_open_headstage_only_sources`` (no-ECU path) both resolve to the same
-    synthetic ``_FakeRecDCI``.
+    ``RecFileDataChunkIterator`` resolves to a synthetic ``_FakeRecDCI``.
     """
     monkeypatch.setattr(
         convert_analog, "_get_ecu_analog_channel_ids", lambda path: list(ecu_ids)
@@ -137,11 +134,6 @@ def _patch_analog_source(
     )
     monkeypatch.setattr(
         convert_analog, "RecFileDataChunkIterator", lambda *a, **k: fake
-    )
-    monkeypatch.setattr(
-        convert_analog,
-        "_open_headstage_only_sources",
-        lambda paths, ts: (fake.neo_io, fake.n_time, fake.timestamps),
     )
     return fake
 
@@ -343,22 +335,19 @@ def test_add_analog_data_multifile_decimation_synthetic(monkeypatch):
     d1 = np.array([[4, 4, 4], [5, 5, 5]], dtype=np.int16)
     i1 = np.array([5, 35])
 
-    class _MultiFileRecDCI:
-        n_time = [n0, n1]
-        neo_io = [
-            _FakeNeoIO(accel, {tuple(accel): (d0, i0)}),
-            _FakeNeoIO(accel, {tuple(accel): (d1, i1)}),
-        ]
-
-    fake = _MultiFileRecDCI()
-    fake.timestamps = timestamps
-    monkeypatch.setattr(convert_analog, "_get_ecu_analog_channel_ids", lambda path: [])
-    # no ECU channels -> headstage-only path; serve the synthetic readers directly
-    monkeypatch.setattr(
-        convert_analog,
-        "_open_headstage_only_sources",
-        lambda paths, ts: (fake.neo_io, fake.n_time, fake.timestamps),
+    fake = _patch_analog_source(
+        monkeypatch,
+        ["ECU_Ain1"],
+        accel,
+        np.zeros((n0 + n1, 1), dtype=np.int16),
+        timestamps,
     )
+    # two rec files, each with its own reader and file-local update indices
+    fake.n_time = [n0, n1]
+    fake.neo_io = [
+        _FakeNeoIO(accel, {tuple(accel): (d0, i0)}),
+        _FakeNeoIO(accel, {tuple(accel): (d1, i1)}),
+    ]
 
     nwbfile = _make_minimal_nwbfile()
     add_analog_data(nwbfile, ["a.rec", "b.rec"])
@@ -432,17 +421,6 @@ def test_analog_subset_iterator_rejects_bad_columns():
     fake = _FakeRecDCI(data, [], np.arange(10, dtype=float))
     with pytest.raises(ValueError, match="out of range"):
         convert_analog._AnalogChannelSubsetIterator(fake, [0, 5])
-
-
-def test_add_analog_data_no_channels_returns(monkeypatch, caplog):
-    """No analog channels: logs and returns without adding acquisitions."""
-    combined = np.zeros((5, 0), dtype=np.int16)
-    _patch_analog_source(monkeypatch, [], [], combined, np.arange(5, dtype=float))
-    nwbfile = _make_minimal_nwbfile()
-    with caplog.at_level(logging.INFO, logger="convert"):
-        add_analog_data(nwbfile, ["fake.rec"])
-    assert len(nwbfile.acquisition) == 0
-    assert "No analog channels found" in caplog.text
 
 
 def test_magnetometer_and_other_units(monkeypatch):
@@ -562,8 +540,8 @@ def test_group_multiplexed_channels_by_schedule_real_data():
     ) == [["Headstage_AccelX"], ["Headstage_GyroX"]]
 
 
-def test_get_ecu_analog_channel_ids_no_ecu_returns_empty(monkeypatch):
-    """A recording with no ECU device yields [] instead of raising on None."""
+def test_get_ecu_analog_channel_ids_no_ecu_raises(monkeypatch):
+    """A recording with no ECU device raises, naming the file."""
     from xml.etree import ElementTree as ET
 
     root = ET.fromstring(
@@ -577,22 +555,8 @@ def test_get_ecu_analog_channel_ids_no_ecu_returns_empty(monkeypatch):
     monkeypatch.setattr(
         convert_analog.convert_rec_header, "read_header", lambda path: root
     )
-    assert convert_analog._get_ecu_analog_channel_ids("nonexistent.rec") == []
-
-
-def test_get_analog_channel_names_no_ecu_returns_empty():
-    """The public helper is consistent with _get_ecu_analog_channel_ids on no-ECU."""
-    from xml.etree import ElementTree as ET
-
-    header = ET.fromstring(
-        "<Configuration><HardwareConfiguration>"
-        '<Device name="headstageSensor">'
-        '<Channel id="AccelX" dataType="analog" startByte="2"'
-        ' interleavedDataIDByte="0" interleavedDataIDBit="3"/>'
-        "</Device>"
-        "</HardwareConfiguration></Configuration>"
-    )
-    assert convert_analog.get_analog_channel_names(header) == []
+    with pytest.raises(ValueError, match=r"nonexistent\.rec.*no ECU device"):
+        convert_analog._get_ecu_analog_channel_ids("nonexistent.rec")
 
 
 def test_ecu_read_does_not_materialize_multiplexed():
@@ -659,34 +623,6 @@ def test_include_multiplexed_flag_propagates_to_split_partials(monkeypatch):
     assert rec_dci.maxshape[1] == len(ecu_ids)
 
 
-def test_no_ecu_headstage_only_writes_streams(monkeypatch):
-    """Headstage-only recordings (no ECU) still write the decimated sensor streams."""
-    accel = ["Headstage_AccelX", "Headstage_AccelY", "Headstage_AccelZ"]
-    gyro = ["Headstage_GyroX", "Headstage_GyroY", "Headstage_GyroZ"]
-    mux_ids = accel + gyro
-    n_time = 60
-    combined = np.zeros((n_time, 0), dtype=np.int16)  # no ECU columns
-    timestamps = np.arange(n_time, dtype=float)
-    accel_data = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int16)
-    gyro_data = np.array([[7, 8, 9]], dtype=np.int16)
-    decimated = {
-        tuple(accel): (accel_data, np.array([10, 30])),
-        tuple(gyro): (gyro_data, np.array([20])),
-    }
-    _patch_analog_source(monkeypatch, [], mux_ids, combined, timestamps, decimated)
-    nwbfile = _make_minimal_nwbfile()
-    add_analog_data(nwbfile, ["headstage_only.rec"])
-
-    # no ECU streams, but both IMU sensors are written with their own timebases
-    assert "analog_input" not in nwbfile.acquisition
-    assert (nwbfile.acquisition["accelerometer"].data[:] == accel_data).all()
-    assert (
-        nwbfile.acquisition["accelerometer"].timestamps[:] == timestamps[[10, 30]]
-    ).all()
-    assert (nwbfile.acquisition["gyroscope"].data[:] == gyro_data).all()
-    assert (nwbfile.acquisition["gyroscope"].timestamps[:] == timestamps[[20]]).all()
-
-
 def test_mixed_update_schedule_splits_into_streams(monkeypatch):
     """A sensor whose axes update on different schedules splits into separate streams.
 
@@ -696,7 +632,7 @@ def test_mixed_update_schedule_splits_into_streams(monkeypatch):
     """
     accel = ["Headstage_AccelX", "Headstage_AccelY", "Headstage_AccelZ"]
     n_time = 40
-    combined = np.zeros((n_time, 0), dtype=np.int16)
+    combined = np.zeros((n_time, 1), dtype=np.int16)
     timestamps = np.arange(n_time, dtype=float)
     # AccelX/Y share one schedule; AccelZ updates on a different bit
     schedule = {
@@ -711,10 +647,16 @@ def test_mixed_update_schedule_splits_into_streams(monkeypatch):
         ("Headstage_AccelZ",): (z_data, np.array([8, 18, 28])),
     }
     _patch_analog_source(
-        monkeypatch, [], accel, combined, timestamps, decimated, schedule=schedule
+        monkeypatch,
+        ["ECU_Ain1"],
+        accel,
+        combined,
+        timestamps,
+        decimated,
+        schedule=schedule,
     )
     nwbfile = _make_minimal_nwbfile()
-    add_analog_data(nwbfile, ["headstage_only.rec"])
+    add_analog_data(nwbfile, ["fake.rec"])
 
     # two streams written (not one, and no ValueError), disambiguated by name
     assert "accelerometer" in nwbfile.acquisition
