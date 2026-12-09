@@ -223,7 +223,8 @@ def create_nwbs(
     fs_gui_dir : str, optional
         Optional alternative directory to find optogenetic files, by default "".
     n_workers : int, optional
-        Number of workers to use for parallel processing, by default 1.
+        Number of sessions to convert in parallel, each in its own worker
+        process, by default 1.
     query_expression : str, optional
         Pandas query expression to filter the data, by default None.
         e.g. "animal == 'sample' and epoch == 1"
@@ -270,8 +271,11 @@ def create_nwbs(
                 print(session, e)
                 return e
 
-        # initialize the workers
-        client = Client(threads_per_worker=20, n_workers=n_workers)
+        # initialize the workers: one thread each, so each worker process
+        # converts one session at a time. Sessions share the "convert" logger,
+        # whose file handler setup_logger replaces per session, so concurrent
+        # sessions in one process would write into each other's log files.
+        client = Client(threads_per_worker=1, n_workers=n_workers)
         # run conversion for each animal and date
         argument_list = list(file_info.groupby(["date", "animal"]))
         futures = client.map(pass_func, argument_list)
