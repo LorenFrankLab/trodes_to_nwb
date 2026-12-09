@@ -5,8 +5,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from pynwb import NWBHDF5IO
-from pynwb.behavior import Position
+from pynwb import NWBHDF5IO, TimeSeries
+from pynwb.behavior import BehavioralEvents, Position
 from pynwb.testing.mock.file import mock_NWBFile
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
@@ -30,6 +30,7 @@ from trodes_to_nwb.convert_position import (
     find_acquisition_timing_pause,
     find_large_frame_jumps,
     get_framerate,
+    get_video_timestamps_no_ptp,
     parse_dtype,
     read_trodes_datafile,
     raise_on_ptp_mismatch,
@@ -696,6 +697,38 @@ def test_add_associated_video_files_non_ptp_camera_clock_jump(non_ptp_session):
                 str(video_dir),
                 **_non_ptp_kwargs(nwbfile),
             )
+
+
+def test_non_ptp_with_camera_dio_unchanged(non_ptp_session):
+    """With a camera DIO channel, non-PTP cameras stay aligned with its ticks:
+    the video timestamps are those of get_video_timestamps_no_ptp, no camera
+    is timed from the .rec clock (no timing returned, no fallback table) and
+    the series descriptions have no timing note."""
+    session_dir, metadata, video_dir = non_ptp_session
+    with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        session_df = get_file_info(session_dir)
+        kwargs = _non_ptp_kwargs(nwbfile)
+        camera_timing = add_position(nwbfile, metadata, session_df, **kwargs)
+        camera_timing |= add_associated_video_files(
+            nwbfile, metadata, session_df, str(video_dir), **kwargs
+        )
+        assert camera_timing == {}
+        add_camera_timing_fallback_intervals(nwbfile, camera_timing, WINDOW)
+        assert FALLBACK_TABLE not in nwbfile.intervals
+        position = nwbfile.processing["behavior"]["position"]
+        for epoch, stem in GINNY_VIDEOS.items():
+            video = nwbfile.processing["video_files"]["video"][f"{stem}.h264"]
+            expected = get_video_timestamps_no_ptp(
+                session_dir / f"{stem}{HW_SYNC_SUFFIX}",
+                nwbfile,
+                epoch,
+                kwargs["rec_dci_timestamps"],
+                kwargs["sample_count"],
+            )
+            np.testing.assert_array_equal(video.timestamps, expected)
+            assert video.description == "video of animal behavior from epoch"
+            assert position[f"led_0_series_{epoch}"].description == "xloc, yloc"
 
 
 @pytest.mark.parametrize("other_index", [None, "2"])
@@ -1931,6 +1964,243 @@ def test_ptp_drifting_clock_crosses_window_edge():
     times = timing.frame_timestamps
     assert np.all(np.diff(times) > 0)
     np.testing.assert_array_equal(times[:first_bad], _hw_read_back(hw_s)[:first_bad])
+
+
+# A non-PTP session whose metadata lists no camera DIO channel
+# (behavioral_events: []), with a camera clock like SC127's in September 2025:
+# a wall clock seconds off the system clock and drifting against it.
+NO_DIO_STEM = "20250920_synth_01_s1"
+N_PRE_PAUSE = 20  # frames before the acquisition timing pause
+NO_DIO_REC_PAUSE = (T0 + 120, T0 + 150)  # the .rec file has no packets here
+
+
+def _no_camera_dio_session(tmp_path, n_frames=10 * 60 * 30):
+    """A non-PTP session with no camera DIO channel, in tmp_path.
+
+    A 30 Hz camera exposes N_PRE_PAUSE frames, pauses for 1 s (the
+    acquisition timing pause; its frame counter restarts), then runs on. Its
+    clock is 14 s behind the true time and drifts 10 ms/min. Frames reach the
+    computer in order, CAMERA_LAG_S after exposure plus 0-2 ms, 10% of them up
+    to 30 ms later, with a delivery stall halfway (0.24 s, then a burst 1 ms
+    apart); a frame's PosTimestamp is the Trodes counter at the next 1 ms
+    packet. The .rec file has no packets during NO_DIO_REC_PAUSE, across which
+    its raw SysClock jumps 1 s more than its NWB time (the converter's
+    timestamps; here the counter at 30 kHz, the true time).
+
+    Returns the NWB file (an epoch, the camera device and an empty
+    behavioral_events, as add_dios leaves it), metadata, session_df, keyword
+    arguments for add_position and add_associated_video_files, and the true
+    exposure time and camera clock of each frame.
+    """
+    rng = np.random.default_rng(249)
+    n_post = n_frames - N_PRE_PAUSE
+    frame_slot = np.concatenate(
+        (np.arange(N_PRE_PAUSE), N_PRE_PAUSE + 30 + np.arange(n_post))
+    )
+    truth = T0 + 1 + frame_slot * FRAME_TICKS / FS
+    frame_count = np.concatenate(
+        (np.arange(1, N_PRE_PAUSE + 1), np.arange(1, n_post + 1))
+    )
+    hw_s = truth - 14.0 + 0.010 * (truth - truth[0]) / 60
+
+    lag = CAMERA_LAG_S + rng.uniform(0, 0.002, n_frames)
+    is_late = rng.random(n_frames) < 0.1
+    lag[is_late] += rng.uniform(0, 0.030, is_late.sum())
+    stall = n_frames // 2
+    after = np.arange(n_frames - stall)
+    lag[stall:] = np.maximum(
+        lag[stall:],
+        CAMERA_LAG_S + 0.24 + 0.001 * after - (after + 1) * FRAME_TICKS / FS,
+    )
+    arrival = np.maximum.accumulate(truth + lag)
+    arrival_ticks = np.ceil((arrival - T0) * FS / PACKET_TICKS) * PACKET_TICKS
+    pos = (arrival_ticks + 1000).astype(np.uint32)
+
+    packet_ticks = np.arange(0, round((arrival[-1] + 1 - T0) * FS), PACKET_TICKS)
+    packet_time = T0 + packet_ticks / FS
+    keep = (packet_time < NO_DIO_REC_PAUSE[0]) | (packet_time >= NO_DIO_REC_PAUSE[1])
+    nwb_time = packet_time[keep]
+    sys_clock = nwb_time + np.where(nwb_time >= NO_DIO_REC_PAUSE[1], 1.0, 0.0)
+    sample_count = (packet_ticks[keep] + 1000).astype(np.uint32)
+    rec_path = str(tmp_path / f"{NO_DIO_STEM}.rec")
+    rec_clock = _fake_rec_clock(
+        {rec_path: (sample_count, sys_clock)}, regression=nwb_time
+    )
+
+    camera_path = tmp_path / f"{NO_DIO_STEM}.1{HW_SYNC_SUFFIX}"
+    _write_camera_hw_sync(
+        data_path / SAMPLE_HW_SYNC[1],
+        camera_path,
+        _camera_frames(hw_s, pos, frame_count),
+    )
+    tracking_path = tmp_path / f"{NO_DIO_STEM}.1.videoPositionTracking"
+    tracking_data = np.zeros(
+        n_frames,
+        dtype=[("time", "<u4")]
+        + [(name, "<u2") for name in ("xloc", "yloc", "xloc2", "yloc2")],
+    )
+    tracking_data["time"] = pos
+    tracking_data["xloc"] = np.arange(n_frames) % 500
+    _write_camera_hw_sync(
+        data_path / "20230622_sample_01_a1.1.videoPositionTracking",
+        tracking_path,
+        tracking_data,
+    )
+    video_path = tmp_path / f"{NO_DIO_STEM}.1.h264"
+    video_path.touch()
+    session_df = pd.DataFrame(
+        {
+            "epoch": 1,
+            "file_extension": [
+                ".rec",
+                ".cameraHWSync",
+                ".videoPositionTracking",
+                ".h264",
+            ],
+            "full_path": [
+                rec_path,
+                str(camera_path),
+                str(tracking_path),
+                str(video_path),
+            ],
+        }
+    )
+    metadata = {
+        "cameras": [{"id": 0, "meters_per_pixel": 0.001}],
+        "tasks": [{"camera_id": [0], "task_epochs": [1]}],
+        "associated_video_files": [
+            {"name": video_path.name, "camera_id": 0, "task_epochs": [1]}
+        ],
+    }
+    nwbfile = mock_NWBFile()
+    nwbfile.add_epoch(start_time=nwb_time[0], stop_time=nwb_time[-1])
+    nwbfile.create_device(name="camera_device 0")
+    nwbfile.create_processing_module(name="behavior", description="behavior")
+    nwbfile.processing["behavior"].add(BehavioralEvents(name="behavioral_events"))
+    kwargs = {
+        "ptp_enabled": False,
+        "rec_dci_timestamps": nwb_time,
+        "sample_count": sample_count,
+        "rec_clock": rec_clock,
+    }
+    return nwbfile, metadata, session_df, kwargs, truth, hw_s
+
+
+def test_non_ptp_no_camera_dio_times_frames_at_arrival(tmp_path, caplog):
+    """Without PTP or a camera DIO channel, each camera clock segment's frames
+    are timed on a line through their arrival times on the NWB time base,
+    with no latency term: within 3 ms of exposure plus the arrival lag,
+    through the clock's 14 s offset and drift, the jitter, the stall and the
+    .rec pause (the raw SysClock, 1 s off the NWB time after the pause, is
+    not used), and strictly increasing. Position and video share the times,
+    position without the frames before the timing pause. One warning; one
+    fallback row per camera clock segment (split at the timing pause, where
+    the frame counter restarts), reason no_camera_dio, method
+    rec_time_at_arrival."""
+    nwbfile, metadata, session_df, kwargs, truth, hw_s = _no_camera_dio_session(
+        tmp_path
+    )
+    video_dir = tmp_path / "videos"
+    video_dir.mkdir()
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        camera_timing = add_position(nwbfile, metadata, session_df, **kwargs)
+        camera_timing |= add_associated_video_files(
+            nwbfile,
+            metadata,
+            session_df,
+            str(video_dir),
+            camera_timing=camera_timing,
+            **kwargs,
+        )
+    video = nwbfile.processing["video_files"]["video"][f"{NO_DIO_STEM}.1.h264"]
+    times = np.asarray(video.timestamps)
+    error = times - (truth + CAMERA_LAG_S)
+    print(
+        f"camera clock minus true time {np.median(hw_s - truth):.3f} s; frame "
+        f"time minus exposure plus lag {error.min() * 1e3:.2f} to "
+        f"{error.max() * 1e3:.2f} ms"
+    )
+    assert np.median(hw_s - truth) < -13.9  # the camera clock main writes
+    assert times.shape == truth.shape
+    assert np.all(np.diff(times) > 0)
+    assert np.max(np.abs(error)) < 0.003
+
+    frame_ind, position_times = _frame_times(nwbfile)
+    assert frame_ind[0] == N_PRE_PAUSE
+    np.testing.assert_array_equal(position_times, times[frame_ind])
+
+    camera_name = f"{NO_DIO_STEM}.1{HW_SYNC_SUFFIX}"
+    intervals = _intervals(nwbfile, camera_timing)
+    assert list(intervals.camera_file) == [camera_name] * 2
+    assert list(intervals.reason) == ["no_camera_dio"] * 2
+    assert list(intervals.method) == ["rec_time_at_arrival"] * 2
+    assert intervals.latency.isna().all()
+    timing = camera_timing[session_df.full_path.iloc[1]]
+    assert timing.action == "no_camera_dio"
+    assert list(timing.fallback_runs.start_frame) == [0, N_PRE_PAUSE]
+    assert intervals.start_time.iloc[0] == times[0]
+
+    assert caplog.messages == [
+        f"{camera_name}: no PTP, and no camera DIO channel ('camera ticks' in "
+        "the metadata's behavioral_events) to align the camera with; all frames "
+        "are timed by their arrival time at the recording computer (expected "
+        "40-100 ms late). See intervals/camera_timing_fallback."
+    ]
+    note = (
+        "Timestamps for all of this camera's frames come from the .rec clock "
+        "(arrival time at the recording computer, 40-100 ms late) because there "
+        "was no PTP and no camera DIO channel; see intervals/camera_timing_fallback."
+    )
+    assert video.description == f"video of animal behavior from epoch. {note}"
+    position = nwbfile.processing["behavior"]["position"]
+    assert position["led_0_series_1"].description == f"xloc, yloc. {note}"
+
+
+def test_non_ptp_camera_dio_without_enough_ticks_raises(tmp_path):
+    """A camera DIO channel with too few ticks in the epoch is not a session
+    without camera DIO: it still raises."""
+    nwbfile, metadata, session_df, kwargs, _, _ = _no_camera_dio_session(
+        tmp_path, n_frames=300
+    )
+    nwbfile.processing["behavior"]["behavioral_events"].add_timeseries(
+        TimeSeries(
+            name="camera ticks",
+            data=np.ones(5),
+            unit="N/A",
+            timestamps=T0 + 2 + np.arange(5.0),
+        )
+    )
+    with pytest.raises(ValueError, match="No camera dio has sufficient ticks"):
+        add_position(nwbfile, metadata, session_df, **kwargs)
+
+
+def test_non_ptp_no_camera_dio_counter_restart_raises():
+    """Without PTP or camera DIO, frames that cannot be matched to .rec packets
+    (the counter restarts in an epoch split across .rec files) cannot be timed
+    at all: raise naming the file, rather than keep the camera clock as PTP
+    cameras do."""
+    count_1 = np.arange(100 * FS, dtype=np.uint32) + 1_000
+    count_2 = np.arange(100 * FS, dtype=np.uint32) + 2_000
+    rec_clock = _fake_rec_clock(
+        {
+            "a.rec": (count_1, T0 + np.arange(100 * FS) / FS),
+            "b.rec": (count_2, T0 + 200 + np.arange(100 * FS) / FS),
+        }
+    )
+    hw_s = T0 + 200 + np.arange(1000, 100 * FS, 1000) / FS - 14
+    with pytest.raises(
+        ValueError,
+        match=r"b.1.videoTimeStamps.cameraHWSync: the Trodes counter decreases .*"
+        "the camera cannot be timed",
+    ):
+        _get_camera_timing(
+            "b.1.videoTimeStamps.cameraHWSync",
+            rec_clock=rec_clock,
+            epoch_slice=rec_clock.epoch_slice(["a.rec", "b.rec"]),
+            offset_window=WINDOW,
+            camera_data=_camera_frames(hw_s, count_2[1000::1000]),
+            ptp=False,
+        )
 
 
 def test_add_camera_timing_fallback_intervals_sorted():

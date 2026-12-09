@@ -17,6 +17,7 @@ from trodes_to_nwb.convert import (
     get_included_device_metadata_paths,
     setup_logger,
 )
+from trodes_to_nwb.convert_position import read_trodes_datafile
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.utils import data_path
 
@@ -161,6 +162,62 @@ def test_convert_ptp_offset_window(tmp_path, caplog):
     assert [message.check_function_name for message in messages] == [
         "check_col_not_nan"
     ]
+
+
+def test_convert_non_ptp_without_camera_dio(tmp_path, caplog):
+    """The sample's metadata lists no camera DIO channel. Converted without PTP,
+    each camera's frames are timed by a line through their arrival times on
+    the ephys time base, with no latency term, so they are late by the
+    camera's frame latency against its HWTimestamp (on PTP time in the
+    sample). Position and video share the times; each camera file is logged
+    as one warning and listed in camera_timing_fallback, with no PTP summary."""
+    with caplog.at_level(logging.INFO, logger="convert"):
+        _convert_sample(tmp_path, disable_ptp=True)
+    with NWBHDF5IO(tmp_path / "sample20230622.nwb", "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        intervals = nwbfile.intervals["camera_timing_fallback"].to_dataframe()
+        for epoch in (1, 2):
+            stem = f"20230622_sample_0{epoch}_a1.1"
+            hw_s = (
+                np.squeeze(
+                    read_trodes_datafile(
+                        data_path / f"{stem}.videoTimeStamps.cameraHWSync"
+                    )["data"]["HWTimestamp"]
+                )
+                / 1e9
+            )
+            video = nwbfile.processing["video_files"]["video"][f"{stem}.h264"]
+            times = np.asarray(video.timestamps)
+            late = times - hw_s
+            print(
+                f"epoch {epoch}: video minus PTP camera time "
+                f"{late.min() * 1e3:.1f} to {late.max() * 1e3:.1f} ms"
+            )
+            assert np.all(np.diff(times) > 0)
+            assert np.all((late > 0.04) & (late < 0.1))
+            # the frames after the timing pause (those with position) are one
+            # line: its slope matches the PTP camera clock's rate
+            frames = nwbfile.processing["position_frame_index"][f"series_{epoch}"]
+            frame_ind = np.asarray(frames.data)
+            np.testing.assert_array_equal(frames.timestamps[:], times[frame_ind])
+            assert np.ptp(late[frame_ind]) < 0.001
+            assert "no PTP and no camera DIO channel" in video.description
+    # one row per camera clock segment: before and after each camera's timing
+    # pause
+    assert list(intervals.reason) == ["no_camera_dio"] * 4
+    assert list(intervals.method) == ["rec_time_at_arrival"] * 4
+    warnings = [
+        record.message for record in caplog.records if record.levelname == "WARNING"
+    ]
+    for epoch in (1, 2):
+        camera_file = f"20230622_sample_0{epoch}_a1.1.videoTimeStamps.cameraHWSync"
+        assert [line for line in warnings if line.startswith(camera_file)] == [
+            f"{camera_file}: no PTP, and no camera DIO channel ('camera ticks' in "
+            "the metadata's behavioral_events) to align the camera with; all "
+            "frames are timed by their arrival time at the recording computer "
+            "(expected 40-100 ms late). See intervals/camera_timing_fallback."
+        ]
+    assert not any("Camera timing summary" in message for message in caplog.messages)
 
 
 def test_convert_ptp_all_on_ptp_summary(tmp_path, caplog):

@@ -235,6 +235,15 @@ def create_nwbs(
         See https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.query.html.
     disable_ptp : bool, optional
         Blocks use of ptp timestamps regardless of rec header, by default False.
+        Without PTP, camera frames are aligned with the camera DIO channel
+        (a ``behavioral_events`` entry whose name contains "camera ticks"). A
+        session without one has each camera's frames timed by a straight line
+        through their arrival times at the recording computer (on the ephys
+        time base) against the camera clock, robust to late arrivals, per
+        camera clock segment, with no latency term: 40-100 ms late, by the
+        camera's frame latency. Each such camera file is logged as one
+        warning and listed in ``nwbfile.intervals["camera_timing_fallback"]``
+        with reason ``"no_camera_dio"``.
     behavior_only : bool, optional
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
@@ -473,9 +482,10 @@ def _create_nwb(
         ptp_offset_window=ptp_offset_window,
         rec_clock=rec_clock,
     )
-    # without PTP, video timestamps are aligned with the epochs and DIO above;
-    # with PTP, video uses the frame times computed for position, and strict
-    # mode raises there, before any video is copied
+    # without PTP, video timestamps are aligned with the epochs and camera DIO
+    # above, if any; otherwise video uses the frame times computed for
+    # position, and with PTP strict mode raises there, before any video is
+    # copied
     camera_timing |= add_associated_video_files(
         nwb_file,
         metadata,
@@ -490,8 +500,8 @@ def _create_nwb(
         camera_timing=camera_timing,
         on_ptp_mismatch=on_ptp_mismatch,
     )
+    add_camera_timing_fallback_intervals(nwb_file, camera_timing, ptp_offset_window)
     if ptp_enabled:
-        add_camera_timing_fallback_intervals(nwb_file, camera_timing, ptp_offset_window)
         report_camera_timing(camera_timing, logger)
 
     # write file
