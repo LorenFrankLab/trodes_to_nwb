@@ -666,3 +666,26 @@ def test_dropped_packet_scan_is_chunk_independent(chunk_size):
         ),
         expected[(expected >= 8) & (expected < 50)],
     )
+
+
+@pytest.mark.parametrize("inserted", [(), (0,), (3,), (3, 4), (2, 5, 9)])
+def test_inserted_memmap_maps_rows_like_np_insert(inserted):
+    # InsertedMemmap maps interpolated rows on demand (#47); every access form
+    # must match the materialised np.insert map it replaces.
+    raw = np.arange(10)[:, None] * 10
+    inserted = np.asarray(inserted, dtype=np.int64)
+    memmap = InsertedMemmap(raw, inserted)
+    reference = np.insert(np.arange(10), inserted, inserted)
+    n = reference.size
+    assert memmap.shape == (n, 1)
+
+    for row in [0, 1, n - 1, -1, -n, np.int64(2)]:
+        assert memmap.source_rows(row) == reference[row]
+        assert memmap[row][0] == raw[reference[row], 0]
+    for rows in [[0, 4, 3], np.arange(n), np.arange(n) % 2 == 0, [-1, 0]]:
+        np.testing.assert_array_equal(memmap.source_rows(rows), reference[rows])
+        np.testing.assert_array_equal(memmap[rows], raw[reference[rows]])
+    for key in [slice(1, 8, 3), slice(None, None, -1), slice(8, 1, -2)]:
+        np.testing.assert_array_equal(memmap[key], raw[reference[key]])
+    with pytest.raises(IndexError):
+        memmap.source_rows(n)

@@ -242,7 +242,8 @@ def test_post_wrap_partial_after_drops_matches_full_file():
     partial_ts = partial.get_regressed_systime(0, None)
 
     # those pre-interp samples sit at these post-interp positions in the full file
-    post_offset = int(np.searchsorted(io._raw_memmap.mapped_index, start, side="left"))
+    # (one row further per packet inserted before them)
+    post_offset = start + int(np.count_nonzero(io.interpolate_index < start))
     np.testing.assert_array_equal(
         partial_ts, full_ts[post_offset : post_offset + (stop - start)]
     )
@@ -270,7 +271,7 @@ def test_partial_interpolates_drop_at_split_boundary():
             second.get_regressed_systime(0, None),
         ]
     )
-    expected_stop = int(np.searchsorted(io._raw_memmap.mapped_index, 360, side="left"))
+    expected_stop = 360 + int(np.count_nonzero(io.interpolate_index < 360))
     np.testing.assert_allclose(partial_ts, full_ts[:expected_stop], rtol=0, atol=1e-6)
 
 

@@ -1381,14 +1381,31 @@ class InsertedMemmap:
             The indices where interpolation has occurred. Defaults to an empty array if not provided.
         """
         if inserted_index is None:
-            inserted_index = np.array([])
+            inserted_index = np.array([], dtype=np.int64)
+        inserted_index = np.asarray(inserted_index, dtype=np.int64)
         self._raw_memmap = _raw_memmap
-        self.mapped_index = np.arange(self._raw_memmap.shape[0])
-        self.mapped_index = np.insert(
-            self.mapped_index, inserted_index, self.mapped_index[inserted_index]
-        )
         self.inserted_locations = inserted_index + np.arange(len(inserted_index))
-        self.shape = (self.mapped_index.size, self._raw_memmap.shape[1])
+        self.shape = (
+            self._raw_memmap.shape[0] + len(inserted_index),
+            self._raw_memmap.shape[1],
+        )
+
+    def source_rows(self, rows: int | np.ndarray) -> int | np.ndarray:
+        """Underlying memmap row of each interpolated row in ``rows``.
+
+        Equal to indexing ``np.insert(np.arange(n), inserted_index,
+        inserted_index)``, but computed on demand so no array the length of the
+        recording is held (#47): an interpolated row maps to itself minus the
+        number of inserted rows before it, so an inserted row reads the packet
+        it duplicates. Negative rows count from the end, as in numpy.
+        """
+        rows = np.asarray(rows)
+        rows = np.flatnonzero(rows) if rows.dtype == bool else rows.astype(np.int64)
+        rows = np.where(rows < 0, rows + self.shape[0], rows)
+        if np.any((rows < 0) | (rows >= self.shape[0])):
+            raise IndexError(f"row out of bounds for length {self.shape[0]}")
+        mapped = rows - np.searchsorted(self.inserted_locations, rows, side="left")
+        return int(mapped) if mapped.ndim == 0 else mapped
 
     def __getitem__(self, index: int | slice | tuple) -> np.ndarray:
         """
@@ -1425,19 +1442,19 @@ class InsertedMemmap:
         np.ndarray
             A NumPy array of coordinates for the selected index or slice.
         """
-        if isinstance(index, int):
-            return self.mapped_index[index]
+        if isinstance(index, (int, np.integer)):
+            return self.source_rows(index)
         # if slice object
         elif isinstance(index, slice):
-            if index.step not in (None, 1):
-                return self.mapped_index[index]
             start, stop, step = index.indices(self.shape[0])
+            if step != 1:
+                return self.source_rows(np.arange(start, stop, step))
             # see if slice contains inserted values
             if np.any(
                 (self.inserted_locations >= start) & (self.inserted_locations < stop)
             ):
                 # if so, need to use advanced indexing. return list of indeces
-                return self.mapped_index[index]
+                return self.source_rows(np.arange(start, stop))
             # if not, return slice object with coordinates adjusted
             else:
                 # ``stop`` is exclusive, so an insertion exactly at ``stop`` is
@@ -1449,7 +1466,7 @@ class InsertedMemmap:
                 )
         # if list of indeces
         else:
-            return self.mapped_index[index]
+            return self.source_rows(index)
 
 
 class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
