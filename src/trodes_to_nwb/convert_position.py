@@ -1335,6 +1335,7 @@ def add_associated_video_files(
     session_df: pd.DataFrame,
     video_directory: str,
     convert_video: bool = False,
+    *,
     ptp_enabled: bool = True,
     rec_dci_timestamps: np.ndarray | None = None,
     sample_count: np.ndarray | None = None,

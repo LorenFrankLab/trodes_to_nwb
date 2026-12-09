@@ -398,11 +398,11 @@ def non_ptp_session(tmp_path):
 
 def _non_ptp_kwargs(nwbfile):
     sample_count = nwbfile.processing["sample_count"]["sample_count"]
-    return dict(
-        ptp_enabled=False,
-        rec_dci_timestamps=sample_count.timestamps[:] / 1e9,
-        sample_count=sample_count.data[:],
-    )
+    return {
+        "ptp_enabled": False,
+        "rec_dci_timestamps": sample_count.timestamps[:] / 1e9,
+        "sample_count": sample_count.data[:],
+    }
 
 
 def _add_non_ptp_position_and_video(nwbfile, metadata, session_dir, video_dir):
