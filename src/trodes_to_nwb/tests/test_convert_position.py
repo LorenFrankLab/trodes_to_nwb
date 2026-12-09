@@ -2462,6 +2462,58 @@ def test_ptp_arrival_time_step_splits_slewed_clock(ptp):
         assert np.max(np.abs(error)) < 0.003
 
 
+@pytest.mark.parametrize(
+    "transition_s, step_s, expected_split",
+    [
+        # as SC127 20250923 epoch 4, frames 33,537-33,542, scaled to a 0.1 s
+        # step: the transition frames are 33-80 ms above the old level
+        ([0.033, 0.080, 0.069, 0.072], 0.1, 1500),
+        # the .rec time base steps back: 20-70 ms below the old level
+        ([-0.020, -0.045, -0.040, -0.070], -0.1, 1496),
+    ],
+    ids=["up", "down"],
+)
+def test_ptp_arrival_time_step_transition_goes_to_lower_level(
+    transition_s, step_s, expected_split
+):
+    """Real case: 20250923_SC127 epoch 4 (non-PTP). Around a 0.1 s step of
+    the .rec time base, four frames' arrival times minus camera clock lie
+    between the two levels. Frames only arrive late, so they belong with the
+    lower level: the segment is split at the first frame on the new level
+    for a step up, or at the first frame off the old level for a step down,
+    and no comparable frame's time on its segment's line (the time a frame
+    timed from the .rec clock gets) is after its arrival time by more than
+    the jitter (2 ms, plus up to 1 ms to the next packet)."""
+    n_frames, first_transition = 3000, 1496
+    rng = np.random.default_rng(127)
+    lag = CAMERA_LAG_S + rng.uniform(0, 0.002, n_frames)
+    truth = T0 + 1 + np.arange(n_frames) * FRAME_TICKS / FS
+    arrival_time = (
+        T0 + np.ceil((truth + lag - T0) * FS / PACKET_TICKS) * PACKET_TICKS / FS
+    )
+    # the .rec time base minus the true time at the arrival of frames
+    # first_transition - 1 to first_transition + 4, linear in between
+    knots = arrival_time[first_transition - 1 : first_transition + 5]
+    knot_offset = [0.0, *transition_s, step_s]
+
+    def packet_clock(packet_time):
+        return (
+            np.ones(len(packet_time), dtype=bool),
+            packet_time + np.interp(packet_time, knots, knot_offset),
+        )
+
+    summary, timing, _, hw_s, _ = _synthetic_session(
+        lag, n_frames, packet_clock=packet_clock
+    )
+    split = np.flatnonzero(np.diff(summary.segment)) + 1
+    # time on the segment's line minus arrival time
+    late_s = (hw_s - summary.offset_s - summary.rec_time)[summary.is_comparable]
+    print(f"split at {split}; line minus arrival up to {late_s.max() * 1e3:.2f} ms")
+    np.testing.assert_array_equal(split, [expected_split])
+    assert late_s.max() < 0.003
+    assert timing.action == "none"
+
+
 def test_ptp_stale_arrival_before_pause_keeps_camera_clock(caplog):
     """Real case: 20260914_James epoch 6, camera 1 (frame period 40.8 ms).
     Frames 1-104 repeat frame 0's PosTimestamp (the .rec counter was frozen),
