@@ -24,7 +24,9 @@ def default_test_xml_tree() -> ElementTree:
 def test_add_header_device():
     # Set up test data
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(
+        metadata_path, [data_path / "tetrode_12.5.yml"]
+    )
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     recfile = data_path / "20230622_sample_01_a1.rec"
 
@@ -78,7 +80,9 @@ def test_detect_ptp():
 def test_validate_yaml_header_electrode_map():
     # get metadata and rec_header
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(
+        metadata_path, [data_path / "tetrode_12.5.yml"]
+    )
     recfile = data_path / "20230622_sample_01_a1.rec"
     rec_header = convert_rec_header.read_header(recfile)
 
@@ -99,14 +103,18 @@ def test_validate_yaml_header_electrode_map():
             metadata, rec_header.find("SpikeConfiguration")
         )
     # check if error is raised when there is missing channel map
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(
+        metadata_path, [data_path / "tetrode_12.5.yml"]
+    )
     metadata["ntrode_electrode_group_channel_map"].pop(0)
     with pytest.raises(KeyError, match="Missing yaml metadata for ntrodes 1"):
         convert_rec_header.validate_yaml_header_electrode_map(
             metadata, rec_header.find("SpikeConfiguration")
         )
     # check if error is raised when channel map has wrong number of channels
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(
+        metadata_path, [data_path / "tetrode_12.5.yml"]
+    )
     metadata["ntrode_electrode_group_channel_map"][0]["map"]["4"] = 4
     with pytest.raises(
         ValueError,
