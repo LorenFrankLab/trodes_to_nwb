@@ -56,7 +56,13 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         rec_file_path : list[str]
             list of paths to rec files
         nwb_hw_channel_order : list, optional
-            order of hw channels in the nwb file, by default []
+            Channel IDs of the stream, in the column order of the output. If None
+            or empty (the default), uses the stream's channel IDs in the order the
+            rec header lists them (``header["signal_channels"]``). For the
+            ``trodes`` stream that is the header's interleaved hardware-channel
+            order (e.g. 0, 32, 64, 96, 1, 33, ...), not ascending ``hwChan``;
+            pass an explicit order (as ``add_raw_ephys`` does) to control the
+            column order.
         conversion : float, optional
             conversion factor from raw data to volts, by default 1.0
         stream_index : int, optional
