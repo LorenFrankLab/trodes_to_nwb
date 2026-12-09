@@ -34,13 +34,22 @@ DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
 
 
 def concatenate_systime(neo_ios: list) -> np.ndarray:
-    """Concatenated per-packet system-clock timestamps across rec readers.
+    """Concatenate per-packet system-clock timestamps across rec readers.
 
-    Uses the regressed sysClock when the device records one, otherwise derives
-    systime from the Trodes sample counter and sampling rate. Centralizes the
-    clock-source choice so callers that need timestamps without building a full
-    :class:`RecFileDataChunkIterator` (e.g. the analog headstage-only path) stay
-    consistent with the iterator's own derivation.
+    Uses the regressed sysClock when the recording has one; otherwise derives
+    system time from the Trodes sample counter and sampling rate.
+
+    Parameters
+    ----------
+    neo_ios : list of SpikeGadgetsRawIO
+        Parsed readers, in recording order. The clock source is chosen from
+        the first reader and applied to all of them.
+
+    Returns
+    -------
+    timestamps : np.ndarray, shape (n_packets_total,)
+        System time in seconds for every packet of every reader, concatenated
+        in reader order.
     """
     if neo_ios[0].sysClock_byte:
         return np.concatenate([io.get_regressed_systime(0, None) for io in neo_ios])
