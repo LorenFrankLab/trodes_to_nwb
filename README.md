@@ -134,7 +134,7 @@ with NWBHDF5IO("/path/to/output/file.nwb", "r") as io:
     fallback = io.read().intervals["camera_timing_fallback"].to_dataframe()
 ```
 
-To exclude these times from an analysis, drop the samples between each row's `start_time` and `stop_time` (for example, only the `rec_time_at_arrival` rows if a few ms of error is acceptable). Spyglass imports only the `epochs` intervals table, so it does not import this one (Spyglass support: follow-up).
+To exclude these times from an analysis, drop the samples between each row's `start_time` and `stop_time` (for example, only the `rec_time_at_arrival` rows if a few ms of error is acceptable). Spyglass imports only the `epochs` intervals table, so it does not import this one (Spyglass support: follow-up, LorenFrankLab/spyglass#1739).
 
 To stop instead of falling back, call `create_nwbs(..., on_ptp_mismatch="raise")`: it checks all camera files of a session and then raises one error listing every affected file, before copying any video or writing the NWB file. To ignore PTP for a recording and align all its cameras to the camera DIO ticks, use `disable_ptp=True`. This needs a `camera ticks` DIO channel in the metadata.
 
