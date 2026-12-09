@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import shutil
+from xml.etree import ElementTree as ET
 
 import h5py
 from hdmf.backends.hdf5 import H5DataIO
@@ -117,15 +118,20 @@ def _patch_analog_source(
 ):
     """Patch add_analog_data's rec-file reads to serve synthetic data.
 
-    ``RecFileDataChunkIterator`` resolves to a synthetic ``_FakeRecDCI``.
+    ``RecFileDataChunkIterator`` resolves to a synthetic ``_FakeRecDCI``; the
+    keyword arguments it was constructed with are recorded in
+    ``fake.init_kwargs``.
     """
     monkeypatch.setattr(
         convert_analog, "_get_ecu_analog_channel_ids", lambda path: list(ecu_ids)
     )
     fake = _FakeRecDCI(combined_data, multiplexed_ids, timestamps, decimated)
-    monkeypatch.setattr(
-        convert_analog, "RecFileDataChunkIterator", lambda *a, **k: fake
-    )
+
+    def _make_iterator(*args, **kwargs):
+        fake.init_kwargs = kwargs
+        return fake
+
+    monkeypatch.setattr(convert_analog, "RecFileDataChunkIterator", _make_iterator)
     return fake
 
 
@@ -255,6 +261,24 @@ def test_add_analog_data_writes_sensor_acquisitions(monkeypatch):
     assert isinstance(ecu.data, H5DataIO)
     materialized = _materialize(ecu.data.data)
     assert (materialized == combined[:, : len(ecu_ids)]).all()
+
+
+def test_add_analog_data_reads_ecu_without_multiplexed(monkeypatch):
+    """The ECU iterator is built with include_multiplexed=False.
+
+    With the default (True) every ECU chunk read would also build the whole-file
+    sample-and-held multiplexed array, roughly doubling the write peak.
+    """
+    fake = _patch_analog_source(
+        monkeypatch,
+        ["ECU_Ain1"],
+        [],
+        np.zeros((10, 1), dtype=np.int16),
+        np.arange(10, dtype=float),
+    )
+    add_analog_data(_make_minimal_nwbfile(), ["fake.rec"])
+    assert fake.init_kwargs["stream_id"] == "ECU_analog"
+    assert fake.init_kwargs["include_multiplexed"] is False
 
 
 def test_add_analog_data_stream_spans_full_source_length(monkeypatch):
@@ -439,6 +463,9 @@ def test_analog_subset_iterator_parity():
     assert iterator._get_maxshape() == (n_time, len(columns))
     assert iterator._get_dtype() == np.dtype("int16")
     assert (_materialize(iterator) == data[:, columns]).all()
+    # a selection over a time range and a subset of this iterator's columns
+    selected = iterator._get_data((slice(10, 20), slice(1, 3)))
+    assert np.array_equal(selected, data[10:20][:, [1, 4]])
 
 
 def test_analog_subset_iterator_rejects_bad_columns():
@@ -592,8 +619,6 @@ def test_group_multiplexed_channels_by_schedule_real_data():
 
 def test_get_ecu_analog_channel_ids_no_ecu_raises(monkeypatch):
     """A recording with no ECU device raises, naming the file."""
-    from xml.etree import ElementTree as ET
-
     root = ET.fromstring(
         "<Configuration><HardwareConfiguration>"
         '<Device name="headstageSensor">'
@@ -735,40 +760,89 @@ def test_accelerometer_conversion_recovers_gravity():
     assert 0.8 < median_g < 1.25, f"|accel| median {median_g:.3f} g not near gravity"
 
 
-def test_old_and_new_layouts_agree_at_aligned_timepoints():
-    """Convert the same rec file the old (combined, held) and new (per-sensor,
-    decimated) way; the IMU values at the timepoints they share are identical.
+def _decode_multiplexed_independently(rec_path, channel_ids):
+    """Decode multiplexed channels from raw .rec bytes, without the package reader.
 
-    The old combined stream stored raw int16 with no scaling (unit='-1'); the new
-    stream stores the same raw int16 plus a conversion to SI. So at the kept
-    timepoints the raw counts match exactly, and the new physical value is the old
-    raw count times the documented conversion.
+    Packet layout: a 0x55 sync byte, then each ``HardwareConfiguration`` device's
+    ``numBytes`` in header order, a uint32 Trodes timestamp, then int16 samples
+    for ``min(numChannels, n SpikeConfiguration channels)`` ephys channels.
+
+    Returns
+    -------
+    packet_indices : np.ndarray, shape (n_updates,)
+        Packets whose update flag is set for ``channel_ids`` (which must share it).
+    values : np.ndarray, shape (n_updates, len(channel_ids)), int16
+    n_packets : int
     """
-    rec = data_path / "20230622_sample_01_a1.rec"
-    metadata, _ = convert_yaml.load_metadata(
-        data_path / "20230622_sample_metadata.yml", []
-    )
-    header = convert_rec_header.read_header(rec)
-    new_nwb = convert_yaml.initialize_nwb(metadata, header)
-    add_analog_data(new_nwb, [rec])
-    accel_ts = new_nwb.acquisition["accelerometer"]
-    accel = ["Headstage_AccelX", "Headstage_AccelY", "Headstage_AccelZ"]
+    with open(rec_path, "rb") as f:
+        while b"</Configuration>" not in f.readline():
+            pass
+        header_size = f.tell()
+        f.seek(0)
+        root = ET.fromstring(f.read(header_size))
+    hconf = root.find("HardwareConfiguration")
+    offset, device_start = 1, {}
+    for device in hconf:
+        device_start[device.attrib["name"]] = offset
+        offset += int(device.attrib["numBytes"])
+    n_spike = sum(len(ntrode) for ntrode in root.find("SpikeConfiguration"))
+    packet_size = offset + 4 + 2 * min(int(hconf.attrib["numChannels"]), n_spike)
+    raw = np.fromfile(rec_path, dtype=np.uint8, offset=header_size)
+    raw = raw[: raw.size // packet_size * packet_size].reshape(-1, packet_size)
+    assert np.all(raw[:, 0] == 0x55)  # every packet starts with the sync byte
 
-    io = SpikeGadgetsRawIO(filename=str(rec))
-    io.parse_header()
-    held = io.get_analogsignal_multiplexed()  # old way: full-rate sample-and-held
-    mux_ids = list(io.multiplexed_channel_xml.keys())
-    cols = [mux_ids.index(c) for c in accel]
-    _, idx = io.get_analogsignal_multiplexed_decimated(accel)
+    channels = {
+        ch.attrib["id"]: (device_start[device.attrib["name"]], ch.attrib)
+        for device in hconf
+        for ch in device
+    }
+    flags, values = [], []
+    for name in channel_ids:
+        start, attrib = channels[name]
+        flag_byte = raw[:, start + int(attrib["interleavedDataIDByte"])]
+        flags.append((flag_byte >> int(attrib["interleavedDataIDBit"])) & 1)
+        byte = start + int(attrib["startByte"])
+        values.append(raw[:, byte : byte + 2].copy().view("<i2")[:, 0])
+    assert all(np.array_equal(flags[0], f) for f in flags)
+    packet_indices = np.flatnonzero(flags[0])
+    return packet_indices, np.stack(values, axis=1)[packet_indices], raw.shape[0]
 
-    # raw counts are preserved at the aligned (kept) timepoints: the new stream is
-    # the same data as the old, relocated/decimated, plus an SI conversion factor.
-    # (That the conversion is physically correct is verified separately by
-    # test_accelerometer_conversion_recovers_gravity.)
-    new_raw = accel_ts.data[:]
-    old_raw_at_aligned = held[np.ix_(idx, cols)]
-    assert np.array_equal(new_raw, old_raw_at_aligned)
-    assert accel_ts.conversion == pytest.approx(0.000061 * 9.80665)
+
+def test_imu_matches_independent_decode():
+    """Integration: stored IMU equals an independent decode of the update flags.
+
+    The packet indices come from the raw flag bits, not from the reader under
+    test, so a wrong flag byte/bit, byte offset or file offset in the reader
+    would show up here. Two files cover the cross-file index offset. Requires
+    downloaded .rec fixtures.
+    """
+    recs = [
+        data_path / "20230622_sample_01_a1.rec",
+        data_path / "20230622_sample_02_a1.rec",
+    ]
+    nwbfile = _make_minimal_nwbfile()
+    add_analog_data(nwbfile, recs)
+    # the full-rate ECU stream carries the shared per-packet timestamps
+    packet_timestamps = nwbfile.acquisition["analog_input"].timestamps
+
+    for name, axes in (
+        ("accelerometer", ["Headstage_AccelX", "Headstage_AccelY", "Headstage_AccelZ"]),
+        ("gyroscope", ["Headstage_GyroX", "Headstage_GyroY", "Headstage_GyroZ"]),
+    ):
+        indices, values, file_start = [], [], 0
+        for rec in recs:
+            idx, val, n_packets = _decode_multiplexed_independently(rec, axes)
+            indices.append(idx + file_start)
+            values.append(val)
+            file_start += n_packets
+        indices, values = np.concatenate(indices), np.concatenate(values)
+        # the IMU samples slower than it is transmitted, so some transmitted rows
+        # repeat the previous one; they must be kept, not dropped
+        assert np.any(np.all(np.diff(values, axis=0) == 0, axis=1))
+
+        stream = nwbfile.acquisition[name]
+        assert np.array_equal(stream.data, values)
+        assert np.array_equal(stream.timestamps, packet_timestamps[indices])
 
 
 def test_add_analog_data_short_session_writes(monkeypatch, tmp_path):
