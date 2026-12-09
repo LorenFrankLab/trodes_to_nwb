@@ -62,6 +62,12 @@ def setup_logger(name_logfile: str, path_logfile: str) -> logging.Logger:
         Logger object
     """
     logger = logging.getLogger(name_logfile)
+    # This is called once per session with the same logger name, so remove any
+    # handlers left over from a previous session; otherwise handlers accumulate
+    # and each session logs duplicate lines and leaks open file handles.
+    for handler in logger.handlers[:]:
+        handler.close()
+        logger.removeHandler(handler)
     formatter = logging.Formatter(
         "%(asctime)s %(message)s", datefmt="%d-%b-%y %H:%M:%S"
     )
@@ -217,7 +223,8 @@ def create_nwbs(
     fs_gui_dir : str, optional
         Optional alternative directory to find optogenetic files, by default "".
     n_workers : int, optional
-        Number of workers to use for parallel processing, by default 1.
+        Number of sessions to convert in parallel, each in its own worker
+        process, by default 1.
     query_expression : str, optional
         Pandas query expression to filter the data, by default None.
         e.g. "animal == 'sample' and epoch == 1"
@@ -264,8 +271,11 @@ def create_nwbs(
                 print(session, e)
                 return e
 
-        # initialize the workers
-        client = Client(threads_per_worker=20, n_workers=n_workers)
+        # initialize the workers: one thread each, so each worker process
+        # converts one session at a time. Sessions share the "convert" logger,
+        # whose file handler setup_logger replaces per session, so concurrent
+        # sessions in one process would write into each other's log files.
+        client = Client(threads_per_worker=1, n_workers=n_workers)
         # run conversion for each animal and date
         argument_list = list(file_info.groupby(["date", "animal"]))
         futures = client.map(pass_func, argument_list)
@@ -330,13 +340,13 @@ def _create_nwb(
 
     metadata_filepaths = _get_file_paths(session_df, ".yml")
     if len(metadata_filepaths) != 1:
-        try:
-            raise ValueError("There must be exactly one metadata file per session")
-        except ValueError as e:
-            logger.exception("ERROR:")
-            raise e
-    else:
-        metadata_filepaths = metadata_filepaths[0]
+        message = (
+            "There must be exactly one metadata file per session, found "
+            f"{len(metadata_filepaths)}: {metadata_filepaths}"
+        )
+        logger.error(message)
+        raise ValueError(message)
+    metadata_filepaths = metadata_filepaths[0]
     logger.info(f"\tmetadata_filepath: {metadata_filepaths}")
 
     metadata, device_metadata = load_metadata(
