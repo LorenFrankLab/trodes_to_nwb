@@ -935,6 +935,159 @@ def find_camera_dio_channel_per_epoch(
     raise ValueError("No camera dio has sufficient ticks for this epoch")
 
 
+def _get_epoch_interval_and_camera_dio(
+    nwb_file: NWBFile, epoch_df: pd.DataFrame, epoch: int
+) -> tuple[list[float], np.ndarray]:
+    """Get an epoch's interval and its camera DIO ticks for non-PTP alignment.
+
+    Parameters
+    ----------
+    nwb_file : NWBFile
+        The NWBFile holding the camera DIO channels.
+    epoch_df : pd.DataFrame
+        The NWB epochs table as a DataFrame; row ``epoch - 1`` is the epoch.
+    epoch : int
+        The epoch number.
+
+    Returns
+    -------
+    epoch_interval : list[float]
+        ``[start_time, stop_time]`` of the epoch in seconds.
+    dio_camera_timestamps : np.ndarray, shape (n_ticks,)
+        Camera DIO tick times (seconds) within the epoch.
+    """
+    epoch_start = epoch_df[epoch_df.index == epoch - 1]["start_time"].iloc[0]
+    epoch_end = epoch_df[epoch_df.index == epoch - 1]["stop_time"].iloc[0]
+    dio_camera_timestamps = find_camera_dio_channel_per_epoch(
+        nwb_file=nwb_file, epoch_start=epoch_start, epoch_end=epoch_end
+    )
+    return [epoch_start, epoch_end], dio_camera_timestamps
+
+
+# A line has two parameters; a third aligned frame is needed for the fit
+# residual check in get_video_timestamps_no_ptp to test anything.
+MIN_ALIGNED_FRAMES = 3
+
+
+def get_video_timestamps_no_ptp(
+    video_timestamps_filepath: Path,
+    nwb_file: NWBFile,
+    epoch: int,
+    rec_dci_timestamps: np.ndarray,
+    sample_count: np.ndarray,
+) -> np.ndarray:
+    """Get per-frame video timestamps on the system clock for a non-PTP session.
+
+    Without PTP, the camera's ``HWTimestamp`` is never taken as system time.
+    Some cameras count from their own power-on (times shortly after 1970);
+    others are set to wall time but are seconds off the system clock and
+    drift against it. Either way it is a smooth clock with an unknown offset
+    and rate, so it is always mapped onto system time.
+
+    The frames captured during the epoch are aligned to system time exactly as
+    the non-PTP position timestamps are (:func:`get_position_timestamps`):
+    ``PosTimestamp`` is looked up in the rec files' own sample count -> system
+    time table (never divided by the header sampling rate), then fit against
+    ``HWframeCount`` and corrected for the camera-to-MCU lag. A least-squares
+    line ``time = intercept + slope * HWTimestamp`` through those aligned
+    frames (the intercept removes the offset, the slope the drift) then gives
+    every frame a time, so frames that alignment drops (before the acquisition
+    timing pause, outside the recording, in Trodes-time repeats) get times
+    extrapolated on the camera clock instead of NaN. The aligned frames keep
+    their position timestamps to within the fit residual.
+
+    Parameters
+    ----------
+    video_timestamps_filepath : Path
+        Path to the video's ``.cameraHWSync`` file, one row per video frame.
+    nwb_file : NWBFile
+        NWBFile with the epochs table and the camera DIO channels.
+    epoch : int
+        The video's epoch.
+    rec_dci_timestamps : np.ndarray, shape (n_samples,)
+        System clock time (seconds) of each sample in the rec files.
+    sample_count : np.ndarray, shape (n_samples,)
+        Trodes sample count of each sample in the rec files.
+
+    Returns
+    -------
+    np.ndarray, shape (n_frames,)
+        Timestamp of each video frame in seconds; ``n_frames`` is the number of
+        rows in the ``.cameraHWSync`` file.
+
+    Raises
+    ------
+    ValueError
+        If no frame of the video was captured during the epoch's recording, if
+        fewer than ``MIN_ALIGNED_FRAMES`` frames could be aligned to system
+        time, or if the camera clock does not fit the aligned frame times to
+        within one frame period.
+    """
+    logger = logging.getLogger("convert")
+    hw_timestamps = np.squeeze(get_video_timestamps(video_timestamps_filepath))
+    epoch_interval, dio_camera_timestamps = _get_epoch_interval_and_camera_dio(
+        nwb_file, nwb_file.epochs.to_dataframe(), epoch
+    )
+    epoch_samples = sample_count[
+        np.digitize(epoch_interval[0], rec_dci_timestamps) : np.digitize(
+            epoch_interval[1], rec_dci_timestamps
+        )
+    ]
+    pos_timestamps = read_trodes_datafile(video_timestamps_filepath)["data"][
+        "PosTimestamp"
+    ]
+    # Not a tolerance check: frames just outside the recording (e.g. the last
+    # frame a few tens of ms after the last sample) get times from the camera
+    # clock below. Raise only if no frame at all was captured during the
+    # epoch, when the camera clock can be neither checked nor aligned.
+    if not np.isin(pos_timestamps, epoch_samples).any():
+        raise ValueError(
+            f"No video frame in {video_timestamps_filepath} was captured during "
+            f"epoch {epoch}'s recording (no PosTimestamp matches the epoch's "
+            "sample counts); cannot place the video in time."
+        )
+    frame_df = get_position_timestamps(
+        video_timestamps_filepath,
+        ptp_enabled=False,
+        rec_dci_timestamps=rec_dci_timestamps,
+        dio_camera_timestamps=dio_camera_timestamps,
+        sample_count=sample_count,
+        epoch_interval=epoch_interval,
+    )
+    frame_ind = frame_df["video_frame_ind"].to_numpy()
+    if len(frame_ind) < MIN_ALIGNED_FRAMES:
+        raise ValueError(
+            f"Only {len(frame_ind)} frame(s) of {video_timestamps_filepath} could "
+            f"be aligned to epoch {epoch}'s system time; at least "
+            f"{MIN_ALIGNED_FRAMES} are needed to map the camera clock onto it."
+        )
+
+    aligned_hw = hw_timestamps[frame_ind]
+    aligned_time = frame_df.index.to_numpy()
+    # centre the camera clock so the fit is well conditioned
+    fit = linregress(aligned_hw - aligned_hw[0], aligned_time)
+    video_timestamps = fit.intercept + fit.slope * (hw_timestamps - aligned_hw[0])
+    max_residual = np.max(np.abs(video_timestamps[frame_ind] - aligned_time))
+    # Both clocks are linear in frame count, so the residual should be far below
+    # a frame (sub-microsecond on the test data). A residual of a frame period
+    # or more means the camera clock jumped or the alignment failed, and frame
+    # times would be off by whole frames.
+    frame_period = np.median(np.diff(aligned_time))
+    if max_residual > frame_period:
+        raise ValueError(
+            f"Camera HWTimestamp in {video_timestamps_filepath} does not fit the "
+            f"epoch {epoch} frame times aligned from PosTimestamp: max residual "
+            f"{max_residual:.4f} s exceeds one frame period ({frame_period:.4f} s)."
+        )
+    logger.info(
+        f"{video_timestamps_filepath}: camera HWTimestamp mapped to system time "
+        f"by a linear fit to {len(frame_ind)} aligned frames of epoch {epoch} "
+        f"(offset {video_timestamps[0] - hw_timestamps[0]:.3f} s at the first "
+        f"frame, slope {fit.slope:.9f}, max residual {max_residual * 1e6:.3f} us)"
+    )
+    return video_timestamps
+
+
 def add_position(
     nwb_file: NWBFile,
     metadata: dict,
@@ -1041,13 +1194,11 @@ def add_position(
 
         # restrict dio camera timestamps to the current epoch
         if not ptp_enabled:
-            epoch_start = epoch_df[epoch_df.index == epoch - 1]["start_time"].iloc[0]
-            epoch_end = epoch_df[epoch_df.index == epoch - 1]["stop_time"].iloc[0]
-            dio_camera_timestamps_epoch = find_camera_dio_channel_per_epoch(
-                nwb_file=nwb_file, epoch_start=epoch_start, epoch_end=epoch_end
+            epoch_interval, dio_camera_timestamps_epoch = (
+                _get_epoch_interval_and_camera_dio(nwb_file, epoch_df, epoch)
             )
         else:
-            dio_camera_timestamps_epoch = None
+            epoch_interval, dio_camera_timestamps_epoch = None, None
 
         position_df = get_position_timestamps(
             position_timestamps_filepath,
@@ -1056,7 +1207,7 @@ def add_position(
             rec_dci_timestamps=rec_dci_timestamps,
             dio_camera_timestamps=dio_camera_timestamps_epoch,
             sample_count=sample_count,
-            epoch_interval=[epoch_start, epoch_end] if not ptp_enabled else None,
+            epoch_interval=epoch_interval,
         )
 
         # TODO: Doesn't handle multiple cameras currently
@@ -1207,10 +1358,20 @@ def add_associated_video_files(
     session_df: pd.DataFrame,
     video_directory: str,
     convert_video: bool = False,
+    *,
+    ptp_enabled: bool = True,
+    rec_dci_timestamps: np.ndarray | None = None,
+    sample_count: np.ndarray | None = None,
 ) -> None:
     """
     Adds associated video files mentioned in metadata as ImageSeries to the NWB file.
     Copies or converts video files to the specified video directory.
+
+    With PTP, video timestamps are the camera's ``HWTimestamp``. Without PTP
+    they come from :func:`get_video_timestamps_no_ptp`, which maps the camera
+    clock onto system time with a linear fit to the frames aligned as the
+    non-PTP position timestamps are. Non-PTP sessions therefore need
+    the epochs and camera DIO channels added first.
 
     Parameters
     ----------
@@ -1226,14 +1387,27 @@ def add_associated_video_files(
     convert_video : bool, optional
         If True, convert H.264 videos to MP4 using ffmpeg.
         If False (default), copy original video files.
+    ptp_enabled : bool, optional
+        Whether PTP was enabled, by default True.
+    rec_dci_timestamps : np.ndarray, shape (n_samples,), optional
+        System clock time (seconds) of each rec sample. Only used if PTP is not
+        enabled.
+    sample_count : np.ndarray, shape (n_samples,), optional
+        Trodes sample count of each rec sample. Only used if PTP is not enabled.
 
     Raises
     ------
     FileNotFoundError
         If a video file cannot be found in session_df.
     ValueError
-        If no cameraHWSync file is found for a given epoch.
+        If no .cameraHWSync file matches a video, or (without PTP) if a video
+        cannot be placed in time; see :func:`get_video_timestamps_no_ptp`.
     """
+    if not ptp_enabled and not nwb_file.epochs:
+        raise ValueError(
+            "add_epochs() must be run before add_associated_video_files() for "
+            "non-ptp data"
+        )
     # make processing module for video files
     nwb_file.create_processing_module(
         name="video_files", description="Contains all associated video files data"
@@ -1268,18 +1442,32 @@ def add_associated_video_files(
                 session_df.file_extension == ".cameraHWSync",
             )
         ]
-        if not len(video_hw_df):
+        video_timestamps_filepaths = [
+            full_path
+            for full_path in video_hw_df.full_path
+            if full_path.split(".")[-3] == video_index
+        ]
+        if not video_timestamps_filepaths:
             raise ValueError(
-                f"No cameraHWSync found for epoch {epoch}, video {video_index} in session_df"
+                f"No .cameraHWSync file found for video {video_path} (epoch "
+                f"{epoch}). Video timestamps are read from the matching "
+                f"'.{video_index}.videoTimeStamps.cameraHWSync' file; sessions "
+                "without it (e.g. only .videoTimeStamps) are not supported."
             )
-        video_timestamps_filepath = video_hw_df[
-            [
-                full_path.split(".")[-3] == video_index
-                for full_path in video_hw_df.full_path
-            ]
-        ].full_path.to_list()[0]
+        video_timestamps_filepath = video_timestamps_filepaths[0]
         # get the timestamps
-        video_timestamps = np.squeeze(get_video_timestamps(video_timestamps_filepath))
+        if ptp_enabled:
+            video_timestamps = np.squeeze(
+                get_video_timestamps(video_timestamps_filepath)
+            )
+        else:
+            video_timestamps = get_video_timestamps_no_ptp(
+                video_timestamps_filepath,
+                nwb_file,
+                epoch,
+                rec_dci_timestamps,
+                sample_count,
+            )
 
         if convert_video:
             video_file_name = convert_h264_to_mp4(video_path, video_directory)
