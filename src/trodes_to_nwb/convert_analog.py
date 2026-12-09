@@ -242,11 +242,14 @@ def add_analog_data(
       int16 is stored unchanged and scaling is applied on read
       (``stored * conversion``), so memory use is independent of session length.
     - **Headstage IMU sensors** (accelerometer, gyroscope, magnetometer) are
-      sampled at the sensor's native rate (~100 Hz) and expanded to the
-      acquisition rate by sample-and-hold in the ``.rec`` stream. These are
-      *decimated* back to their true rate using the per-packet update flags and
-      stored with explicit ``timestamps`` taken from the genuinely-sampled
-      packets. All channels of a sensor must share one update schedule
+      transmitted by the headstage at ~100 Hz and expanded to the acquisition
+      rate by sample-and-hold in the ``.rec`` stream. These are *decimated* to
+      the transmissions using the per-packet update flags and stored with
+      explicit ``timestamps`` taken from the transmitting packets. The flags
+      mark transmissions, not fresh sensor readings: the IMU itself samples
+      slightly slower (~98.3 Hz on the test data), so about 1.7% of stored
+      samples (one every 57-58) repeat the previous reading on all axes. The
+      repeats are kept. All channels of a sensor must share one update schedule
       (``interleavedDataIDByte``/``Bit``) and so one timestamps vector; a
       ``ValueError`` is raised otherwise. A sensor that never updates (a disabled
       sensor) is omitted with a WARNING.
@@ -325,7 +328,7 @@ def add_analog_data(
         if first_ecu_ts is None:
             first_ecu_ts = ts
 
-    # --- Headstage multiplexed sensors: decimate sample-and-hold to true rate ---
+    # --- Headstage multiplexed sensors: decimate sample-and-hold to transmissions ---
     if multiplexed_ids:
         # global packet offset of each rec file, to map per-file update indices
         # onto the shared (concatenated) timestamps vector

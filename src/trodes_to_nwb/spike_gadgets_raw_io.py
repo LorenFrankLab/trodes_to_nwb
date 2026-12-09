@@ -799,11 +799,11 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
         Each multiplexed channel refreshes on the packets where its own
         ``(interleavedDataIDByte, interleavedDataIDBit)`` flag is set; channels
-        that share that pair are sampled together and form one true-rate stream.
+        that share that pair are transmitted together and form one stream.
         Channels of one sensor (e.g. accelerometer X/Y/Z) usually share a pair,
-        but the format does not guarantee it, so callers must group before calling
-        :meth:`get_analogsignal_multiplexed_decimated` (which requires a single
-        shared schedule) rather than assume one sensor equals one schedule.
+        but the format does not guarantee it, so callers should check before
+        calling :meth:`get_analogsignal_multiplexed_decimated` (which requires a
+        single shared schedule) rather than assume one sensor equals one schedule.
 
         Parameters
         ----------
@@ -843,22 +843,28 @@ class SpikeGadgetsRawIO(BaseRawIO):
     def get_analogsignal_multiplexed_decimated(
         self, channel_names: list[str]
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return only the genuinely-sampled values for a group of multiplexed channels.
+        """Return only the transmitted values for a group of multiplexed channels.
 
-        Multiplexed headstage sensor data is transmitted at the sensor's true rate
-        (e.g. ~100 Hz for the IMU) and expanded to the full acquisition rate by
-        sample-and-hold in the ``.rec`` stream. This method removes the held
-        repeats using the per-packet ``interleavedDataIDBit`` flags (the same flags
-        :meth:`get_analogsignal_multiplexed` uses to decide when to refresh), so the
-        returned data is at the sensor's native rate.
+        Multiplexed headstage sensor data is transmitted at a low rate (~100 Hz
+        for the IMU) and expanded to the full acquisition rate by sample-and-hold
+        in the ``.rec`` stream. This method removes the held repeats using the
+        per-packet ``interleavedDataIDBit`` flags (the same flags
+        :meth:`get_analogsignal_multiplexed` uses to decide when to refresh), so
+        the returned data is at the transmission rate.
+
+        The flags mark transmissions, not fresh sensor readings. The IMU samples
+        slightly slower than the headstage transmits (~98.3 Hz vs 100 Hz on the
+        test data), so about 1.7% of the returned rows (one every 57-58) exactly
+        repeat the previous row. Those repeats are returned, not dropped.
 
         All requested channels must share an identical update schedule (i.e. belong
         to the same sensor, such as accelerometer X/Y/Z); they are sampled together.
 
         Unlike :meth:`get_analogsignal_multiplexed`, this method does NOT synthesize
         a sample at packet 0: only packets whose update flag is set are returned, so
-        the first returned sample is the first genuine acquisition (the held method
-        seeds packet 0 with a possibly-stale value to start the sample-and-hold).
+        the first returned sample is the first transmission in the file (the held
+        method seeds packet 0 with a possibly-stale value to start the
+        sample-and-hold).
 
         Parameters
         ----------
@@ -868,10 +874,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
         Returns
         -------
         data : np.ndarray, shape (n_updates, n_channels), int16
-            The genuinely-sampled values, sample-and-hold repeats removed.
+            The transmitted values, sample-and-hold repeats removed.
         update_indices : np.ndarray, shape (n_updates,), int
-            Packet indices (into this file's stream) at which each sample was
-            acquired, for deriving timestamps. Empty if the channels never update
+            Packet indices (into this file's stream) at which each value was
+            transmitted, for deriving timestamps. Empty if the channels never update
             (e.g. a disabled sensor).
 
         Raises

@@ -142,7 +142,7 @@ def test_add_analog_data():
 
     ECU analog inputs stay at the full acquisition rate and match the reference
     combined stream channel-for-channel; headstage IMU sensors are decimated to
-    their true ~100 Hz rate with explicit timestamps.
+    their ~100 Hz transmission rate with explicit timestamps.
     """
     metadata, _ = convert_yaml.load_metadata(
         data_path / "20230622_sample_metadata.yml", []
@@ -236,7 +236,7 @@ def test_add_analog_data_writes_sensor_acquisitions(monkeypatch):
     assert "analog" not in nwbfile.processing
     assert set(nwbfile.acquisition) == {"analog_input", "accelerometer", "gyroscope"}
 
-    # IMU: decimated (materialized), raw int16 + its own true-rate timestamps
+    # IMU: decimated (materialized), raw int16 + its own transmission timestamps
     acc = nwbfile.acquisition["accelerometer"]
     assert acc.unit == "m/s^2"
     assert acc.conversion == pytest.approx(0.000061 * 9.80665)
@@ -529,7 +529,7 @@ def test_ecu_streams_share_timestamps_imu_independent(monkeypatch):
 
 
 def test_get_decimated_multiplexed_real_data():
-    """Reader returns true-rate IMU samples; empty for disabled; raises cross-sensor."""
+    """Reader returns ~100 Hz IMU transmissions; empty if disabled; raises on mix."""
     io = SpikeGadgetsRawIO(filename=str(data_path / "20230622_sample_01_a1.rec"))
     io.parse_header()
     accel = ["Headstage_AccelX", "Headstage_AccelY", "Headstage_AccelZ"]

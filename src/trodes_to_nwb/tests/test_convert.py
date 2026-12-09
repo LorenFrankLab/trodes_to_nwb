@@ -208,7 +208,7 @@ def compare_nwbfiles(nwbfile, old_nwbfile, truncated_size=False):
     # acquisition; the rec_to_nwb reference still stores a single combined
     # processing["analog"] stream. ECU analog inputs stay at the full acquisition
     # rate and must match the reference channel-for-channel. Headstage IMU sensors
-    # are decimated to their true ~100 Hz rate, so they are checked separately
+    # are decimated to their ~100 Hz transmissions, so they are checked separately
     # (presence + units), not against the 30 kHz held reference.
     old_analog = old_nwbfile.processing["analog"]["analog"]["analog"]
     if (
@@ -241,7 +241,7 @@ def compare_nwbfiles(nwbfile, old_nwbfile, truncated_size=False):
                     == old_analog.data[:analog_size, old_col]
                 ).all()
 
-        # headstage IMU sensors decimated to their true rate carry SI units. Tie
+        # headstage IMU sensors decimated to their transmissions carry SI units. Tie
         # presence to the reference so a regression that drops a sensor entirely
         # fails here rather than passing vacuously.
         if any(c.startswith("Headstage_Accel") for c in old_full_order):

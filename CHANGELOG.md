@@ -29,11 +29,14 @@
   matched with or without the `ECU_` prefix (`ECU_Ain1` and the bare `Ain1`
   of older Trodes files). ECU analog *output* channels (`ECU_Aout*`/`Aout*`)
   are recognized as `analog_output` instead of being warned as `other`.
-- **Headstage IMU stored at its true rate.** The multiplexed IMU sensors are
-  transmitted at the sensor's native rate (~100 Hz) and expanded to the
-  acquisition rate by sample-and-hold in the `.rec` stream. They are now
-  decimated back to their true rate using the per-packet update flags and
-  stored with explicit `timestamps`. All axes of a sensor must share one
+- **Headstage IMU stored at its transmission rate.** The headstage transmits
+  the multiplexed IMU sensors at ~100 Hz, and the `.rec` stream expands them to
+  the acquisition rate by sample-and-hold. They are now decimated to the
+  transmitting packets using the per-packet update flags and stored with
+  explicit `timestamps`. The flags mark transmissions, not fresh sensor
+  readings: the IMU samples slightly slower (~98.3 Hz on the test data), so
+  about 1.7% of stored samples (one every 57-58) exactly repeat the previous
+  one on all axes. These repeats are kept. All axes of a sensor must share one
   update schedule (`interleavedDataIDByte`/`Bit`), and so one timestamps
   vector; if they do not, conversion raises a `ValueError` naming the file, as
   it does if a sensor's timestamps are not strictly increasing. A sensor that
