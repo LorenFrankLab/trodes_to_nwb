@@ -8,6 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Add parsed `.stateScriptLog` events as `processing/behavior/statescript_events`, timed with the epoch's `.rec` clock mapping #115
 
 ### Optogenetics
 

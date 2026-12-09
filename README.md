@@ -110,3 +110,24 @@ Developers should install from source.
     + `query_expression`: A query expression to select which files to convert. For example, if you have several animals in your folder, you could write `"animal == 'sample'"` to select only the sample animal. Defaults to `None` which converts all files in the directory.
 
     For complete example code of the conversion, see the [tutorial notebook](notebooks/conversion_tutorial.ipynb)
+
+## StateScript events
+
+Each epoch's `.stateScriptLog` is parsed into one table, `nwbfile.processing["behavior"]["statescript_events"]` (a `DynamicTable`, one row per logged event, all epochs together). An epoch with a `.stateScriptLog` must also have a `.rec` file.
+
+| Column | Contents |
+| --- | --- |
+| `epoch` | epoch number of the log |
+| `line_num` | 1-based line number in the log |
+| `trodes_timestamp` | time written in the log: integer milliseconds on the Trodes hardware clock |
+| `trodes_timestamp_sec` | `trodes_timestamp / 1000` |
+| `timestamp_sync` | event time in the NWB timebase (seconds, same as the ephys and DIO timestamps) |
+| `type` | line format: `ts_int_int` (`<ms> <int> <int>`, DIO input/output state bitmasks), `ts_str_int` (`<ms> <word> <int>`, e.g. `UP 2`), `ts_str_equals_int` (`<ms> <name> = <int>`), `ts_str` (`<ms> <text...>`) |
+| `text`, `value` | label and integer value of `ts_str_int` / `ts_str_equals_int` lines (`text` only for `ts_str`) |
+| `active_DIO_inputs_bitmask`, `active_DIO_outputs_bitmask` | the two integers of a `ts_int_int` line (NaN otherwise) |
+| `active_DIO_inputs`, `active_DIO_outputs` | 1-based numbers of the DIO pins set in those bitmasks |
+| `raw_line` | the log line as written |
+
+Time base: StateScript logs milliseconds on the same clock that stamps the `.rec` samples, so `timestamp_sync` is the log time converted to a sample count (`ms * sampling_rate / 1000`) and mapped to NWB time exactly as the epoch's `.rec` samples are (SysClock regression, or the header start time without a SysClock). For an epoch split across several `.rec` files, each time is mapped with the file that recorded it; events logged before or after the recording use the nearest file's (linear) mapping.
+
+Lines starting with `#` (Trodes writes the StateScript program there), blank lines and the controller messages `~~~` and `Executing trigger function <n>` are not events and are skipped. Any other line that does not start with an integer millisecond timestamp, and files that are not UTF-8, stop the conversion with an error naming the file and line.
