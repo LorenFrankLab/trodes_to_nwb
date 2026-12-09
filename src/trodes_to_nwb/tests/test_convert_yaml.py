@@ -3,6 +3,8 @@ import os
 import shutil
 from datetime import datetime
 
+import yaml
+from dateutil.tz import tzutc
 from hdmf.common.table import DynamicTable, VectorData
 from ndx_franklab_novela import CameraDevice, Probe, Shank, ShanksElectrode
 from pynwb import NWBFile
@@ -370,9 +372,10 @@ def test_add_associated_files(capsys):
 def test_add_associated_files_task_epochs_format(tmp_path):
     # Issue #10: task_epochs must be comma-separated with no spaces or trailing
     # comma, so Spyglass's `task_epochs.split(",")` yields exact epoch tokens.
-    # Build metadata directly with multiple epochs (load_metadata wraps a scalar,
-    # so the multi-epoch path is only reachable here) -- this is the case the old
-    # '", "'.join format broke (" 2" != "2").
+    # load_metadata wraps the schema's single integer in a one-element list, so
+    # a multi-epoch list only reaches add_associated_files when it is called
+    # directly. Joining one stays correct defensively -- this is the case the
+    # old '", "'.join format broke (" 2" != "2").
     associated = tmp_path / "assoc.txt"
     associated.write_text("contents")
     metadata = {
@@ -386,7 +389,9 @@ def test_add_associated_files_task_epochs_format(tmp_path):
         ]
     }
     nwbfile = NWBFile(
-        session_description="d", identifier="i", session_start_time=datetime.now()
+        session_description="d",
+        identifier="i",
+        session_start_time=datetime.now(tzutc()),
     )
     convert_yaml.add_associated_files(nwbfile, metadata)
 
@@ -408,10 +413,41 @@ def test_add_associated_files_task_epochs_format(tmp_path):
         ]
     }
     nwbfile_empty = NWBFile(
-        session_description="d", identifier="i2", session_start_time=datetime.now()
+        session_description="d",
+        identifier="i2",
+        session_start_time=datetime.now(tzutc()),
     )
     convert_yaml.add_associated_files(nwbfile_empty, empty_metadata)
     assert nwbfile_empty.processing["associated_files"]["empty.txt"].task_epochs == ""
+
+
+def test_associated_files_task_epochs_from_yaml(tmp_path):
+    # The schema's task_epochs is a single integer; load_metadata wraps it in a
+    # one-element list, which add_associated_files joins to "1".
+    with open(data_path / "20230622_sample_metadata.yml") as stream:
+        metadata = yaml.safe_load(stream)
+    metadata["associated_files"][0]["task_epochs"] = 1
+    metadata_path = tmp_path / "20230622_sample_metadata.yml"
+    with open(metadata_path, "w") as stream:
+        yaml.safe_dump(metadata, stream)
+
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    for assoc_meta in metadata["associated_files"]:
+        assoc_meta["path"] = str(data_path / assoc_meta["name"])
+    nwbfile = NWBFile(
+        session_description="d",
+        identifier="i",
+        session_start_time=datetime.now(tzutc()),
+    )
+    convert_yaml.add_associated_files(nwbfile, metadata)
+
+    task_epochs = nwbfile.processing["associated_files"]["associated1.txt"].task_epochs
+    assert task_epochs == "1"
+    # Spyglass (StateScriptFile) keeps the session epochs whose str() is a token
+    # of task_epochs.split(",").
+    assert [
+        epoch for epoch in range(1, 11) if str(epoch) in task_epochs.split(",")
+    ] == [1]
 
 
 def test_add_associated_video_files():
