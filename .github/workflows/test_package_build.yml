@@ -122,10 +122,10 @@ jobs:
           wget --recursive --no-verbose --no-host-directories --no-directories --user $UCSF_BOX_USER --password $UCSF_BOX_TOKEN -P ${{ env.DOWNLOAD_DIR }} $WEBSITE
           tree ${{ env.DOWNLOAD_DIR }}
       - name: Remove spyglass files from test data
-        run: |
-          rm -rf "${{ env.DOWNLOAD_DIR }}/minirec_sleap_items" \
-                 "${{ env.DOWNLOAD_DIR }}/minirec_dlc_items"
-          rm -f "${{ env.DOWNLOAD_DIR }}/small_robot_3_frame.mp4"
+        # wget --no-directories flattens Box subfolders, so the Spyglass-only
+        # files sit at the top level. Only the .mp4 has an extension the data
+        # scanner reads (and its name crashes the scan); the rest are ignored.
+        run: rm -f "${{ env.DOWNLOAD_DIR }}/small_robot_3_frame.mp4"
       - name: Show downloaded files after cache/download
         run: |
           echo "Listing contents of DOWNLOAD_DIR:"
