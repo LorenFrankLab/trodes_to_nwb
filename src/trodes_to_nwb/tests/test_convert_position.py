@@ -1595,9 +1595,11 @@ def _synthetic_session(
     frame_count=None,
     packet_clock=None,
     counter=None,
+    truth=None,
 ):
-    """A 30 Hz camera, every frame exposed at its true time `truth` and arriving
-    `lag_s` (per frame) later; its PosTimestamp is the Trodes counter at the
+    """A camera, every frame exposed at its true time `truth` (default: 30 Hz
+    from 1 s after the first packet) and arriving `lag_s` (per frame) later;
+    its PosTimestamp is the Trodes counter at the
     next 1 ms .rec packet. Its camera clock is the true time plus
     `camera_offset_s` (per frame). `frozen` frames share the previous frame's
     packet. `packet_clock(packet_time)` gives the .rec packets kept and their
@@ -1606,7 +1608,12 @@ def _synthetic_session(
     (default: the true time at 30 kHz). Returns the PTPOffsetSummary, the
     CameraTiming, `truth`, the camera clock and the PosTimestamps."""
     counter = counter or _true_counter
-    packet_time = T0 + np.arange(0, (n_frames + 300) * FRAME_TICKS, PACKET_TICKS) / FS
+    if truth is None:
+        truth = T0 + 1 + np.arange(n_frames) * FRAME_TICKS / FS
+        n_ticks = (n_frames + 300) * FRAME_TICKS
+    else:  # packets until 10 s after the last frame
+        n_ticks = np.ceil((truth[-1] + 10 - T0) * FS)
+    packet_time = T0 + np.arange(0, n_ticks, PACKET_TICKS) / FS
     keep, sys_clock = (
         (np.ones(len(packet_time), dtype=bool), packet_time)
         if packet_clock is None
@@ -1615,7 +1622,6 @@ def _synthetic_session(
     # the 32-bit counter wraps
     sample_count = ((counter(packet_time[keep]) + 1000) % 2**32).astype(np.uint32)
     rec_clock = _fake_rec_clock({"a.rec": (sample_count, sys_clock[keep])})
-    truth = T0 + 1 + np.arange(n_frames) * FRAME_TICKS / FS
     arrival_ticks = np.ceil((truth + lag_s - T0) * FS / PACKET_TICKS) * PACKET_TICKS
     pos = ((counter(T0 + arrival_ticks / FS) + 1000) % 2**32).astype(np.uint32)
     for frame in frozen:
@@ -1931,6 +1937,133 @@ def test_ptp_drifting_clock_crosses_window_edge():
     times = timing.frame_timestamps
     assert np.all(np.diff(times) > 0)
     np.testing.assert_array_equal(times[:first_bad], _hw_read_back(hw_s)[:first_bad])
+
+
+def test_ptp_clock_step_hidden_by_acquisition_stall():
+    """Real case: 20240823_SC79 epoch 9, camera 1 (8.3 Hz). At frame 17425 the
+    camera clock steps 0.27 s ahead (a visible step: one frame count, 0.39 s
+    of camera clock). At frame 19153 it steps back exactly while acquisition
+    stalls 0.27 s, so the camera clock advances by one frame period and only
+    the arrival times show the step: arrival minus camera clock goes from
+    -0.13 s back to +0.14 s and stays there. The segment from 17425 is split
+    at 19153, so exactly frames 17425-19152 are off PTP time and timed from
+    the .rec clock, close to their true time, and the frames from 19153 keep
+    their HWTimestamp. A late-delivery stall (0.24 s, then a burst) in the
+    last segment does not split it."""
+    n_frames, ahead, back, stall = 22_426, 17_425, 19_153, 21_000
+    frame_s = 0.12038
+    rng = np.random.default_rng(79)
+    truth = T0 + 1 + np.arange(n_frames) * frame_s
+    truth[back:] += 0.27  # acquisition stalls before frame 19153
+    camera_offset_s = np.zeros(n_frames)
+    camera_offset_s[ahead:back] = 0.27
+    lag = 0.14 + rng.uniform(0, 0.002, n_frames)
+    is_late = rng.random(n_frames) < 0.1
+    lag[is_late] += rng.uniform(0, 0.030, is_late.sum())
+    lag[stall : stall + 2] += [0.24, 0.24 - frame_s + 0.001]
+    summary, timing, truth, hw_s, _ = _synthetic_session(
+        lag, camera_offset_s=camera_offset_s, truth=truth
+    )
+    np.testing.assert_allclose(
+        np.diff(hw_s)[[ahead - 1, back - 1]], [frame_s + 0.27, frame_s], atol=1e-6
+    )
+    np.testing.assert_array_equal(
+        np.flatnonzero(np.diff(summary.segment)) + 1, [ahead, back]
+    )
+    is_ahead = (np.arange(n_frames) >= ahead) & (np.arange(n_frames) < back)
+    np.testing.assert_array_equal(summary.is_bad, is_ahead)
+    times = timing.frame_timestamps
+    fit_error = np.max(np.abs(times - truth)[is_ahead])
+    print(f"max error of the frames ahead: {fit_error * 1e3:.3f} ms")
+    assert fit_error < 0.001
+    np.testing.assert_array_equal(times[~is_ahead], _hw_read_back(hw_s)[~is_ahead])
+    assert timing.action == "partial_fallback"
+    runs = timing.fallback_runs
+    assert list(zip(runs.start_frame, runs.stop_frame, strict=True)) == [
+        (ahead, back - 1)
+    ]
+
+
+def test_ptp_arrival_time_step_splits_slewed_clock():
+    """Real case: 20250923_SC127 epoch 4 (non-PTP, the same signature):
+    the .rec time base steps by 0.1 s where the Trodes counter advances
+    without SysClock, while the camera clock is slewed (segment slopes
+    0.99977-1.00039). Here the frames' arrival times step 0.1 s later
+    halfway through 5 min of a camera clock drifting 390 ppm, with one-sided
+    jitter. One line through both sides would leave them about 50 ms off;
+    the segment is split at the step and not elsewhere, and every frame is
+    within a few ms of its side's line."""
+    n_frames, step_frame = 9000, 4500
+    rng = np.random.default_rng(127)
+    lag = CAMERA_LAG_S + rng.uniform(0, 0.002, n_frames)
+    truth = T0 + 1 + np.arange(n_frames) * FRAME_TICKS / FS
+    step_time = truth[step_frame] + CAMERA_LAG_S - FRAME_TICKS / FS / 2
+
+    def packet_clock(packet_time):
+        return (
+            np.ones(len(packet_time), dtype=bool),
+            packet_time + 0.1 * (packet_time >= step_time),
+        )
+
+    summary, timing, _, hw_s, _ = _synthetic_session(
+        lag,
+        n_frames,
+        camera_offset_s=390e-6 * (truth - truth[0]),
+        packet_clock=packet_clock,
+    )
+    np.testing.assert_array_equal(summary.segment, np.arange(n_frames) >= step_frame)
+    # arrival time minus the segment's line
+    residual = summary.rec_time - (hw_s - summary.offset_s)
+    print(
+        f"arrival minus line: {residual.min() * 1e3:.2f} to {residual.max() * 1e3:.2f} ms"
+    )
+    assert np.max(np.abs(residual)) < 0.003
+    assert timing.action == "none"
+
+
+def test_ptp_stale_arrival_before_pause_keeps_camera_clock(caplog):
+    """Real case: 20260914_James epoch 6, camera 1 (frame period 40.8 ms).
+    Frames 1-104 repeat frame 0's PosTimestamp (the .rec counter was frozen),
+    whose packet is 8.47 s before frame 0's camera clock: frame 0's arrival
+    time is stale too, so no frame of the run is compared. Frames 0-6 are
+    then a camera clock segment with no compared frame (at frame 7 the frame
+    counter restarts and the camera clock steps 0.533 s), before the
+    acquisition timing pause at frame 110, so position drops them: they keep
+    their HWTimestamp unchecked, with no fallback row, logged at INFO. The
+    frames from 7 on are checked as before and on PTP time."""
+    n_pre, n_frames, frozen_stop = 110, 1_110, 105
+    frame_s = 0.0408
+    truth = T0 + 20 + np.arange(n_frames) * frame_s
+    truth[n_pre:] += 1.0  # the acquisition timing pause
+    camera_offset_s = np.where(np.arange(n_frames) < 7, -0.533, 0.0)
+    frame_count = np.concatenate(
+        (np.arange(1589, 1596), np.arange(1, n_pre - 6), np.arange(1, 1001))
+    )
+    lag = np.full(n_frames, CAMERA_LAG_S)
+    lag[0] = -0.533 - 8.47  # the stale packet
+    with caplog.at_level(logging.INFO, logger="convert"):
+        summary, timing, _, hw_s, _ = _synthetic_session(
+            lag,
+            camera_offset_s=camera_offset_s,
+            frozen=range(1, frozen_stop),
+            frame_count=frame_count,
+            truth=truth,
+        )
+    np.testing.assert_allclose(hw_s[0] - summary.rec_time[0], 8.47, atol=0.001)
+    np.testing.assert_array_equal(
+        np.flatnonzero(summary.is_comparable),
+        np.arange(frozen_stop, n_frames),
+    )
+    assert np.isnan(summary.offset_s[:7]).all()
+    np.testing.assert_allclose(summary.offset_s[7:], -CAMERA_LAG_S, atol=0.001)
+    assert not summary.is_bad.any()
+    np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
+    assert timing.action == "none"
+    assert timing.fallback_runs.empty
+    assert (
+        "a.cameraHWSync: frames 0 to 6, before the acquisition timing pause, "
+        "cannot be compared with the .rec clock" in caplog.text
+    )
 
 
 def test_add_camera_timing_fallback_intervals_sorted():
