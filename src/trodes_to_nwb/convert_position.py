@@ -1233,7 +1233,14 @@ def add_associated_video_files(
         If a video file cannot be found in session_df.
     ValueError
         If no cameraHWSync file is found for a given epoch.
+
+    Notes
+    -----
+    If the metadata lists no videos (``associated_video_files`` empty or
+    missing), nothing is added to the NWB file.
     """
+    if not metadata.get("associated_video_files"):
+        return
     # make processing module for video files
     nwb_file.create_processing_module(
         name="video_files", description="Contains all associated video files data"
@@ -1299,7 +1306,5 @@ def add_associated_video_files(
                 description="video of animal behavior from epoch",
             )
         )
-    if video_metadata is None:
-        raise KeyError(f"Missing video metadata for epoch {epoch}")
 
     nwb_file.processing["video_files"].add(video)
