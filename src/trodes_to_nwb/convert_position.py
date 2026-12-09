@@ -935,6 +935,35 @@ def find_camera_dio_channel_per_epoch(
     raise ValueError("No camera dio has sufficient ticks for this epoch")
 
 
+def _get_epoch_interval_and_camera_dio(
+    nwb_file: NWBFile, epoch_df: pd.DataFrame, epoch: int
+) -> tuple[list[float], np.ndarray]:
+    """Get an epoch's interval and its camera DIO ticks for non-PTP alignment.
+
+    Parameters
+    ----------
+    nwb_file : NWBFile
+        The NWBFile holding the camera DIO channels.
+    epoch_df : pd.DataFrame
+        The NWB epochs table as a DataFrame; row ``epoch - 1`` is the epoch.
+    epoch : int
+        The epoch number.
+
+    Returns
+    -------
+    epoch_interval : list[float]
+        ``[start_time, stop_time]`` of the epoch in seconds.
+    dio_camera_timestamps : np.ndarray, shape (n_ticks,)
+        Camera DIO tick times (seconds) within the epoch.
+    """
+    epoch_start = epoch_df[epoch_df.index == epoch - 1]["start_time"].iloc[0]
+    epoch_end = epoch_df[epoch_df.index == epoch - 1]["stop_time"].iloc[0]
+    dio_camera_timestamps = find_camera_dio_channel_per_epoch(
+        nwb_file=nwb_file, epoch_start=epoch_start, epoch_end=epoch_end
+    )
+    return [epoch_start, epoch_end], dio_camera_timestamps
+
+
 def add_position(
     nwb_file: NWBFile,
     metadata: dict,
@@ -1041,13 +1070,11 @@ def add_position(
 
         # restrict dio camera timestamps to the current epoch
         if not ptp_enabled:
-            epoch_start = epoch_df[epoch_df.index == epoch - 1]["start_time"].iloc[0]
-            epoch_end = epoch_df[epoch_df.index == epoch - 1]["stop_time"].iloc[0]
-            dio_camera_timestamps_epoch = find_camera_dio_channel_per_epoch(
-                nwb_file=nwb_file, epoch_start=epoch_start, epoch_end=epoch_end
+            epoch_interval, dio_camera_timestamps_epoch = (
+                _get_epoch_interval_and_camera_dio(nwb_file, epoch_df, epoch)
             )
         else:
-            dio_camera_timestamps_epoch = None
+            epoch_interval, dio_camera_timestamps_epoch = None, None
 
         position_df = get_position_timestamps(
             position_timestamps_filepath,
@@ -1056,7 +1083,7 @@ def add_position(
             rec_dci_timestamps=rec_dci_timestamps,
             dio_camera_timestamps=dio_camera_timestamps_epoch,
             sample_count=sample_count,
-            epoch_interval=[epoch_start, epoch_end] if not ptp_enabled else None,
+            epoch_interval=epoch_interval,
         )
 
         # TODO: Doesn't handle multiple cameras currently
