@@ -20,8 +20,13 @@ def test_load_metadata_strict_raises_on_invalid(tmp_path):
     # KeyError, but is missing required top-level fields (lab, institution, ...)
     bad = tmp_path / "20230101_bad_metadata.yml"
     bad.write_text("subject:\nexperimenter_name:\n- Last\n- First\n")
-    with pytest.raises(ValueError, match="failed validation"):
+    with pytest.raises(ValueError, match="failed validation") as excinfo:
         convert_yaml.load_metadata(str(bad), [], strict=True)
+    # every error is listed with its location
+    message = str(excinfo.value)
+    assert str(bad) in message
+    assert "  - $: 'lab' is a required property" in message
+    assert "  - $: 'institution' is a required property" in message
 
 
 def test_initial_nwb_creation():

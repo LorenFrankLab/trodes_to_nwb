@@ -71,7 +71,8 @@ def load_metadata(
         logger = logging.getLogger("convert")
         message = (
             f"Metadata file {metadata_path} failed validation against "
-            "nwb_schema.json:\n" + "\n".join(metadata_errors)
+            f"nwb_schema.json with {len(metadata_errors)} error(s):\n"
+            + "\n".join(f"  - {error}" for error in metadata_errors)
         )
         if strict:
             raise ValueError(message)

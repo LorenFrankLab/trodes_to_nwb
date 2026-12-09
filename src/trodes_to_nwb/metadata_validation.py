@@ -47,7 +47,8 @@ def validate(metadata: dict) -> tuple:
     Returns
     -------
     tuple
-        information of the validity of the metadata data and any errors
+        ``(is_valid, errors)``: whether the metadata matches the schema, and
+        every schema error as ``"<JSON path>: <message>"``.
     """
     assert metadata is not None  # metadata cannot be null
     assert isinstance(metadata, dict)  # cannot proceed if metadata is not a dictionary
@@ -76,8 +77,13 @@ def validate(metadata: dict) -> tuple:
     metadata_validation_errors = validator.iter_errors(metadata_content)
     errors = []
 
+    # Prefix each message with the JSON path of the object it concerns (e.g.
+    # "$.subject: 'date_of_birth' is a required property").
     for metadata_validation_error in metadata_validation_errors:
-        errors.append(metadata_validation_error.message)
+        errors.append(
+            f"{metadata_validation_error.json_path}: "
+            f"{metadata_validation_error.message}"
+        )
 
     is_valid = len(errors) == 0
 

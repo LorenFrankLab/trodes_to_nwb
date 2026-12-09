@@ -63,3 +63,17 @@ def test_validate_checks_subject_date_of_birth_not_current_time(mocker):
     assert (is_valid, errors) == (True, [])
     validated = spy.call_args.args[1]
     assert validated["subject"]["date_of_birth"] == "2023-07-24T00:00:00"
+
+
+def test_validate_errors_name_their_location():
+    # Every schema error is reported, each with the JSON path of the offending
+    # object, so "'date_of_birth' is a required property" says where.
+    data = copy.deepcopy(test_metadata_dict_samples.basic_data)
+    data["subject"].pop("date_of_birth")
+    data.pop("lab")
+
+    is_valid, errors = validate(data)
+
+    assert is_valid is False
+    assert "$.subject: 'date_of_birth' is a required property" in errors
+    assert "$: 'lab' is a required property" in errors
