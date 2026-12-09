@@ -179,9 +179,7 @@ def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
         If two or more files share the same date, animal, epoch, tag,
         tag index and file extension. The message lists their paths.
     """
-    data_files = file_info[
-        ~file_info.file_extension.isin(_NOT_CHECKED_FOR_DUPLICATES)
-    ]
+    data_files = file_info[~file_info.file_extension.isin(_NOT_CHECKED_FOR_DUPLICATES)]
     duplicates = data_files[data_files.duplicated(SESSION_FILE_KEY, keep=False)]
     if duplicates.empty:
         return
