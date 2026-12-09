@@ -458,9 +458,20 @@ def compile_opto_entries(
     -------
     List[dict]
         A list of dictionaries containing the compiled entries for the optogenetic epochs table.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the fs_gui yaml is not in ``file_dir``; the message names the directory.
     """
     # load the fs_gui yaml
     fs_gui_path = Path(file_dir) / fs_gui_metadata["name"]
+    if not fs_gui_path.is_file():
+        raise FileNotFoundError(
+            f"fs_gui yaml {fs_gui_metadata['name']!r} not found in "
+            f"{Path(file_dir).absolute()}; pass the directory containing it to "
+            "create_nwbs as fs_gui_dir"
+        )
     protocol_metadata = None
     with open(fs_gui_path) as stream:
         protocol_metadata = yaml.safe_load(stream)

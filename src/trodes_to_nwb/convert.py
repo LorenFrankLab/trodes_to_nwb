@@ -189,9 +189,9 @@ def create_nwbs(
     header_reconfig_path: Path | None = None,
     device_metadata_paths: list[Path] | None = None,
     output_dir: str = "/stelmo/nwb/raw",
-    video_directory: str = "",
+    video_directory: str | None = None,
     convert_video: bool = False,
-    fs_gui_dir: str = "",
+    fs_gui_dir: str | None = None,
     n_workers: int = 1,
     query_expression: str | None = None,
     disable_ptp: bool = False,
@@ -211,11 +211,16 @@ def create_nwbs(
     output_dir : str, optional
         Output directory for the NWB files, by default "/stelmo/nwb/raw".
     video_directory : str, optional
-        Directory containing the video files, by default "".
+        Directory the video files are copied (or converted) to, by default
+        None, which uses ``output_dir``. The NWB file stores only each video's
+        file name, so NWB Inspector and DANDI expect the videos to be in the
+        same directory as the NWB file.
     convert_video : bool, optional
         Whether to convert the video files, by default False.
     fs_gui_dir : str, optional
-        Optional alternative directory to find optogenetic files, by default "".
+        Directory containing the fs-gui yaml files listed in the metadata's
+        ``fs_gui_yamls``, by default None, which uses the directory of the
+        session's metadata yaml.
     n_workers : int, optional
         Number of workers to use for parallel processing, by default 1.
     query_expression : str, optional
@@ -297,9 +302,9 @@ def _create_nwb(
     header_reconfig_path: Path | None = None,
     device_metadata_paths: list[Path] | None = None,
     output_dir: str = "/stelmo/nwb/raw",
-    video_directory: str = "",
+    video_directory: str | None = None,
     convert_video: bool = False,
-    fs_gui_dir: str = "",
+    fs_gui_dir: str | None = None,
     disable_ptp: bool = False,
     behavior_only: bool = False,
 ):
@@ -338,6 +343,10 @@ def _create_nwb(
     else:
         metadata_filepaths = metadata_filepaths[0]
     logger.info(f"\tmetadata_filepath: {metadata_filepaths}")
+    if video_directory is None:
+        video_directory = output_dir
+    if fs_gui_dir is None:
+        fs_gui_dir = str(Path(metadata_filepaths).parent)
 
     metadata, device_metadata = load_metadata(
         metadata_filepaths, device_metadata_paths=device_metadata_paths
