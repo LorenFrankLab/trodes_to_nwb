@@ -59,6 +59,16 @@ MIN_FIT_SECONDS = 1.0
 # Arrival time residuals up to this (seconds) are never outliers of the fit
 MIN_OUTLIER_RESIDUAL_S = 1e-4
 _MAX_FIT_ITERATIONS = 10
+# Without PTP or camera DIO, frames are timed on their camera clock segment's
+# line through their arrival times, so the arrival times must follow it: the
+# median arrival time over each ARRIVAL_CHECK_BLOCK_S of camera clock (at
+# least MIN_FIT_FRAMES comparable frames) must be within MAX_ARRIVAL_MISFIT_S
+# of the line. Delivery stalls last under a second, so they do not move it; a
+# step between the .rec clock and the camera clock (e.g. the Trodes counter
+# stopping during a .rec pause while the camera runs on) does, and one line
+# would put the frames on one side of it seconds off the ephys.
+ARRIVAL_CHECK_BLOCK_S = 10.0
+MAX_ARRIVAL_MISFIT_S = 0.1
 # Ends the errors raised for camera files whose frames cannot be timed. It does
 # not suggest disable_ptp=True: that cannot help a session without PTP, and
 # drops PTP for every camera of a session with it.
@@ -1601,6 +1611,66 @@ def _fit_camera_clock(
     return float(arrival_time[0] + intercept), float(slope)
 
 
+def _check_arrival_line(
+    camera_filepath: Path | str,
+    summary: PTPOffsetSummary,
+    hw_timestamps: np.ndarray,
+) -> None:
+    """Raise if a camera clock segment's arrival times do not follow its line.
+
+    See ``MAX_ARRIVAL_MISFIT_S``.
+
+    Parameters
+    ----------
+    camera_filepath : Path or str
+        The .cameraHWSync file, named in the error.
+    summary : PTPOffsetSummary
+        Output of :func:`compute_ptp_offsets` for these frames.
+    hw_timestamps : np.ndarray, shape (n_frames,)
+        Camera ``HWTimestamp`` of each frame, in seconds.
+
+    Raises
+    ------
+    ValueError
+        If the median arrival time of a block of frames is more than
+        ``MAX_ARRIVAL_MISFIT_S`` off their segment's line.
+    """
+    segment_start = np.flatnonzero(np.diff(summary.segment, prepend=-1))
+    camera_time = hw_timestamps - hw_timestamps[segment_start][summary.segment]
+    frames = pd.DataFrame(
+        {
+            "segment": summary.segment,
+            "block": np.floor(camera_time / ARRIVAL_CHECK_BLOCK_S),
+            "frame": summary.frame_ind,
+            # arrival time minus the segment's line
+            "misfit": summary.rec_time - (hw_timestamps - summary.offset_s),
+        }
+    )[summary.is_comparable]
+    blocks = frames.groupby(["segment", "block"]).agg(
+        n=("misfit", "size"),
+        misfit=("misfit", "median"),
+        first=("frame", "min"),
+        last=("frame", "max"),
+    )
+    blocks = blocks[blocks.n >= MIN_FIT_FRAMES]
+    is_off = np.abs(blocks.misfit) > MAX_ARRIVAL_MISFIT_S
+    if is_off.any():
+        off = blocks[is_off]
+        worst = off.iloc[int(np.argmax(np.abs(off.misfit)))]
+        raise ValueError(
+            f"{Path(camera_filepath).name}: the frames are timed on a line "
+            "through their arrival times against the camera clock, but the "
+            f"median arrival time of frames {int(worst['first'])} to "
+            f"{int(worst['last'])} is {worst.misfit:+.3f} s off that line "
+            f"(more than {MAX_ARRIVAL_MISFIT_S} s in {len(off)} block(s) of "
+            f"{ARRIVAL_CHECK_BLOCK_S:g} s): the .rec clock and the camera clock "
+            "disagree there, e.g. across a .rec pause where the Trodes counter "
+            "stopped while the camera ran on, so without a camera DIO channel "
+            "the frames cannot be placed on the ephys time base. "
+            f"{UNEXPECTED_CAMERA_TIMING}"
+        )
+
+
 def _get_ptp_frame_timestamps(
     camera_filepath: Path,
     summary: PTPOffsetSummary,
@@ -2026,7 +2096,8 @@ def _get_camera_timing(
     ValueError
         If the frames cannot be timed (see :func:`compute_ptp_offsets` and
         :func:`_get_ptp_frame_timestamps`), or, without PTP, if the .rec
-        counter restarts within the epoch.
+        counter restarts within the epoch or the arrival times do not follow
+        the camera clock (:func:`_check_arrival_line`).
     """
     if camera_data is None:
         camera_data = read_trodes_datafile(camera_filepath)["data"]
@@ -2065,6 +2136,8 @@ def _get_camera_timing(
             camera_timing_message(camera_filepath, camera_timing)
         )
         return None, camera_timing
+    if not ptp:
+        _check_arrival_line(camera_filepath, summary, hw_timestamps)
     return summary, _get_ptp_frame_timestamps(
         camera_filepath, summary, hw_timestamps, ptp=ptp
     )

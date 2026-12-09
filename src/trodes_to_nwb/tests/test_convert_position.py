@@ -1974,7 +1974,7 @@ N_PRE_PAUSE = 20  # frames before the acquisition timing pause
 NO_DIO_REC_PAUSE = (T0 + 120, T0 + 150)  # the .rec file has no packets here
 
 
-def _no_camera_dio_session(tmp_path, n_frames=10 * 60 * 30):
+def _no_camera_dio_session(tmp_path, n_frames=10 * 60 * 30, counter_held_s=0.0):
     """A non-PTP session with no camera DIO channel, in tmp_path.
 
     A 30 Hz camera exposes N_PRE_PAUSE frames, pauses for 1 s (the
@@ -1985,7 +1985,8 @@ def _no_camera_dio_session(tmp_path, n_frames=10 * 60 * 30):
     apart); a frame's PosTimestamp is the Trodes counter at the next 1 ms
     packet. The .rec file has no packets during NO_DIO_REC_PAUSE, across which
     its raw SysClock jumps 1 s more than its NWB time (the converter's
-    timestamps; here the counter at 30 kHz, the true time).
+    timestamps; here the Trodes counter at 30 kHz, the true time unless the
+    counter stops for `counter_held_s` at the start of the pause).
 
     Returns the NWB file (an epoch, the camera device and an empty
     behavioral_events, as add_dios leaves it), metadata, session_df, keyword
@@ -2013,15 +2014,23 @@ def _no_camera_dio_session(tmp_path, n_frames=10 * 60 * 30):
         CAMERA_LAG_S + 0.24 + 0.001 * after - (after + 1) * FRAME_TICKS / FS,
     )
     arrival = np.maximum.accumulate(truth + lag)
+
+    def counter(time):
+        held = np.clip(time - NO_DIO_REC_PAUSE[0], 0, counter_held_s)
+        return np.round((time - T0 - held) * FS)
+
     arrival_ticks = np.ceil((arrival - T0) * FS / PACKET_TICKS) * PACKET_TICKS
-    pos = (arrival_ticks + 1000).astype(np.uint32)
+    pos = (counter(T0 + arrival_ticks / FS) + 1000).astype(np.uint32)
 
     packet_ticks = np.arange(0, round((arrival[-1] + 1 - T0) * FS), PACKET_TICKS)
     packet_time = T0 + packet_ticks / FS
     keep = (packet_time < NO_DIO_REC_PAUSE[0]) | (packet_time >= NO_DIO_REC_PAUSE[1])
-    nwb_time = packet_time[keep]
-    sys_clock = nwb_time + np.where(nwb_time >= NO_DIO_REC_PAUSE[1], 1.0, 0.0)
-    sample_count = (packet_ticks[keep] + 1000).astype(np.uint32)
+    ticks = counter(packet_time[keep])
+    nwb_time = T0 + ticks / FS
+    sys_clock = packet_time[keep] + np.where(
+        packet_time[keep] >= NO_DIO_REC_PAUSE[1], 1.0, 0.0
+    )
+    sample_count = (ticks + 1000).astype(np.uint32)
     rec_path = str(tmp_path / f"{NO_DIO_STEM}.rec")
     rec_clock = _fake_rec_clock(
         {rec_path: (sample_count, sys_clock)}, regression=nwb_time
@@ -2171,6 +2180,24 @@ def test_non_ptp_camera_dio_without_enough_ticks_raises(tmp_path):
         )
     )
     with pytest.raises(ValueError, match="No camera dio has sufficient ticks"):
+        add_position(nwbfile, metadata, session_df, **kwargs)
+
+
+def test_non_ptp_no_camera_dio_counter_held_in_rec_pause_raises(tmp_path):
+    """Without PTP or camera DIO, frames are timed on the line through their
+    arrival times on the NWB time base, which follows the Trodes counter. If
+    the counter stops for 10 s of the 30 s .rec pause while the camera runs
+    on, the arrival times after the pause are 10 s off the line through those
+    before, and one line per camera clock segment would put frames seconds
+    off the ephys: raise naming the file and frames."""
+    nwbfile, metadata, session_df, kwargs, _, _ = _no_camera_dio_session(
+        tmp_path, counter_held_s=10.0
+    )
+    with pytest.raises(
+        ValueError,
+        match=rf"{NO_DIO_STEM}.1{HW_SYNC_SUFFIX}: the frames are timed on a line "
+        r".* median arrival time of frames \d+ to \d+ is [+-]\d+\.\d+ s off",
+    ):
         add_position(nwbfile, metadata, session_df, **kwargs)
 
 

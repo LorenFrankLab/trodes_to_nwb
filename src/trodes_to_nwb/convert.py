@@ -243,7 +243,8 @@ def create_nwbs(
         camera clock segment, with no latency term: 40-100 ms late, by the
         camera's frame latency. Each such camera file is logged as one
         warning and listed in ``nwbfile.intervals["camera_timing_fallback"]``
-        with reason ``"no_camera_dio"``.
+        with reason ``"no_camera_dio"``. It raises if the arrival times do
+        not follow the camera clock (more than 0.1 s off the line over 10 s).
     behavior_only : bool, optional
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
