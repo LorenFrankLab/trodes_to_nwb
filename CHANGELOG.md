@@ -8,6 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Raise, naming the file, when a position tracking or camera timestamps file cannot be read or has a truncated header, instead of silently dropping position #226
 
 ### Optogenetics
 

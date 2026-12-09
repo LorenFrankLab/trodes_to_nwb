@@ -1,4 +1,5 @@
 import os
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -18,6 +19,7 @@ from trodes_to_nwb.convert_position import (
     find_acquisition_timing_pause,
     find_large_frame_jumps,
     get_framerate,
+    get_position_timestamps,
     parse_dtype,
     read_trodes_datafile,
     remove_acquisition_timing_pause_non_ptp,
@@ -104,6 +106,72 @@ def test_read_trodes_datafile_missing_fields(tmp_path):
     result = read_trodes_datafile(filename)
     expected_data = np.array(data, dtype=np.float64)
     assert np.array_equal(result["data"], expected_data)
+
+
+SAMPLE_HW_SYNC = "20230622_sample_01_a1.1.videoTimeStamps.cameraHWSync"
+SAMPLE_TRACKING = "20230622_sample_01_a1.1.videoPositionTracking"
+
+
+@pytest.fixture
+def unreadable_tracking_file(tmp_path):
+    """A copy of a valid position tracking file with all permissions removed."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root can read files without read permission")
+    locked = tmp_path / "locked.videoPositionTracking"
+    shutil.copy(data_path / SAMPLE_TRACKING, locked)
+    os.chmod(locked, 0)
+    if os.access(locked, os.R_OK):
+        pytest.skip("file permissions are not enforced on this filesystem")
+    yield locked
+    os.chmod(locked, 0o644)
+
+
+@pytest.fixture
+def truncated_tracking_file(tmp_path):
+    """A position tracking file cut off inside its settings header."""
+    truncated = tmp_path / "truncated.videoPositionTracking"
+    header = (data_path / SAMPLE_TRACKING).read_bytes().split(b"<End settings>")[0]
+    truncated.write_bytes(header)
+    return truncated
+
+
+def test_read_trodes_datafile_unreadable_raises(unreadable_tracking_file):
+    with pytest.raises(PermissionError, match=unreadable_tracking_file.name):
+        read_trodes_datafile(unreadable_tracking_file)
+
+
+def test_read_trodes_datafile_truncated_header_raises(truncated_tracking_file):
+    with pytest.raises(ValueError, match=truncated_tracking_file.name):
+        read_trodes_datafile(truncated_tracking_file)
+
+
+def test_get_position_timestamps_unreadable_tracking_raises(
+    unreadable_tracking_file,
+):
+    with pytest.raises(PermissionError, match=unreadable_tracking_file.name):
+        get_position_timestamps(
+            data_path / SAMPLE_HW_SYNC, unreadable_tracking_file, ptp_enabled=True
+        )
+
+
+def test_get_position_timestamps_truncated_tracking_raises(truncated_tracking_file):
+    with pytest.raises(ValueError, match=truncated_tracking_file.name):
+        get_position_timestamps(
+            data_path / SAMPLE_HW_SYNC, truncated_tracking_file, ptp_enabled=True
+        )
+
+
+def test_get_position_timestamps_without_tracking_file():
+    position_df = get_position_timestamps(
+        data_path / SAMPLE_HW_SYNC, position_tracking_filepath=None, ptp_enabled=True
+    )
+    assert "video_frame_ind" in position_df.columns
+    assert not {"xloc", "yloc"} & set(position_df.columns)
+
+    with_tracking = get_position_timestamps(
+        data_path / SAMPLE_HW_SYNC, data_path / SAMPLE_TRACKING, ptp_enabled=True
+    )
+    assert {"xloc", "yloc"} <= set(with_tracking.columns)
 
 
 def test_find_large_frame_jumps():
