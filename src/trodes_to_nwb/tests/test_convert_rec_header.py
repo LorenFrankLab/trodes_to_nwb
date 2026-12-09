@@ -322,18 +322,20 @@ def test_generate_reconfig_header_retargets_legacy_refNTrode_index():
     assert {ref_group for ref_group, _ in ref_map.values()} == {"0"}
 
 
-def test_generate_reconfig_header_rejects_reference_into_dropped_ntrode():
-    """Issue #113 review #189: if a kept ntrode references a source ntrode that
-    was dropped (allow_partial), the reference cannot be retargeted, so fail
-    loudly rather than emit a dangling reference."""
+def test_generate_reconfig_header_rejects_reference_to_missing_ntrode():
+    """Issue #113 review #189: a reference to an ntrode id that is not in the
+    header cannot be retargeted, so fail loudly rather than emit a dangling
+    reference."""
     raw = convert_rec_header.read_header(data_path / "20230622_sample_01_a1.rec")
     first = list(raw.find("SpikeConfiguration"))[0]
     first.attrib["refOn"] = "1"
-    first.attrib["refNTrodeID"] = "30"  # dropped by the partial grouping below
+    first.attrib["refNTrodeID"] = "99"  # only ids 1-32 exist
     first.attrib["refChan"] = "1"
 
     with pytest.raises(ValueError, match="cannot be retargeted"):
-        convert_rec_header.generate_reconfig_header(raw, [[1, 2]], allow_partial=True)
+        convert_rec_header.generate_reconfig_header(
+            raw, convert_rec_header.group_ntrodes_uniformly(32, 8)
+        )
 
 
 def test_generate_reconfig_header_rejects_out_of_range_refNTrode():
@@ -397,12 +399,6 @@ def test_generate_reconfig_header_rejects_duplicate_or_dropped_channels():
     # Leaving most of the 32 source ntrodes unassigned (their channels dropped)
     with pytest.raises(ValueError, match="not assigned"):
         convert_rec_header.generate_reconfig_header(raw, [[1, 2]])
-
-    # allow_partial=True permits intentionally dropping the unassigned ntrodes.
-    partial = convert_rec_header.generate_reconfig_header(
-        raw, [[1, 2]], allow_partial=True
-    )
-    assert len(list(partial.find("SpikeConfiguration"))) == 1
 
 
 def _two_ntrode_spike_config() -> ElementTree.Element:

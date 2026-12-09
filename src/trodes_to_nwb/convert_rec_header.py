@@ -100,7 +100,6 @@ def group_ntrodes_uniformly(n_source: int, per_group: int) -> list[list[int]]:
 def generate_reconfig_header(
     rec_header: ElementTree.Element,
     ntrode_groups: list[list[int]],
-    allow_partial: bool = False,
 ) -> ElementTree.Element:
     """Build a reconfigured header by merging SpikeNTrode groups.
 
@@ -131,12 +130,8 @@ def generate_reconfig_header(
         into one new ntrode. Inner lists may have different lengths to support
         probes with differing contact counts. New ntrodes are numbered
         ``1..len(ntrode_groups)``. Every referenced id must exist in the header,
-        and (unless ``allow_partial``) ``ntrode_groups`` must be a partition of
-        the source ntrodes -- each used exactly once.
-    allow_partial : bool, optional
-        If False (default), every source ntrode must be assigned to exactly one
-        group; leaving some unassigned raises (their channels would be silently
-        dropped). Set True to intentionally drop the unassigned source ntrodes.
+        and ``ntrode_groups`` must be a partition of the source ntrodes -- each
+        used exactly once.
 
     Returns
     -------
@@ -150,7 +145,7 @@ def generate_reconfig_header(
         If the header has no ``SpikeConfiguration``; if ``ntrode_groups`` is
         empty or contains an empty group; if a source ntrode is assigned to more
         than one group (which would place one channel in two electrode groups);
-        or if source ntrodes are left unassigned and ``allow_partial`` is False.
+        or if source ntrodes are left unassigned.
     KeyError
         If a referenced ntrode id is not present in the header.
     """
@@ -193,12 +188,11 @@ def generate_reconfig_header(
     unassigned = sorted(
         (src_id for src_id in source_by_id if src_id not in counts), key=int
     )
-    if unassigned and not allow_partial:
+    if unassigned:
         raise ValueError(
             f"source ntrode id(s) {unassigned} are not assigned to any reconfig "
             "group; their channels would be dropped from the reconfigured header. "
-            "Assign them to a group, or pass allow_partial=True to drop them "
-            "intentionally."
+            "Assign each one to a group."
         )
 
     # Map each source ntrode id -> (merged ntrode id, channel offset within the
@@ -252,10 +246,9 @@ def generate_reconfig_header(
         target = source_to_merged.get(src_ref_id)
         if target is None:
             raise ValueError(
-                f"ntrode reference points to source ntrode {src_ref_id}, which is "
-                "not part of any reconfig group, so the reference cannot be "
-                "retargeted to the merged header. Include that source ntrode in a "
-                "group, or clear the reference before reconfiguring."
+                f"ntrode reference points to ntrode {src_ref_id}, which is not in "
+                "the header SpikeConfiguration, so the reference cannot be "
+                "retargeted to the merged header."
             )
         new_ref_id, ref_offset = target
         # Merged ntrodes are numbered 1..N in document order, so a merged ntrode's
@@ -281,7 +274,6 @@ def write_reconfig_trodesconf(
     rec_header_path: Path | str,
     output_path: Path | str,
     ntrode_groups: list[list[int]],
-    allow_partial: bool = False,
 ) -> Path:
     """Read a header, merge its ntrodes, and write a reconfigured ``.trodesconf``.
 
@@ -293,18 +285,13 @@ def write_reconfig_trodesconf(
         Where to write the generated ``.trodesconf`` file.
     ntrode_groups : list[list[int]]
         Merge-groups passed to :func:`generate_reconfig_header`.
-    allow_partial : bool, optional
-        Passed through to :func:`generate_reconfig_header`; if False (default),
-        every source ntrode must be assigned to a group.
 
     Returns
     -------
     Path
         The ``output_path`` that was written.
     """
-    new_header = generate_reconfig_header(
-        read_header(rec_header_path), ntrode_groups, allow_partial=allow_partial
-    )
+    new_header = generate_reconfig_header(read_header(rec_header_path), ntrode_groups)
     output_path = Path(output_path)
     # read_header re-parses this file by line-scanning for the line containing
     # </Configuration> and truncating there, so the writer must emit no XML
