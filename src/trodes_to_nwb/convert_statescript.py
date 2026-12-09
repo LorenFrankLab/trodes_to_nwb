@@ -49,8 +49,10 @@ Log Line Formats:
         Example: ``# Starting new trial block``
 
     ``controller_message`` : Untimestamped messages from the StateScript
-        controller: a line of only ``~`` characters, or
-        ``Executing trigger function <int>``. These are not events and are ignored.
+        controller: a line of only ``~`` characters, ``Executing trigger function
+        <int>``, ``Error: <text>``, ``Variable not found``, ``Syntax error: <text>``
+        or ``terminate called after throwing an instance of '<text>'``. These are
+        not events and are ignored.
         Example: ``~~~``
 
     ``unknown`` : Any other line, e.g. one whose first field is not a
@@ -101,8 +103,20 @@ _TRODES_TICKS_PER_LOG_MS = 30
 
 # A log timestamp: non-negative integer milliseconds, written with ASCII digits.
 _TIMESTAMP_RE = re.compile(r"[0-9]+")
-# Untimestamped messages the StateScript controller writes into the log.
-_CONTROLLER_MESSAGE_RE = re.compile(r"~+|Executing trigger function [0-9]+")
+# Untimestamped messages the StateScript controller writes into the log. In a
+# scan of real logs none of these ever carried a timestamp (0 of 5,849 lines):
+# `Error: ...` (e.g. "Error: statement not understood."), exactly
+# `Variable not found`, `Syntax error: ...` and
+# `terminate called after throwing an instance of '...'`.
+_MESSAGE_TEXT = r"[^\x00-\x08\x0a-\x1f\x7f]*"  # printable text (tabs allowed)
+_CONTROLLER_MESSAGE_RE = re.compile(
+    r"~+"
+    r"|Executing trigger function [0-9]+"
+    rf"|Error: {_MESSAGE_TEXT}"
+    r"|Variable not found"
+    rf"|Syntax error: {_MESSAGE_TEXT}"
+    rf"|terminate called after throwing an instance of '{_MESSAGE_TEXT}'"
+)
 
 T_StateScriptLogProcessor = TypeVar(
     "T_StateScriptLogProcessor", bound="StateScriptLogProcessor"
@@ -303,8 +317,8 @@ def parse_statescript_line(line: str, line_num: int = 0) -> Optional[Dict[str, A
     4. `<ts> <str...>` ('ts_str', where first <str> is not an int)
 
     Lines starting with '#' or empty lines are marked as 'comment_or_empty',
-    controller messages (``~~~``, ``Executing trigger function <int>``) as
-    'controller_message'. The timestamp must be a non-negative integer written
+    controller messages (``~~~``, ``Executing trigger function <int>``,
+    ``Error: ...``, ...; see the module docstring) as 'controller_message'. The timestamp must be a non-negative integer written
     with ASCII digits. Lines that do not match any known pattern are marked as
     'unknown'.
 
@@ -592,7 +606,8 @@ class StateScriptLogProcessor:
                     f"StateScript log ({self.source_description}), line "
                     f"{event['line_num']}: unrecognized line {event['raw_line']!r}. "
                     "Expected a comment ('#...'), a controller message ('~~~', "
-                    "'Executing trigger function <n>') or '<timestamp_ms> <fields...>'."
+                    "'Executing trigger function <n>', 'Error: ...', ...) or "
+                    "'<timestamp_ms> <fields...>'."
                 )
         self.raw_events = raw_events
         return self.raw_events

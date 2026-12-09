@@ -231,6 +231,18 @@ def test_parse_statescript_line_dispatching():
         ("76566 center_poke", "ts_str", 76566),
         ("Executing trigger function 22", "controller_message", None),
         ("~~~", "controller_message", None),
+        ("Error: statement not understood.", "controller_message", None),
+        ("Error: no memory slots available", "controller_message", None),
+        ("Variable not found", "controller_message", None),
+        ("Syntax error: unexpected token", "controller_message", None),
+        (
+            "terminate called after throwing an instance of 'std::bad_alloc'",
+            "controller_message",
+            None,
+        ),
+        ("Variable not found here", "unknown", None),  # only the exact message
+        ("Error:", "unknown", None),  # prefix needs its separator
+        ("Error: bad\x00byte", "unknown", None),  # non-printable text
         ("garbage here", "unknown", None),
         ("12.5 UP 2", "unknown", None),  # timestamp not an integer
         ("-5 UP 2", "unknown", None),  # negative timestamp
