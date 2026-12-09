@@ -92,7 +92,7 @@ def test_trodes_sample_count_iterator_is_subscriptable():
 
     iterator = _TrodesSampleCountIterator(rec_dci.neo_io)
 
-    # leading slice (the exact access the reviewer reproduced: `.data[:5]`)
+    # leading slice (reading the first few stored counts, e.g. `sample_count.data[:5]`)
     np.testing.assert_array_equal(iterator[:5], expected[:5])
     # a slice straddling the file boundary
     boundary = rec_dci.neo_io[0]._raw_memmap.shape[0]
