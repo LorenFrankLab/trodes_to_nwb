@@ -259,6 +259,50 @@ def test_write_reconfig_trodesconf_roundtrips_and_validates(tmp_path):
     convert_rec_header.validate_yaml_header_electrode_map(metadata, spike_config)
 
 
+@pytest.mark.parametrize(
+    ("ntrode_groups", "error", "match"),
+    [
+        ([[1, 2]], ValueError, "not assigned"),
+        ([[1], [1]], ValueError, "more than one"),
+        ([[999]], KeyError, "not present"),
+    ],
+)
+def test_write_reconfig_trodesconf_errors_name_source_file(
+    tmp_path, ntrode_groups, error, match
+):
+    """Issue #113 review #189: errors from the file-level entry point must name
+    the source file, so a batch of reconfigs shows which one failed."""
+    source = data_path / "20230622_sample_01_a1.rec"
+    with pytest.raises(error) as excinfo:
+        convert_rec_header.write_reconfig_trodesconf(
+            source, tmp_path / "out.trodesconf", ntrode_groups
+        )
+    assert str(source) in str(excinfo.value)
+    assert match in str(excinfo.value)
+
+
+def test_write_reconfig_trodesconf_out_of_range_refChan_names_file(tmp_path):
+    """Issue #113 review #189: an out-of-range refChan read from a file raises a
+    ValueError naming the file, the ntrode and the refChan."""
+    raw = convert_rec_header.read_header(data_path / "20230622_sample_01_a1.rec")
+    first = list(raw.find("SpikeConfiguration"))[0]
+    first.attrib["refNTrodeID"] = "2"
+    first.attrib["refChan"] = "5"  # ntrode 2 has 4 channels
+    source = tmp_path / "bad_refchan.trodesconf"
+    ElementTree.ElementTree(raw).write(source, encoding="unicode")
+
+    with pytest.raises(ValueError) as excinfo:
+        convert_rec_header.write_reconfig_trodesconf(
+            source,
+            tmp_path / "out.trodesconf",
+            convert_rec_header.group_ntrodes_uniformly(32, 8),
+        )
+    msg = str(excinfo.value)
+    assert str(source) in msg
+    assert "source ntrode 1 " in msg
+    assert "refChan=5" in msg
+
+
 def test_group_ntrodes_uniformly():
     """Issue #113: uniform grouping chunks consecutive 1-based source ntrode ids
     into equal-size groups (the equal-shank-probe convenience)."""

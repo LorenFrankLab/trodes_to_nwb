@@ -150,14 +150,20 @@ def generate_reconfig_header(
     Raises
     ------
     ValueError
-        If the header has no ``SpikeConfiguration``; if ``ntrode_groups`` is
-        empty or contains an empty group; if a source ntrode is assigned to more
-        than one group (which would place one channel in two electrode groups);
-        if source ntrodes are left unassigned; if a merged ntrode's active
-        reference uses the legacy ``refNTrode``; or if its ``refChan`` is
-        outside ``1..n`` for its ``n``-channel reference ntrode.
+        If any of the following holds:
+
+        - the header has no ``SpikeConfiguration``;
+        - ``ntrode_groups`` is empty or contains an empty group;
+        - a source ntrode is assigned to more than one group (which would place
+          one channel in two electrode groups);
+        - a source ntrode is not assigned to any group;
+        - a merged ntrode's active reference uses the legacy ``refNTrode``;
+        - a merged ntrode's ``refNTrodeID`` names an ntrode that is not in the
+          header;
+        - a merged ntrode's ``refChan`` is outside ``1..n`` for its ``n``-channel
+          reference ntrode.
     KeyError
-        If a referenced ntrode id is not present in the header.
+        If an id in ``ntrode_groups`` is not present in the header.
     """
     if not ntrode_groups:
         raise ValueError("ntrode_groups must contain at least one group")
@@ -302,8 +308,23 @@ def write_reconfig_trodesconf(
     -------
     Path
         The ``output_path`` that was written.
+
+    Raises
+    ------
+    ValueError
+        If the source header does not contain ``</Configuration>``, or for any
+        ``ValueError`` listed in :func:`generate_reconfig_header`. The message
+        starts with ``rec_header_path``.
+    KeyError
+        If an id in ``ntrode_groups`` is not present in the source header. The
+        message starts with ``rec_header_path``.
     """
-    new_header = generate_reconfig_header(read_header(rec_header_path), ntrode_groups)
+    try:
+        new_header = generate_reconfig_header(
+            read_header(rec_header_path), ntrode_groups
+        )
+    except (KeyError, ValueError) as err:
+        raise type(err)(f"{rec_header_path}: {err.args[0]}") from err
     output_path = Path(output_path)
     # read_header re-parses this file by line-scanning for the line containing
     # </Configuration> and truncating there, so the writer must emit no XML
