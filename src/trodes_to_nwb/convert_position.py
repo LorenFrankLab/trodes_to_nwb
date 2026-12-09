@@ -964,6 +964,107 @@ def _get_epoch_interval_and_camera_dio(
     return [epoch_start, epoch_end], dio_camera_timestamps
 
 
+def get_video_timestamps_no_ptp(
+    video_timestamps_filepath: Path,
+    nwb_file: NWBFile,
+    epoch: int,
+    rec_dci_timestamps: np.ndarray,
+    sample_count: np.ndarray,
+) -> np.ndarray:
+    """Get per-frame video timestamps on the system clock for a non-PTP session.
+
+    Without PTP, the camera's ``HWTimestamp`` may or may not be on the system
+    (Unix) clock: some cameras count from their own power-on (times shortly
+    after 1970), others are set to Unix time. The video's frames that were
+    captured during the epoch, by their Trodes ``PosTimestamp``, decide which:
+
+    - If the median ``HWTimestamp`` of those frames lies inside the epoch's
+      interval, the camera clock is on system time and ``HWTimestamp`` is
+      returned for every frame, as for PTP sessions.
+    - Otherwise each frame is mapped from ``PosTimestamp`` to system time with
+      the same alignment as the non-PTP position timestamps
+      (:func:`get_position_timestamps`): ``PosTimestamp`` is looked up in the
+      rec files' own sample count -> system time table (never divided by the
+      header sampling rate), then fit against ``HWframeCount`` and corrected
+      for the camera-to-MCU lag. Frames that alignment drops get NaN:
+      frames outside the epoch's recording, frames before the acquisition
+      timing pause, frames in Trodes-time repeats or frame jumps, and frames
+      with a duplicate time.
+
+    Parameters
+    ----------
+    video_timestamps_filepath : Path
+        Path to the video's ``.cameraHWSync`` file, one row per video frame.
+    nwb_file : NWBFile
+        NWBFile with the epochs table and the camera DIO channels.
+    epoch : int
+        The video's epoch.
+    rec_dci_timestamps : np.ndarray, shape (n_samples,)
+        System clock time (seconds) of each sample in the rec files.
+    sample_count : np.ndarray, shape (n_samples,)
+        Trodes sample count of each sample in the rec files.
+
+    Returns
+    -------
+    np.ndarray, shape (n_frames,)
+        Timestamp of each video frame in seconds, NaN where it cannot be mapped.
+
+    Raises
+    ------
+    ValueError
+        If no frame of the video was captured during the epoch's recording.
+    """
+    logger = logging.getLogger("convert")
+    hw_timestamps = np.squeeze(get_video_timestamps(video_timestamps_filepath))
+    epoch_interval, dio_camera_timestamps = _get_epoch_interval_and_camera_dio(
+        nwb_file, nwb_file.epochs.to_dataframe(), epoch
+    )
+    epoch_samples = sample_count[
+        np.digitize(epoch_interval[0], rec_dci_timestamps) : np.digitize(
+            epoch_interval[1], rec_dci_timestamps
+        )
+    ]
+    pos_timestamps = read_trodes_datafile(video_timestamps_filepath)["data"][
+        "PosTimestamp"
+    ]
+    # Not a tolerance check: frames just outside the recording (e.g. the last
+    # frame a few tens of ms after the last sample) only get NaN below, as in
+    # the position timestamps. Raise only if no frame at all was captured
+    # during the epoch, when neither clock can be checked nor frames mapped.
+    if not np.isin(pos_timestamps, epoch_samples).any():
+        raise ValueError(
+            f"No video frame in {video_timestamps_filepath} was captured during "
+            f"epoch {epoch}'s recording (no PosTimestamp matches the epoch's "
+            "sample counts); cannot place the video in time."
+        )
+    frame_df = get_position_timestamps(
+        video_timestamps_filepath,
+        ptp_enabled=False,
+        rec_dci_timestamps=rec_dci_timestamps,
+        dio_camera_timestamps=dio_camera_timestamps,
+        sample_count=sample_count,
+        epoch_interval=epoch_interval,
+    )
+    frame_ind = frame_df["video_frame_ind"].to_numpy()
+
+    median_hw_time = np.median(hw_timestamps[frame_ind])
+    if epoch_interval[0] <= median_hw_time <= epoch_interval[1]:
+        logger.info(
+            f"{video_timestamps_filepath}: camera HWTimestamp is on the system "
+            "clock; using it for video timestamps"
+        )
+        return hw_timestamps
+
+    logger.info(
+        f"{video_timestamps_filepath}: camera HWTimestamp (median "
+        f"{median_hw_time:.3f} s) is outside epoch {epoch}; mapping frames to "
+        "system time from PosTimestamp"
+    )
+    video_timestamps = np.full(hw_timestamps.shape, np.nan)
+    video_timestamps[frame_ind] = frame_df.index.to_numpy()
+    return video_timestamps
+
+
 def add_position(
     nwb_file: NWBFile,
     metadata: dict,
@@ -1234,10 +1335,20 @@ def add_associated_video_files(
     session_df: pd.DataFrame,
     video_directory: str,
     convert_video: bool = False,
+    ptp_enabled: bool = True,
+    rec_dci_timestamps: np.ndarray | None = None,
+    sample_count: np.ndarray | None = None,
 ) -> None:
     """
     Adds associated video files mentioned in metadata as ImageSeries to the NWB file.
     Copies or converts video files to the specified video directory.
+
+    With PTP, video timestamps are the camera's ``HWTimestamp``. Without PTP
+    they come from :func:`get_video_timestamps_no_ptp`, which keeps
+    ``HWTimestamp`` if the camera clock is on system time and otherwise maps
+    frames to system time as the non-PTP position timestamps are mapped (NaN
+    for frames that cannot be mapped). Non-PTP sessions therefore need the
+    epochs and camera DIO channels added first.
 
     Parameters
     ----------
@@ -1253,14 +1364,28 @@ def add_associated_video_files(
     convert_video : bool, optional
         If True, convert H.264 videos to MP4 using ffmpeg.
         If False (default), copy original video files.
+    ptp_enabled : bool, optional
+        Whether PTP was enabled, by default True.
+    rec_dci_timestamps : np.ndarray, shape (n_samples,), optional
+        System clock time (seconds) of each rec sample. Only used if PTP is not
+        enabled.
+    sample_count : np.ndarray, shape (n_samples,), optional
+        Trodes sample count of each rec sample. Only used if PTP is not enabled.
 
     Raises
     ------
     FileNotFoundError
         If a video file cannot be found in session_df.
     ValueError
-        If no cameraHWSync file is found for a given epoch.
+        If no cameraHWSync file is found for a given epoch, or (without PTP)
+        if a video cannot be placed in time; see
+        :func:`get_video_timestamps_no_ptp`.
     """
+    if not ptp_enabled and not nwb_file.epochs:
+        raise ValueError(
+            "add_epochs() must be run before add_associated_video_files() for "
+            "non-ptp data"
+        )
     # make processing module for video files
     nwb_file.create_processing_module(
         name="video_files", description="Contains all associated video files data"
@@ -1306,7 +1431,18 @@ def add_associated_video_files(
             ]
         ].full_path.to_list()[0]
         # get the timestamps
-        video_timestamps = np.squeeze(get_video_timestamps(video_timestamps_filepath))
+        if ptp_enabled:
+            video_timestamps = np.squeeze(
+                get_video_timestamps(video_timestamps_filepath)
+            )
+        else:
+            video_timestamps = get_video_timestamps_no_ptp(
+                video_timestamps_filepath,
+                nwb_file,
+                epoch,
+                rec_dci_timestamps,
+                sample_count,
+            )
 
         if convert_video:
             video_file_name = convert_h264_to_mp4(video_path, video_directory)

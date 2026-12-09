@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -8,6 +9,7 @@ from pynwb.behavior import Position
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import (
+    add_associated_video_files,
     add_position,
     convert_datafile_to_pandas,
     correct_timestamps_for_camera_to_mcu_lag,
@@ -24,6 +26,7 @@ from trodes_to_nwb.convert_position import (
     wrapped_digitize,
 )
 from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
 
 
@@ -357,3 +360,239 @@ def test_add_position_non_ptp():
                         validated = True
                         break
             assert validated, f"Could not find matching series for {series}"
+
+
+# Non-PTP test session (ginny): epoch -> base name of its video files
+GINNY_VIDEOS = {1: "20211027_ginny_01_s1.1", 2: "20211027_ginny_02_r1.1"}
+HW_SYNC_SUFFIX = ".videoTimeStamps.cameraHWSync"
+
+
+def _write_camera_hw_sync(template: Path, path: Path, data: np.ndarray) -> None:
+    """Write `data` to `path` as a .cameraHWSync file with `template`'s header."""
+    raw = template.read_bytes()
+    end_of_header = raw.index(b"<End settings>\n") + len(b"<End settings>\n")
+    path.write_bytes(raw[:end_of_header] + data.tobytes())
+
+
+@pytest.fixture
+def non_ptp_session(tmp_path):
+    """Session folder with the non-PTP files of epochs 1 and 2, placeholder
+    .h264 videos, the metadata restricted to those videos, and a video folder.
+    """
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    for stem in GINNY_VIDEOS.values():
+        for suffix in (".videoPositionTracking", HW_SYNC_SUFFIX):
+            os.symlink(data_path / f"{stem}{suffix}", session_dir / f"{stem}{suffix}")
+        (session_dir / f"{stem}.h264").touch()
+    metadata, _ = convert_yaml.load_metadata(data_path / "nonptp_metadata.yml", [])
+    metadata["associated_video_files"] = [
+        video
+        for video in metadata["associated_video_files"]
+        if video["task_epochs"][0] in GINNY_VIDEOS
+    ]
+    video_dir = tmp_path / "video"
+    video_dir.mkdir()
+    return session_dir, metadata, video_dir
+
+
+def _non_ptp_kwargs(nwbfile):
+    sample_count = nwbfile.processing["sample_count"]["sample_count"]
+    return dict(
+        ptp_enabled=False,
+        rec_dci_timestamps=sample_count.timestamps[:] / 1e9,
+        sample_count=sample_count.data[:],
+    )
+
+
+def _add_non_ptp_position_and_video(nwbfile, metadata, session_dir, video_dir):
+    session_df = get_file_info(session_dir)
+    kwargs = _non_ptp_kwargs(nwbfile)
+    add_position(nwbfile, metadata, session_df, **kwargs)
+    add_associated_video_files(nwbfile, metadata, session_df, str(video_dir), **kwargs)
+
+
+def _epoch_interval(nwbfile, epoch):
+    epochs = nwbfile.epochs.to_dataframe()
+    return epochs.start_time.iloc[epoch - 1], epochs.stop_time.iloc[epoch - 1]
+
+
+def _assert_video_on_position_clock(nwbfile, epoch, video_name, n_frames):
+    """Video timestamps are NaN or inside the epoch, and equal the position
+    timestamps of the same .cameraHWSync rows (NaN for rows without position).
+    """
+    timestamps = nwbfile.processing["video_files"]["video"][video_name].timestamps
+    assert timestamps.shape == (n_frames,)
+    start, stop = _epoch_interval(nwbfile, epoch)
+    is_mapped = ~np.isnan(timestamps)
+    assert np.all((timestamps[is_mapped] >= start) & (timestamps[is_mapped] <= stop))
+
+    position_frames = nwbfile.processing["position_frame_index"][f"series_{epoch}"]
+    frame_ind = np.asarray(position_frames.data)
+    assert np.array_equal(np.flatnonzero(is_mapped), np.sort(frame_ind))
+    assert np.array_equal(timestamps[frame_ind], np.asarray(position_frames.timestamps))
+    return timestamps
+
+
+def test_add_associated_video_files_non_ptp_camera_clock(non_ptp_session):
+    """Camera-internal HWTimestamp (~1970): video frames are mapped onto the
+    system clock exactly as the position frames are."""
+    session_dir, metadata, video_dir = non_ptp_session
+    with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        _add_non_ptp_position_and_video(nwbfile, metadata, session_dir, video_dir)
+        for epoch, stem in GINNY_VIDEOS.items():
+            hw_sync = read_trodes_datafile(session_dir / f"{stem}{HW_SYNC_SUFFIX}")
+            timestamps = _assert_video_on_position_clock(
+                nwbfile, epoch, f"{stem}.h264", len(hw_sync["data"])
+            )
+            # nearly all frames of these videos are inside the recording
+            assert np.mean(~np.isnan(timestamps)) > 0.99
+
+
+def test_add_associated_video_files_non_ptp_system_clock(non_ptp_session):
+    """Camera HWTimestamp already on the system (Unix) clock without PTP: the
+    timestamps are HWTimestamp, as before, even though the header has no PTP."""
+    session_dir, metadata, video_dir = non_ptp_session
+    with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        expected = {}
+        for epoch, stem in GINNY_VIDEOS.items():
+            path = session_dir / f"{stem}{HW_SYNC_SUFFIX}"
+            data = read_trodes_datafile(path)["data"]
+            # shift the camera clock so that its frames are centred on the epoch
+            start, stop = _epoch_interval(nwbfile, epoch)
+            shift = int((start + stop) / 2 * 1e9) - int(np.median(data["HWTimestamp"]))
+            data["HWTimestamp"] += np.uint64(shift)
+            path.unlink()
+            _write_camera_hw_sync(data_path / path.name, path, data)
+            expected[stem] = np.squeeze(data["HWTimestamp"]).astype(np.float64) / 1e9
+
+        add_associated_video_files(
+            nwbfile,
+            metadata,
+            get_file_info(session_dir),
+            str(video_dir),
+            **_non_ptp_kwargs(nwbfile),
+        )
+        for stem, hw_timestamps in expected.items():
+            timestamps = nwbfile.processing["video_files"]["video"][
+                f"{stem}.h264"
+            ].timestamps
+            assert timestamps.dtype == np.float64
+            assert timestamps.tobytes() == hw_timestamps.tobytes()
+
+
+def test_add_associated_video_files_non_ptp_video_longer_than_recording(
+    non_ptp_session,
+):
+    """Frames whose PosTimestamp is outside the recording get NaN; the other
+    frames keep the position timestamps."""
+    session_dir, metadata, video_dir = non_ptp_session
+    epoch, stem = 1, GINNY_VIDEOS[1]
+    path = session_dir / f"{stem}{HW_SYNC_SUFFIX}"
+    data = read_trodes_datafile(path)["data"]
+    with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        sample_count = nwbfile.processing["sample_count"]["sample_count"].data[:]
+        n_before, n_after, step = 50, 300, 500
+        assert sample_count.min() > n_before * step
+        offsets_before = np.arange(n_before, 0, -1)
+        offsets_after = np.arange(1, n_after + 1)
+        before = np.repeat(data[:1], n_before)
+        before["PosTimestamp"][:, 0] = sample_count.min() - step * offsets_before
+        before["HWframeCount"][:, 0] = data["HWframeCount"][0, 0] - offsets_before
+        after = np.repeat(data[-1:], n_after)
+        after["PosTimestamp"][:, 0] = sample_count.max() + step * offsets_after
+        after["HWframeCount"][:, 0] = data["HWframeCount"][-1, 0] + offsets_after
+        path.unlink()
+        _write_camera_hw_sync(
+            data_path / path.name, path, np.concatenate([before, data, after])
+        )
+
+        _add_non_ptp_position_and_video(nwbfile, metadata, session_dir, video_dir)
+        timestamps = _assert_video_on_position_clock(
+            nwbfile, epoch, f"{stem}.h264", n_before + len(data) + n_after
+        )
+        assert np.all(np.isnan(timestamps[:n_before]))
+        assert np.all(np.isnan(timestamps[-n_after:]))
+
+
+def test_add_associated_video_files_non_ptp_video_outside_recording(non_ptp_session):
+    """A camera-clock video with no frame inside the epoch's recording cannot be
+    placed in time: raise naming its .cameraHWSync file."""
+    session_dir, metadata, video_dir = non_ptp_session
+    stem = GINNY_VIDEOS[1]
+    path = session_dir / f"{stem}{HW_SYNC_SUFFIX}"
+    data = read_trodes_datafile(path)["data"]
+    with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        sample_count = nwbfile.processing["sample_count"]["sample_count"].data[:]
+        data["PosTimestamp"] += np.uint32(
+            sample_count.max() + 1000 - data["PosTimestamp"].min()
+        )
+        path.unlink()
+        _write_camera_hw_sync(data_path / path.name, path, data)
+        with pytest.raises(ValueError, match=rf"{stem}{HW_SYNC_SUFFIX}"):
+            add_associated_video_files(
+                nwbfile,
+                metadata,
+                get_file_info(session_dir),
+                str(video_dir),
+                **_non_ptp_kwargs(nwbfile),
+            )
+
+
+def test_add_associated_video_files_non_ptp_two_cameras_one_epoch(non_ptp_session):
+    """Each camera's video is timed from its own .cameraHWSync file."""
+    session_dir, metadata, video_dir = non_ptp_session
+    epoch, stem = 1, GINNY_VIDEOS[1]
+    second_stem = stem[:-1] + "2"  # same epoch, video index 2
+    data = read_trodes_datafile(session_dir / f"{stem}{HW_SYNC_SUFFIX}")["data"]
+    n_second = len(data) - 20_000  # the second camera stops earlier
+    _write_camera_hw_sync(
+        data_path / f"{stem}{HW_SYNC_SUFFIX}",
+        session_dir / f"{second_stem}{HW_SYNC_SUFFIX}",
+        data[:n_second],
+    )
+    (session_dir / f"{second_stem}.h264").touch()
+    metadata["associated_video_files"].append(
+        {"name": f"{second_stem}.h264", "camera_id": 1, "task_epochs": [epoch]}
+    )
+    with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        _add_non_ptp_position_and_video(nwbfile, metadata, session_dir, video_dir)
+        first = _assert_video_on_position_clock(
+            nwbfile, epoch, f"{stem}.h264", len(data)
+        )
+        second = nwbfile.processing["video_files"]["video"][
+            f"{second_stem}.h264"
+        ].timestamps
+        assert second.shape == (n_second,)
+        start, stop = _epoch_interval(nwbfile, epoch)
+        is_mapped = ~np.isnan(second)
+        assert np.all((second[is_mapped] >= start) & (second[is_mapped] <= stop))
+        # the same frames, fitted from fewer rows: within a millisecond
+        assert np.array_equal(is_mapped, ~np.isnan(first[:n_second]))
+        assert np.allclose(second[is_mapped], first[:n_second][is_mapped], atol=1e-3)
+
+
+def test_add_associated_video_files_ptp_uses_hw_timestamps(tmp_path):
+    """With PTP, every frame's timestamp is the camera HWTimestamp."""
+    metadata, _ = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml", []
+    )
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    convert_yaml.add_cameras(nwbfile, metadata)
+    path_df = get_file_info(data_path)
+    session_df = path_df[path_df.animal == "sample"]
+    add_associated_video_files(nwbfile, metadata, session_df, str(tmp_path))
+    for video_metadata in metadata["associated_video_files"]:
+        stem = video_metadata["name"].rsplit(".", 1)[0]
+        hw_sync = read_trodes_datafile(data_path / f"{stem}{HW_SYNC_SUFFIX}")
+        expected = np.squeeze(hw_sync["data"]["HWTimestamp"]).astype(np.float64) / 1e9
+        timestamps = nwbfile.processing["video_files"]["video"][
+            video_metadata["name"]
+        ].timestamps
+        assert timestamps.dtype == np.float64
+        assert timestamps.tobytes() == expected.tobytes()
