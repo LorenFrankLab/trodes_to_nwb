@@ -501,3 +501,9 @@ def test_selected_streams(selected_streams):
         io.header["signal_channels"],
         full_channels[np.isin(full_channels["stream_id"], expected)],
     )
+
+
+def test_selected_streams_wrong_type_raises():
+    io = SpikeGadgetsRawIO(filename=str(SAMPLE_REC_FILE), selected_streams=("trodes",))
+    with pytest.raises(TypeError, match="selected_streams"):
+        io.parse_header()

@@ -17,7 +17,7 @@ def test_behavior_only_rec_file():
         )
 
     # misspecification of behavior-only should result in mismatched stream number
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match=f"{file.name} has 3 signal streams"):
         RecFileDataChunkIterator(
             rec_file_path=[file],
             interpolate_dropped_packets=True,
