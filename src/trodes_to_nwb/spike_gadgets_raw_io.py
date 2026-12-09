@@ -27,6 +27,12 @@ TIMESTAMP_SIZE_BYTES = 4  # uint32
 SYSCLOCK_SIZE_BYTES = 8  # int64
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
+TRODES_TIMESTAMP_PERIOD = 2**32  # the uint32 Trodes counter wraps here
+# irregular Trodes timestamp steps recorded per reader; past this the record
+# is marked truncated
+MAX_IRREGULAR_COUNTER_STEPS = 1_000_000
+# samples compared per pass when recording irregular steps
+IRREGULAR_STEP_CHUNK_SIZE = 2**20
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -494,6 +500,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
         # initialize systime parameters as empty dict so can check if they have been set in a get_regressed_systime call
         self.regressed_systime_parameters = {}
+
+        # set by a full read of the Trodes timestamps; see
+        # _record_irregular_counter_steps
+        self.irregular_step_index = None
+        self.irregular_step_counter = None
+        self.irregular_steps_truncated = False
 
         self._generate_minimal_annotations()
         # info from GlobalConfiguration in xml are copied to block and seg annotations
@@ -1002,6 +1014,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
         trodestime = self.get_analogsignal_timestamps(i_start, i_stop)
         # Convert
         trodestime_index = np.asarray(trodestime, dtype=np.float64)
+        if i_start == 0 and i_stop is None:
+            self._record_irregular_counter_steps(trodestime_index)
         if not self.regressed_systime_parameters:
             # get raw systime values
             systime_seconds = self.get_sys_clock(i_start, i_stop)
@@ -1043,9 +1057,68 @@ class SpikeGadgetsRawIO(BaseRawIO):
         # get values
         trodestime = self.get_analogsignal_timestamps(i_start, i_stop)
         initial_time = self.get_analogsignal_timestamps(0, 1)[0]
-        return (trodestime - initial_time) * (1.0 / self._sampling_rate) + int(
-            self.system_time_at_creation
-        ) / MILLISECONDS_PER_SECOND
+        # in memory, unlike trodestime, which can be a view into the file
+        trodestime_from_initial = trodestime - initial_time
+        if i_start == 0 and i_stop is None:
+            self._record_irregular_counter_steps(
+                trodestime_from_initial, int(initial_time)
+            )
+        return (
+            trodestime_from_initial * (1.0 / self._sampling_rate)
+            + int(self.system_time_at_creation) / MILLISECONDS_PER_SECOND
+        )
+
+    def _record_irregular_counter_steps(
+        self, trodestime: np.ndarray, offset: int = 0
+    ) -> None:
+        """Record where the Trodes timestamp does not step by one tick.
+
+        Lets corrupt packets be located later without reading the file again.
+        Steps are compared modulo 2**32, so a counter wrap is one tick. Compares
+        neighbors in chunks, so the extra memory does not grow with the length
+        of ``trodestime``.
+
+        Sets ``irregular_step_index``, shape (n_steps,), the samples whose next
+        sample is not one tick later, and ``irregular_step_counter``, shape
+        (n_steps, 2), the Trodes timestamps on either side of each step. Past
+        ``MAX_IRREGULAR_COUNTER_STEPS`` steps, both are left empty and
+        ``irregular_steps_truncated`` is set.
+
+        Parameters
+        ----------
+        trodestime : np.ndarray, shape (n_samples,)
+            Trodes timestamps of all samples of this reader minus ``offset``,
+            as integer values of any dtype. Should be in memory: a view into
+            the file would be read again.
+        offset : int, optional
+            Added back to ``trodestime`` to give the Trodes timestamps.
+        """
+        index = []
+        n_steps = 0
+        for start in range(0, len(trodestime) - 1, IRREGULAR_STEP_CHUNK_SIZE):
+            chunk = trodestime[start : start + IRREGULAR_STEP_CHUNK_SIZE + 1]
+            step = np.diff(chunk.astype(np.int64))
+            # one tick, or one tick across a wrap
+            irregular = (step != 1) & (step != 1 - TRODES_TIMESTAMP_PERIOD)
+            index.append(start + np.flatnonzero(irregular))
+            n_steps += len(index[-1])
+            if n_steps > MAX_IRREGULAR_COUNTER_STEPS:
+                index = []
+                break
+        self.irregular_steps_truncated = n_steps > MAX_IRREGULAR_COUNTER_STEPS
+        self.irregular_step_index = np.concatenate(
+            [np.zeros(0, dtype=np.int64)] + index
+        )
+        sides = np.stack(
+            [
+                trodestime[self.irregular_step_index],
+                trodestime[self.irregular_step_index + 1],
+            ],
+            axis=1,
+        )
+        self.irregular_step_counter = (
+            (sides.astype(np.int64) + offset) % TRODES_TIMESTAMP_PERIOD
+        ).astype(np.uint32)
 
     def _interpolate_raw_memmap(
         self,
@@ -1224,6 +1297,9 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self.selected_streams = full_io.selected_streams
         self._generate_minimal_annotations()
         self.regressed_systime_parameters = full_io.regressed_systime_parameters
+        self.irregular_step_index = None
+        self.irregular_step_counter = None
+        self.irregular_steps_truncated = False
 
         # crop key information to range of interest
         header_size = None

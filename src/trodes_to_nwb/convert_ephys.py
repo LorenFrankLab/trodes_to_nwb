@@ -13,7 +13,11 @@ from pynwb.ecephys import ElectricalSeries
 
 from trodes_to_nwb import convert_rec_header
 
-from .spike_gadgets_raw_io import SpikeGadgetsRawIO, SpikeGadgetsRawIOPartial
+from .spike_gadgets_raw_io import (
+    InsertedMemmap,
+    SpikeGadgetsRawIO,
+    SpikeGadgetsRawIOPartial,
+)
 
 MICROVOLTS_PER_VOLT = 1e6
 VOLTS_PER_MICROVOLT = 1e-6
@@ -40,9 +44,6 @@ TIMESTAMP_CHECK_CHUNK_SIZE = 2**24
 GARBAGE_TAIL_FRACTION = 0.01
 TRODES_TIMESTAMP_PERIOD = 2**32  # the uint32 Trodes counter wraps here
 SYNC_BYTE = 0x55  # first byte of every valid packet
-# packets read per pass when looking for corrupt packets; peak memory is
-# about 30 bytes per packet
-CORRUPT_SCAN_CHUNK_SIZE = 2**20
 N_CORRUPT_BLOCKS_SHOWN = 5  # corrupt blocks listed in an error message
 
 
@@ -176,28 +177,110 @@ def same_start_hint(groups: list[list[str]]) -> str:
     )
 
 
-def _find_corrupt_blocks(
-    filename: str, chunk_size: int = CORRUPT_SCAN_CHUNK_SIZE
-) -> list[tuple[int, int, int | None]]:
-    """Find blocks of corrupt packets inside a .rec file, before its end.
-
-    A packet is in sequence if its sync byte is 0x55 and its Trodes timestamp
-    is one tick from that of a neighbor with a valid sync byte. A run of
-    packets that are not in sequence is a corrupt block if one of them has a
-    bad sync byte, or if the Trodes timestamp after the run goes on from the
-    one before it as if the run were intact (overwritten in place) or not
-    there (inserted). Packets between dropped packets are neither. A run that
-    reaches the end of the file is garbage at its end (issue #235), not a
-    block inside it.
-
-    Reads the sync byte and Trodes timestamp of every packet, in chunks.
+def _sync_byte_is_bad(
+    readers: list[SpikeGadgetsRawIO], sample_starts: np.ndarray, start: int, stop: int
+) -> bool:
+    """Whether any sample in ``start:stop`` of a file has a bad sync byte.
 
     Parameters
     ----------
-    filename : str
-        Path to the .rec file.
-    chunk_size : int, optional
-        Number of packets read per pass.
+    readers : list of SpikeGadgetsRawIO
+        The consecutive readers of one file, in order.
+    sample_starts : np.ndarray, shape (n_readers + 1,)
+        Index of each reader's first sample in the file, then the file's
+        number of samples.
+    start, stop : int
+        Samples of the file to read.
+
+    Returns
+    -------
+    bool
+        True if a packet of these samples does not start with ``SYNC_BYTE``.
+    """
+    for reader, reader_start, reader_stop in zip(
+        readers, sample_starts[:-1], sample_starts[1:]
+    ):
+        if start < reader_stop and stop > reader_start:
+            sync = reader._raw_memmap[
+                max(start, reader_start)
+                - reader_start : min(stop, reader_stop)
+                - reader_start,
+                0,
+            ]
+            if np.any(sync != SYNC_BYTE):
+                return True
+    return False
+
+
+def _file_packet(
+    readers: list[SpikeGadgetsRawIO], sample_starts: np.ndarray, sample: int
+) -> int:
+    """Index in its .rec file of the packet that holds a sample.
+
+    Differs from the sample index when a file is split into several readers
+    with interpolated dropped packets.
+
+    Parameters
+    ----------
+    readers : list of SpikeGadgetsRawIO
+        The consecutive readers of one file, in order.
+    sample_starts : np.ndarray, shape (n_readers + 1,)
+        Index of each reader's first sample in the file, then the file's
+        number of samples.
+    sample : int
+        Sample of the file; not an interpolated one.
+
+    Returns
+    -------
+    int
+        The packet's index in the file, counted from 0.
+    """
+    i = int(np.searchsorted(sample_starts, sample, side="right")) - 1
+    packet = sample - int(sample_starts[i])
+    if isinstance(readers[i]._raw_memmap, InsertedMemmap):
+        packet = int(readers[i]._raw_memmap.mapped_index[packet])
+    # packets of the file's earlier readers, without interpolated ones
+    for reader in readers[:i]:
+        memmap = reader._raw_memmap
+        if isinstance(memmap, InsertedMemmap):
+            memmap = memmap._raw_memmap
+        packet += memmap.shape[0]
+    return packet
+
+
+def _find_corrupt_blocks(
+    readers: list[SpikeGadgetsRawIO], n_time: list[int]
+) -> list[tuple[int, int, int | None]]:
+    """Find blocks of corrupt packets inside a .rec file, before its end.
+
+    A packet is in sequence if its Trodes timestamp is one tick from that of
+    a neighbor. A run of packets that are not in sequence is a corrupt block
+    if the Trodes timestamp after the run goes on from the one before it as
+    if the run were intact (overwritten in place) or not there (inserted), or
+    if one of its packets has a bad sync byte. Packets between dropped
+    packets are neither. A run that reaches the end of the file is garbage at
+    its end (issue #235), not a block inside it.
+
+    Uses the irregular steps of the Trodes timestamp that the readers recorded
+    when their timestamps were read, so it does not read the file again. It
+    reads only the boundaries between the readers and the sync bytes of runs
+    that the Trodes timestamp alone does not show to be corrupt.
+
+    Limitations: a corrupt packet whose garbage Trodes timestamp happens to be
+    exactly one tick from a neighbor's (a chance of about 2**-32) is taken as
+    in sequence, so it is missed or splits its block. Its own timestamp is
+    then not wrong, but its samples are. And it can only run if the readers
+    read their timestamps: with timestamps passed to the iterator, they have
+    no record of the steps, and no corrupt packets are looked for.
+
+    Parameters
+    ----------
+    readers : list of SpikeGadgetsRawIO
+        The consecutive readers of one file, in order. Each must have recorded
+        its irregular steps (``irregular_step_index`` is not None) without
+        truncation.
+    n_time : list of int
+        Number of samples of each reader.
 
     Returns
     -------
@@ -208,56 +291,48 @@ def _find_corrupt_blocks(
         packet before the block to the packet after it. ``resume`` is None for
         a block at the start of the file.
     """
-    reader = SpikeGadgetsRawIO(filename=filename)
-    reader.parse_header()
-    packets = reader._raw_memmap
-    n_packets = packets.shape[0]
-    starts, stops, has_bad_sync = [], [], []
-    for chunk_start in range(0, n_packets, chunk_size):
-        chunk_stop = min(chunk_start + chunk_size, n_packets)
-        # one more packet on either side, to compare the chunk's ends
-        read_start = max(chunk_start - 1, 0)
-        read_stop = min(chunk_stop + 1, n_packets)
-        valid = packets[read_start:read_stop, 0] == SYNC_BYTE
-        # uint32 differences wrap like the counter, so a wrap is one tick
-        counter = reader.get_analogsignal_timestamps(read_start, read_stop)
-        one_tick = valid[:-1] & valid[1:] & (np.diff(counter) == 1)
-        in_sequence = np.zeros(len(valid), dtype=bool)
-        in_sequence[:-1] |= one_tick
-        in_sequence[1:] |= one_tick
-        own = slice(chunk_start - read_start, chunk_stop - read_start)
-        edges = np.diff((~in_sequence[own]).view(np.int8), prepend=0, append=0)
-        run_starts = np.flatnonzero(edges == 1)
-        if not len(run_starts):
-            continue
-        starts.append(chunk_start + run_starts)
-        stops.append(chunk_start + np.flatnonzero(edges == -1))
-        # packets between runs are in sequence, so their sync bytes are valid
-        has_bad_sync.append(np.logical_or.reduceat(~valid[own], run_starts))
-    if not starts:
-        return []
-    starts = np.concatenate(starts)
-    stops = np.concatenate(stops)
-    has_bad_sync = np.concatenate(has_bad_sync)
-    # join runs split at a chunk boundary
-    run_first = np.flatnonzero(np.concatenate([[True], starts[1:] != stops[:-1]]))
-    run_last = np.append(run_first[1:] - 1, len(stops) - 1)
-    starts, stops = starts[run_first], stops[run_last]
-    has_bad_sync = np.logical_or.reduceat(has_bad_sync, run_first)
+    sample_starts = np.cumsum([0] + list(n_time))
+    n_samples = int(sample_starts[-1])
+    steps, before, after = [], [], []
+    for i, reader in enumerate(readers):
+        steps.append(sample_starts[i] + reader.irregular_step_index)
+        before.append(reader.irregular_step_counter[:, 0])
+        after.append(reader.irregular_step_counter[:, 1])
+        if i + 1 < len(readers):
+            # the step into the file's next reader
+            last = reader.get_analogsignal_timestamps(n_time[i] - 1, n_time[i])
+            first = readers[i + 1].get_analogsignal_timestamps(0, 1)
+            if (int(first[0]) - int(last[0])) % TRODES_TIMESTAMP_PERIOD != 1:
+                steps.append(np.array([sample_starts[i + 1] - 1]))
+                before.append(np.asarray(last, dtype=np.uint32))
+                after.append(np.asarray(first, dtype=np.uint32))
+    steps = np.concatenate(steps)
+    before = np.concatenate(before)
+    after = np.concatenate(after)
 
-    inside = stops < n_packets
-    starts, stops, has_bad_sync = starts[inside], stops[inside], has_bad_sync[inside]
-    ts_bytes = slice(reader._timestamp_byte, reader._timestamp_byte + 4)
-    counter_after = packets[stops, ts_bytes].view(np.uint32).ravel()
-    counter_before = (
-        packets[np.maximum(starts - 1, 0), ts_bytes].view(np.uint32).ravel()
+    # samples whose steps on both sides are irregular; the file's ends count
+    out = np.intersect1d(np.append(0, steps + 1), np.append(steps, n_samples - 1))
+    if not len(out):
+        return []
+    run_first = np.flatnonzero(np.diff(out, prepend=out[0] - 2) != 1)
+    starts = out[run_first]
+    stops = out[np.append(run_first[1:] - 1, len(out) - 1)] + 1
+    inside = stops < n_samples
+    starts, stops = starts[inside], stops[inside]
+    # the steps into and out of each run are irregular, so they are recorded
+    resume = (
+        after[np.searchsorted(steps, stops - 1)]
+        - before[np.searchsorted(steps, np.maximum(starts - 1, 0))]
     )
-    resume = counter_after - counter_before
-    is_corrupt = has_bad_sync | (
-        (starts > 0) & ((resume == stops - starts + 1) | (resume == 1))
-    )
+    is_corrupt = (starts > 0) & ((resume == stops - starts + 1) | (resume == 1))
+    for i in np.flatnonzero(~is_corrupt):
+        is_corrupt[i] = _sync_byte_is_bad(readers, sample_starts, starts[i], stops[i])
     return [
-        (int(start), int(stop), int(ticks) if start > 0 else None)
+        (
+            _file_packet(readers, sample_starts, int(start)),
+            _file_packet(readers, sample_starts, int(stop) - 1) + 1,
+            int(ticks) if start > 0 else None,
+        )
         for start, stop, ticks in zip(
             starts[is_corrupt], stops[is_corrupt], resume[is_corrupt]
         )
@@ -338,7 +413,9 @@ def _check_timestamps_increase(
         If any timestamp is smaller than the one before it. The message names
         the .rec file(s) at the first backward step. If they have corrupt
         packets inside them, it says where those are; otherwise it suggests a
-        likely cause.
+        likely cause. Corrupt packets are looked for only if the readers
+        recorded the irregular steps of their Trodes timestamps when reading
+        them, which they do unless ``timestamps`` were passed to the iterator.
     """
     n_backward, first, n_repeated = _count_timestamp_steps(timestamps)
     if n_repeated:
@@ -364,13 +441,26 @@ def _check_timestamps_increase(
         where = f"at the seam between {file_before} and {file_after}"
 
     same_start = group_same_start_files(neo_io)
+    corruption = ""
+    too_many_steps = ""
+    for filename in dict.fromkeys([file_before, file_after]):
+        in_file = [i for i, io in enumerate(neo_io) if str(io.filename) == filename]
+        readers = [neo_io[i] for i in in_file]
+        # with timestamps passed in, the readers have no record of the steps
+        if any(reader.irregular_step_index is None for reader in readers):
+            continue
+        if any(reader.irregular_steps_truncated for reader in readers):
+            too_many_steps += (
+                f"\n{filename} has too many irregular steps of the Trodes "
+                "timestamp to locate corrupt blocks without a full read, so it "
+                "was not checked for corrupt packets inside it (issue #272)."
+            )
+            continue
+        blocks = _find_corrupt_blocks(readers, [n_time[i] for i in in_file])
+        if blocks:
+            corruption += _corruption_hint(filename, blocks)
     # corrupt packets distort the timestamps, so the step's location and the
     # other hints would be misleading
-    corruption = "".join(
-        _corruption_hint(filename, blocks)
-        for filename in dict.fromkeys([file_before, file_after])
-        if (blocks := _find_corrupt_blocks(filename))
-    )
     if corruption:
         raise ValueError(
             "Timestamps must increase, but they step backward "
@@ -395,7 +485,7 @@ def _check_timestamps_increase(
             "of time order. Move files that do not belong to this session out "
             "of the folder, or renumber the epochs in recording order."
         )
-    raise ValueError(message)
+    raise ValueError(message + too_many_steps)
 
 
 def _inside_file_hint(
@@ -407,9 +497,10 @@ def _inside_file_hint(
 ) -> str:
     """Describe a backward step between two samples of the same .rec file.
 
-    Only called for files without corrupt blocks inside them (see
+    Only called when no corrupt blocks were found inside the file (see
     `_find_corrupt_blocks`), so a drop of the counter near the end of the file
-    is not a block overwritten in place.
+    is not a block overwritten in place. None are looked for if the
+    timestamps were passed in or the file has too many irregular steps.
 
     Parameters
     ----------

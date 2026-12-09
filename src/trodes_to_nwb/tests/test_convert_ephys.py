@@ -5,7 +5,12 @@ import numpy as np
 import pynwb
 import pytest
 
-from trodes_to_nwb import convert_ephys, convert_rec_header, convert_yaml
+from trodes_to_nwb import (
+    convert_ephys,
+    convert_rec_header,
+    convert_yaml,
+    spike_gadgets_raw_io,
+)
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
@@ -708,3 +713,111 @@ def test_split_file_without_sys_clock_names_chunk_bug(tmp_path, monkeypatch):
     assert f"inside {path}" in message
     assert "step backward 2 time(s)" in message
     assert "#199" in message
+
+
+def _naive_corrupt_blocks(path):
+    """Corrupt blocks of a .rec, found packet by packet from the whole file.
+
+    A packet is in sequence if it and a neighbor have valid sync bytes and
+    Trodes timestamps one tick apart. Runs of other packets that do not reach
+    the end of the file are corrupt if one has a bad sync byte or the counter
+    after them is the one before them + (run length + 1) or + 1.
+    """
+    io = SpikeGadgetsRawIO(filename=path)
+    io.parse_header()
+    valid = np.asarray(io._raw_memmap[:, 0]) == 0x55
+    counter = io.get_analogsignal_timestamps(0, None).astype(np.int64)
+    n = len(counter)
+    in_sequence = np.zeros(n, dtype=bool)
+    for j in range(n - 1):
+        if valid[j] and valid[j + 1] and (counter[j + 1] - counter[j]) % 2**32 == 1:
+            in_sequence[j] = in_sequence[j + 1] = True
+    blocks = []
+    start = 0
+    while start < n:
+        if in_sequence[start]:
+            start += 1
+            continue
+        stop = start
+        while stop < n and not in_sequence[stop]:
+            stop += 1
+        if stop < n:
+            resume = (counter[stop] - counter[start - 1]) % 2**32 if start else None
+            if not valid[start:stop].all() or resume in (stop - start + 1, 1):
+                blocks.append((start, stop, resume))
+        start = stop
+    return blocks
+
+
+N_MIXED = 3000
+
+
+@pytest.fixture(scope="module")
+def mixed_rec(tmp_path_factory):
+    """A .rec with corrupt blocks of each kind, and steps that are not."""
+    rng = np.random.default_rng(1)
+    counter = 1000 + np.arange(N_MIXED)
+    bad_sync = []
+    # garbage blocks overwritten in place, at the start of the file, at
+    # boundaries of split readers (500, 1024) and across one (1023-1027)
+    for start, length in [(0, 3), (100, 1), (500, 40), (1023, 5), (2047, 2)]:
+        counter[start : start + length] = rng.integers(0, 2**32, length)
+        bad_sync += range(start, start + length)
+    # a garbage packet with a valid sync byte inside a block
+    counter[520] = 7
+    bad_sync.remove(520)
+    # a garbage block after which the counter jumps: only its sync bytes
+    # show it is corrupt
+    counter[2600:2603] = rng.integers(0, 2**32, 3)
+    bad_sync += range(2600, 2603)
+    counter[2603:] += 50
+    # a valid packet out of sequence (SC57)
+    counter[1500] += 80_001
+    # not corrupt: a double drop, a single drop (interpolated), a wrap
+    counter[1700:] += 2
+    counter[1701:] += 2
+    counter[1800:] += 1
+    counter[2800:] = 2**32 - 3 + np.arange(N_MIXED - 2800)
+    # a garbage tail, some of whose packets have a valid sync byte
+    counter[-200:] = rng.integers(0, 2**32, 200)
+    bad_sync += [i for i in range(N_MIXED - 200, N_MIXED) if rng.random() > 1 / 50]
+    sys_clock_ns = SYS_CLOCK_START_NS + np.arange(N_MIXED) * 1_000_000_000 // 30_000
+    return _write_rec(
+        tmp_path_factory.mktemp("mixed") / "20230622_sample_01_a1.rec",
+        counter % 2**32,
+        sys_clock_ns=sys_clock_ns,
+        bad_sync_packets=bad_sync,
+    )
+
+
+@pytest.mark.parametrize("interpolate", [False, True])
+@pytest.mark.parametrize("max_iterator_size", [N_MIXED, 1024, 500])
+def test_corrupt_blocks_from_recorded_steps_match_full_read(
+    mixed_rec, monkeypatch, max_iterator_size, interpolate
+):
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+    monkeypatch.setattr(convert_ephys, "_check_timestamps_increase", lambda *a: None)
+    iterator = _iterator([mixed_rec], interpolate_dropped_packets=interpolate)
+
+    blocks = convert_ephys._find_corrupt_blocks(iterator.neo_io, iterator.n_time)
+
+    expected = _naive_corrupt_blocks(mixed_rec)
+    assert [start for start, _, _ in expected] == [0, 100, 500, 1023, 1500, 2047, 2600]
+    assert blocks == expected
+
+
+def test_too_many_irregular_steps_are_not_searched(tmp_path, monkeypatch):
+    monkeypatch.setattr(spike_gadgets_raw_io, "MAX_IRREGULAR_COUNTER_STEPS", 2)
+    path = _write_rec_with_corrupt_blocks(
+        tmp_path / "20230622_sample_01_a1.rec", [(220, 225), (295, 298)]
+    )
+
+    with pytest.raises(ValueError) as error:
+        _iterator([path])
+
+    message = str(error.value)
+    print(message)
+    assert f"{path} has too many irregular steps" in message
+    assert "without a full read" in message
+    assert "#272" in message
+    assert "is corrupted inside" not in message
