@@ -13,6 +13,8 @@ from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_position import (
+    DEFAULT_MAX_PTP_PAUSE_S,
+    DEFAULT_MIN_PTP_PAUSE_S,
     DEFAULT_PTP_OFFSET_WINDOW_S,
     CameraTiming,
     RecClock,
@@ -38,6 +40,7 @@ from trodes_to_nwb.convert_position import (
     wrapped_digitize,
 )
 from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
 
@@ -808,7 +811,8 @@ def _camera_data(path):
 def _first_after_pause(hw_ns):
     """Index of the first frame after the acquisition timing pause."""
     diff_s = np.diff(hw_ns.astype(np.int64)) / 1e9
-    return np.flatnonzero((diff_s > 0.4) & (diff_s < 2.0))[0] + 1
+    is_pause = (diff_s > DEFAULT_MIN_PTP_PAUSE_S) & (diff_s < DEFAULT_MAX_PTP_PAUSE_S)
+    return np.flatnonzero(is_pause)[0] + 1
 
 
 HW_NS, POS = _camera_data(data_path / SAMPLE_HW_SYNC[1])
@@ -823,10 +827,8 @@ def _write_camera_file(session_df, tmp_path, data, epoch=1):
     """Write `data` as epoch's .cameraHWSync in tmp_path (with the sample's
     header) and return session_df pointing at it."""
     source = data_path / SAMPLE_HW_SYNC[epoch]
-    raw = source.read_bytes()
-    end_of_header = raw.index(b"<End settings>\n") + len(b"<End settings>\n")
     copy = tmp_path / source.name
-    copy.write_bytes(raw[:end_of_header] + data.tobytes())
+    _write_camera_hw_sync(source, copy, data)
     session_df = session_df.copy()
     session_df.loc[session_df.full_path == str(source), "full_path"] = str(copy)
     assert (session_df.full_path == str(copy)).sum() == 1
@@ -846,7 +848,6 @@ def _sample_rec_time(session_df, rec_time):
     """Arrival time and raw offset (camera clock minus arrival) of each frame
     of the unmodified epoch 1 camera file."""
     summary = compute_ptp_offsets(
-        np.arange(len(HW_NS)),
         HW_NS / 1e9,
         POS,
         COUNT,
@@ -868,9 +869,15 @@ def _summary(session_df, rec_time, epoch=1):
     return summary
 
 
+def _shift_to_1970(hw_ns, frames):
+    """Put `frames` on a camera clock counting from power-on, frame 0 at 1 h
+    after 1970."""
+    hw_ns[frames] = hw_ns[frames] - hw_ns[0] + HOUR_NS
+
+
 def _to_1970(hw_ns, pos):
     """Camera clock counting from power-on: frames start 1 h after 1970."""
-    hw_ns[:] = hw_ns - hw_ns[0] + HOUR_NS
+    _shift_to_1970(hw_ns, slice(None))
 
 
 def _plus_2_s(hw_ns, pos):
@@ -925,7 +932,6 @@ def test_ptp_all_good_unchanged(ptp_session, tmp_path):
     for epoch, name in SAMPLE_HW_SYNC.items():
         hw_ns, pos = _camera_data(data_path / name)
         summary = compute_ptp_offsets(
-            np.arange(len(hw_ns)),
             hw_ns / 1e9,
             pos,
             read_trodes_datafile(data_path / name)["data"]["HWframeCount"][:, 0],
@@ -1001,7 +1007,7 @@ def test_ptp_fallback(ptp_session, tmp_path, bad_frames, shift_ns, reason):
 
     def perturb(hw_ns, pos):
         if shift_ns is None:
-            hw_ns[bad_frames] = hw_ns[bad_frames] - hw_ns[0] + HOUR_NS
+            _shift_to_1970(hw_ns, bad_frames)
         else:
             hw_ns[bad_frames] += shift_ns
 
@@ -1085,7 +1091,7 @@ def test_ptp_late_lock_at_pause(ptp_session, tmp_path):
     nwbfile, rec_time = _ptp_nwbfile(ptp_session)
 
     def late_lock(hw_ns, pos):
-        hw_ns[:FIRST] = hw_ns[:FIRST] - hw_ns[0] + HOUR_NS
+        _shift_to_1970(hw_ns, slice(None, FIRST))
 
     session_df = _perturbed_session(session_df, tmp_path, late_lock)
     camera_timing = add_position(nwbfile, metadata, session_df, **rec_time)
@@ -1175,7 +1181,7 @@ def test_ptp_whole_file_reason_is_dominant(ptp_session, tmp_path):
     nwbfile, rec_time = _ptp_nwbfile(ptp_session)
 
     def perturb(hw_ns, pos):
-        hw_ns[20:] = hw_ns[20:] - hw_ns[0] + HOUR_NS  # 1970 after frame 20
+        _shift_to_1970(hw_ns, slice(20, None))  # 1970 after frame 20
         hw_ns[5:10] += 2 * 10**9  # off by 2 s
 
     session_df = _perturbed_session(session_df, tmp_path, perturb)
@@ -1289,7 +1295,7 @@ def test_ptp_frozen_pos_timestamp_in_fallback(ptp_session, tmp_path):
     frozen = slice(anchor + 1, anchor + 21)
 
     def perturb(hw_ns, pos):
-        hw_ns[late_lock] = hw_ns[late_lock] - hw_ns[0] + HOUR_NS
+        _shift_to_1970(hw_ns, late_lock)
         pos[frozen] = pos[anchor]
 
     session_df = _perturbed_session(session_df, tmp_path, perturb)
@@ -1326,7 +1332,7 @@ def test_ptp_camera_clock_jump_in_fallback(ptp_session, tmp_path):
     jump = FIRST + 30
 
     def perturb(hw_ns, pos):
-        hw_ns[late_lock] = hw_ns[late_lock] - hw_ns[0] + HOUR_NS
+        _shift_to_1970(hw_ns, late_lock)
         hw_ns[jump : late_lock.stop] += 3 * HOUR_NS
 
     session_df = _perturbed_session(session_df, tmp_path, perturb)
@@ -1351,7 +1357,7 @@ def test_ptp_frozen_pos_timestamp_camera_jump_in_fallback_raises(ptp_session, tm
     nwbfile, rec_time = _ptp_nwbfile(ptp_session)
 
     def perturb(hw_ns, pos):
-        hw_ns[: FIRST + 80] = hw_ns[: FIRST + 80] - hw_ns[0] + HOUR_NS
+        _shift_to_1970(hw_ns, slice(None, FIRST + 80))
         pos[FIRST + 20 : FIRST + 80] = pos[FIRST + 19]
         hw_ns[FIRST + 30 : FIRST + 80] += 3 * HOUR_NS
 
@@ -1406,9 +1412,11 @@ def test_ptp_custom_window(ptp_session, tmp_path):
 
 class _FakeRecReader:
     """Stands in for SpikeGadgetsRawIO in RecClock: 16-byte packets with the
-    SysClock (int64 ns) at byte 8."""
+    SysClock (int64 ns) at byte 8, read with SpikeGadgetsRawIO's code."""
 
     sysClock_byte = 8
+    get_sys_clock_at = SpikeGadgetsRawIO.get_sys_clock_at
+    _sys_clock_rows = SpikeGadgetsRawIO._sys_clock_rows
 
     def __init__(self, filename, sys_clock_s):
         self.filename = filename
@@ -1475,7 +1483,6 @@ def test_compute_ptp_offsets_wrap():
     pos = ((frame_ticks + start) % 2**32).astype(np.uint32)
     expected = T0 + frame_ticks / FS
     summary = compute_ptp_offsets(
-        np.arange(len(pos)),
         expected - 0.05,
         pos,
         # the camera's frame count follows its clock: 30 Hz frames, some
@@ -1722,15 +1729,22 @@ def test_ptp_fallback_late_frame_then_frozen_frame():
     assert len(timing.fallback_runs) == 1
 
 
+def _one_sided_lag(rng, n_frames, late_fraction, max_late_s, base_s=CAMERA_LAG_S):
+    """Arrival lag (seconds) of each frame: `base_s` plus up to 2 ms, plus up
+    to `max_late_s` for a random `late_fraction` of frames. Returns the lag
+    and which frames are late."""
+    lag = base_s + rng.uniform(0, 0.002, n_frames)
+    is_late = rng.random(n_frames) < late_fraction
+    lag[is_late] += rng.uniform(0, max_late_s, is_late.sum())
+    return lag, is_late
+
+
 def test_ptp_fallback_one_sided_jitter():
     """Arrival times with heavy one-sided jitter (30% of frames 0-60 ms late):
     the fitted times are within 1 ms of the truth, the per-frame arrival times
     plus latency tens of ms off. Same for a whole-file fallback, against the
     typical arrival time."""
-    rng = np.random.default_rng(263)
-    lag = CAMERA_LAG_S + rng.uniform(0, 0.002, 3000)
-    is_late = rng.random(3000) < 0.3
-    lag[is_late] += rng.uniform(0, 0.060, is_late.sum())
+    lag, is_late = _one_sided_lag(np.random.default_rng(263), 3000, 0.3, 0.060)
 
     timing, truth, per_frame, is_bad = _synthetic_camera(lag)
     assert timing.action == "partial_fallback"
@@ -1944,10 +1958,7 @@ def test_ptp_drifting_clock_crosses_window_edge():
     (Crossing the window's upper edge instead makes the times go backwards
     and raises; see test_ptp_backwards_at_fallback_boundary_raises.)"""
     n_frames = 25 * 60 * 30
-    rng = np.random.default_rng(264)
-    lag = CAMERA_LAG_S + rng.uniform(0, 0.002, n_frames)
-    is_late = rng.random(n_frames) < 0.1
-    lag[is_late] += rng.uniform(0, 0.030, is_late.sum())
+    lag, is_late = _one_sided_lag(np.random.default_rng(264), n_frames, 0.1, 0.030)
     minutes = np.arange(n_frames) * FRAME_TICKS / FS / 60
     drift = -0.010 * minutes
     summary, timing, truth, hw_s, _ = _synthetic_session(
@@ -1989,14 +2000,13 @@ def test_ptp_clock_step_hidden_by_acquisition_stall():
     last segment does not split it."""
     n_frames, ahead, back, stall = 22_426, 17_425, 19_153, 21_000
     frame_s = 0.12038
-    rng = np.random.default_rng(79)
     truth = T0 + 1 + np.arange(n_frames) * frame_s
     truth[back:] += 0.27  # acquisition stalls before frame 19153
     camera_offset_s = np.zeros(n_frames)
     camera_offset_s[ahead:back] = 0.27
-    lag = 0.14 + rng.uniform(0, 0.002, n_frames)
-    is_late = rng.random(n_frames) < 0.1
-    lag[is_late] += rng.uniform(0, 0.030, is_late.sum())
+    lag, _ = _one_sided_lag(
+        np.random.default_rng(79), n_frames, 0.1, 0.030, base_s=0.14
+    )
     lag[stall : stall + 2] += [0.24, 0.24 - frame_s + 0.001]
     summary, timing, truth, hw_s, _ = _synthetic_session(
         lag, camera_offset_s=camera_offset_s, truth=truth

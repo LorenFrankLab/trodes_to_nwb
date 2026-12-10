@@ -480,7 +480,7 @@ def _create_nwb(
     # without PTP, video timestamps are aligned with the epochs and DIO above;
     # with PTP, video uses the frame times computed for position, and strict
     # mode raises there, before any video is copied
-    camera_timing |= add_associated_video_files(
+    camera_timing = add_associated_video_files(
         nwb_file,
         metadata,
         session_df,

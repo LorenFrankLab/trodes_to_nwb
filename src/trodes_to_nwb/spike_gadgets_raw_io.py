@@ -700,16 +700,36 @@ class SpikeGadgetsRawIO(BaseRawIO):
         np.ndarray, shape (n_samples,)
             Array of system clock values.
         """
-        if not self.sysClock_byte:
-            raise ValueError("sysClock not available")
         if i_stop is None:
             i_stop = self._raw_memmap.shape[0]
+        return self._sys_clock_rows(slice(i_start, i_stop))
+
+    def get_sys_clock_at(self, packet_ind: np.ndarray) -> np.ndarray:
+        """Get the system clock of the packets at the given indices.
+
+        Fancy indexing reads only these packets' pages of the memory map.
+
+        Parameters
+        ----------
+        packet_ind : np.ndarray of int, shape (n,)
+            Index of each packet in the file.
+
+        Returns
+        -------
+        np.ndarray of int64, shape (n,)
+            The packets' system clock values (nanoseconds).
+        """
+        return self._sys_clock_rows(packet_ind)
+
+    def _sys_clock_rows(self, rows: slice | np.ndarray) -> np.ndarray:
+        """System clock (int64) of the packets selected by ``rows``."""
+        if not self.sysClock_byte:
+            raise ValueError("sysClock not available")
         raw_uint8 = self._raw_memmap[
-            i_start:i_stop,
+            rows,
             self.sysClock_byte : self.sysClock_byte + SYSCLOCK_SIZE_BYTES,
         ]
-        raw_uint64 = raw_uint8.view(dtype=np.int64).reshape(-1)
-        return raw_uint64
+        return raw_uint8.view(dtype=np.int64).reshape(-1)
 
     @functools.lru_cache(maxsize=2)
     def get_analogsignal_multiplexed(
