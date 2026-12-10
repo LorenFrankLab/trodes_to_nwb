@@ -433,6 +433,15 @@ def _create_nwb(
     # create loggers
     logger = setup_logger("convert", f"{_session_stem(session)}_convert.log")
 
+    # In a serial batch this session may start hours after create_nwbs checked
+    # its output; check again before converting, not only after writing.
+    output_path = _output_path(output_dir, session)
+    if not overwrite and output_path.exists():
+        raise FileExistsError(
+            f"Output file already exists: {output_path}; "
+            "pass overwrite=True to create_nwbs to replace it"
+        )
+
     logger.info(f"Creating NWB file for session: {session}")
     rec_filepaths = _get_file_paths(session_df, ".rec")
     logger.info(f"\trec_filepaths: {rec_filepaths}")
@@ -551,7 +560,6 @@ def _create_nwb(
         )
 
     # write file
-    output_path = _output_path(output_dir, session)
     logger.info(f"WRITING: {output_path}")
     _write_nwb(nwb_file, output_path, overwrite)
 

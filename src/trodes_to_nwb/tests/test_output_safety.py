@@ -197,3 +197,19 @@ def test_create_nwbs_checks_output_dir_before_scanning_input(tmp_path, monkeypat
 
     with pytest.raises(NotADirectoryError):
         create_nwbs(path=tmp_path, output_dir=str(not_a_dir))
+
+
+def test_create_nwb_refuses_existing_output_before_converting(tmp_path, monkeypatch):
+    # In a serial batch a session starts long after create_nwbs' up-front check;
+    # an output that appeared meanwhile is refused before any conversion work.
+    (tmp_path / "rat20230101.nwb").write_text("")
+    monkeypatch.setattr(
+        convert, "check_file_timing", lambda *a, **k: pytest.fail("conversion started")
+    )
+
+    with pytest.raises(FileExistsError, match="overwrite=True"):
+        convert._create_nwb(
+            (20230101, "rat"),
+            session_file_info([20230101]),
+            output_dir=str(tmp_path),
+        )
