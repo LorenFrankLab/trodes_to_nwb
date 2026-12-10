@@ -1078,11 +1078,22 @@ class SpikeGadgetsRawIO(BaseRawIO):
         Raises
         ------
         ValueError
-            If the first sample is not plausibly after ``timestampAtCreation``
-            (half a counter period or more after it, modulo ``2**32``).
+            If ``timestampAtCreation`` is 0 or negative, or the first sample is
+            not plausibly after it (half a counter period or more after it,
+            modulo ``2**32``).
         """
         MILLISECONDS_PER_SECOND = 1e3
         COUNTER_PERIOD = 2**32  # the uint32 Trodes timestamp wraps here
+        # Trodes writes timestampAtCreation 0 when it has no counter value yet
+        # (e.g. the file is created before streaming starts), so the header
+        # does not say which counter value systemTimeAtCreation belongs to.
+        if int(self.timestamp_at_creation) <= 0:
+            raise ValueError(
+                f"{self.filename}: the header's timestampAtCreation is"
+                f" {int(self.timestamp_at_creation)}, so it does not give the"
+                " Trodes timestamp at systemTimeAtCreation, and the file has no"
+                " SysClock. The samples' wall-clock times cannot be determined."
+            )
         creation_to_first = (
             int(first_trodestime) - int(self.timestamp_at_creation)
         ) % COUNTER_PERIOD

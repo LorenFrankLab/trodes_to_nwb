@@ -494,8 +494,14 @@ class _MockPartial:
     a real .rec file.
     """
 
+    # The tests' counters start at 0; shift them so the creation timestamp is a
+    # real counter value (timestampAtCreation 0 is rejected as unknown).
+    COUNTER_OFFSET = 1_000_000
+
     def __init__(self, timestamps_uint32, start_index, sampling_rate, system_time_ms):
-        self._timestamps = timestamps_uint32.astype(np.uint32)
+        self._timestamps = (
+            timestamps_uint32.astype(np.int64) + self.COUNTER_OFFSET
+        ).astype(np.uint32)
         self.start_index = start_index
         self._sampling_rate = float(sampling_rate)
         self.system_time_at_creation = str(system_time_ms)
@@ -619,7 +625,6 @@ def test_partials_monotonic_across_dropped_packets():
     part1 = np.concatenate([np.arange(0, 500), np.arange(501, 1001)])
     part2 = np.concatenate([np.arange(1002, 1502), np.arange(1503, 2003)])
     full = np.concatenate([part1, part2]).astype(np.uint32)
-    file_first = full[0]
 
     p1 = _MockPartial(
         full[:1000],
@@ -635,6 +640,7 @@ def test_partials_monotonic_across_dropped_packets():
     )
     # Both partials share the FULL file's first counter value as the anchor
     # (what the real SpikeGadgetsRawIOPartial reads from the full raw memmap).
+    file_first = p1.get_analogsignal_timestamps(0, 1)[0]
     p1.full_initial_trodestime = file_first
     p2.full_initial_trodestime = file_first
     p1.timestamp_at_creation = p2.timestamp_at_creation = str(file_first)
@@ -645,7 +651,7 @@ def test_partials_monotonic_across_dropped_packets():
             p2.get_systime_from_trodes_timestamps(0, 1000),
         ]
     )
-    expected = (full - file_first) * (1.0 / sampling_rate) + system_time_ms / 1000.0
+    expected = (full - full[0]) * (1.0 / sampling_rate) + system_time_ms / 1000.0
     np.testing.assert_array_equal(combined, expected)
     assert np.all(np.diff(combined) > 0)
 
@@ -822,4 +828,20 @@ def test_systime_from_trodes_timestamps_first_sample_before_creation_raises(cls)
     io.full_initial_trodestime = np.uint32(first)  # used by the partial only
 
     with pytest.raises(ValueError, match="synthetic.rec"):
+        io.get_systime_from_trodes_timestamps(0, None)
+
+
+@pytest.mark.parametrize("cls", [SpikeGadgetsRawIO, SpikeGadgetsRawIOPartial])
+@pytest.mark.parametrize("timestamp_at_creation", [0, -1])
+def test_systime_from_trodes_timestamps_no_creation_timestamp_raises(
+    cls, timestamp_at_creation
+):
+    """timestampAtCreation 0 (or -1) does not say which counter value the
+    header's systemTimeAtCreation belongs to; without SysClock there is no
+    anchor, so it must raise, naming the file."""
+    first = 179_102  # a lab file's first timestamp, ~95 s after its creation
+    io = _io_with_timestamps(cls, first + np.arange(100), timestamp_at_creation)
+    io.full_initial_trodestime = np.uint32(first)  # used by the partial only
+
+    with pytest.raises(ValueError, match=r"synthetic\.rec.*timestampAtCreation"):
         io.get_systime_from_trodes_timestamps(0, None)

@@ -21,6 +21,11 @@
     contains every sample it labels. Starts move later by the creation delay
     (2.2 s and 10.8 s in the test data); stops move by microseconds, from the
     raw to the regressed SysClock.
+  - Recordings without SysClock whose header has `timestampAtCreation` 0
+    (Trodes 1.8.2 writes 0 when the file is created before streaming starts)
+    now raise: the header does not say which Trodes timestamp
+    `systemTimeAtCreation` belongs to, so neither anchor is right (both were
+    about 95-100 s early in the one lab file that can be checked).
 
 ### General
 
