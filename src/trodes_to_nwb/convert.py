@@ -5,7 +5,6 @@ calling conversion functions for different data types (ephys, position, DIOs, et
 and final NWB file writing and validation.
 """
 
-import functools
 import logging
 from pathlib import Path
 
@@ -44,6 +43,8 @@ from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 NANOSECONDS_PER_SECOND = 1e9
 MILLISECONDS_PER_SECOND = 1e3
+
+logger = logging.getLogger("convert")
 
 
 def setup_logger(name_logfile: str, path_logfile: str) -> logging.Logger:
@@ -87,9 +88,6 @@ def get_included_device_metadata_paths() -> list[Path]:
     """
     package_dir = Path(__file__).parent.resolve()
     device_folder = package_dir / "device_metadata"
-    # Return a list, not the rglob generator: callers reuse it across sessions
-    # (a generator is exhausted after the first) and dask must pickle it for
-    # n_workers > 1 (issue #141).
     return list(device_folder.rglob("*.yml"))
 
 
@@ -244,11 +242,13 @@ def create_nwbs(
     if not isinstance(path, Path):
         path = Path(path)
 
-    # provide the included probe metadata files if none are provided, and
-    # materialize to a list so it can be reused across sessions and pickled for
-    # dask workers (a generator would be exhausted / unpicklable -- issue #141).
+    # provide the included probe metadata files if none are provided
     if device_metadata_paths is None:
         device_metadata_paths = get_included_device_metadata_paths()
+    # Materialize to a list: a generator (e.g. from Path.rglob) is exhausted after
+    # the first session, and with n_workers > 1 dask cannot deterministically
+    # tokenize it, so client.map failed with "cannot be deterministically hashed"
+    # before any session converted (issue #141).
     device_metadata_paths = list(device_metadata_paths)
 
     file_info = get_file_info(path)
@@ -256,7 +256,6 @@ def create_nwbs(
     if query_expression is not None:
         file_info = file_info.query(query_expression)
 
-    logger = logging.getLogger("convert")
     sessions = list(file_info.groupby(["date", "animal"]))
     session_kwargs = dict(
         header_reconfig_path=header_reconfig_path,
@@ -270,34 +269,24 @@ def create_nwbs(
     )
 
     if n_workers > 1:
-        # _convert_session is a module-level function (not a closure) so dask can
-        # serialize it; a closure defined here "cannot be deterministically
-        # hashed" by recent distributed, so n_workers > 1 failed outright (#141).
         # Use the Client as a context manager so the implicit LocalCluster is torn
         # down and a teardown error can't mask a real failure.
         with Client(threads_per_worker=20, n_workers=n_workers) as client:
-            convert = functools.partial(_convert_session, **session_kwargs)
-            futures = client.map(convert, sessions)
+            futures = client.map(_convert_session, sessions, **session_kwargs)
             # Resolve each future individually. A worker that dies hard (OOM kill,
             # segfault in the Neo/HDF5 C stack) never returns a tuple and makes
             # `.result()` raise; catch it so that session becomes an explicit
             # failure entry instead of a gather-level exception that would discard
             # every other session's result.
             results = []
-            for session_item, future in zip(sessions, futures, strict=True):
-                session = session_item[0]
+            for (session, _), future in zip(sessions, futures, strict=True):
                 try:
                     results.append(future.result())
                 except Exception as e:
-                    logger.exception(f"Worker died for session {session}")
                     # Also reached if the session's exception could not be
                     # unpickled on the client.
-                    died = RuntimeError(
-                        "worker died or its result could not be unpickled: "
-                        f"{type(e).__name__}: {e}"
-                    )
-                    died.__cause__ = e
-                    results.append((session, died))
+                    logger.exception(f"Worker died for session {session}")
+                    results.append((session, e))
     else:
         results = [
             _convert_session(session_item, **session_kwargs)
@@ -319,20 +308,16 @@ def create_nwbs(
             f"({n_succeeded} succeeded and were written to {output_dir}):\n{summary}"
         )
         logger.error(message)
-        # Chain the first failure so its type and traceback stay reachable via
-        # __cause__; every failure is listed in the message and logged with its
-        # traceback.
+        # Chain the first failure so its type stays reachable via __cause__. Every
+        # failure is listed in the message; tracebacks were logged per session.
         raise RuntimeError(message) from failures[0][1]
 
 
 def _convert_session(session_item, **kwargs):
     """Convert a single ``(date, animal)`` session for :func:`create_nwbs`.
 
-    Defined at module level (not as a closure inside ``create_nwbs``) so
-    dask/distributed can serialize it for ``n_workers > 1`` -- a local closure
-    "cannot be deterministically hashed" by recent ``distributed``, which made
-    parallel conversion fail outright (issue #141). Used by both the serial and
-    parallel paths so per-session failures are handled identically.
+    Used by both the serial and parallel paths so per-session failures are
+    handled identically.
 
     Parameters
     ----------
@@ -345,15 +330,25 @@ def _convert_session(session_item, **kwargs):
     -------
     tuple or None
         ``None`` if the session converted successfully, otherwise
-        ``(session, exception)`` with the exception that stopped it.
+        ``(session, exception)`` with the exception that stopped it. The
+        exception's traceback (and those of its chained causes) is logged, then
+        removed.
     """
     session, session_df = session_item
-    logger = logging.getLogger("convert")
     try:
         _create_nwb(session, session_df, **kwargs)
         return None
     except Exception as e:
         logger.exception(f"Conversion FAILED for session {session}")
+        # Drop the logged tracebacks: they keep every _create_nwb frame (the rec
+        # iterator, full timestamps, the NWBFile) alive until the batch ends.
+        # Chained exceptions hold the same frames, so clear the whole chain.
+        pending = [e]
+        while pending:
+            exc = pending.pop()
+            if exc is not None and exc.__traceback__ is not None:
+                exc.__traceback__ = None
+                pending += [exc.__cause__, exc.__context__]
         return (session, e)
 
 
