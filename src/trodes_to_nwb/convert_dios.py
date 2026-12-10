@@ -119,7 +119,17 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
     all_state_changes = [[] for _ in channel_name_map]
     # Loop through io objects and get timestamps and state changes for each channel
     for io in neo_io:
+        analog_channel_ids = io._mask_channels_ids.get("ECU_analog", [])
         for i, channel_name in enumerate(channel_name_map):
+            if prefix + channel_name in analog_channel_ids:
+                raise ValueError(
+                    f"behavioral_events in the metadata YAML lists {channel_name!r}, "
+                    f"but {prefix + channel_name} is an ECU analog input in "
+                    f"{io.filename}, not a digital channel. behavioral_events takes "
+                    "only digital (DIO) channels. ECU analog inputs are written to "
+                    "processing/analog without a metadata entry, so remove "
+                    f"{channel_name!r} from behavioral_events."
+                )
             timestamps, state_changes = io.get_digitalsignal(
                 stream_name, prefix + channel_name
             )
