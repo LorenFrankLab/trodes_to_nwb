@@ -215,8 +215,9 @@ def make_ref_electrode_map(
       ``refNTrodeID``, resolved to a probe electrode through that ntrode's
       ``map`` in ``ntrode_electrode_group_channel_map``. A ``refNTrodeID``
       that is absent or <= 0 gives ``(-1, -1)``. A ``refNTrodeID`` > 0 that is
-      not one of the metadata's ntrodes (e.g. a workspace subset that left out
-      the reference ntrode) gives ``(-1, -1)`` and logs a warning.
+      not one of the header's ntrodes (e.g. a workspace subset that left out
+      the reference ntrode) gives ``(-1, -1)`` and logs a warning; one that is
+      in the header but not in the metadata raises a ``ValueError``.
 
     ``(-1, -1)`` therefore means referencing was off, no reference is set, or
     the reference ntrode is not in the recording.
@@ -239,11 +240,13 @@ def make_ref_electrode_map(
     ------
     ValueError
         If an ntrode id appears more than once in the header, an ntrode with
-        referencing on uses a common-average reference group, or an ntrode's
+        referencing on uses a common-average reference group, an ntrode's
+        reference ntrode is in the header but not in the metadata, or its
         reference has no ``refChan`` or a ``refChan`` that is not one of the
         reference ntrode's channels.
     """
     ref_electrode_map = {}
+    header_ntrode_ids = {group.attrib["id"] for group in spike_config}
     for group in spike_config:
         ntrode_id = group.attrib["id"]
         if ntrode_id in ref_electrode_map:
@@ -277,6 +280,12 @@ def make_ref_electrode_map(
             if str(test_meta["ntrode_id"]) == ref_ntrode_id:
                 ref_channel_map = test_meta
                 break
+        if ref_channel_map is None and ref_ntrode_id in header_ntrode_ids:
+            raise ValueError(
+                f"Header {header_path}: ntrode {ntrode_id} references ntrode "
+                f"{ref_ntrode_id} (refNTrodeID), which is in the recording but "
+                f"has no entry in the metadata 'ntrode_electrode_group_channel_map'."
+            )
         if ref_channel_map is None:
             logging.getLogger("convert").warning(
                 f"Header {header_path}: ntrode {ntrode_id} references ntrode "

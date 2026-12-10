@@ -542,7 +542,7 @@ def test_make_ref_electrode_map_unknown_ref_ntrode_warns(caplog):
         {"groupRefOn": "1", "refGroup": "1", "refNTrodeID": "2", "refChan": "1"},
     ],
 )
-def test_make_ref_electrode_map_ref_off_is_no_reference(ref_attributes):
+def test_make_ref_electrode_map_ref_off_is_no_reference(ref_attributes, caplog):
     metadata = _synthetic_metadata(_THREE_NTRODE_MAPS)
     spike_config = _synthetic_spike_config(
         [
@@ -551,10 +551,31 @@ def test_make_ref_electrode_map_ref_off_is_no_reference(ref_attributes):
             {"id": "3", "refNTrodeID": "0", "n_channels": 2},
         ]
     )
-    ref_electrode_map = convert_rec_header.make_ref_electrode_map(
-        metadata, spike_config
-    )
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        ref_electrode_map = convert_rec_header.make_ref_electrode_map(
+            metadata, spike_config
+        )
     assert ref_electrode_map == {"1": (-1, -1), "2": (-1, -1), "3": (-1, -1)}
+    # referencing off is not a missing reference: nothing to warn about
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_make_ref_electrode_map_ref_ntrode_missing_from_metadata_raises():
+    """A reference ntrode that is in the recording but not in the metadata is a
+    metadata error, not a workspace subset."""
+    metadata = _synthetic_metadata(_THREE_NTRODE_MAPS)
+    spike_config = _synthetic_spike_config(
+        [
+            {"id": "1", "refNTrodeID": "4", "refChan": "1", "n_channels": 2},
+            {"id": "2", "refNTrodeID": "0", "n_channels": 2},
+            {"id": "3", "refNTrodeID": "0", "n_channels": 2},
+            {"id": "4", "refNTrodeID": "0", "n_channels": 2},
+        ]
+    )
+    with pytest.raises(ValueError, match=r"synthetic\.rec.*ntrode 4.*metadata"):
+        convert_rec_header.make_ref_electrode_map(
+            metadata, spike_config, header_path="synthetic.rec"
+        )
 
 
 def test_make_ref_electrode_map_ref_on_resolves():
