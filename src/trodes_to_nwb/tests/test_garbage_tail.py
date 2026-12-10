@@ -242,6 +242,43 @@ def test_short_valid_run_after_garbage_is_dropped(tmp_path):
     assert io._raw_memmap.shape[0] == N_CLEAN
 
 
+def _restarted_packets(head: np.ndarray, n_packets: int) -> np.ndarray:
+    """Packets after acquisition restarts: the counter starts over, SysClock goes on."""
+    ticks = np.arange(n_packets)
+    sysclock = None
+    if "sysclock" in head.dtype.names:
+        sysclock = (
+            int(head["sysclock"][-1]) + 10**9 + (ticks * NS_PER_TICK).astype(np.int64)
+        )
+    return _packets(100 + ticks, sysclock)
+
+
+@pytest.mark.parametrize("restart_fraction", [0.3, 0.05])
+@pytest.mark.parametrize("with_sysclock", [True, False])
+def test_counter_restart_raises_instead_of_cutting(
+    tmp_path, restart_fraction, with_sysclock
+):
+    """Well-formed packets on a restarted counter are data, not a garbage tail."""
+    n_packets = 40_000
+    n_restart = int(restart_fraction * n_packets)
+    head = _clean_packets(n_packets - n_restart, with_sysclock=with_sysclock)
+    path = _write_rec(
+        tmp_path / "restart.rec",
+        head,
+        _restarted_packets(head, n_restart).tobytes(),
+    )
+    with pytest.raises(ValueError) as error:
+        _read(path)
+    message = str(error.value)
+    assert str(path) in message
+    assert (
+        f"steps back from {head['trodes_timestamp'][-1]} to 100 at packet "
+        f"{len(head)} (counted from 0)"
+    ) in message
+    assert f"first {MIN_VALID_RUN_PACKETS} of the {n_restart} packets" in message
+    assert "counter restart" in message
+
+
 def test_too_much_garbage_raises(tmp_path):
     clean = _clean_packets()
     path = _write_rec(
