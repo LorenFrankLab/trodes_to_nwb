@@ -378,8 +378,8 @@ def get_raw_scaling_to_uv(
     ------
     ValueError
         If the ntrodes' ``rawScalingToUv`` values differ or only some ntrodes
-        have one, or the header has none and the metadata has no
-        ``raw_data_to_volts``.
+        have one, or the header has none and the metadata's
+        ``raw_data_to_volts`` is missing or not positive.
     """
     yaml_volts = metadata.get("raw_data_to_volts")
     header_values = [ntrode.attrib.get("rawScalingToUv") for ntrode in spike_config]
@@ -399,6 +399,13 @@ def get_raw_scaling_to_uv(
                 f"{recfile}: the .rec header has no rawScalingToUv, so the "
                 "metadata YAML must set raw_data_to_volts (volts per raw sample "
                 "unit, e.g. 1.95e-07 for Intan headstages)."
+            )
+        if yaml_volts <= 0:
+            raise ValueError(
+                f"{recfile}: the .rec header has no rawScalingToUv and the "
+                f"metadata raw_data_to_volts is {yaml_volts}, which would zero or "
+                "invert the data; set it to the headstage's volts per raw sample "
+                "unit (1.95e-07 for Intan headstages)."
             )
         yaml_uv = yaml_volts * MICROVOLTS_PER_VOLT
         if not np.isclose(yaml_uv, TRODES_DEFAULT_RAW_SCALING_TO_UV):

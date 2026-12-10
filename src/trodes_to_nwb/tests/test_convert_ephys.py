@@ -302,6 +302,14 @@ def test_raw_scaling_ntrodes_disagree_raises(values):
         )
 
 
+@pytest.mark.parametrize("yaml_volts", [0.0, -1.95e-7])
+def test_raw_scaling_yaml_fallback_not_positive_raises(yaml_volts):
+    with pytest.raises(ValueError, match=r"old\.rec.*raw_data_to_volts"):
+        get_raw_scaling_to_uv(
+            _spike_config(None), {"raw_data_to_volts": yaml_volts}, "old.rec"
+        )
+
+
 def test_raw_scaling_ntrodes_agree():
     scaling = get_raw_scaling_to_uv(_spike_config("0.195", "0.195"), {}, "a.rec")
     assert scaling == 0.195
