@@ -10,7 +10,11 @@ from pynwb.file import ProcessingModule, Subject
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
-from trodes_to_nwb.convert_position import RecClock, add_associated_video_files
+from trodes_to_nwb.convert_position import (
+    RecClock,
+    add_associated_video_files,
+    get_camera_timing,
+)
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
@@ -395,7 +399,7 @@ def test_add_associated_video_files():
         metadata,
         session_df,
         video_directory=str(video_directory),
-        rec_clock=rec_clock,
+        camera_timing=get_camera_timing(metadata, session_df, rec_clock),
     )
     assert "video_files" in nwbfile.processing
     assert "video" in nwbfile.processing["video_files"].data_interfaces
