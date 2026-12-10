@@ -25,6 +25,12 @@ INT_16_CONVERSION = 256
 BITS_PER_BYTE = 8
 TIMESTAMP_SIZE_BYTES = 4  # uint32
 SYSCLOCK_SIZE_BYTES = 8  # int64
+# Largest allowed distance (s) of any packet's SysClock from the straight-line fit
+# of SysClock on the Trodes counter. Normal files stay within a few ms; a file
+# whose clocks disagree for a stretch is off by tens of seconds or more (#260).
+SYSCLOCK_FIT_MAX_RESIDUAL_S = 1.0
+# Packets per chunk when measuring the fit residual, to bound memory.
+SYSCLOCK_RESIDUAL_CHUNK = 2**24
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
 
@@ -996,6 +1002,13 @@ class SpikeGadgetsRawIO(BaseRawIO):
         -------
         np.ndarray
             A NumPy array containing the adjusted system timestamps.
+
+        Raises
+        ------
+        ValueError
+            If any packet's SysClock is more than `SYSCLOCK_FIT_MAX_RESIDUAL_S`
+            from the fit: the two clocks disagree in part of the file, so every
+            time from the fit would be wrong (#260).
         """
         NANOSECONDS_PER_SECOND = 1e9
         # get trodes timestamp values
@@ -1007,6 +1020,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
             systime_seconds = self.get_sys_clock(i_start, i_stop)
             # regress
             slope, intercept, _, _, _ = linregress(trodestime_index, systime_seconds)
+            self._check_sys_clock_fit(
+                trodestime_index, systime_seconds, slope, intercept, i_start
+            )
             self.regressed_systime_parameters = {
                 "slope": slope,
                 "intercept": intercept,
@@ -1016,6 +1032,56 @@ class SpikeGadgetsRawIO(BaseRawIO):
             intercept = self.regressed_systime_parameters["intercept"]
         adjusted_timestamps = intercept + slope * trodestime_index
         return (adjusted_timestamps) / NANOSECONDS_PER_SECOND
+
+    def _check_sys_clock_fit(
+        self,
+        trodestime: np.ndarray,
+        sys_clock_ns: np.ndarray,
+        slope: float,
+        intercept: float,
+        i_start: int,
+    ) -> None:
+        """Raise if any packet's SysClock is far from the straight-line fit.
+
+        Parameters
+        ----------
+        trodestime : np.ndarray, shape (n_packets,)
+            Trodes counter of each packet, as float64.
+        sys_clock_ns : np.ndarray, shape (n_packets,)
+            SysClock of each packet in nanoseconds.
+        slope, intercept : float
+            The fit of `sys_clock_ns` on `trodestime`.
+        i_start : int
+            Index of the first packet, to report the packet number.
+
+        Raises
+        ------
+        ValueError
+            If the largest residual exceeds `SYSCLOCK_FIT_MAX_RESIDUAL_S`.
+        """
+        n_packets = len(trodestime)
+        max_residual_ns, max_index = 0.0, 0
+        for start in range(0, n_packets, SYSCLOCK_RESIDUAL_CHUNK):
+            stop = min(start + SYSCLOCK_RESIDUAL_CHUNK, n_packets)
+            residual = np.abs(
+                sys_clock_ns[start:stop] - (intercept + slope * trodestime[start:stop])
+            )
+            chunk_index = int(np.argmax(residual))
+            if residual[chunk_index] > max_residual_ns:
+                max_residual_ns, max_index = residual[chunk_index], start + chunk_index
+        max_residual_s = max_residual_ns / 1e9
+        if max_residual_s > SYSCLOCK_FIT_MAX_RESIDUAL_S:
+            raise ValueError(
+                f"{self.filename}: SysClock is {max_residual_s:.1f} s off the "
+                "straight-line fit of SysClock on the Trodes counter at packet "
+                f"{i_start + max_index} ({max_index / n_packets:.0%} into the "
+                f"range fitted); the limit is {SYSCLOCK_FIT_MAX_RESIDUAL_S} s. "
+                "The two clocks disagree in part of this file, so every time "
+                "computed from the fit would be wrong. Possible causes: a stretch "
+                "where they run at different rates, unequal jumps at a pause, "
+                "garbage packets at the end of the file (#235), or a Trodes "
+                "counter wrap (#169). See issue #260."
+            )
 
     @functools.lru_cache(maxsize=1)
     def get_systime_from_trodes_timestamps(

@@ -9,6 +9,7 @@
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
 - Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
+- Raise when SysClock is more than 1 s off its straight-line fit on the Trodes counter anywhere in a .rec file: the two clocks disagree in part of the file, so every fitted time would be wrong #260
 
 ### Optogenetics
 

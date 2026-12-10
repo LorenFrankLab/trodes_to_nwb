@@ -1,0 +1,109 @@
+"""The straight-line SysClock fit must raise when SysClock and the Trodes counter
+disagree somewhere in a file (#260).
+
+Each test copies a real sample .rec and edits its SysClock column in place, so the
+reader, header and packet layout are those of real data.
+"""
+
+import shutil
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from trodes_to_nwb.spike_gadgets_raw_io import (
+    SYSCLOCK_FIT_MAX_RESIDUAL_S,
+    SYSCLOCK_SIZE_BYTES,
+    SpikeGadgetsRawIO,
+)
+from trodes_to_nwb.tests.utils import data_path
+
+SAMPLE_REC = Path(data_path) / "behavior_only.rec"
+NANOSECONDS_PER_SECOND = 10**9
+
+
+def _reader(path: Path) -> SpikeGadgetsRawIO:
+    io = SpikeGadgetsRawIO(filename=str(path))
+    io.parse_header()
+    return io
+
+
+def _copy_with_sys_clock(tmp_path: Path, edit) -> Path:
+    """Copy the sample .rec and replace its SysClock (ns) with ``edit(sys_clock)``."""
+    path = tmp_path / SAMPLE_REC.name
+    shutil.copyfile(SAMPLE_REC, path)
+    io = _reader(path)
+    offset, sys_byte = io._raw_memmap.offset, io.sysClock_byte
+    shape = io._raw_memmap.shape
+    del io
+    packets = np.memmap(path, mode="r+", offset=offset, dtype="<u1", shape=shape)
+    sys_clock = (
+        packets[:, sys_byte : sys_byte + SYSCLOCK_SIZE_BYTES]
+        .copy()
+        .view(np.int64)
+        .reshape(-1)
+    )
+    new_sys_clock = np.asarray(edit(sys_clock), dtype=np.int64)
+    packets[:, sys_byte : sys_byte + SYSCLOCK_SIZE_BYTES] = new_sys_clock.view(
+        np.uint8
+    ).reshape(-1, SYSCLOCK_SIZE_BYTES)
+    packets.flush()
+    del packets
+    return path
+
+
+def test_sample_file_fit_passes():
+    io = _reader(SAMPLE_REC)
+    times = io.get_regressed_systime(0, None)
+    assert len(times) == io._raw_memmap.shape[0]
+
+
+def test_unequal_jump_raises(tmp_path):
+    """SysClock jumps 60 s in the middle while the counter steps by one tick, as
+    at a pause where the two clocks jump by different amounts."""
+
+    def jump(sys_clock):
+        out = sys_clock.copy()
+        out[len(out) // 2 :] += 60 * NANOSECONDS_PER_SECOND
+        return out
+
+    path = _copy_with_sys_clock(tmp_path, jump)
+    with pytest.raises(ValueError) as excinfo:
+        _reader(path).get_regressed_systime(0, None)
+    message = str(excinfo.value)
+    assert path.name in message
+    assert "#260" in message
+    # the fit splits the 60 s step: about 30 s off at the step
+    assert "30." in message
+
+
+def test_rate_stretch_raises(tmp_path):
+    """For 1% of the file SysClock runs 36x faster than the counter, as in the
+    real files where SysClock advanced ~1.2 ms per packet instead of 33 us."""
+
+    def stretch(sys_clock):
+        step = np.diff(sys_clock)
+        start = len(step) // 3
+        stop = start + len(step) // 100
+        step[start:stop] *= 36
+        return np.concatenate(([sys_clock[0]], sys_clock[0] + np.cumsum(step)))
+
+    path = _copy_with_sys_clock(tmp_path, stretch)
+    with pytest.raises(ValueError, match="#260"):
+        _reader(path).get_regressed_systime(0, None)
+
+
+def test_small_disagreement_passes(tmp_path):
+    """A step just under the bound is accepted: the fit is off by about half the
+    step, so a step of 1.9x the bound leaves the residual below it."""
+    step_ns = int(1.9 * SYSCLOCK_FIT_MAX_RESIDUAL_S * NANOSECONDS_PER_SECOND)
+
+    def small_jump(sys_clock):
+        out = sys_clock.copy()
+        out[len(out) // 2 :] += step_ns
+        return out
+
+    path = _copy_with_sys_clock(tmp_path, small_jump)
+    io = _reader(path)
+    times = io.get_regressed_systime(0, None)
+    assert len(times) == io._raw_memmap.shape[0]
