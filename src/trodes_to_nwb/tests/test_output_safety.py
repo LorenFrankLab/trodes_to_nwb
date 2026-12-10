@@ -4,13 +4,12 @@ import errno
 import os
 import stat
 
-import pandas as pd
 import pytest
 from pynwb import NWBHDF5IO
 
 from trodes_to_nwb import convert
 from trodes_to_nwb.convert import create_nwbs
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, session_file_info
 
 # Permission bits are advisory for the superuser, so a read-only directory is
 # still writable when the suite runs as root (common in CI containers).
@@ -23,7 +22,7 @@ def two_sessions(monkeypatch):
 
     Fails the test if any conversion work starts, serial or parallel.
     """
-    file_info = pd.DataFrame({"date": [20230101, 20230102], "animal": ["rat", "rat"]})
+    file_info = session_file_info([20230101, 20230102])
     monkeypatch.setattr(convert, "get_file_info", lambda path: file_info)
     monkeypatch.setattr(
         convert, "_create_nwb", lambda *a, **k: pytest.fail("conversion started")
@@ -51,7 +50,7 @@ def test_create_nwbs_refuses_existing_output_before_converting(
 
 def test_create_nwbs_overwrite_true_converts_existing_output(tmp_path, monkeypatch):
     (tmp_path / "rat20230101.nwb").write_text("")
-    file_info = pd.DataFrame({"date": [20230101], "animal": ["rat"]})
+    file_info = session_file_info([20230101])
     monkeypatch.setattr(convert, "get_file_info", lambda path: file_info)
     converted = []
     monkeypatch.setattr(

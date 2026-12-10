@@ -261,7 +261,9 @@ def create_nwbs(
     Each session is written to a hidden temporary file in ``output_dir``
     (``.<name>.nwb.<id>.partial``) and moved to its final name only once the
     write has succeeded. A temporary file can remain only if the process is
-    killed mid-write; it is safe to delete.
+    killed mid-write; it is safe to delete. With ``overwrite=True`` the old
+    file stays until the new one replaces it, so ``output_dir`` needs room for
+    both while a session is written.
 
     """
 
@@ -286,10 +288,11 @@ def create_nwbs(
 
     # Fail before a (possibly hours-long) conversion, not after it. mkdir alone
     # succeeds on an existing read-only directory, so probe with a real file.
-    if Path(output_dir).exists() and not Path(output_dir).is_dir():
+    output_dir_path = Path(output_dir)
+    if output_dir_path.exists() and not output_dir_path.is_dir():
         raise NotADirectoryError(f"Output directory is not a directory: {output_dir}")
     try:
-        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        output_dir_path.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=output_dir, prefix=".write_probe_"):
             pass
     except OSError as e:
@@ -363,10 +366,15 @@ def create_nwbs(
         raise RuntimeError(message) from failures[0][1]
 
 
+def _session_stem(session: tuple) -> str:
+    """File name stem, ``{animal}{date}``, of a ``(date, animal)`` session."""
+    date, animal = session
+    return f"{animal}{date}"
+
+
 def _output_path(output_dir: str, session: tuple) -> Path:
     """Path of the NWB file written for a ``(date, animal)`` session."""
-    date, animal = session
-    return Path(output_dir) / f"{animal}{date}.nwb"
+    return Path(output_dir) / f"{_session_stem(session)}.nwb"
 
 
 def _convert_session(session_item, **kwargs):
@@ -422,7 +430,7 @@ def _create_nwb(
     overwrite: bool = False,
 ):
     # create loggers
-    logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
+    logger = setup_logger("convert", f"{_session_stem(session)}_convert.log")
 
     logger.info(f"Creating NWB file for session: {session}")
     rec_filepaths = _get_file_paths(session_df, ".rec")

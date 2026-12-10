@@ -6,7 +6,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-import pandas as pd
 import pytest
 from distributed import Client
 from pynwb import NWBHDF5IO
@@ -21,7 +20,7 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, session_file_info
 
 MICROVOLTS_PER_VOLT = 1e6
 
@@ -134,21 +133,6 @@ def local_dask_clients(mocker):
     return clients
 
 
-def _session_file_info(dates):
-    n = len(dates)
-    return pd.DataFrame(
-        {
-            "date": list(dates),
-            "animal": ["rat"] * n,
-            "epoch": [1] * n,
-            "tag": ["a1"] * n,
-            "tag_index": [1] * n,
-            "file_extension": [".rec"] * n,
-            "full_path": [f"{d}.rec" for d in dates],
-        }
-    )
-
-
 @pytest.mark.parametrize("n_workers", [1, 2])
 def test_create_nwbs_aggregates_session_failures(
     mocker, tmp_path, local_dask_clients, n_workers
@@ -158,7 +142,7 @@ def test_create_nwbs_aggregates_session_failures(
     # summary. The parallel path's client must be closed afterwards.
     mocker.patch(
         "trodes_to_nwb.convert.get_file_info",
-        return_value=_session_file_info([20230101, 20230102]),
+        return_value=session_file_info([20230101, 20230102]),
     )
     mocker.patch("trodes_to_nwb.convert._create_nwb", side_effect=RuntimeError("boom"))
 
@@ -188,7 +172,7 @@ def test_create_nwbs_parallel_surfaces_worker_death_with_other_failures(
     # become a failure entry, and must NOT discard the other session's failure.
     mocker.patch(
         "trodes_to_nwb.convert.get_file_info",
-        return_value=_session_file_info([20230101, 20230102]),
+        return_value=session_file_info([20230101, 20230102]),
     )
     mocker.patch("trodes_to_nwb.convert._convert_session", _convert_or_die)
     mocker.patch("trodes_to_nwb.convert._create_nwb", side_effect=RuntimeError("boom"))
@@ -211,7 +195,7 @@ def test_create_nwbs_reports_only_failed_sessions(
     # reported so a caller knows the rest were written.
     mocker.patch(
         "trodes_to_nwb.convert.get_file_info",
-        return_value=_session_file_info([20230101, 20230102, 20230103]),
+        return_value=session_file_info([20230101, 20230102, 20230103]),
     )
 
     def create_side_effect(session, session_df, **kwargs):
@@ -244,7 +228,7 @@ def test_create_nwbs_failure_keeps_message_and_chains_cause(
     # stays reachable from the raised RuntimeError.
     mocker.patch(
         "trodes_to_nwb.convert.get_file_info",
-        return_value=_session_file_info([20230101]),
+        return_value=session_file_info([20230101]),
     )
     error = ValueError("bad probe yaml: /data/probe.yml, line 3")
     mocker.patch("trodes_to_nwb.convert._create_nwb", side_effect=error)
@@ -270,7 +254,7 @@ def test_create_nwbs_accepts_metadata_paths_generator(
     # tokenize it, so no session converted.
     mocker.patch(
         "trodes_to_nwb.convert.get_file_info",
-        return_value=_session_file_info([20230101, 20230102]),
+        return_value=session_file_info([20230101, 20230102]),
     )
     spy = mocker.patch("trodes_to_nwb.convert._create_nwb", return_value=None)
     paths_generator = (Path(p) for p in ["x.yml", "y.yml"])
