@@ -3420,6 +3420,13 @@ def _match_frames_to_dio_pulses(
     )
 
 
+# Packets in the running median of the .rec time base minus SysClock that
+# places a time base step (`_describe_time_base_step`): odd, so it is centred,
+# and wide enough to ignore a .rec pause that shows in SysClock one packet
+# before the counter.
+TIME_BASE_STEP_WINDOW = 33
+
+
 def _describe_time_base_step(
     rec_clock: RecClock, pulse_times: tuple[float, float], frame_period: float
 ) -> str | None:
@@ -3431,7 +3438,12 @@ def _describe_time_base_step(
     pulses after the step shift against the camera clock, which runs on.
     SysClock minus the time base is taken as its median over one frame
     period before the first pulse and one after the second, because SysClock
-    has a few ms of block jitter.
+    has a few ms of block jitter. The step is placed where the running
+    median of the time base minus SysClock over ``TIME_BASE_STEP_WINDOW``
+    packets changes most between the pulses: a .rec pause can show as
+    SysClock jumping one packet before the counter jumps as much (both
+    0.03-0.39 s on SC127 20250922 07_s4), which nets to nothing, and the
+    median ignores that one packet.
 
     Parameters
     ----------
@@ -3445,9 +3457,10 @@ def _describe_time_base_step(
     Returns
     -------
     str or None
-        How far each clock advances between the pulses, and where the counter
-        jumps most; None if the recording has no SysClock, or the two clocks
-        advance by the same to within a quarter of a frame period.
+        How far each clock advances between the pulses, and where the time
+        base steps against SysClock; None if the recording has no SysClock,
+        or the two clocks advance by the same to within a quarter of a frame
+        period.
     """
     if not rec_clock.has_sys_clock:
         return None
@@ -3469,16 +3482,21 @@ def _describe_time_base_step(
         + np.median(sys_clock_minus_time_base[last - lo :])
         - np.median(sys_clock_minus_time_base[: first - lo + 1])
     )
-    if abs(counter_s - sys_clock_s) <= frame_period / 4:
+    step_s = counter_s - sys_clock_s
+    if abs(step_s) <= frame_period / 4:
         return None
-    # beyond the usual packet spacing
-    jump_s = np.diff(time_base[first - lo : last - lo + 1])
-    jump_s -= np.median(jump_s)
-    filename, packet = rec_clock.file_packet(first + int(np.argmax(jump_s)) + 1)
+    running = (
+        pd.Series(-sys_clock_minus_time_base)
+        .rolling(TIME_BASE_STEP_WINDOW, center=True, min_periods=1)
+        .median()
+        .to_numpy()
+    )
+    change = np.sign(step_s) * np.diff(running[first - lo : last - lo + 1])
+    filename, packet = rec_clock.file_packet(first + int(np.argmax(change)) + 1)
     return (
         f"the .rec time base (the Trodes counter) advances {counter_s * 1e3:.1f} "
-        f"ms but SysClock {sys_clock_s * 1e3:.1f} ms; the counter jumps "
-        f"{jump_s.max() * 1e3:+.1f} ms at packet {packet} of {filename}"
+        f"ms but SysClock {sys_clock_s * 1e3:.1f} ms, a step of "
+        f"{step_s * 1e3:+.1f} ms near packet {packet} of {filename}"
     )
 
 

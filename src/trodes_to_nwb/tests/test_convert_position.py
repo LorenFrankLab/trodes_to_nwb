@@ -3003,7 +3003,7 @@ def test_non_ptp_camera_dio_counter_step_without_rec_pause_raises(tmp_path):
     sys_clock_ms = float(re.search(r"but SysClock (\d+\.\d) ms", message)[1])
     assert counter_ms == pytest.approx(period_ms + step_s * 1e3, abs=0.1)
     assert sys_clock_ms == pytest.approx(period_ms, abs=0.1)
-    assert f"the counter jumps +22.0 ms at packet {jump} of {DIO_STEM}.rec" in message
+    assert f"a step of +22.0 ms near packet {jump} of {DIO_STEM}.rec" in message
     assert "the Trodes counter steps against SysClock (issue #260)" in message
     assert "the camera clock and the pulses disagree" not in message
 
@@ -3011,7 +3011,9 @@ def test_non_ptp_camera_dio_counter_step_without_rec_pause_raises(tmp_path):
 def test_describe_time_base_step_none_when_clocks_agree():
     """A .rec pause, where SysClock and the counter jump together, is no time
     base step; one where the counter jumps a quarter of a frame period more
-    than SysClock is."""
+    than SysClock is, and it is placed where the counter steps, not at a
+    larger pause where SysClock jumps one packet before the counter (SC127
+    20250923 04_r2)."""
     period = DIO_FRAME_PERIOD
     sys_clock = T0 + np.arange(2000) * 1e-3
     sys_clock[1000:] += 5.0  # a .rec pause
@@ -3021,11 +3023,15 @@ def test_describe_time_base_step_none_when_clocks_agree():
     assert _describe_time_base_step(rec_clock, pulse_times, period) is None
     stepped = sys_clock.copy()
     stepped[1000:] += 0.3 * period
+    sys_clock[1005:] += 0.08  # a .rec pause SysClock shows first
+    stepped[1006:] += 0.08
     rec_clock = _fake_rec_clock({"a.rec": (count, sys_clock)}, regression=stepped)
     pulse_times = (float(stepped[990]), float(stepped[1010]))
     step = _describe_time_base_step(rec_clock, pulse_times, period)
     assert step is not None
-    assert "at packet 1000 of a.rec" in step
+    assert f"a step of +{0.3 * period * 1e3:.1f} ms near packet" in step
+    # the pause's one packet moves the running median's crossing by at most one
+    assert re.search(r"near packet 100[01] of a\.rec", step)
 
 
 @pytest.mark.parametrize(
