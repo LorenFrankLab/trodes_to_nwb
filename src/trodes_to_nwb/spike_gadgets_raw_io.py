@@ -173,7 +173,7 @@ def _describe_clock_disagreement(
         )
     if not counter_continuous:
         return (
-            f"Both clocks jump {where} (a pause?), unequally: the Trodes counter "
+            f"Both clocks jump {where}, unequally: the Trodes counter "
             f"by {counter_jump_s:+.1f} s and SysClock by {sys_clock_jump_s:+.1f} s."
         )
     return (

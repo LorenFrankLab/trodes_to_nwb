@@ -168,7 +168,7 @@ def _synthetic_clocks(counter_jump_s=0.0, sys_clock_jump_s=0.0, at=N_SYNTHETIC /
         (
             60.0,
             20.0,
-            r"Both clocks jump after packet 40959 .*counter by \+60\.0 s and SysClock by \+20\.0 s",
+            r"Both clocks jump after packet 40959, unequally: the Trodes counter by \+60\.0 s and SysClock by \+20\.0 s",
         ),
     ],
 )
@@ -198,7 +198,7 @@ def test_describe_clock_disagreement_pause_split_across_packets():
         trodestime, sys_clock_ns, slope, intercept, SAMPLING_RATE, i_start=0
     )
     assert re.search(
-        r"Both clocks jump after packet 40959 .*counter by \+43\.4 s and "
+        r"Both clocks jump after packet 40959, unequally: the Trodes counter by \+43\.4 s and "
         r"SysClock by \+1\.9 s",
         description,
     ), description
