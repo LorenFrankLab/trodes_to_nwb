@@ -186,3 +186,14 @@ def test_output_created_by_another_job_mid_conversion(tmp_path, mocker, overwrit
         assert str(output_path) in str(cause)
         assert output_path.read_text() == "other job"  # not replaced
     _assert_no_partial_files(tmp_path)
+
+
+def test_create_nwbs_checks_output_dir_before_scanning_input(tmp_path, monkeypatch):
+    not_a_dir = tmp_path / "out.nwb"
+    not_a_dir.write_text("")
+    monkeypatch.setattr(
+        convert, "get_file_info", lambda path: pytest.fail("input folder scanned")
+    )
+
+    with pytest.raises(NotADirectoryError):
+        create_nwbs(path=tmp_path, output_dir=str(not_a_dir))

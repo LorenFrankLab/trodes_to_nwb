@@ -279,15 +279,9 @@ def create_nwbs(
     # before any session converted (issue #141).
     device_metadata_paths = list(device_metadata_paths)
 
-    file_info = get_file_info(path)
-
-    if query_expression is not None:
-        file_info = file_info.query(query_expression)
-
-    sessions = list(file_info.groupby(["date", "animal"]))
-
-    # Fail before a (possibly hours-long) conversion, not after it. mkdir alone
-    # succeeds on an existing read-only directory, so probe with a real file.
+    # Fail before scanning the input folder or converting (possibly for
+    # hours), not after. mkdir alone succeeds on an existing read-only
+    # directory, so probe with a real file.
     output_dir_path = Path(output_dir)
     if output_dir_path.exists() and not output_dir_path.is_dir():
         raise NotADirectoryError(f"Output directory is not a directory: {output_dir}")
@@ -297,6 +291,13 @@ def create_nwbs(
             pass
     except OSError as e:
         raise PermissionError(f"Output directory is not writable: {output_dir}") from e
+
+    file_info = get_file_info(path)
+
+    if query_expression is not None:
+        file_info = file_info.query(query_expression)
+
+    sessions = list(file_info.groupby(["date", "animal"]))
 
     if not overwrite:
         existing = [
