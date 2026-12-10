@@ -16,6 +16,7 @@ from trodes_to_nwb.convert_position import (
     DEFAULT_PTP_OFFSET_WINDOW_S,
     CameraTiming,
     RecClock,
+    _dio_arrival_times,
     _frame_count_runs,
     _get_camera_timing,
     _select_camera_dio_channel,
@@ -38,6 +39,21 @@ from trodes_to_nwb.convert_position import (
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
+
+
+def test_dio_arrival_times_backwards_rec_timestamps_raises():
+    """Like SC43 20230710 and SC57 20240507: .rec timestamps that go backwards
+    raise a clear error instead of np.digitize's "bins must be monotonically
+    increasing or decreasing"."""
+    rec_dci_timestamps = np.array([0.0, 1.0, 2.0, 1.5, 3.0, 4.0])
+    sample_count = np.arange(6, dtype=np.uint32)
+    with pytest.raises(ValueError, match=r"go backwards somewhere \(issue #172\)"):
+        _dio_arrival_times(
+            np.array([1, 2], dtype=np.uint32),
+            rec_dci_timestamps,
+            sample_count,
+            [0.0, 4.0],
+        )
 
 
 def test_wrapped_digitize():

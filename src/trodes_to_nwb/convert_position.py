@@ -3386,9 +3386,19 @@ def _dio_arrival_times(
         If the epoch's Trodes counter decreases other than by one wrap (an
         epoch split across .rec files whose counter starts over): a
         ``PosTimestamp`` could then be either file's.
+    ValueError
+        If `rec_dci_timestamps` go backwards somewhere, so the epoch's packets
+        cannot be found by time.
     """
     pos_timestamps = np.asarray(pos_timestamps)
-    start, stop = np.digitize(epoch_interval, rec_dci_timestamps)
+    try:
+        start, stop = np.digitize(epoch_interval, rec_dci_timestamps)
+    except ValueError as err:
+        # np.digitize: "bins must be monotonically increasing or decreasing"
+        raise ValueError(
+            "the session's .rec timestamps go backwards somewhere (issue #172), "
+            "so the epoch's .rec packets cannot be found by time"
+        ) from err
     epoch_samples = np.asarray(sample_count[start:stop])
     _find_counter_wrap(epoch_samples)
     ind = np.clip(
@@ -3465,6 +3475,11 @@ def _match_camera_file_to_dio_pulses(
             "starts over), so the frames cannot be matched to .rec packets for "
             "the arrival times that anchor them to the camera DIO pulses. "
             f"{UNEXPECTED_CAMERA_TIMING}"
+        ) from err
+    except ValueError as err:
+        raise ValueError(
+            f"{name}: {err}, so the frames cannot be matched to .rec packets for "
+            "the arrival times that anchor them to the camera DIO pulses."
         ) from err
     match = _match_frames_to_dio_pulses(
         hw_timestamps,
