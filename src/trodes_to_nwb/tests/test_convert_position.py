@@ -1070,10 +1070,11 @@ def test_ptp_fallback(ptp_session, tmp_path, bad_frames, shift_ns, reason):
     frame_interval = np.median(
         np.diff(_camera_data(tmp_path / SAMPLE_HW_SYNC[1])[0] / 1e9)
     )
+    # each bad frame counts until the next frame, at most one frame interval,
+    # so the late lock's timing pause (no frames) is not counted
     bad = np.flatnonzero(is_bad)
-    assert timing.fallback_seconds == pytest.approx(
-        times[bad[-1]] - times[bad[0]] + frame_interval
-    )
+    step = np.minimum(np.append(np.diff(times), np.inf), frame_interval)
+    assert timing.fallback_seconds == pytest.approx(np.sum(step[is_bad]))
 
     # one row per camera clock segment of bad frames: the late lock's 1970
     # stretch is split at the timing pause, where the frame counter restarts
@@ -1547,6 +1548,42 @@ def test_compute_ptp_offsets_uses_raw_sys_clock():
     fit_offset = hw_s - fit[frame_ind]
     is_out = (fit_offset < WINDOW[0]) | (fit_offset > WINDOW[1])
     assert is_out.mean() > 0.9
+
+
+def test_fallback_stretches_split_at_camera_frame_gap():
+    """A camera on its power-on clock for the whole file with no frames for
+    300 s in the middle (like DSA02 0123 and SC60 0316: a few fallback
+    frames on each side of a gap of about 5 min). The gap is not fallback
+    time: the frames on each side get separate rows, and the fallback
+    seconds are those of the frames."""
+    ticks = np.arange(600 * FS)
+    sample_count = (ticks + 1000).astype(np.uint32)
+    sys_clock = T0 + ticks / FS
+    rec_clock = _fake_rec_clock({"a.rec": (sample_count, sys_clock)})
+    frame_ind = np.concatenate(
+        (np.arange(1100, 100 * FS, 1000), np.arange(400 * FS, 500 * FS, 1000))
+    )
+    hw_s = sys_clock[frame_ind] - T0 + 3600.0  # counting from power-on
+    frame_count = 1 + np.round((hw_s - hw_s[0]) * FS / 1000).astype(int)
+    _, timing = _get_camera_timing(
+        "a.cameraHWSync",
+        rec_clock=rec_clock,
+        epoch_slice=slice(0, len(ticks)),
+        offset_window=WINDOW,
+        camera_data=_camera_frames(hw_s, sample_count[frame_ind], frame_count),
+    )
+    assert timing.action == "whole_file_fallback"
+    frame_interval = 1000 / FS
+    n_before = int(np.sum(frame_ind < 100 * FS))
+    expected = len(frame_ind) * frame_interval
+    assert timing.fallback_seconds == pytest.approx(expected, abs=2 * frame_interval)
+    runs = timing.fallback_runs
+    assert list(runs.start_frame) == [0, n_before]
+    assert list(runs.stop_frame) == [n_before - 1, len(frame_ind) - 1]
+    times = timing.frame_timestamps
+    assert runs.stop_time.iloc[0] == pytest.approx(
+        times[n_before - 1] + frame_interval, abs=1e-3
+    )
 
 
 def test_ptp_counter_restart_in_split_epoch(caplog):

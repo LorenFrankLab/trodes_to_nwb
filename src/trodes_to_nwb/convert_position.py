@@ -50,6 +50,10 @@ YEAR_2000_S = datetime.datetime(2000, 1, 1, tzinfo=datetime.timezone.utc).timest
 CAMERA_TIMING_FALLBACK_TABLE = "camera_timing_fallback"
 # Why a frame is timed from the .rec clock (index 0: it is not)
 FALLBACK_REASONS = np.array(["", "clock_1970", "clock_offset", "no_camera_dio"])
+# Consecutive frames whose times are more than this many median frame
+# intervals apart have a gap between them (the camera made no frames): a
+# fallback row ends at it, and it is not counted as fallback time.
+FRAME_GAP_INTERVALS = 1.5
 # How it is timed (index 0: camera clock on PTP time)
 FALLBACK_METHODS = np.array(["", "rec_time_plus_latency", "rec_time_at_arrival"])
 # Fewest frames and shortest span (seconds) of a camera clock segment to fit
@@ -2006,14 +2010,20 @@ def _get_ptp_frame_timestamps(
             f"{UNEXPECTED_CAMERA_TIMING}"
         )
 
-    # runs of consecutive fallback frames within one camera clock segment
+    # runs of consecutive fallback frames within one camera clock segment,
+    # split where the camera has no frames (the frame times are more than
+    # FRAME_GAP_INTERVALS frame intervals apart), so a row does not cover a gap
+    frame_interval = float(np.median(np.diff(hw_timestamps))) if n_frames > 1 else 0.0
+    frame_step = np.diff(frame_timestamps)
+    is_gap_before = np.concatenate(
+        ([False], frame_step > FRAME_GAP_INTERVALS * frame_interval)
+    )
     is_new_segment = np.diff(summary.segment, prepend=-1) != 0
     is_first = is_fallback & (
-        is_new_segment | ~np.concatenate(([False], is_fallback[:-1]))
+        is_new_segment | is_gap_before | ~np.concatenate(([False], is_fallback[:-1]))
     )
     is_last = is_fallback & np.concatenate((is_first[1:] | ~is_fallback[1:], [True]))
     run_first, run_last = np.flatnonzero(is_first), np.flatnonzero(is_last)
-    frame_interval = float(np.median(np.diff(hw_timestamps))) if n_frames > 1 else 0.0
     # a run ends one frame interval after its last frame, but never after the
     # next frame's time, so the rows of contiguous runs do not overlap
     next_frame_time = np.append(frame_timestamps[1:], np.inf)[run_last]
@@ -2034,17 +2044,12 @@ def _get_ptp_frame_timestamps(
     )
 
     # stretches of consecutive frames timed from the .rec clock, whatever
-    # their camera clock segment
+    # their camera clock segment; each frame counts until the next frame, but
+    # at most one frame interval, so a gap without frames does not count
     stretch_edges = np.diff(np.concatenate(([0], is_fallback.astype(np.int8), [0])))
     stretch_first = np.flatnonzero(stretch_edges == 1)
-    stretch_last = np.flatnonzero(stretch_edges == -1) - 1
-    fallback_seconds = float(
-        np.sum(
-            frame_timestamps[stretch_last]
-            - frame_timestamps[stretch_first]
-            + frame_interval
-        )
-    )
+    frame_seconds = np.minimum(np.append(frame_step, np.inf), frame_interval)
+    fallback_seconds = float(np.sum(frame_seconds[is_fallback]))
     if not ptp:
         action = "no_camera_dio"
     elif is_whole_file:
