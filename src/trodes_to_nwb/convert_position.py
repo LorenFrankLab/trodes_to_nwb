@@ -1669,9 +1669,9 @@ class CameraTiming(NamedTuple):
     fallback_fraction : float
         Fraction of the file's frames timed from the .rec clock.
     fallback_seconds : float
-        Total duration (seconds) of the stretches of frames timed from the
-        .rec clock, each from its first frame's time to one frame interval
-        after its last.
+        Total time (seconds) of the frames timed from the .rec clock, each
+        counted until the next frame, but at most one frame interval (a gap
+        without frames does not count).
     n_stretches : int
         Number of stretches of consecutive frames timed from the .rec clock.
     """
@@ -2070,6 +2070,8 @@ def add_camera_timing_fallback_intervals(
             "late or in a .rec pause are not timed from the .rec clock. Frames "
             "that are not are timed on their segment's line. One row per run "
             "of consecutive such frames within one segment of one camera file, "
+            "split where the camera made no frames for more than "
+            f"{FRAME_GAP_INTERVALS:g} frame intervals, "
             "from the first frame's time to one frame interval after the last "
             "frame's, or to the next frame's time if that is earlier, so rows "
             "do not overlap. Expected accuracy: the fit's error, typically under 1 ms, "
