@@ -48,6 +48,18 @@ N_CORRUPT_BLOCKS_SHOWN = 5  # corrupt blocks listed in an error message
 # packets on either side of a corrupt block whose sync bytes are read; a
 # block's edge packets can keep an intact Trodes timestamp
 N_EDGE_SYNC_PACKETS = 2
+# A counter step is forward if it is less than half the uint32 period
+# (serial-number arithmetic), so a wrap (2**32 - 1 -> 0) is a step of one tick.
+UINT32_HALF_PERIOD = TRODES_TIMESTAMP_PERIOD // 2
+# A backward step of the Trodes counter followed by this many well-formed packets
+# (33 ms at 30 kHz) is a counter restart, not garbage (issue #235).
+MIN_VALID_RUN_PACKETS = 1000
+NANOSECONDS_PER_DAY = 86_400 * 10**9
+# SysClock of a well-formed packet lies within [creation - 1 day, creation + 30
+# days]. Lab files start 0.1 s to 1.7 h after systemTimeAtCreation and end at most
+# 65 h after it; garbage SysClock values are 0, negative or decades off.
+SYSCLOCK_MAX_NS_BEFORE_CREATION = NANOSECONDS_PER_DAY
+SYSCLOCK_MAX_NS_AFTER_CREATION = 30 * NANOSECONDS_PER_DAY
 
 
 def _count_timestamp_steps(
@@ -557,6 +569,175 @@ def _check_timestamps_increase(
     raise ValueError(message + too_many_steps)
 
 
+def _is_counter_restart(
+    sync: np.ndarray,
+    trodes_timestamp: np.ndarray,
+    sysclock: np.ndarray | None,
+    *,
+    sysclock_bounds_ns: tuple[int, int] | None,
+    min_run: int = MIN_VALID_RUN_PACKETS,
+) -> bool:
+    """Whether the packets after a backward step of the Trodes counter are data.
+
+    Trodes cannot reset the hardware counter, but the counter starts over when
+    acquisition is stopped and restarted, so data recorded after a restart, or
+    from a second recording joined to the first, follow a backward step. Unlike
+    garbage, they are well-formed: the first `min_run` packets after the step
+    have the sync byte 0x55 and a counter that advances 1 to 2**31 - 1 ticks per
+    packet (modulo 2**32), and, with SysClock, SysClock lies within
+    `sysclock_bounds_ns` and does not go backward, from the packet before the
+    step on. The SysClock test rejects old packets replayed after newer ones.
+
+    Parameters
+    ----------
+    sync : np.ndarray, shape (n,)
+        First byte of the packet before the step, then of the packets after it.
+    trodes_timestamp : np.ndarray, shape (n,)
+        Trodes counter of the same packets, int64.
+    sysclock : np.ndarray or None, shape (n,)
+        SysClock of the same packets, Unix ns; None without SysClock.
+    sysclock_bounds_ns : tuple of int or None
+        Inclusive (low, high) bounds on SysClock; None without SysClock.
+    min_run : int, optional
+        Number of well-formed packets required after the step.
+
+    Returns
+    -------
+    bool
+        True if the counter steps backward from the first packet to the second
+        and the `min_run` packets after the step are well-formed.
+    """
+    if len(trodes_timestamp) < min_run + 1:
+        return False
+    counter_step = np.diff(trodes_timestamp[: min_run + 1]) % TRODES_TIMESTAMP_PERIOD
+    if counter_step[0] < UINT32_HALF_PERIOD:  # not a backward step
+        return False
+    if not (
+        np.all(sync[1 : min_run + 1] == SYNC_BYTE)
+        and np.all((counter_step[1:] >= 1) & (counter_step[1:] < UINT32_HALF_PERIOD))
+    ):
+        return False
+    if sysclock is None:
+        return True
+    sysclock = sysclock[: min_run + 1]
+    in_bounds = np.all(
+        (sysclock >= sysclock_bounds_ns[0]) & (sysclock <= sysclock_bounds_ns[1])
+    )
+    return bool(in_bounds and np.all(np.diff(sysclock) >= 0))
+
+
+def _first_counter_drop(
+    readers: list[SpikeGadgetsRawIO], n_time: list[int]
+) -> int | None:
+    """Find the first backward step of a .rec file's Trodes counter.
+
+    Uses the irregular steps that the readers recorded when their timestamps
+    were read, and reads only the boundaries between the readers. A step is
+    backward if it is at least 2**31 ticks modulo 2**32, so a wrap is not.
+
+    Parameters
+    ----------
+    readers : list of SpikeGadgetsRawIO
+        The consecutive readers of one file, in order.
+    n_time : list of int
+        Number of samples of each reader.
+
+    Returns
+    -------
+    int or None
+        Sample of the file before the step; None if the counter never steps
+        backward, or if a reader did not record all its irregular steps.
+    """
+    sample_starts = np.cumsum([0] + list(n_time))
+    for i, reader in enumerate(readers):
+        if reader.irregular_step_index is None or reader.irregular_steps_truncated:
+            return None
+        sides = reader.irregular_step_counter.astype(np.int64)
+        backward = (sides[:, 1] - sides[:, 0]) % TRODES_TIMESTAMP_PERIOD
+        backward = backward >= UINT32_HALF_PERIOD
+        if np.any(backward):
+            return int(
+                sample_starts[i] + reader.irregular_step_index[np.argmax(backward)]
+            )
+        if i + 1 < len(readers):
+            last = int(sample_starts[i + 1]) - 1
+            step = _counter_at(readers, sample_starts, last + 1) - _counter_at(
+                readers, sample_starts, last
+            )
+            if step % TRODES_TIMESTAMP_PERIOD >= UINT32_HALF_PERIOD:
+                return last
+    return None
+
+
+def _counter_restart_hint(
+    readers: list[SpikeGadgetsRawIO], n_time: list[int], step: int, file_start: int
+) -> str:
+    """Describe a backward step of the Trodes counter if data follow it.
+
+    Reads the packet before the step and the ``MIN_VALID_RUN_PACKETS`` packets
+    after it.
+
+    Parameters
+    ----------
+    readers : list of SpikeGadgetsRawIO
+        The consecutive readers of one file, in order.
+    n_time : list of int
+        Number of samples of each reader.
+    step : int
+        Sample of the file before the backward step.
+    file_start : int
+        Index of the file's first sample in the timestamps, for the message.
+
+    Returns
+    -------
+    str
+        The counter restart, starting with a space, if `_is_counter_restart`
+        holds for the packets from ``step`` on; otherwise empty.
+    """
+    sample_starts = np.cumsum([0] + list(n_time))
+    stop = min(step + 1 + MIN_VALID_RUN_PACKETS, int(sample_starts[-1]))
+    sync, counter, sysclock = [], [], []
+    for reader, reader_start, reader_stop in zip(
+        readers, sample_starts[:-1], sample_starts[1:]
+    ):
+        if step < reader_stop and stop > reader_start:
+            start_in_reader = max(step, reader_start) - reader_start
+            stop_in_reader = min(stop, reader_stop) - reader_start
+            sync.append(
+                np.asarray(reader._raw_memmap[start_in_reader:stop_in_reader, 0])
+            )
+            counter.append(
+                reader.get_analogsignal_timestamps(start_in_reader, stop_in_reader)
+            )
+            if reader.sysClock_byte:
+                sysclock.append(reader.get_sys_clock(start_in_reader, stop_in_reader))
+    counter = np.concatenate(counter).astype(np.int64)
+    sysclock_bounds_ns = None
+    if sysclock:
+        sysclock = np.concatenate(sysclock)
+        creation_ns = int(readers[0].system_time_at_creation) * 10**6
+        sysclock_bounds_ns = (
+            creation_ns - SYSCLOCK_MAX_NS_BEFORE_CREATION,
+            creation_ns + SYSCLOCK_MAX_NS_AFTER_CREATION,
+        )
+    else:
+        sysclock = None
+    if not _is_counter_restart(
+        np.concatenate(sync),
+        counter,
+        sysclock,
+        sysclock_bounds_ns=sysclock_bounds_ns,
+    ):
+        return ""
+    return (
+        f" The Trodes counter starts over at sample {file_start + step + 1} (from "
+        f"{counter[0]} to {counter[1]}), and the {MIN_VALID_RUN_PACKETS} packets "
+        "from there on look valid, so this is probably a counter restart "
+        "(acquisition restarted while recording, or files joined), not garbage "
+        "at the end of the file."
+    )
+
+
 def _inside_file_hint(
     neo_io: list[SpikeGadgetsRawIO],
     n_time: list[int],
@@ -618,6 +799,19 @@ def _inside_file_hint(
     file_start = reader_starts[in_file[0]]
     file_stop = reader_starts[in_file[-1] + 1]
     slope = reader.regressed_systime_parameters.get("slope")
+    file_readers = [neo_io[i] for i in in_file]
+    file_n_time = [n_time[i] for i in in_file]
+    # with SysClock, a counter restart turns the fit's slope negative, so time
+    # can step back at another sample than the counter
+    if (counter_after - counter_before) % TRODES_TIMESTAMP_PERIOD >= UINT32_HALF_PERIOD:
+        counter_drop = first - file_start
+    else:
+        counter_drop = _first_counter_drop(file_readers, file_n_time)
+    restart = ""
+    if counter_drop is not None:
+        restart = _counter_restart_hint(
+            file_readers, file_n_time, counter_drop, file_start
+        )
     # the counter itself drops at a wrap; with a negative slope it can step
     # forward by one tick where time steps back
     if counter_after < counter_before and (
@@ -625,6 +819,8 @@ def _inside_file_hint(
         < reader._sampling_rate
     ):
         hint += " The counter wrapped past 2**32 (issue #169)."
+    elif restart:
+        hint += restart
     elif file_stop - (first + 1) <= GARBAGE_TAIL_FRACTION * (file_stop - file_start):
         hint += (
             " The step is near the end of the file, which probably ends in "

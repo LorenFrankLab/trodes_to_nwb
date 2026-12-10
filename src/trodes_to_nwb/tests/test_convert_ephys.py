@@ -319,8 +319,10 @@ def _write_rec(
     )
     packets[list(bad_sync_packets), 0] = 0xDE
     if not has_sys_clock:
-        header = content[:header_size].replace(b'name="SysClock"', b'name="NoClock"')
-        content[:header_size] = header.ljust(header_size)
+        # pad inside the tag: a pad after the header would shift the packets
+        content[:header_size] = content[:header_size].replace(
+            b'name="SysClock"', b'name="NoClock" '
+        )
     path.write_bytes(content)
     return str(path)
 
@@ -746,6 +748,130 @@ def test_split_file_without_sys_clock_names_chunk_bug(tmp_path, monkeypatch):
     assert f"inside {path}" in message
     assert "step backward 2 time(s)" in message
     assert "#199" in message
+
+
+N_RESTART_PACKETS = 3000  # room for MIN_VALID_RUN_PACKETS after a mid-file step
+RESTART_SAMPLE = N_RESTART_PACKETS // 2
+
+
+@pytest.mark.parametrize(
+    "counter_after, has_sys_clock",
+    [
+        # the counter starts over near 0; with SysClock the fit's slope turns
+        # negative, so time first steps back at sample 0
+        pytest.param(10, True, id="sys_clock"),
+        # without SysClock, time steps back where the new counter passes the
+        # file's first one
+        pytest.param(10, False, id="no_sys_clock"),
+        # a small drop keeps the fit's slope positive, so time steps back at
+        # the restart itself
+        pytest.param(1000 + RESTART_SAMPLE - 100, True, id="small_drop"),
+    ],
+)
+def test_counter_restart_mid_file_names_restart(tmp_path, counter_after, has_sys_clock):
+    # acquisition restarted while recording: the counter starts over, the
+    # packets stay well-formed and SysClock goes on
+    counter = np.concatenate(
+        [
+            1000 + np.arange(RESTART_SAMPLE),
+            counter_after + np.arange(N_RESTART_PACKETS - RESTART_SAMPLE),
+        ]
+    )
+    path = _write_rec(
+        tmp_path / "20230622_sample_01_a1.rec",
+        counter,
+        has_sys_clock=has_sys_clock,
+        sys_clock_true_counter=1000 + np.arange(N_RESTART_PACKETS),
+    )
+
+    with pytest.raises(ValueError) as error:
+        _iterator([path])
+
+    message = str(error.value)
+    print(message)
+    assert (
+        f"The Trodes counter starts over at sample {RESTART_SAMPLE} (from "
+        f"{1000 + RESTART_SAMPLE - 1} to {counter_after}), and the "
+        f"{convert_ephys.MIN_VALID_RUN_PACKETS} packets from there on look valid"
+    ) in message
+    assert "counter restart" in message
+    assert "#235" not in message
+    assert "#169" not in message
+
+
+def _restart_counter():
+    return np.concatenate(
+        [
+            1000 + np.arange(RESTART_SAMPLE),
+            10 + np.arange(N_RESTART_PACKETS - RESTART_SAMPLE),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        # old packets replayed: the counter and SysClock both step back
+        pytest.param(
+            lambda path: _write_rec(
+                path,
+                np.concatenate(
+                    [
+                        1000 + np.arange(RESTART_SAMPLE),
+                        1000 + np.arange(N_RESTART_PACKETS - RESTART_SAMPLE),
+                    ]
+                ),
+            ),
+            id="replayed_packets",
+        ),
+        # the packets after the step have a bad sync byte
+        pytest.param(
+            lambda path: _write_rec(
+                path,
+                _restart_counter(),
+                sys_clock_true_counter=1000 + np.arange(N_RESTART_PACKETS),
+                bad_sync_packets=range(RESTART_SAMPLE, N_RESTART_PACKETS),
+            ),
+            id="bad_sync",
+        ),
+        # SysClock after the step is in 1973
+        pytest.param(
+            lambda path: _write_rec(
+                path,
+                _restart_counter(),
+                sys_clock_ns=np.concatenate(
+                    [
+                        SYS_CLOCK_START_NS
+                        + np.arange(RESTART_SAMPLE) * 1_000_000_000 // SAMPLING_RATE,
+                        GARBAGE_SYS_CLOCK_NS
+                        + np.arange(N_RESTART_PACKETS - RESTART_SAMPLE),
+                    ]
+                ),
+            ),
+            id="garbage_sys_clock",
+        ),
+        # too few packets after the step to tell data from garbage, though
+        # they are well-formed
+        pytest.param(
+            lambda path: _write_rec(
+                path,
+                np.concatenate([1000 + np.arange(N_RESTART_PACKETS - 3), [5, 6, 7]]),
+                sys_clock_true_counter=1000 + np.arange(N_RESTART_PACKETS),
+            ),
+            id="short_tail",
+        ),
+    ],
+)
+def test_garbage_after_backward_step_is_not_called_a_restart(tmp_path, write):
+    path = write(tmp_path / "20230622_sample_01_a1.rec")
+
+    with pytest.raises(ValueError) as error:
+        _iterator([path])
+
+    message = str(error.value)
+    print(message)
+    assert "starts over" not in message
+    assert "counter restart" not in message
 
 
 def _naive_corrupt_blocks(path):
