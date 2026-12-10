@@ -5,6 +5,7 @@ a predefined JSON schema to ensure completeness and correctness before NWB conve
 import copy
 import datetime
 import numbers
+from collections.abc import Hashable
 from pathlib import Path
 
 import jsonschema
@@ -110,6 +111,12 @@ def _as_list(value) -> list:
     return [value]
 
 
+def _hashable(values: list) -> list:
+    """Drop unhashable values (e.g. a list where an id belongs) that would crash
+    the set lookups; the schema validation reports their type."""
+    return [value for value in values if isinstance(value, Hashable)]
+
+
 def _sort_key(value) -> tuple:
     """Sort key for reference ids in error messages.
 
@@ -139,16 +146,17 @@ def validate_metadata_references(
     - camera ids are unique, and every ``camera_id`` referenced by ``tasks``,
       ``associated_video_files``, or ``fs_gui_yamls`` is defined in ``cameras``.
 
-    Intended to run *after* JSON-schema validation (see ``load_metadata``),
-    which already guarantees ``metadata`` is a dict with correctly-typed fields.
-    The caller raises on any returned message, so a broken reference fails fast
-    -- before the long conversion -- rather than crashing cryptically partway
-    through. Broken references are returned as messages (not raised here) so the
-    caller can report them all at once. Absent or partial sections (a missing
-    key, a ``None`` section, a non-dict list element, or a scalar ``camera_id``
-    where a list is expected) are treated as "nothing to cross-check" rather
-    than crashing; field *types* themselves are the schema's responsibility, not
-    re-validated here, so this is not a substitute for schema validation.
+    Runs whether or not JSON-schema validation passed (see ``load_metadata``),
+    so ``metadata`` is a dict but its fields may have any type. The caller
+    raises on any returned message, so a broken reference fails fast -- before
+    the long conversion -- rather than crashing cryptically partway through.
+    Broken references are returned as messages (not raised here) so the caller
+    can report them all at once. Absent or partial sections (a missing key, a
+    ``None`` section, a non-dict list element, or an unhashable id) are treated
+    as "nothing to cross-check" rather than crashing, and a scalar ``camera_id``
+    is checked as a one-element list; field *types* themselves are the schema's
+    responsibility, not re-validated here, so this is not a substitute for
+    schema validation.
     ``device_type``-vs-probe coverage is intentionally not checked here --
     probes are only required at ``add_electrode_groups``, which validates that
     itself.
@@ -156,7 +164,7 @@ def validate_metadata_references(
     Parameters
     ----------
     metadata : dict
-        Parsed, schema-valid session metadata.
+        Parsed session metadata.
     behavior_only : bool, optional
         If True, skip the electrode group <-> ntrode map cross-check: a
         behavior-only .rec header has no ntrodes, so the ntrode map is empty,
@@ -170,7 +178,7 @@ def validate_metadata_references(
     errors: list[str] = []
 
     electrode_groups = _dict_items(metadata.get("electrode_groups"))
-    electrode_group_ids = [group.get("id") for group in electrode_groups]
+    electrode_group_ids = _hashable([group.get("id") for group in electrode_groups])
     duplicate_group_ids = _duplicates(electrode_group_ids)
     if duplicate_group_ids:
         errors.append(f"Duplicate electrode_groups id(s): {duplicate_group_ids}.")
@@ -178,7 +186,9 @@ def validate_metadata_references(
 
     ntrode_map = _dict_items(metadata.get("ntrode_electrode_group_channel_map"))
     if not behavior_only:
-        mapped_group_ids = [entry.get("electrode_group_id") for entry in ntrode_map]
+        mapped_group_ids = _hashable(
+            [entry.get("electrode_group_id") for entry in ntrode_map]
+        )
         dangling = sorted(
             {gid for gid in mapped_group_ids if gid not in electrode_group_id_set},
             key=_sort_key,
@@ -194,7 +204,9 @@ def validate_metadata_references(
                 f"electrode_groups id(s) {unmapped} have no entry in "
                 "ntrode_electrode_group_channel_map (each electrode group needs one)."
             )
-    duplicate_ntrode_ids = _duplicates([entry.get("ntrode_id") for entry in ntrode_map])
+    duplicate_ntrode_ids = _duplicates(
+        _hashable([entry.get("ntrode_id") for entry in ntrode_map])
+    )
     if duplicate_ntrode_ids:
         errors.append(
             "Duplicate ntrode_id(s) in ntrode_electrode_group_channel_map: "
@@ -202,7 +214,7 @@ def validate_metadata_references(
         )
 
     cameras = _dict_items(metadata.get("cameras"))
-    camera_ids = [camera.get("id") for camera in cameras]
+    camera_ids = _hashable([camera.get("id") for camera in cameras])
     duplicate_camera_ids = _duplicates(camera_ids)
     if duplicate_camera_ids:
         errors.append(f"Duplicate camera id(s): {duplicate_camera_ids}.")
@@ -210,28 +222,28 @@ def validate_metadata_references(
     for task in _dict_items(metadata.get("tasks")):
         # camera_id should be a list, but tolerate a scalar (a common mistake)
         # so a bad reference is still reported rather than silently skipped.
-        for camera_id in _as_list(task.get("camera_id")):
+        for camera_id in _hashable(_as_list(task.get("camera_id"))):
             if camera_id not in camera_id_set:
                 errors.append(
                     f"task '{task.get('task_name')}' references camera_id "
                     f"{camera_id} not defined in cameras."
                 )
     for video in _dict_items(metadata.get("associated_video_files")):
-        camera_id = video.get("camera_id")
-        if camera_id is not None and camera_id not in camera_id_set:
-            errors.append(
-                f"associated_video_files entry '{video.get('name')}' references "
-                f"camera_id {camera_id} not defined in cameras."
-            )
+        for camera_id in _hashable(_as_list(video.get("camera_id"))):
+            if camera_id not in camera_id_set:
+                errors.append(
+                    f"associated_video_files entry '{video.get('name')}' references "
+                    f"camera_id {camera_id} not defined in cameras."
+                )
     for fs_gui in _dict_items(metadata.get("fs_gui_yamls")):
         # fs_gui camera_id is resolved as a "camera_device {camera_id}" device in
         # add_optogenetic_epochs; a dangling id otherwise raises only there, late
         # in conversion. (Scalar integer per schema, like associated_video_files.)
-        camera_id = fs_gui.get("camera_id")
-        if camera_id is not None and camera_id not in camera_id_set:
-            errors.append(
-                f"fs_gui_yamls entry '{fs_gui.get('name')}' references "
-                f"camera_id {camera_id} not defined in cameras."
-            )
+        for camera_id in _hashable(_as_list(fs_gui.get("camera_id"))):
+            if camera_id not in camera_id_set:
+                errors.append(
+                    f"fs_gui_yamls entry '{fs_gui.get('name')}' references "
+                    f"camera_id {camera_id} not defined in cameras."
+                )
 
     return errors

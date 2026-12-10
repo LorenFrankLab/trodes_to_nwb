@@ -63,20 +63,17 @@ def load_metadata(
     if not is_metadata_valid:
         logger = logging.getLogger("convert")
         logger.exception("".join(metadata_errors))
-    else:
-        # Schema is valid; check the cross-references the schema cannot express
-        # (issue #147) so a broken reference fails here, before any conversion
-        # work, with a clear message rather than crashing deep in conversion.
-        reference_errors = (
-            trodes_to_nwb.metadata_validation.validate_metadata_references(
-                metadata, behavior_only=behavior_only
-            )
+    # Schema errors are only logged above, so check the cross-references the
+    # schema cannot express regardless (issue #147): a broken reference fails
+    # here, before any conversion work, rather than crashing deep in conversion.
+    reference_errors = trodes_to_nwb.metadata_validation.validate_metadata_references(
+        metadata, behavior_only=behavior_only
+    )
+    if reference_errors:
+        raise ValueError(
+            f"Metadata reference error(s) in {metadata_path}:\n  - "
+            + "\n  - ".join(reference_errors)
         )
-        if reference_errors:
-            raise ValueError(
-                f"Metadata reference error(s) in {metadata_path}:\n  - "
-                + "\n  - ".join(reference_errors)
-            )
     device_metadata = []
     for path in device_metadata_paths:
         with open(path) as stream:

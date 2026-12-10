@@ -67,7 +67,7 @@
 
 ## Cross-reference rules
 
-`load_metadata` checks these after schema validation. Any violation raises one `ValueError` that names the yaml file and lists every problem; there is no option to skip it, since each would otherwise fail (or write wrong links) later in the conversion.
+`load_metadata` checks these whether or not the yaml passes schema validation (schema errors are only logged). Any violation raises one `ValueError` that names the yaml file and lists every problem; there is no option to skip it, since each would otherwise fail (or write wrong links) later in the conversion.
 
 - `electrode_groups` ids, `ntrode_electrode_group_channel_map` `ntrode_id`s and `cameras` ids are each unique.
 - Every electrode group has at least one `ntrode_electrode_group_channel_map` entry, and every entry's `electrode_group_id` is a defined electrode group. Skipped for `behavior_only` conversions, where the ntrode map is empty and electrode groups are not written.

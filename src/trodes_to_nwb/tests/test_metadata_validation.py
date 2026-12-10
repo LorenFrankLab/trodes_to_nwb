@@ -89,9 +89,9 @@ def test_validate_metadata_references_tolerates_partial_sections():
     # Absent/partial sections (a None section, a non-dict list element, a
     # string-where-list, a scalar camera_id) must degrade to "nothing to
     # cross-check" rather than crashing -- the checker reports broken references
-    # as messages, it does not re-validate field *types* (the schema does that,
-    # and runs first). So malformed sections contribute nothing, and only real
-    # broken references are reported (#147).
+    # as messages, it does not re-validate field *types* (the schema does that).
+    # So malformed sections contribute nothing, and only real broken references
+    # are reported (#147).
     assert validate_metadata_references({}) == []
     assert (
         validate_metadata_references(
@@ -116,6 +116,26 @@ def test_validate_metadata_references_tolerates_partial_sections():
     # cameras has no dict entry, so the task's camera 0 is genuinely undefined
     assert validate_metadata_references(partial) == [
         "task 't' references camera_id 0 not defined in cameras."
+    ]
+
+
+def test_validate_metadata_references_tolerates_unhashable_values():
+    # schema-invalid list/dict ids are skipped rather than raising TypeError; a
+    # list camera_id is checked element by element, as for tasks
+    metadata = {
+        "electrode_groups": [{"id": [0]}, {"id": 1}],
+        "ntrode_electrode_group_channel_map": [
+            {"ntrode_id": [1], "electrode_group_id": {"id": 0}},
+            {"ntrode_id": 2, "electrode_group_id": 1},
+        ],
+        "cameras": [{"id": {"a": 1}}, {"id": 0}],
+        "tasks": [{"task_name": "t", "camera_id": [[0], 0]}],
+        "associated_video_files": [{"name": "v", "camera_id": [3]}],
+        "fs_gui_yamls": [{"name": "f", "camera_id": [0]}],
+    }
+    assert validate_metadata_references(metadata) == [
+        "associated_video_files entry 'v' references camera_id 3 not defined "
+        "in cameras."
     ]
 
 

@@ -413,8 +413,8 @@ def _write_sample_metadata(tmp_path, modify) -> str:
 
 
 def test_load_metadata_raises_on_broken_references(tmp_path):
-    # load_metadata checks cross-references on schema-valid metadata and raises
-    # one error naming the file and every broken reference (#147).
+    # load_metadata checks cross-references and raises one error naming the file
+    # and every broken reference (#147).
     def break_references(metadata):
         metadata["tasks"][0]["camera_id"] = [42]
         metadata["associated_video_files"][0]["camera_id"] = 43
@@ -427,6 +427,38 @@ def test_load_metadata_raises_on_broken_references(tmp_path):
     assert metadata_path in message
     assert "camera_id 42" in message
     assert "camera_id 43" in message
+
+
+def _bad_reference_plus_schema_error(metadata):
+    metadata["tasks"][0]["camera_id"] = [42]
+    metadata["subject"]["weight"] = "heavy"  # unrelated schema error
+
+
+def _scalar_bad_camera_id(metadata):
+    metadata["tasks"][0]["camera_id"] = 42  # schema expects a list
+
+
+def _string_electrode_group_id(metadata):
+    metadata["ntrode_electrode_group_channel_map"][0]["electrode_group_id"] = "x"
+
+
+@pytest.mark.parametrize(
+    "modify, expected",
+    [
+        (_bad_reference_plus_schema_error, "camera_id 42 not defined"),
+        (_scalar_bad_camera_id, "camera_id 42 not defined"),
+        (_string_electrode_group_id, r"electrode_group_id\(s\) \['x'\] not defined"),
+    ],
+    ids=["bad_ref_plus_schema_error", "scalar_bad_camera_id", "string_group_id"],
+)
+def test_load_metadata_checks_references_when_schema_invalid(
+    tmp_path, modify, expected
+):
+    # schema errors are only logged, so the reference check must still run
+    metadata_path = _write_sample_metadata(tmp_path, modify)
+
+    with pytest.raises(ValueError, match=expected):
+        convert_yaml.load_metadata(metadata_path, [])
 
 
 def test_load_metadata_behavior_only_allows_empty_ntrode_map(tmp_path):
