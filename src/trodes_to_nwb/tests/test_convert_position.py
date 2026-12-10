@@ -85,6 +85,38 @@ def test_read_trodes_datafile_correct_settings(tmp_path):
     assert np.array_equal(expected_data.field2, np.array([2, 4], dtype=np.uint32))
 
 
+def test_read_trodes_datafile_empty_and_colon_values(tmp_path):
+    """Trodes writes "Camera_name: %1", which has no value when the camera has
+    no name, and a path value may itself contain ": "."""
+    filename = tmp_path / "camera.cameraHWSync"
+    content = (
+        "<Start settings>\n"
+        "Clock rate: 30000\n"
+        "Camera_name: \n"
+        "Linear track saved in file: D: drive/track.trackgeometry\n"
+        "Fields: <PosTimestamp uint32>\n"
+        "<End settings>\n"
+    )
+    with open(filename, "wb") as file:
+        file.write(content.encode())
+        file.write(np.array([1, 2], dtype=np.uint32).tobytes())
+
+    result = read_trodes_datafile(filename)
+    assert result["camera_name"] == ""
+    assert result["linear track saved in file"] == "D: drive/track.trackgeometry"
+    assert result["clock rate"] == "30000"
+    assert np.array_equal(result["data"]["PosTimestamp"].ravel(), [1, 2])
+
+
+def test_read_trodes_datafile_line_without_colon_raises(tmp_path):
+    filename = tmp_path / "bad_line.cameraHWSync"
+    with open(filename, "wb") as file:
+        file.write(b"<Start settings>\nClock rate 30000\n<End settings>\n")
+
+    with pytest.raises(ValueError, match=f"Malformed settings line.*{filename.name}"):
+        read_trodes_datafile(filename)
+
+
 def test_read_trodes_datafile_incorrect_settings(tmp_path):
     filename = tmp_path / "incorrect_test_file.bin"
     content = "Incorrect content\n"

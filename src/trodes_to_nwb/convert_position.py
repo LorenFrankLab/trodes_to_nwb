@@ -179,14 +179,12 @@ def read_trodes_datafile(filename: Path) -> dict[str, Any]:
             # End of settings block, signal end of fields
             if line == "<End settings>":
                 break
-            # filling in fields dict
-            try:
-                settings_name, setting = line.split(": ")
-            except ValueError as err:
-                raise ValueError(
-                    f"Malformed settings line {line!r} in {filename}."
-                ) from err
-            fields_text[settings_name.lower()] = setting
+            # filling in fields dict: "name: value"; the value may be empty
+            # (e.g. "Camera_name: " with no name) or contain ": " itself
+            settings_name, separator, setting = line.partition(":")
+            if not separator:
+                raise ValueError(f"Malformed settings line {line!r} in {filename}.")
+            fields_text[settings_name.lower()] = setting.strip()
         else:
             raise ValueError(
                 f"{filename} ends before '<End settings>'; "
