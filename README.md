@@ -77,7 +77,7 @@ Developers should install from source.
        `-- README.md
     ```
 
-3. Run the code in python. This will create a NWB file for each `.rec` file in the output directory.
+3. Run the code in python. This creates one NWB file per recording session, i.e. per date and animal, containing all of that session's epochs and `.rec` files.
 
     ```python
     from trodes_to_nwb.convert import create_nwbs
@@ -102,8 +102,14 @@ Developers should install from source.
     path = "/path/to/your/data/beans/raw"
     ```
 
+    For each session, `create_nwbs` writes:
+    + `{output_dir}/{animal}{date}.nwb`: the NWB file, e.g. `beans20190718.nwb` for the example above.
+    + `{output_dir}/{animal}{date}_nwbinspector_report.txt`: the full [NWB Inspector](https://github.com/NeurodataWithoutBorders/nwbinspector) report for that file. A summary is printed to the console.
+    + `{animal}{date}_convert.log` in the current working directory (not `output_dir`): the conversion log, which is also printed to the console.
+    + The session's video files, copied (or, with `convert_video=True`, converted to `.mp4`) into `video_directory`.
+
     Note the following optional arguments:
-    + `header_reconfig_path`: If you want to change the header information, you can provide a path to a yaml file with the new header information. See this [example header reconfig yaml file](src/trodes_to_nwb/tests/test_data/reconfig_probeDevice.trodesconf). For example, this can be important for data recorded from non-tetrode devices.
+    + `header_reconfig_path`: If you want to change the header information, you can provide a path to a Trodes `.trodesconf` file (XML, in the same format as the `.rec` file header) with the new header information. See this [example header reconfig file](src/trodes_to_nwb/tests/test_data/reconfig_probeDevice.trodesconf). For example, this can be important for data recorded from non-tetrode devices.
     + `device_metadata_paths`: By default, several common probe device types configurations are included in the package. If you are using a probe that is not included, you can provide a path to a yaml file with the probe metadata. See this [example probe metadata yaml file](src/trodes_to_nwb/device_metadata/probe_metadata/128c-4s6mm6cm-15um-26um-sl.yml) for an example.
     + `convert_video`: Converts the .h264 video file to .mp4. This requires `ffmpeg` to be installed on your system.
     + `n_workers`: Number of workers to use for parallel processing. Defaults to 1.

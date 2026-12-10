@@ -5,8 +5,10 @@ calling conversion functions for different data types (ephys, position, DIOs, et
 and final NWB file writing and validation.
 """
 
+from collections import Counter
 import logging
 from pathlib import Path
+import shutil
 
 import nwbinspector
 import pandas as pd
@@ -213,7 +215,8 @@ def create_nwbs(
     video_directory : str, optional
         Directory containing the video files, by default "".
     convert_video : bool, optional
-        Whether to convert the video files, by default False.
+        Whether to convert the video files, by default False. Requires the
+        ``ffmpeg`` executable on ``PATH``; this is checked before any conversion.
     fs_gui_dir : str, optional
         Optional alternative directory to find optogenetic files, by default "".
     n_workers : int, optional
@@ -228,7 +231,19 @@ def create_nwbs(
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
 
+    Raises
+    ------
+    FileNotFoundError
+        If ``convert_video`` is True and the ``ffmpeg`` executable is not found.
+
     """
+
+    if convert_video and shutil.which("ffmpeg") is None:
+        raise FileNotFoundError(
+            "convert_video=True requires the ffmpeg executable, but it was not "
+            "found on PATH. Install ffmpeg (e.g. `conda install -c conda-forge "
+            "ffmpeg`) or pass convert_video=False."
+        )
 
     if not isinstance(path, Path):
         path = Path(path)
@@ -438,6 +453,39 @@ def _create_nwb(
     return output_path
 
 
+def _log_inspector_summary(
+    messages: list[nwbinspector.InspectorMessage], logger: logging.Logger
+) -> None:
+    """Log NWB Inspector results as counts by importance and check name.
+
+    Messages of importance ``CRITICAL`` or higher (those that block DANDI
+    upload) are also logged in full. Every message, whatever its importance,
+    is kept in the report file written by :func:`_inspect_nwb`.
+
+    Parameters
+    ----------
+    messages : list of nwbinspector.InspectorMessage
+        Results of inspecting one NWB file.
+    logger : logging.Logger
+        Logger to write the summary to.
+    """
+    counts = Counter(
+        (message.importance, message.check_function_name) for message in messages
+    )
+    logger.info(f"NWB Inspector found {len(messages)} issue(s):")
+    for (importance, check_name), count in sorted(
+        counts.items(), key=lambda item: (-item[0][0].value, str(item[0][1]))
+    ):
+        logger.info(f"\t{importance.name} {check_name}: {count}")
+    for message in messages:
+        if message.importance.value >= nwbinspector.Importance.CRITICAL.value:
+            logger.warning(
+                f"\t{message.importance.name} {message.check_function_name} - "
+                f"{message.object_type} '{message.object_name}' at "
+                f"{message.location}: {message.message}"
+            )
+
+
 def _inspect_nwb(nwbfile_path: Path, logger: logging.Logger):
     """Run the resulting NWB file through the NWB Inspector to ensure it passes validation checks
     required for upload to the DANDI archive."""
@@ -447,8 +495,7 @@ def _inspect_nwb(nwbfile_path: Path, logger: logging.Logger):
             nwbfile_path=nwbfile_path, config=nwbinspector.load_config("dandi")
         )
     )
-    logger.info("NWB Inspector output:")
-    logger.info(messages)
+    _log_inspector_summary(messages, logger)
     formatted_messages = nwbinspector.format_messages(messages=messages)
     report_file_path = (
         nwbfile_path.parent / f"{nwbfile_path.stem}_nwbinspector_report.txt"
