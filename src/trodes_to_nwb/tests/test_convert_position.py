@@ -18,6 +18,7 @@ from trodes_to_nwb.convert_position import (
     RecClock,
     _frame_count_runs,
     _get_camera_timing,
+    _select_camera_dio_channel,
     _unwrap_frame_count,
     add_camera_timing_fallback_intervals,
     add_associated_video_files,
@@ -2403,6 +2404,17 @@ DIO_FRAME_PERIOD = 1 / 29.97
 TIMING_PAUSE_GAP_S = 0.55  # pulse gap at the acquisition timing pause
 
 
+def _camera_ticks(name, rising):
+    """A camera DIO channel whose pulses rise at `rising` (seconds) and fall
+    1 ms later."""
+    return TimeSeries(
+        name=name,
+        data=np.tile([1, 0], len(rising)),
+        unit="N/A",
+        timestamps=np.column_stack((rising, rising + 0.001)).ravel(),
+    )
+
+
 def _camera_dio_session(
     tmp_path,
     minutes=10.0,
@@ -2586,15 +2598,7 @@ def _camera_dio_session(
             )
         )
     )
-    events.add_timeseries(
-        TimeSeries(
-            name="camera ticks",
-            data=np.tile([1, 0], len(rising)),
-            unit="N/A",
-            # the pulse falls 1 ms after it rises
-            timestamps=np.column_stack((rising, rising + 0.001)).ravel(),
-        )
-    )
+    events.add_timeseries(_camera_ticks("camera ticks", rising))
     nwbfile.processing["behavior"].add(events)
     kwargs = {
         "ptp_enabled": False,
@@ -3007,6 +3011,101 @@ def test_non_ptp_camera_dio_split_rec_counter_restart_raises(tmp_path):
         "counter starts over\\)",
     ):
         add_position(nwbfile, metadata, session_df, **kwargs)
+
+
+def _with_camera_dio_channels(nwbfile, channels):
+    """A copy of a `_camera_dio_session` NWB file (its epoch, camera device
+    and behavior module) whose camera DIO channels are `channels`, rising
+    edge times (seconds) by name, in that order."""
+    copy = mock_NWBFile()
+    epoch = nwbfile.epochs.to_dataframe().iloc[0]
+    copy.add_epoch(start_time=epoch.start_time, stop_time=epoch.stop_time)
+    copy.create_device(name="camera_device 0")
+    copy.create_processing_module(name="behavior", description="behavior")
+    events = BehavioralEvents(name="behavioral_events")
+    for name, rising in channels.items():
+        events.add_timeseries(_camera_ticks(name, rising))
+    copy.processing["behavior"].add(events)
+    return copy
+
+
+def _own_camera_ticks(nwbfile):
+    """Rising edge times (seconds) of a `_camera_dio_session`'s camera DIO
+    channel."""
+    series = nwbfile.processing["behavior"]["behavioral_events"]["camera ticks"]
+    return np.asarray(series.timestamps)[np.asarray(series.data) == 1]
+
+
+@pytest.mark.parametrize("own_first", [True, False], ids=["own_first", "own_last"])
+def test_non_ptp_camera_dio_two_channels_picks_the_cameras(tmp_path, own_first):
+    """Two camera DIO channels pulse during the epoch: the camera's own, and
+    another camera's that started 3 s later (its pulse train has no gap where
+    this camera restarted, so this camera's frames cannot be anchored to it).
+    Whatever their order in the NWB file, the frames are matched to their own
+    channel's pulses, in position and in video (each looks the channel up)."""
+    session = _camera_dio_session(tmp_path, minutes=2.0)
+    nwbfile, metadata, session_df, kwargs, pulse, exposure, _ = session
+    own = _own_camera_ticks(nwbfile)
+    channels = [("camera ticks 1", own), ("camera ticks 2", own + 3.0)]
+    nwbfile = _with_camera_dio_channels(
+        nwbfile, dict(channels if own_first else channels[::-1])
+    )
+    video_dir = tmp_path / "videos"
+    video_dir.mkdir()
+    add_position(nwbfile, metadata, session_df, **kwargs)
+    add_associated_video_files(nwbfile, metadata, session_df, str(video_dir), **kwargs)
+    video = nwbfile.processing["video_files"]["video"][f"{DIO_STEM}.1.h264"]
+    times = np.asarray(video.timestamps)
+    frame_ind, position_times = _frame_times(nwbfile)
+    np.testing.assert_array_equal(position_times, times[frame_ind])
+    _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind)
+
+
+@pytest.mark.parametrize(
+    "shifts, reason",
+    [
+        ((0.0, 0.0), "its frames match the pulses of 2 of them"),
+        ((-3.0, 3.0), "its frames match the pulses of none of them"),
+    ],
+    ids=["both_match", "neither_matches"],
+)
+def test_non_ptp_camera_dio_two_channels_ambiguous_raises(tmp_path, shifts, reason):
+    """Two camera DIO channels pulse during the epoch, and the camera's frames
+    match the pulses of both (the camera's pulses on two channels) or of
+    neither (other cameras', started 3 s before and after it): the converter
+    cannot tell which channel is the camera's, so it raises naming the epoch,
+    the camera file and the channels. Without a camera file to match,
+    find_camera_dio_channel_per_epoch raises too."""
+    session = _camera_dio_session(tmp_path, minutes=2.0)
+    nwbfile, metadata, session_df, kwargs, *_ = session
+    own = _own_camera_ticks(nwbfile)
+    names = ["camera ticks A", "camera ticks B"]
+    nwbfile = _with_camera_dio_channels(
+        nwbfile, {name: own + shift for name, shift in zip(names, shifts)}
+    )
+    with pytest.raises(ValueError, match=reason) as error:
+        add_position(nwbfile, metadata, session_df, **kwargs)
+    message = str(error.value)
+    assert message.startswith("Epoch 1: 2 camera DIO channels")
+    assert f"{DIO_STEM}.1{HW_SYNC_SUFFIX}" in message
+    assert "cannot tell which channel triggers the camera" in message
+    assert all(name in message for name in names)
+    with pytest.raises(ValueError, match=r"camera ticks A.*camera ticks B"):
+        find_camera_dio_channel_per_epoch(nwbfile, *_epoch_interval(nwbfile, 1))
+
+
+def test_select_camera_dio_channel_single_channel_not_matched():
+    """A single camera DIO channel active in the epoch is used as before,
+    without matching the camera's frames to it."""
+
+    def match(pulses):
+        raise AssertionError("a single channel is not matched")
+
+    pulses = np.arange(200.0)
+    selected = _select_camera_dio_channel(
+        {"camera ticks": pulses}, match, epoch=1, camera_filepath="camera.cameraHWSync"
+    )
+    assert selected is pulses
 
 
 def test_frame_count_runs_wrap_or_restart():

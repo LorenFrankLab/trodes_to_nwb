@@ -7,6 +7,7 @@ import datetime
 import logging
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -2416,13 +2417,73 @@ def _has_camera_dio(nwb_file: NWBFile) -> bool:
     )
 
 
+def _camera_dio_channels_per_epoch(
+    nwb_file: NWBFile, epoch_start: float, epoch_end: float
+) -> dict[str, np.ndarray]:
+    """The camera DIO channels active in an epoch, and their pulses there.
+
+    Searches through DIO channels with "camera ticks" in the name, and keeps
+    those with more than 100 state changes within the epoch interval.
+
+    Parameters
+    ----------
+    nwb_file : NWBFile
+        The NWBFile to find the DIO channels in.
+    epoch_start : float
+        Timestamp (seconds) of the start of the epoch.
+    epoch_end : float
+        Timestamp (seconds) of the end of the epoch.
+
+    Returns
+    -------
+    dict[str, np.ndarray]
+        For each such channel, in the order of the NWB file's
+        behavioral_events, its rising edge times (seconds) within the epoch,
+        shape (n_pulses,): one per camera exposure (the channel also holds
+        the falling edges).
+
+    Raises
+    ------
+    ValueError
+        If no DIO channel's name contains "camera ticks", or none has more
+        than 100 state changes in the epoch.
+    KeyError
+        If the 'behavior' processing module or 'behavioral_events' interface is missing.
+    """
+    dio_camera_list = [
+        key
+        for key in nwb_file.processing["behavior"]["behavioral_events"].time_series
+        if "camera ticks" in key
+    ]
+    if not dio_camera_list:
+        raise ValueError(
+            "No camera dio channel found by name. Check metadata YAML. Name must contain 'camera ticks'"
+        )
+    channels = {}
+    for camera in dio_camera_list:
+        series = nwb_file.processing["behavior"]["behavioral_events"].time_series[
+            camera
+        ]
+        dio_camera_timestamps = np.asarray(series.timestamps)
+        epoch_ind = np.logical_and(
+            dio_camera_timestamps >= epoch_start, dio_camera_timestamps <= epoch_end
+        )
+        if np.sum(epoch_ind) > 100:
+            channels[camera] = dio_camera_timestamps[
+                epoch_ind & (np.asarray(series.data) == 1)
+            ]
+    if not channels:
+        raise ValueError("No camera dio has sufficient ticks for this epoch")
+    return channels
+
+
 def find_camera_dio_channel_per_epoch(
     nwb_file: NWBFile, epoch_start: float, epoch_end: float
 ):
     """
     Find the camera DIO pulses of a given epoch.
     Searches through DIO channels with "camera ticks" in the name.
-    Selects first one with more than 100 state changes within the epoch
+    Selects the one with more than 100 state changes within the epoch
     interval, and returns its rising edges there (one per camera exposure;
     the channel also holds the falling edges).
 
@@ -2444,36 +2505,106 @@ def find_camera_dio_channel_per_epoch(
     Raises
     ------
     ValueError
-        If no suitable camera DIO channel is found (either missing, multiple with insufficient ticks, or none with "camera ticks").
+        If no suitable camera DIO channel is found (none with "camera ticks",
+        or none with enough ticks), or more than one has enough ticks: which
+        one is a camera's can only be told by matching the camera's frames to
+        their pulses (the converter does, see :func:`_select_camera_dio_channel`).
     KeyError
         If the 'behavior' processing module or 'behavioral_events' interface is missing.
     """
-    dio_camera_list = [
-        key
-        for key in nwb_file.processing["behavior"]["behavioral_events"].time_series
-        if "camera ticks" in key
-    ]
-    if not dio_camera_list:
+    channels = _camera_dio_channels_per_epoch(nwb_file, epoch_start, epoch_end)
+    if len(channels) > 1:
         raise ValueError(
-            "No camera dio channel found by name. Check metadata YAML. Name must contain 'camera ticks'"
+            f"{len(channels)} camera DIO channels have more than 100 ticks in the "
+            f"epoch ({epoch_start:.3f} to {epoch_end:.3f} s): {list(channels)}. "
+            "Which one belongs to a camera can only be told from that camera's "
+            "frames."
         )
-    for camera in dio_camera_list:
-        series = nwb_file.processing["behavior"]["behavioral_events"].time_series[
-            camera
-        ]
-        dio_camera_timestamps = np.asarray(series.timestamps)
-        epoch_ind = np.logical_and(
-            dio_camera_timestamps >= epoch_start, dio_camera_timestamps <= epoch_end
+    return next(iter(channels.values()))
+
+
+def _select_camera_dio_channel(
+    channels: dict[str, np.ndarray],
+    match: Callable[[np.ndarray], object],
+    *,
+    epoch: int,
+    camera_filepath: Path | str,
+) -> np.ndarray:
+    """Pick the camera DIO channel that triggers a camera.
+
+    A session with several cameras can have a camera DIO channel per camera,
+    all pulsing during an epoch. Each one is tried by matching the camera's
+    frames to its pulses (``match``, which raises a ``ValueError`` if they
+    do not match, see :func:`_match_frames_to_dio_pulses`); the one channel
+    whose pulses match is the camera's.
+
+    Parameters
+    ----------
+    channels : dict[str, np.ndarray]
+        Rising edge times (seconds), shape (n_pulses,), of each camera DIO
+        channel active in the epoch, by name
+        (:func:`_camera_dio_channels_per_epoch`).
+    match : Callable[[np.ndarray], object]
+        Matches the camera's frames to a channel's pulses; raises
+        ``ValueError`` if they do not match. Not called for a single channel.
+    epoch : int
+        The epoch, for errors.
+    camera_filepath : Path or str
+        The camera's .cameraHWSync file, for errors.
+
+    Returns
+    -------
+    np.ndarray, shape (n_pulses,)
+        The pulses of the only channel, or of the only channel whose pulses
+        match the camera's frames.
+
+    Raises
+    ------
+    ValueError
+        If there are several channels and the frames match the pulses of
+        none of them, or of more than one.
+    """
+    if len(channels) == 1:
+        return next(iter(channels.values()))
+    errors = {}
+    for name, pulses in channels.items():
+        try:
+            match(pulses)
+        except ValueError as err:
+            errors[name] = err
+    matching = [name for name in channels if name not in errors]
+    if len(matching) == 1:
+        return channels[matching[0]]
+    cannot = (
+        f"Epoch {epoch}: {len(channels)} camera DIO channels ('camera ticks') have "
+        f"more than 100 ticks in the epoch: {list(channels)}. The converter cannot "
+        "tell which channel triggers the camera of "
+        f"{Path(camera_filepath).name}"
+    )
+    if matching:
+        raise ValueError(
+            f"{cannot}: its frames match the pulses of {len(matching)} of them "
+            f"({matching})."
         )
-        if np.sum(epoch_ind) > 100:
-            return dio_camera_timestamps[epoch_ind & (np.asarray(series.data) == 1)]
-    raise ValueError("No camera dio has sufficient ticks for this epoch")
+    reasons = "; ".join(f"{name!r}: {err}" for name, err in errors.items())
+    raise ValueError(
+        f"{cannot}: its frames match the pulses of none of them ({reasons})."
+    )
 
 
 def _get_epoch_interval_and_camera_dio(
-    nwb_file: NWBFile, epoch_df: pd.DataFrame, epoch: int
+    nwb_file: NWBFile,
+    epoch_df: pd.DataFrame,
+    epoch: int,
+    camera_filepath: Path | str,
+    *,
+    rec_dci_timestamps: np.ndarray,
+    sample_count: np.ndarray,
 ) -> tuple[list[float], np.ndarray]:
-    """Get an epoch's interval and its camera DIO pulses for non-PTP alignment.
+    """Get an epoch's interval and a camera's DIO pulses for non-PTP alignment.
+
+    If several camera DIO channels are active in the epoch, the camera's is
+    the one whose pulses its frames match (:func:`_select_camera_dio_channel`).
 
     Parameters
     ----------
@@ -2483,6 +2614,12 @@ def _get_epoch_interval_and_camera_dio(
         The NWB epochs table as a DataFrame; row ``epoch - 1`` is the epoch.
     epoch : int
         The epoch number.
+    camera_filepath : Path or str
+        The camera's .cameraHWSync file.
+    rec_dci_timestamps : np.ndarray, shape (n_samples,)
+        NWB time (seconds) of each .rec packet of the session.
+    sample_count : np.ndarray, shape (n_samples,)
+        Trodes timestamp of each .rec packet of the session.
 
     Returns
     -------
@@ -2493,10 +2630,25 @@ def _get_epoch_interval_and_camera_dio(
     """
     epoch_start = epoch_df[epoch_df.index == epoch - 1]["start_time"].iloc[0]
     epoch_end = epoch_df[epoch_df.index == epoch - 1]["stop_time"].iloc[0]
-    dio_camera_timestamps = find_camera_dio_channel_per_epoch(
-        nwb_file=nwb_file, epoch_start=epoch_start, epoch_end=epoch_end
+    epoch_interval = [epoch_start, epoch_end]
+    channels = _camera_dio_channels_per_epoch(nwb_file, epoch_start, epoch_end)
+    camera_data = (
+        read_trodes_datafile(camera_filepath)["data"] if len(channels) > 1 else None
     )
-    return [epoch_start, epoch_end], dio_camera_timestamps
+    dio_camera_timestamps = _select_camera_dio_channel(
+        channels,
+        lambda pulses: _match_camera_file_to_dio_pulses(
+            camera_filepath,
+            camera_data,
+            pulses=pulses,
+            rec_dci_timestamps=rec_dci_timestamps,
+            sample_count=sample_count,
+            epoch_interval=epoch_interval,
+        ),
+        epoch=epoch,
+        camera_filepath=camera_filepath,
+    )
+    return epoch_interval, dio_camera_timestamps
 
 
 class DioMatch(NamedTuple):
@@ -3209,6 +3361,79 @@ def _dio_arrival_times(
     return np.where(is_known, np.asarray(rec_dci_timestamps)[start + ind], np.nan)
 
 
+def _match_camera_file_to_dio_pulses(
+    camera_filepath: Path | str,
+    camera_data: np.ndarray | None,
+    *,
+    pulses: np.ndarray,
+    rec_dci_timestamps: np.ndarray,
+    sample_count: np.ndarray,
+    epoch_interval: list[float],
+) -> tuple[np.ndarray, DioMatch]:
+    """Match a non-PTP camera file's frames to camera DIO pulses.
+
+    Parameters
+    ----------
+    camera_filepath : Path or str
+        The .cameraHWSync file.
+    camera_data : np.ndarray or None
+        The file's data, if already read with :func:`read_trodes_datafile`.
+    pulses : np.ndarray, shape (n_pulses,)
+        Rising edge times (seconds) of a camera DIO channel in the epoch.
+    rec_dci_timestamps : np.ndarray, shape (n_samples,)
+        NWB time (seconds) of each .rec packet of the session.
+    sample_count : np.ndarray, shape (n_samples,)
+        Trodes timestamp of each .rec packet of the session.
+    epoch_interval : list[float]
+        ``[start, stop]`` (seconds) of the camera's epoch.
+
+    Returns
+    -------
+    hw_timestamps : np.ndarray, shape (n_frames,)
+        Camera clock time (seconds) of each frame.
+    match : DioMatch
+        The frames' pulses and times (:func:`_match_frames_to_dio_pulses`).
+
+    Raises
+    ------
+    ValueError
+        If the frames cannot be matched to the pulses (see
+        :func:`_match_frames_to_dio_pulses`), or the epoch's Trodes counter
+        starts over (an epoch split across .rec files whose counter
+        restarts), so the frames' arrival times are unknown.
+    """
+    name = Path(camera_filepath).name
+    if camera_data is None:
+        camera_data = read_trodes_datafile(camera_filepath)["data"]
+    hw_timestamps = (
+        np.asarray(camera_data["HWTimestamp"]).reshape(-1).astype(np.float64)
+        / NANOSECONDS_PER_SECOND
+    )
+    frame_count_field = (
+        "HWframeCount" if "HWframeCount" in camera_data.dtype.names else "frameCount"
+    )
+    pos_timestamps = np.asarray(camera_data["PosTimestamp"]).reshape(-1)
+    try:
+        arrival_time = _dio_arrival_times(
+            pos_timestamps, rec_dci_timestamps, sample_count, epoch_interval
+        )
+    except CounterRestartError as err:
+        raise ValueError(
+            f"{name}: {err} (an epoch split across .rec files whose counter "
+            "starts over), so the frames cannot be matched to .rec packets for "
+            "the arrival times that anchor them to the camera DIO pulses. "
+            f"{UNEXPECTED_CAMERA_TIMING}"
+        ) from err
+    match = _match_frames_to_dio_pulses(
+        hw_timestamps,
+        np.asarray(camera_data[frame_count_field]).reshape(-1),
+        arrival_time,
+        pulses,
+        camera_filepath=camera_filepath,
+    )
+    return hw_timestamps, match
+
+
 def _get_camera_dio_timing(
     camera_filepath: Path | str,
     *,
@@ -3261,33 +3486,13 @@ def _get_camera_dio_timing(
     """
     logger = logging.getLogger("convert")
     name = Path(camera_filepath).name
-    if camera_data is None:
-        camera_data = read_trodes_datafile(camera_filepath)["data"]
-    hw_timestamps = (
-        np.asarray(camera_data["HWTimestamp"]).reshape(-1).astype(np.float64)
-        / NANOSECONDS_PER_SECOND
-    )
-    frame_count_field = (
-        "HWframeCount" if "HWframeCount" in camera_data.dtype.names else "frameCount"
-    )
-    pos_timestamps = np.asarray(camera_data["PosTimestamp"]).reshape(-1)
-    try:
-        arrival_time = _dio_arrival_times(
-            pos_timestamps, rec_dci_timestamps, sample_count, epoch_interval
-        )
-    except CounterRestartError as err:
-        raise ValueError(
-            f"{name}: {err} (an epoch split across .rec files whose counter "
-            "starts over), so the frames cannot be matched to .rec packets for "
-            "the arrival times that anchor them to the camera DIO pulses. "
-            f"{UNEXPECTED_CAMERA_TIMING}"
-        ) from err
-    match = _match_frames_to_dio_pulses(
-        hw_timestamps,
-        np.asarray(camera_data[frame_count_field]).reshape(-1),
-        arrival_time,
-        pulses,
-        camera_filepath=camera_filepath,
+    hw_timestamps, match = _match_camera_file_to_dio_pulses(
+        camera_filepath,
+        camera_data,
+        pulses=pulses,
+        rec_dci_timestamps=rec_dci_timestamps,
+        sample_count=sample_count,
+        epoch_interval=epoch_interval,
     )
     is_fallback = (match.pulse_ind < 0) & (match.run > 0)
     fallback_runs, fallback_seconds, n_stretches = _fallback_runs(
@@ -3451,7 +3656,14 @@ def add_position(
         # restrict dio camera timestamps to the current epoch
         if use_camera_dio:
             epoch_interval, dio_camera_timestamps_epoch = (
-                _get_epoch_interval_and_camera_dio(nwb_file, epoch_df, epoch)
+                _get_epoch_interval_and_camera_dio(
+                    nwb_file,
+                    epoch_df,
+                    epoch,
+                    position_timestamps_filepath,
+                    rec_dci_timestamps=rec_dci_timestamps,
+                    sample_count=sample_count,
+                )
             )
         else:
             epoch_interval, dio_camera_timestamps_epoch = None, None
@@ -3754,7 +3966,12 @@ def add_associated_video_files(
         if video_timestamps_filepath not in camera_timing:
             if use_camera_dio:
                 epoch_interval, pulses = _get_epoch_interval_and_camera_dio(
-                    nwb_file, epoch_df, epoch
+                    nwb_file,
+                    epoch_df,
+                    epoch,
+                    video_timestamps_filepath,
+                    rec_dci_timestamps=rec_dci_timestamps,
+                    sample_count=sample_count,
                 )
                 camera_timing[video_timestamps_filepath], _ = _get_camera_dio_timing(
                     video_timestamps_filepath,
