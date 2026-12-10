@@ -218,9 +218,11 @@ class SpikeGadgetsRawIO(BaseRawIO):
         # timestamps 4 uint32
         self._timestamp_byte = packet_size
         packet_size += TIMESTAMP_SIZE_BYTES
-        assert (
-            "sysTimeIncluded" not in hconf.attrib
-        ), "sysTimeIncluded not supported yet"
+        if "sysTimeIncluded" in hconf.attrib:
+            raise ValueError(
+                f"{self.filename}: the hardware configuration sets sysTimeIncluded="
+                f"{hconf.attrib['sysTimeIncluded']!r}, which is not supported yet."
+            )
         # if sysTimeIncluded, then 8-byte system clock is included after timestamp
 
         packet_size += EPHYS_SAMPLE_SIZE_BYTES * num_ephy_channels
@@ -464,12 +466,16 @@ class SpikeGadgetsRawIO(BaseRawIO):
         if self.selected_streams is not None:
             if isinstance(self.selected_streams, str):
                 self.selected_streams = [self.selected_streams]
-            assert isinstance(self.selected_streams, list)
+            if not isinstance(self.selected_streams, list):
+                raise TypeError(
+                    "selected_streams must be a str or a list of str, got "
+                    f"{self.selected_streams!r}"
+                )
 
-            keep = np.in1d(signal_streams["id"], self.selected_streams)
+            keep = np.isin(signal_streams["id"], self.selected_streams)
             signal_streams = signal_streams[keep]
 
-            keep = np.in1d(signal_channels["stream_id"], self.selected_streams)
+            keep = np.isin(signal_channels["stream_id"], self.selected_streams)
             signal_channels = signal_channels[keep]
 
         # No events channels
@@ -910,9 +916,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
             if chan_id == channel_id:
                 channel_index = i
                 break
-        assert (
-            channel_index >= 0
-        ), f"channel_id {channel_id} not found in stream {stream_id}"
+        if channel_index < 0:
+            raise ValueError(
+                f"Channel {channel_id!r} not found in stream {stream_id!r} of "
+                f"{self.filename}. Available channels: "
+                f"{list(self._mask_channels_ids[stream_id])}"
+            )
 
         # num_chan = len(self._mask_channels_bytes[stream_id])
         # re_order = None

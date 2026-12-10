@@ -2,6 +2,7 @@ import os
 
 import numpy as np
 import pynwb
+import pytest
 
 from trodes_to_nwb import convert_yaml
 from trodes_to_nwb.convert_dios import add_dios
@@ -138,3 +139,38 @@ def test_add_dios_description_and_unit():
     # "no comments" when the field is absent (the common case in real metadata)
     assert events["Light_1"].comments == "Indicator for reward delivery"
     assert events["Light_2"].comments == "no comments"
+
+
+def test_add_dios_misspelled_channel_raises():
+    metadata_path = data_path / "20230622_sample_metadata.yml"
+    probe_metadata = [data_path / "tetrode_12.5.yml"]
+    metadata, _ = convert_yaml.load_metadata(metadata_path, probe_metadata)
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    metadata["behavioral_events"][0]["description"] = "Din_TYPO"
+    recfile = data_path / "20230622_sample_01_a1.rec"
+
+    with pytest.raises(ValueError) as excinfo:
+        add_dios(nwbfile, [recfile], metadata)
+    message = str(excinfo.value)
+    assert "Din_TYPO" in message
+    assert recfile.name in message
+    assert "analog" not in message
+
+
+def test_add_dios_analog_channel_in_behavioral_events_raises():
+    """An ECU analog input listed under behavioral_events gets an error that says so."""
+    metadata_path = data_path / "20230622_sample_metadata.yml"
+    probe_metadata = [data_path / "tetrode_12.5.yml"]
+    metadata, _ = convert_yaml.load_metadata(metadata_path, probe_metadata)
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    metadata["behavioral_events"][0]["description"] = "Ain1"
+    recfile = data_path / "20230622_sample_01_a1.rec"
+
+    with pytest.raises(ValueError) as excinfo:
+        add_dios(nwbfile, [recfile], metadata)
+    message = str(excinfo.value)
+    assert "ECU_Ain1" in message
+    assert "analog input" in message
+    assert "behavioral_events" in message
+    assert "processing/analog" in message
+    assert recfile.name in message

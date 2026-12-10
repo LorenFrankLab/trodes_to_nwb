@@ -96,12 +96,15 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         # trodes
         assert all(neo_io.block_count() == 1 for neo_io in self.neo_io)
         assert all(neo_io.segment_count(0) == 1 for neo_io in self.neo_io)
-        assert all(
-            neo_io.signal_streams_count() == 4 - behavior_only for neo_io in self.neo_io
-        ), (
-            "Unexpected number of signal streams. "
-            + "Confirm whether behavior_only is set correctly for this recording"
-        )
+        expected_n_streams = 4 - behavior_only
+        for neo_io in self.neo_io:
+            if neo_io.signal_streams_count() != expected_n_streams:
+                raise ValueError(
+                    f"{neo_io.filename} has {neo_io.signal_streams_count()} signal "
+                    f"streams, expected {expected_n_streams} with "
+                    f"behavior_only={behavior_only}. Confirm whether behavior_only "
+                    "is set correctly for this recording."
+                )
 
         self.block_index = 0
         self.seg_index = 0
