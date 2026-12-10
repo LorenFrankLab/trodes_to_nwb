@@ -14,12 +14,14 @@ import numpy as np
 import pytest
 
 from trodes_to_nwb.convert_position import get_position_timestamps
+from trodes_to_nwb.tests.test_convert_position import _fake_rec_clock
 
 FS = 30.0  # camera frames/s
 SAMPLES_PER_FRAME = 1000  # 30 kHz Trodes clock / 30 frames/s
 EPOCH_2023 = 1.7e9  # seconds, ~2023 (avoids the <2000 warning path)
 N_FRAMES = 200
 N_PRE_PAUSE = 10  # frames before the acquisition pause, discarded by pause removal
+ARRIVAL_LATENCY_S = 0.05  # frames reach the recording computer after exposure
 
 CAMERA_DTYPE = np.dtype(
     [("PosTimestamp", "<u4"), ("HWframeCount", "<u4"), ("HWTimestamp", "<u8")]
@@ -69,7 +71,9 @@ def _get_ptp_position(tmp_path, seconds, is_tracked=None, tracking_offset=0):
     timestamps_path : Path
     """
     n_frames = len(seconds)
-    trodes_time = (np.arange(n_frames) + 1) * SAMPLES_PER_FRAME
+    # the Trodes clock keeps running through the pause
+    ticks = np.round((seconds - seconds[0]) * FS * SAMPLES_PER_FRAME).astype(int)
+    trodes_time = ticks + SAMPLES_PER_FRAME
     if is_tracked is None:
         is_tracked = np.ones(n_frames, dtype=bool)
 
@@ -95,8 +99,24 @@ def _get_ptp_position(tmp_path, seconds, is_tracked=None, tracking_offset=0):
         tracking,
     )
 
+    # one .rec packet per Trodes tick, on the same clock as the camera
+    packet_ticks = np.arange(ticks[-1] + 2 * SAMPLES_PER_FRAME)
+    rec_clock = _fake_rec_clock(
+        {
+            "a.rec": (
+                (packet_ticks + SAMPLES_PER_FRAME).astype(np.uint32),
+                seconds[0]
+                + ARRIVAL_LATENCY_S
+                + packet_ticks / (FS * SAMPLES_PER_FRAME),
+            )
+        }
+    )
     position_df = get_position_timestamps(
-        timestamps_path, tracking_path, ptp_enabled=True
+        timestamps_path,
+        tracking_path,
+        ptp_enabled=True,
+        rec_clock=rec_clock,
+        epoch_slice=slice(0, len(packet_ticks)),
     )
     return position_df, timestamps_path
 

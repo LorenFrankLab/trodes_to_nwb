@@ -1,9 +1,12 @@
+import logging
 import os
 import shutil
 from pathlib import Path
 from unittest.mock import patch
 
+import nwbinspector
 import numpy as np
+import pytest
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
@@ -94,6 +97,96 @@ def test_convert_full():
 def test_convert_full_partial_iterators():
     with patch("trodes_to_nwb.convert_ephys.MAXIMUM_ITERATOR_SIZE", new=5000):
         test_convert_full()
+
+
+def _convert_sample(output_dir, **kwargs):
+    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
+    create_nwbs(
+        path=data_path,
+        device_metadata_paths=get_included_device_metadata_paths(),
+        output_dir=str(output_dir),
+        video_directory=str(output_dir),
+        n_workers=1,
+        query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
+        fs_gui_dir=data_path,
+        **kwargs,
+    )
+
+
+def test_convert_ptp_offset_window(tmp_path, caplog):
+    """create_nwbs passes ptp_offset_window down to the PTP camera check: the
+    sample's offsets (about -50 ms) are outside a window that excludes them, so
+    both cameras are timed from the .rec clock, listed as intervals, noted in
+    the series descriptions and in the session's summary."""
+    with caplog.at_level(logging.INFO, logger="convert"):
+        _convert_sample(tmp_path, ptp_offset_window=(-0.03, 0.1))
+    with NWBHDF5IO(tmp_path / "sample20230622.nwb", "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        intervals = nwbfile.intervals["camera_timing_fallback"].to_dataframe()
+        position = nwbfile.processing["behavior"]["position"]
+        videos = nwbfile.processing["video_files"]["video"]
+        descriptions = [
+            position["led_0_series_1"].description,
+            videos["20230622_sample_02_a1.1.h264"].description,
+        ]
+    # one row per camera clock segment: before and after each camera's
+    # timing pause, where its frame counter restarts
+    assert list(intervals.method) == ["rec_time_at_arrival"] * 4
+    assert sorted(intervals.camera_file) == [
+        f"20230622_sample_0{epoch}_a1.1.videoTimeStamps.cameraHWSync"
+        for epoch in (1, 1, 2, 2)
+    ]
+    for description in descriptions:
+        assert (
+            "Timestamps for all of this camera's frames come from the .rec clock"
+            in (description)
+        )
+    summary = [
+        record.message
+        for record in caplog.records
+        if record.message.startswith("Camera timing summary")
+    ]
+    assert len(summary) == 2
+    assert all("for the whole file" in line for line in summary)
+    # the table passes the NWB Inspector's DANDI checks; the only suggestion
+    # is that its latency column is all NaN (no row here has a latency)
+    messages = [
+        message
+        for message in nwbinspector.inspect_nwbfile(
+            nwbfile_path=tmp_path / "sample20230622.nwb",
+            config=nwbinspector.load_config("dandi"),
+        )
+        if "camera_timing_fallback" in f"{message.object_name} {message.location}"
+    ]
+    assert [message.check_function_name for message in messages] == [
+        "check_col_not_nan"
+    ]
+
+
+def test_convert_ptp_all_on_ptp_summary(tmp_path, caplog):
+    with caplog.at_level(logging.INFO, logger="convert"):
+        _convert_sample(tmp_path)
+    assert "Camera timing summary: All camera clocks on PTP time" in caplog.messages
+
+
+def test_convert_on_ptp_mismatch_raise(tmp_path):
+    """Strict mode lists every affected camera file in one error and writes no
+    NWB file."""
+    with pytest.raises(ValueError, match="in 2 camera file") as error:
+        _convert_sample(
+            tmp_path, ptp_offset_window=(-0.03, 0.1), on_ptp_mismatch="raise"
+        )
+    for epoch in (1, 2):
+        assert f"20230622_sample_0{epoch}_a1.1.videoTimeStamps.cameraHWSync" in str(
+            error.value
+        )
+    # no NWB file and no copied video
+    assert not list(tmp_path.iterdir())
+
+
+def test_convert_on_ptp_mismatch_invalid(tmp_path):
+    with pytest.raises(ValueError, match="on_ptp_mismatch must be"):
+        create_nwbs(path=data_path, output_dir=str(tmp_path), on_ptp_mismatch="warn")
 
 
 def test_convert_full_with_inspector_error(mocker):
