@@ -37,6 +37,13 @@ SYSCLOCK_RESIDUAL_BLOCK = 2**12
 # Packets per chunk when measuring the fit residual, to bound memory. A multiple
 # of SYSCLOCK_RESIDUAL_BLOCK, so blocks do not straddle chunks.
 SYSCLOCK_RESIDUAL_CHUNK = 2**24
+# Packets on each side of a packet whose median residuals are compared, to find
+# where SysClock and the counter part ways while ignoring single packets far off.
+SYSCLOCK_STEP_WINDOW = 16
+# A clock that advances less than this (s) between two packets is continuous
+# there. The shortest real gap in a .rec is a file-part boundary or pause, at
+# least the writer's 100 ms pull interval; one packet is 33 us at 30 kHz.
+CLOCK_CONTINUOUS_MAX_STEP_S = 0.1
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
 UINT32_WRAP = 2**32  # Trodes timestamp is a uint32 sample counter; it wraps here
@@ -68,6 +75,100 @@ def _unwrap_uint32(values: np.ndarray) -> np.ndarray:
     offsets = np.zeros(unwrapped.size, dtype=np.int64)
     offsets[1:] = np.cumsum(wraps) * UINT32_WRAP
     return unwrapped + offsets
+
+
+def _describe_clock_disagreement(
+    trodestime: np.ndarray,
+    sys_clock_ns: np.ndarray,
+    slope: float,
+    intercept: float,
+    sampling_rate: float,
+    i_start: int,
+) -> str:
+    """Say which clock moved where SysClock and the Trodes counter part ways.
+
+    The packet where the signed fit residual (median over the
+    ``SYSCLOCK_STEP_WINDOW`` packets on each side) changes most, within the two
+    blocks between which the block medians change most, is the step. Across it,
+    a clock that advances less than ``CLOCK_CONTINUOUS_MAX_STEP_S`` is
+    continuous. If no single step accounts for at least half of the largest
+    change between blocks, the clocks ran at different rates over a stretch.
+
+    Parameters
+    ----------
+    trodestime : np.ndarray, shape (n_packets,)
+        Unwrapped Trodes counter of each packet, as float64.
+    sys_clock_ns : np.ndarray, shape (n_packets,)
+        SysClock of each packet in nanoseconds.
+    slope, intercept : float
+        The fit of `sys_clock_ns` on `trodestime`.
+    sampling_rate : float
+        Trodes counter ticks per second.
+    i_start : int
+        Index of the first packet, to report the packet number.
+
+    Returns
+    -------
+    str
+        One sentence naming the case, or "" if the range is shorter than two
+        blocks.
+    """
+    block = SYSCLOCK_RESIDUAL_BLOCK
+    medians = []
+    for start in range(0, len(trodestime), SYSCLOCK_RESIDUAL_CHUNK):
+        stop = min(start + SYSCLOCK_RESIDUAL_CHUNK, len(trodestime))
+        residual = sys_clock_ns[start:stop] - (
+            intercept + slope * trodestime[start:stop]
+        )
+        n_blocks = len(residual) // block
+        if n_blocks:
+            medians.append(
+                np.median(residual[: n_blocks * block].reshape(n_blocks, -1), axis=1)
+            )
+    medians = np.concatenate(medians) if medians else np.array([])
+    if len(medians) < 2:
+        return ""
+    block_change = np.diff(medians)
+    j = int(np.argmax(np.abs(block_change)))
+    # the two blocks around the largest change hold its step
+    window = slice(j * block, (j + 2) * block)
+    residual = sys_clock_ns[window] - (intercept + slope * trodestime[window])
+    sides = np.lib.stride_tricks.sliding_window_view(residual, SYSCLOCK_STEP_WINDOW)
+    side_median = np.median(sides, axis=1)
+    # step after packet k: median of k+1..k+W minus median of k-W+1..k
+    step = side_median[SYSCLOCK_STEP_WINDOW:] - side_median[:-SYSCLOCK_STEP_WINDOW]
+    k = int(np.argmax(np.abs(step)))
+    if abs(step[k]) < abs(block_change[j]) / 2:
+        return (
+            "No single jump accounts for it, so the two clocks ran at different "
+            "rates over a stretch."
+        )
+    packet = window.start + k + SYSCLOCK_STEP_WINDOW - 1
+    counter_jump_s = (trodestime[packet + 1] - trodestime[packet]) / sampling_rate
+    sys_clock_jump_s = (sys_clock_ns[packet + 1] - sys_clock_ns[packet]) / 1e9
+    counter_continuous = abs(counter_jump_s) < CLOCK_CONTINUOUS_MAX_STEP_S
+    sys_clock_continuous = abs(sys_clock_jump_s) < CLOCK_CONTINUOUS_MAX_STEP_S
+    where = f"after packet {i_start + packet}"
+    if counter_continuous and not sys_clock_continuous:
+        return (
+            f"SysClock jumps {sys_clock_jump_s:+.1f} s {where} while the Trodes "
+            "counter is continuous, as when the computer's clock is set (e.g. by "
+            "NTP); the counter's times are the ones to trust."
+        )
+    if sys_clock_continuous and not counter_continuous:
+        return (
+            f"The Trodes counter jumps {counter_jump_s:+.1f} s {where} while "
+            "SysClock is continuous."
+        )
+    if not counter_continuous:
+        return (
+            f"Both clocks jump {where} (a pause?), unequally: the Trodes counter "
+            f"by {counter_jump_s:+.1f} s and SysClock by {sys_clock_jump_s:+.1f} s."
+        )
+    return (
+        f"The two clocks part ways {where}, but neither jumps by "
+        f"{CLOCK_CONTINUOUS_MAX_STEP_S} s or more there."
+    )
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -1163,10 +1264,18 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 f"{i_start + max_index}, {max_index / n_packets:.0%} into the "
                 f"range fitted); the limit is {SYSCLOCK_FIT_MAX_RESIDUAL_S} s. "
                 "The two clocks disagree in part of this file, so every time "
-                "computed from the fit would be wrong. Possible causes: a stretch "
-                "where they run at different rates, unequal jumps at a pause, "
-                "or garbage packets at the end of the file (#235). See issue "
-                "#260."
+                "computed from the fit would be wrong. "
+                + _describe_clock_disagreement(
+                    trodestime,
+                    sys_clock_ns,
+                    slope,
+                    intercept,
+                    self._sampling_rate,
+                    i_start,
+                )
+                + " Possible causes: a stretch where they run at different rates, "
+                "a jump in one clock, unequal jumps at a pause, or garbage packets "
+                "at the end of the file (#235). See issue #260."
             )
 
     @functools.lru_cache(maxsize=1)

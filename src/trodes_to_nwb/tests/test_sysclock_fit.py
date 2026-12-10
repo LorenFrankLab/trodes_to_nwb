@@ -16,6 +16,7 @@ from trodes_to_nwb.spike_gadgets_raw_io import (
     SYSCLOCK_FIT_MAX_RESIDUAL_S,
     SYSCLOCK_SIZE_BYTES,
     SpikeGadgetsRawIO,
+    _describe_clock_disagreement,
 )
 from trodes_to_nwb.tests.utils import data_path
 
@@ -77,6 +78,13 @@ def test_unequal_jump_raises(tmp_path):
     # the fit splits the 60 s step: about 30 s off next to the step
     off_s = float(re.search(r"SysClock is ([0-9.]+) s off", message).group(1))
     assert off_s == pytest.approx(30, abs=1)
+    # names the case: SysClock jumps, the counter does not
+    match = re.search(r"SysClock jumps \+([0-9.]+) s after packet (\d+)", message)
+    assert match is not None, message
+    assert float(match.group(1)) == pytest.approx(60, abs=0.1)
+    n_packets = _reader(SAMPLE_REC)._raw_memmap.shape[0]
+    assert int(match.group(2)) == n_packets // 2 - 1
+    assert "counter is continuous" in message
 
 
 def test_rate_stretch_raises(tmp_path):
@@ -91,8 +99,9 @@ def test_rate_stretch_raises(tmp_path):
         return np.concatenate(([sys_clock[0]], sys_clock[0] + np.cumsum(step)))
 
     path = _copy_with_sys_clock(tmp_path, stretch)
-    with pytest.raises(ValueError, match="#260"):
+    with pytest.raises(ValueError, match="#260") as excinfo:
         _reader(path).get_regressed_systime(0, None)
+    assert "ran at different rates over a stretch" in str(excinfo.value)
 
 
 def test_small_disagreement_passes(tmp_path):
@@ -126,3 +135,66 @@ def test_single_packets_far_off_pass(tmp_path):
     io = _reader(path)
     times = io.get_regressed_systime(0, None)
     assert len(times) == io._raw_memmap.shape[0]
+
+
+SAMPLING_RATE = 30_000.0
+N_SYNTHETIC = 20 * 2**12  # 20 blocks
+
+
+def _synthetic_clocks(counter_jump_s=0.0, sys_clock_jump_s=0.0, at=N_SYNTHETIC // 2):
+    """Counter and SysClock advancing one packet each, with optional jumps after
+    packet ``at - 1``, and the straight-line fit between them."""
+    packet = np.arange(N_SYNTHETIC, dtype=np.float64)
+    trodestime = packet + (packet >= at) * counter_jump_s * SAMPLING_RATE
+    sys_clock_ns = 1.7e18 + packet / SAMPLING_RATE * NANOSECONDS_PER_SECOND
+    sys_clock_ns = sys_clock_ns + (packet >= at) * sys_clock_jump_s * 1e9
+    slope, intercept = np.polyfit(trodestime, sys_clock_ns, 1)
+    return trodestime, sys_clock_ns, slope, intercept
+
+
+@pytest.mark.parametrize(
+    "counter_jump_s, sys_clock_jump_s, expected",
+    [
+        (
+            0.0,
+            60.0,
+            r"SysClock jumps \+60\.0 s after packet 40959 .*counter is continuous",
+        ),
+        (
+            60.0,
+            0.0,
+            r"Trodes counter jumps \+60\.0 s after packet 40959 while SysClock is continuous",
+        ),
+        (
+            60.0,
+            20.0,
+            r"Both clocks jump after packet 40959 .*counter by \+60\.0 s and SysClock by \+20\.0 s",
+        ),
+    ],
+)
+def test_describe_clock_disagreement_names_the_jump(
+    counter_jump_s, sys_clock_jump_s, expected
+):
+    trodestime, sys_clock_ns, slope, intercept = _synthetic_clocks(
+        counter_jump_s, sys_clock_jump_s
+    )
+    # a single packet far off, as before some pauses, must not be taken as the jump
+    sys_clock_ns[N_SYNTHETIC // 4] += 300e9
+    description = _describe_clock_disagreement(
+        trodestime, sys_clock_ns, slope, intercept, SAMPLING_RATE, i_start=0
+    )
+    assert re.search(expected, description), description
+
+
+def test_describe_clock_disagreement_rate_stretch():
+    trodestime, sys_clock_ns, slope, intercept = _synthetic_clocks()
+    step = np.diff(sys_clock_ns)
+    step[N_SYNTHETIC // 3 : N_SYNTHETIC // 3 + 3 * 2**12] *= 36
+    sys_clock_ns = np.concatenate(
+        ([sys_clock_ns[0]], sys_clock_ns[0] + np.cumsum(step))
+    )
+    slope, intercept = np.polyfit(trodestime, sys_clock_ns, 1)
+    description = _describe_clock_disagreement(
+        trodestime, sys_clock_ns, slope, intercept, SAMPLING_RATE, i_start=0
+    )
+    assert "different rates over a stretch" in description
