@@ -25,11 +25,17 @@ INT_16_CONVERSION = 256
 BITS_PER_BYTE = 8
 TIMESTAMP_SIZE_BYTES = 4  # uint32
 SYSCLOCK_SIZE_BYTES = 8  # int64
-# Largest allowed distance (s) of any packet's SysClock from the straight-line fit
-# of SysClock on the Trodes counter. Normal files stay within a few ms; a file
-# whose clocks disagree for a stretch is off by tens of seconds or more (#260).
+# Largest allowed distance (s) of SysClock from the straight-line fit of SysClock on
+# the Trodes counter, as the median over each block of SYSCLOCK_RESIDUAL_BLOCK
+# packets. Normal files stay within tens of ms; a file whose clocks disagree for a
+# stretch is off by seconds or more (#260).
 SYSCLOCK_FIT_MAX_RESIDUAL_S = 1.0
-# Packets per chunk when measuring the fit residual, to bound memory.
+# Packets per block for that median. A block median ignores single packets that
+# are far off: at some .rec pauses the packet just before the pause carries the
+# SysClock from after it, so that one packet is off by the whole pause length.
+SYSCLOCK_RESIDUAL_BLOCK = 2**12
+# Packets per chunk when measuring the fit residual, to bound memory. A multiple
+# of SYSCLOCK_RESIDUAL_BLOCK, so blocks do not straddle chunks.
 SYSCLOCK_RESIDUAL_CHUNK = 2**24
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
@@ -224,9 +230,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
         # timestamps 4 uint32
         self._timestamp_byte = packet_size
         packet_size += TIMESTAMP_SIZE_BYTES
-        assert (
-            "sysTimeIncluded" not in hconf.attrib
-        ), "sysTimeIncluded not supported yet"
+        assert "sysTimeIncluded" not in hconf.attrib, (
+            "sysTimeIncluded not supported yet"
+        )
         # if sysTimeIncluded, then 8-byte system clock is included after timestamp
 
         packet_size += EPHYS_SAMPLE_SIZE_BYTES * num_ephy_channels
@@ -669,9 +675,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
             )
             self.interpolate_index = np.where(
                 np.diff(raw_uint32) == EXPECTED_TIMESTAMP_DIFF_DROP
-            )[
-                0
-            ]  # find locations of single dropped packets
+            )[0]  # find locations of single dropped packets
             self._interpolate_raw_memmap()  # interpolates in the memmap
 
         # subsequent calls in a interpolation iterator don't remake the interpolated memmap, start here
@@ -916,9 +920,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
             if chan_id == channel_id:
                 channel_index = i
                 break
-        assert (
-            channel_index >= 0
-        ), f"channel_id {channel_id} not found in stream {stream_id}"
+        assert channel_index >= 0, (
+            f"channel_id {channel_id} not found in stream {stream_id}"
+        )
 
         # num_chan = len(self._mask_channels_bytes[stream_id])
         # re_order = None
@@ -1006,9 +1010,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
         Raises
         ------
         ValueError
-            If any packet's SysClock is more than `SYSCLOCK_FIT_MAX_RESIDUAL_S`
-            from the fit: the two clocks disagree in part of the file, so every
-            time from the fit would be wrong (#260).
+            If SysClock is more than `SYSCLOCK_FIT_MAX_RESIDUAL_S` from the fit
+            over a block of `SYSCLOCK_RESIDUAL_BLOCK` packets (block median): the
+            two clocks disagree in part of the file, so every time from the fit
+            would be wrong (#260).
         """
         NANOSECONDS_PER_SECOND = 1e9
         # get trodes timestamp values
@@ -1041,7 +1046,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
         intercept: float,
         i_start: int,
     ) -> None:
-        """Raise if any packet's SysClock is far from the straight-line fit.
+        """Raise if SysClock is far from the straight-line fit over a block of packets.
+
+        The residual |SysClock - fit| is summarized by its median over each block
+        of `SYSCLOCK_RESIDUAL_BLOCK` packets, so a few packets far off the fit (as
+        just before some .rec pauses) do not count, but a step or a rate stretch
+        between the two clocks, which moves every block after it, does.
 
         Parameters
         ----------
@@ -1057,7 +1067,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         Raises
         ------
         ValueError
-            If the largest residual exceeds `SYSCLOCK_FIT_MAX_RESIDUAL_S`.
+            If the largest block median exceeds `SYSCLOCK_FIT_MAX_RESIDUAL_S`.
         """
         n_packets = len(trodestime)
         max_residual_ns, max_index = 0.0, 0
@@ -1066,15 +1076,30 @@ class SpikeGadgetsRawIO(BaseRawIO):
             residual = np.abs(
                 sys_clock_ns[start:stop] - (intercept + slope * trodestime[start:stop])
             )
-            chunk_index = int(np.argmax(residual))
-            if residual[chunk_index] > max_residual_ns:
-                max_residual_ns, max_index = residual[chunk_index], start + chunk_index
+            n_blocks = max(len(residual) // SYSCLOCK_RESIDUAL_BLOCK, 1)
+            block_median = np.median(
+                residual[: n_blocks * SYSCLOCK_RESIDUAL_BLOCK].reshape(n_blocks, -1),
+                axis=1,
+            )
+            block_start = start + SYSCLOCK_RESIDUAL_BLOCK * np.arange(n_blocks)
+            if len(residual) > n_blocks * SYSCLOCK_RESIDUAL_BLOCK:
+                # the packets left over at the end form one more block, overlapping
+                # the one before it
+                block_median = np.append(
+                    block_median, np.median(residual[-SYSCLOCK_RESIDUAL_BLOCK:])
+                )
+                block_start = np.append(block_start, stop - SYSCLOCK_RESIDUAL_BLOCK)
+            block_index = int(np.argmax(block_median))
+            if block_median[block_index] > max_residual_ns:
+                max_residual_ns = block_median[block_index]
+                max_index = int(block_start[block_index])
         max_residual_s = max_residual_ns / 1e9
         if max_residual_s > SYSCLOCK_FIT_MAX_RESIDUAL_S:
             raise ValueError(
                 f"{self.filename}: SysClock is {max_residual_s:.1f} s off the "
-                "straight-line fit of SysClock on the Trodes counter at packet "
-                f"{i_start + max_index} ({max_index / n_packets:.0%} into the "
+                "straight-line fit of SysClock on the Trodes counter (median over "
+                f"the {SYSCLOCK_RESIDUAL_BLOCK} packets from packet "
+                f"{i_start + max_index}, {max_index / n_packets:.0%} into the "
                 f"range fitted); the limit is {SYSCLOCK_FIT_MAX_RESIDUAL_S} s. "
                 "The two clocks disagree in part of this file, so every time "
                 "computed from the fit would be wrong. Possible causes: a stretch "
@@ -1320,9 +1345,7 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
             )
             self.interpolate_index = np.where(
                 np.diff(raw_uint32) == EXPECTED_TIMESTAMP_DIFF_DROP
-            )[
-                0
-            ]  # find locations of single dropped packets
+            )[0]  # find locations of single dropped packets
             self._interpolate_raw_memmap()
 
     @functools.lru_cache(maxsize=2)

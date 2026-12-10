@@ -5,6 +5,7 @@ Each test copies a real sample .rec and edits its SysClock column in place, so t
 reader, header and packet layout are those of real data.
 """
 
+import re
 import shutil
 from pathlib import Path
 
@@ -73,8 +74,9 @@ def test_unequal_jump_raises(tmp_path):
     message = str(excinfo.value)
     assert path.name in message
     assert "#260" in message
-    # the fit splits the 60 s step: about 30 s off at the step
-    assert "30." in message
+    # the fit splits the 60 s step: about 30 s off next to the step
+    off_s = float(re.search(r"SysClock is ([0-9.]+) s off", message).group(1))
+    assert off_s == pytest.approx(30, abs=1)
 
 
 def test_rate_stretch_raises(tmp_path):
@@ -104,6 +106,23 @@ def test_small_disagreement_passes(tmp_path):
         return out
 
     path = _copy_with_sys_clock(tmp_path, small_jump)
+    io = _reader(path)
+    times = io.get_regressed_systime(0, None)
+    assert len(times) == io._raw_memmap.shape[0]
+
+
+def test_single_packets_far_off_pass(tmp_path):
+    """At some .rec pauses the packet just before the pause carries the SysClock
+    from after it, so that one packet is off the fit by the whole pause length.
+    A few such packets, even next to each other, must not raise."""
+
+    def spikes(sys_clock):
+        out = sys_clock.copy()
+        for index in (len(out) // 4, len(out) // 2, len(out) // 2 + 1):
+            out[index] += 60 * NANOSECONDS_PER_SECOND
+        return out
+
+    path = _copy_with_sys_clock(tmp_path, spikes)
     io = _reader(path)
     times = io.get_regressed_systime(0, None)
     assert len(times) == io._raw_memmap.shape[0]
