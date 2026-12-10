@@ -6,7 +6,6 @@ frames conversion would time from the .rec clock. Optionally compares the
 result with the video timestamps of an already converted NWB file.
 """
 
-import contextlib
 import logging
 from pathlib import Path
 
@@ -16,10 +15,14 @@ import pandas as pd
 
 from trodes_to_nwb.convert_position import (
     DEFAULT_PTP_OFFSET_WINDOW_S,
+    CounterRestartError,
     RecClock,
     _get_camera_timing,
     _get_epoch_rec_filepaths,
+    _hw_timestamps_s,
+    compute_ptp_offsets,
     get_position_timestamps,
+    read_trodes_datafile,
 )
 from trodes_to_nwb.convert_rec_header import detect_ptp_from_header, read_header
 from trodes_to_nwb.data_scanner import get_file_info
@@ -54,6 +57,40 @@ def _stored_video_timestamps(nwb_path: Path) -> dict[str, np.ndarray]:
         if videos is None:
             return {}
         return {name: videos[name]["timestamps"][:] for name in videos}
+
+
+def _max_abs_offset(
+    camera_filepath: str,
+    rec_clock: RecClock,
+    epoch_slice: slice,
+    offset_window: tuple[float, float],
+) -> float:
+    """Largest absolute de-jittered offset (seconds) of a PTP camera file's frames.
+
+    See :func:`trodes_to_nwb.convert_position.compute_ptp_offsets`. NaN if the
+    file has no frames or the .rec counter restarts within the epoch (the
+    frames are not checked).
+    """
+    camera_data = read_trodes_datafile(camera_filepath)["data"]
+    hw_timestamps = _hw_timestamps_s(camera_data)
+    if not len(hw_timestamps):
+        return np.nan
+    frame_count_field = (
+        "HWframeCount" if "HWframeCount" in camera_data.dtype.names else "frameCount"
+    )
+    try:
+        summary = compute_ptp_offsets(
+            hw_timestamps,
+            np.asarray(camera_data["PosTimestamp"]).reshape(-1),
+            np.asarray(camera_data[frame_count_field]).reshape(-1),
+            camera_filepath=camera_filepath,
+            rec_clock=rec_clock,
+            epoch_slice=epoch_slice,
+            offset_window=offset_window,
+        )
+    except CounterRestartError:
+        return np.nan
+    return float(np.nanmax(np.abs(summary.offset_s)))
 
 
 def _rec_clock(rec_filepaths: list[str]) -> RecClock:
@@ -257,35 +294,32 @@ def check_camera_timing(
 
         for camera in camera_files.sort_values("full_path").itertuples():
             camera_file = Path(camera.full_path).name
-            summary, timing, error, position_frames = None, None, "", None
-            epoch_slice = None
+            timing, max_abs_offset, error, position_frames = None, np.nan, "", None
             try:
                 epoch_slice = rec_clock.epoch_slice(
                     _get_epoch_rec_filepaths(session_df, camera.epoch)
                 )
-                # the same steps as conversion, including the timing pause
+                # the same steps as conversion: time the frames (raises if
+                # they cannot be timed, e.g. times go backwards) ...
+                timing = _get_camera_timing(
+                    camera.full_path,
+                    rec_clock=rec_clock,
+                    epoch_slice=epoch_slice,
+                    offset_window=ptp_offset_window,
+                )
+                max_abs_offset = _max_abs_offset(
+                    camera.full_path, rec_clock, epoch_slice, ptp_offset_window
+                )
+                # ... then position, including the timing pause (raises if it
+                # is not found; the frames are timed anyway)
                 position_df = get_position_timestamps(
                     camera.full_path,
                     ptp_enabled=True,
-                    ptp_offset_window=ptp_offset_window,
-                    rec_clock=rec_clock,
-                    epoch_slice=epoch_slice,
+                    camera_timing={camera.full_path: timing},
                 )
-                summary = position_df.attrs["ptp_offsets"]
-                timing = position_df.attrs["camera_timing"]
                 position_frames = position_df["video_frame_ind"].to_numpy()
             except ValueError as conversion_error:
                 error = str(conversion_error)
-                if epoch_slice is not None:
-                    # e.g. no timing pause: the frames can still be timed. If
-                    # they cannot (e.g. times go backwards), `error` says why.
-                    with contextlib.suppress(ValueError):
-                        summary, timing = _get_camera_timing(
-                            camera.full_path,
-                            rec_clock=rec_clock,
-                            epoch_slice=epoch_slice,
-                            offset_window=ptp_offset_window,
-                        )
             row = {
                 "epoch": camera.epoch,
                 "camera_file": camera_file,
@@ -296,7 +330,7 @@ def check_camera_timing(
                 "latency": np.nan,
                 "reason": "",
                 "action": "error",
-                "max_abs_offset": np.nan,
+                "max_abs_offset": max_abs_offset,
                 "error": error,
             }
             if timing is not None:
@@ -309,8 +343,6 @@ def check_camera_timing(
                     "reason": ",".join(sorted(set(timing.fallback_runs.reason))),
                     "action": timing.action,
                 }
-            if summary is not None:
-                row["max_abs_offset"] = float(np.nanmax(np.abs(summary.offset_s)))
             if stored_timestamps is not None:
                 differences = (
                     _nwb_differences(

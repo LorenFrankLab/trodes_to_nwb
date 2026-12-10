@@ -26,6 +26,8 @@ from trodes_to_nwb.convert_position import (
     add_associated_video_files,
     add_camera_timing_fallback_intervals,
     add_position,
+    get_camera_timing,
+    raise_on_ptp_mismatch,
     report_camera_timing,
 )
 from trodes_to_nwb.convert_rec_header import (
@@ -466,21 +468,30 @@ def _create_nwb(
     sample_count = (
         nwb_file.processing["sample_count"].data_interfaces["sample_count"].data
     )
-    rec_clock = RecClock(rec_dci.neo_io, sample_count, rec_dci_timestamps)
-    camera_timing = add_position(
+    camera_timing = None
+    if ptp_enabled:
+        # position and video use these frame times of each camera file
+        camera_timing = get_camera_timing(
+            metadata,
+            session_df,
+            RecClock(rec_dci.neo_io, sample_count, rec_dci_timestamps),
+            ptp_offset_window,
+        )
+        # strict mode raises here, before any position or video is added or
+        # any video is copied
+        if on_ptp_mismatch == "raise":
+            raise_on_ptp_mismatch(camera_timing)
+    add_position(
         nwb_file,
         metadata,
         session_df,
         ptp_enabled=ptp_enabled,
         rec_dci_timestamps=rec_dci_timestamps,
         sample_count=sample_count,
-        ptp_offset_window=ptp_offset_window,
-        rec_clock=rec_clock,
+        camera_timing=camera_timing,
     )
-    # without PTP, video timestamps are aligned with the epochs and DIO above;
-    # with PTP, video uses the frame times computed for position, and strict
-    # mode raises there, before any video is copied
-    camera_timing |= add_associated_video_files(
+    # without PTP, video timestamps are aligned with the epochs and DIO above
+    add_associated_video_files(
         nwb_file,
         metadata,
         session_df,
@@ -489,10 +500,7 @@ def _create_nwb(
         ptp_enabled=ptp_enabled,
         rec_dci_timestamps=rec_dci_timestamps,
         sample_count=sample_count,
-        rec_clock=rec_clock,
-        ptp_offset_window=ptp_offset_window,
         camera_timing=camera_timing,
-        on_ptp_mismatch=on_ptp_mismatch,
     )
     if ptp_enabled:
         add_camera_timing_fallback_intervals(nwb_file, camera_timing, ptp_offset_window)
