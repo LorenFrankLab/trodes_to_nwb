@@ -3,6 +3,7 @@ sample count information (mapping Trodes timestamps to system time) to the NWB f
 """
 
 import logging
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -66,11 +67,40 @@ def add_epochs(
         nwbfile.add_epoch(start_time, end_time, tag)
 
 
+def _describe_garbage_tails(neo_io: list[SpikeGadgetsRawIO]) -> str:
+    """Describe each .rec file whose garbage tail was dropped (#235).
+
+    Parameters
+    ----------
+    neo_io : list[SpikeGadgetsRawIO]
+        Readers of the session's rec files; a file split into partial readers
+        appears several times.
+
+    Returns
+    -------
+    str
+        One sentence per truncated file, each starting with a newline, or "" if
+        no file was truncated.
+    """
+    tails = {io.filename: io.garbage_tail for io in neo_io if io.garbage_tail}
+    return "".join(
+        f"\nGarbage tail dropped from {Path(filename).name}: kept {tail.n_packets_kept}"
+        f" of {tail.n_packets_in_file} packets; {tail.describe_last_kept_packet()}."
+        for filename, tail in tails.items()
+    )
+
+
 def add_sample_count(
     nwbfile: NWBFile,
     rec_dci: RecFileDataChunkIterator,
 ):
     """add sample counts to nwbfile
+
+    If a rec file ended in garbage packets, which were dropped when it was read,
+    the description of the sample_count series records the file name, the
+    original and kept packet counts, and the Trodes timestamp and SysClock of the
+    last kept packet.
+
     nwbfile : NWBFile
         nwbfle to add sample counts to
     rec_dci: RecFileDataChunkIterator
@@ -101,7 +131,8 @@ def add_sample_count(
     nwbfile.processing["sample_count"].add(
         TimeSeries(
             name="sample_count",
-            description="acquisition system sample count",
+            description="acquisition system sample count"
+            + _describe_garbage_tails(rec_dci.neo_io),
             data=trodes_sample,
             timestamps=systime,
             unit="int64",
