@@ -214,9 +214,12 @@ def make_ref_electrode_map(
     - Otherwise the reference is channel ``refChan`` (1-based) of ntrode
       ``refNTrodeID``, resolved to a probe electrode through that ntrode's
       ``map`` in ``ntrode_electrode_group_channel_map``. A ``refNTrodeID``
-      that is absent or <= 0 gives ``(-1, -1)``.
+      that is absent or <= 0 gives ``(-1, -1)``. A ``refNTrodeID`` > 0 that is
+      not one of the metadata's ntrodes (e.g. a workspace subset that left out
+      the reference ntrode) gives ``(-1, -1)`` and logs a warning.
 
-    ``(-1, -1)`` therefore means referencing was off or no reference is set.
+    ``(-1, -1)`` therefore means referencing was off, no reference is set, or
+    the reference ntrode is not in the recording.
 
     Parameters
     ----------
@@ -237,8 +240,8 @@ def make_ref_electrode_map(
     ValueError
         If an ntrode id appears more than once in the header, an ntrode with
         referencing on uses a common-average reference group, or an ntrode's
-        reference names an ntrode that is not in the metadata or a ``refChan``
-        that is not one of that ntrode's channels.
+        reference has no ``refChan`` or a ``refChan`` that is not one of the
+        reference ntrode's channels.
     """
     ref_electrode_map = {}
     for group in spike_config:
@@ -275,11 +278,14 @@ def make_ref_electrode_map(
                 ref_channel_map = test_meta
                 break
         if ref_channel_map is None:
-            raise ValueError(
+            logging.getLogger("convert").warning(
                 f"Header {header_path}: ntrode {ntrode_id} references ntrode "
-                f"{ref_ntrode_id} (refNTrodeID), which has no entry in the metadata "
-                f"'ntrode_electrode_group_channel_map'."
+                f"{ref_ntrode_id} (refNTrodeID), which is not in this recording, "
+                f"so its ref_elect_id is -1. Spyglass users should pass "
+                f"`references` explicitly."
             )
+            ref_electrode_map[ntrode_id] = (-1, -1)
+            continue
         ref_chan = group.attrib.get("refChan")
         if ref_chan is None:
             raise ValueError(

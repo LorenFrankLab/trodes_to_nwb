@@ -476,7 +476,6 @@ def test_reference_per_ntrode_on_one_group():
 @pytest.mark.parametrize(
     "ref_attributes, match",
     [
-        ({"refNTrodeID": "9", "refChan": "1"}, "ntrode 9"),
         ({"refNTrodeID": "2", "refChan": "3"}, "refChan 3"),
         ({"refNTrodeID": "2", "refChan": "0"}, "refChan 0"),
         ({"refNTrodeID": "2"}, "no refChan"),
@@ -509,6 +508,27 @@ def test_make_ref_electrode_map_duplicate_ntrode_raises():
         convert_rec_header.make_ref_electrode_map(
             metadata, spike_config, header_path="synthetic.rec"
         )
+
+
+def test_make_ref_electrode_map_unknown_ref_ntrode_warns(caplog):
+    metadata = _synthetic_metadata(_THREE_NTRODE_MAPS)
+    spike_config = _synthetic_spike_config(
+        [
+            {"id": "1", "refNTrodeID": "9", "refChan": "1", "n_channels": 2},
+            {"id": "2", "refNTrodeID": "1", "refChan": "2", "n_channels": 2},
+            {"id": "3", "refNTrodeID": "0", "n_channels": 2},
+        ]
+    )
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        ref_electrode_map = convert_rec_header.make_ref_electrode_map(
+            metadata, spike_config, header_path="synthetic.rec"
+        )
+    assert ref_electrode_map == {"1": (-1, -1), "2": ("0", 1), "3": (-1, -1)}
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "synthetic.rec" in warnings[0]
+    assert "ntrode 1 " in warnings[0]
+    assert "ntrode 9 (refNTrodeID)" in warnings[0]
 
 
 @pytest.mark.parametrize(
