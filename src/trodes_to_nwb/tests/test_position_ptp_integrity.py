@@ -13,7 +13,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from trodes_to_nwb.convert_position import get_position_timestamps
+from trodes_to_nwb.convert_position import (
+    DEFAULT_PTP_OFFSET_WINDOW_S,
+    _get_camera_timing,
+    get_position_timestamps,
+)
 from trodes_to_nwb.tests.test_convert_position import _fake_rec_clock
 
 FS = 30.0  # camera frames/s
@@ -111,12 +115,17 @@ def _get_ptp_position(tmp_path, seconds, is_tracked=None, tracking_offset=0):
             )
         }
     )
+    timing = _get_camera_timing(
+        timestamps_path,
+        rec_clock=rec_clock,
+        epoch_slice=slice(0, len(packet_ticks)),
+        offset_window=DEFAULT_PTP_OFFSET_WINDOW_S,
+    )
     position_df = get_position_timestamps(
         timestamps_path,
         tracking_path,
         ptp_enabled=True,
-        rec_clock=rec_clock,
-        epoch_slice=slice(0, len(packet_ticks)),
+        camera_timing={str(timestamps_path): timing},
     )
     return position_df, timestamps_path
 
