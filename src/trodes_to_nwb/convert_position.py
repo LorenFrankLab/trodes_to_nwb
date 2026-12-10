@@ -2739,8 +2739,9 @@ MIN_TRUSTED_STRETCH_FRAMES = 50
 # of an acquisition run, away from the anchored frames, whose pulses disagree
 # with the camera clock line is timed on the line with a warning, rather than
 # raising, if it has at most this many frames and spans at most this many
-# seconds of camera clock. On lab data such stretches are 3-9 frames (0.3 s),
-# where the pulse train is irregular as the .rec file resumes.
+# seconds of camera clock. The one such stretch on lab data (SC100 20250529
+# 08_r4) is 6 frames (0.21 s), where the pulse train is irregular as the .rec
+# file resumes.
 MAX_UNTRUSTED_STRETCH_FRAMES = 10
 MAX_UNTRUSTED_STRETCH_S = 1.0
 
