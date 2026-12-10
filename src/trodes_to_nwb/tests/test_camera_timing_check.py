@@ -85,6 +85,11 @@ def test_check_camera_timing_clean():
     # frame-arrival lag of about -50 ms
     assert ((result.latency > -0.07) & (result.latency < -0.04)).all()
     assert (result.max_abs_offset < 0.07).all()
+    # two cameras: each is half their latency difference from the median
+    half_difference = (result.latency.iloc[0] - result.latency.iloc[1]) / 2
+    np.testing.assert_allclose(
+        result.latency_vs_session_median, [half_difference, -half_difference]
+    )
     assert "nwb_max_abs_difference" not in result
 
 

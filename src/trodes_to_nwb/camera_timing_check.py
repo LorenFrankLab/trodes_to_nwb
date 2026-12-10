@@ -33,6 +33,7 @@ CAMERA_TIMING_CHECK_COLUMNS = [
     "bad_seconds",
     "n_stretches",
     "latency",
+    "latency_vs_session_median",
     "reason",
     "action",
     "max_abs_offset",
@@ -185,6 +186,12 @@ def check_camera_timing(
         - ``latency``: median de-jittered offset (seconds; see
           ``max_abs_offset``) of the comparable frames on PTP time, NaN if
           none;
+        - ``latency_vs_session_median``: ``latency`` minus the median
+          ``latency`` of the session's camera files (seconds), NaN if fewer
+          than two of them have one. The window is wide (latencies across the
+          lab span about 0 to -200 ms), so a camera whose clock is off by a
+          fraction of it passes the check; within a session the cameras
+          usually agree to a few ms, so such a file stands out here;
         - ``reason``: ``"clock_1970"``, ``"clock_offset"``, both
           (comma-separated) or ``""``;
         - ``action``: ``"none"``, ``"partial_fallback"`` (those frames get
@@ -231,6 +238,7 @@ def check_camera_timing(
     logger = logging.getLogger("convert")
     rows = []
     for session, session_df in sessions:
+        session_start = len(rows)
         is_rec = session_df.file_extension == ".rec"
         if not is_rec.any():
             continue
@@ -316,6 +324,15 @@ def check_camera_timing(
                 )
                 row |= dict(zip(NWB_DIFFERENCE_COLUMNS, differences, strict=True))
             rows.append(row)
+        session_latency = np.array([row["latency"] for row in rows[session_start:]])
+        has_latency = np.isfinite(session_latency)
+        median_latency = (
+            np.median(session_latency[has_latency])
+            if has_latency.sum() >= 2
+            else np.nan
+        )
+        for row in rows[session_start:]:
+            row["latency_vs_session_median"] = row["latency"] - median_latency
     columns = CAMERA_TIMING_CHECK_COLUMNS + (
         NWB_DIFFERENCE_COLUMNS if nwb_path is not None else []
     )
