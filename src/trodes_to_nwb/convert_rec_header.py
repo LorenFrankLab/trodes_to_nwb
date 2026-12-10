@@ -53,36 +53,30 @@ def read_header(recfile: Path | str) -> ElementTree.Element:
 
 
 def group_ntrodes_uniformly(n_source: int, per_group: int) -> list[list[int]]:
-    """Build uniform reconfig merge-groups of consecutive source ntrode ids.
+    """Group consecutive 1-based source ntrode ids into equal-size merge groups.
 
-    Convenience for the common case of a probe whose shanks each have the same
-    number of source ntrodes -- e.g. a 128-channel, 4-shank probe recorded as 32
-    tetrodes is ``group_ntrodes_uniformly(32, 8)``. Source ntrode ids are 1-based
-    and taken in order, so this assumes the source ntrodes are ordered such that
-    each consecutive block of ``per_group`` belongs to one shank. For non-uniform
-    probes, or wiring where consecutive source ntrodes do not map to one shank,
-    pass explicit groups to :func:`generate_reconfig_header` instead -- there is
-    no way to infer the grouping from the metadata.
+    Convenience for equal-shank probes: a 128-channel, 4-shank probe recorded as
+    32 tetrodes is ``group_ntrodes_uniformly(32, 8)``. It assumes each block of
+    ``per_group`` consecutive source ntrodes belongs to one shank; otherwise pass
+    explicit groups to :func:`generate_reconfig_header`.
 
     Parameters
     ----------
     n_source : int
-        Total number of source ntrodes in the header (a positive multiple of
-        ``per_group``).
+        Number of source ntrodes; a positive multiple of ``per_group``.
     per_group : int
-        Number of consecutive source ntrodes merged into each new ntrode.
+        Number of source ntrodes merged into each new ntrode.
 
     Returns
     -------
     list[list[int]]
-        ``[[1, ..., per_group], [per_group + 1, ...], ...]``, suitable for
-        :func:`generate_reconfig_header`.
+        ``[[1, ..., per_group], [per_group + 1, ...], ...]``.
 
     Raises
     ------
     ValueError
-        If ``n_source`` or ``per_group`` is not positive, or ``n_source`` is not
-        a multiple of ``per_group`` (the groups would not be uniform).
+        If either argument is not positive, or ``n_source`` is not a multiple of
+        ``per_group``.
     """
     if n_source < 1 or per_group < 1:
         raise ValueError("n_source and per_group must be positive integers")
@@ -176,13 +170,10 @@ def generate_reconfig_header(
         raise ValueError("rec_header has no SpikeConfiguration element")
 
     source_by_id = {ntrode.attrib["id"]: ntrode for ntrode in spike_config}
+    groups = [[str(src_id) for src_id in group] for group in ntrode_groups]
 
-    # Validate that ntrode_groups is a clean partition of the source ntrodes.
-    # Assigning a source ntrode to two groups (or twice within a group) would
-    # place the same physical channels in two electrode groups, and leaving a
-    # source ntrode unassigned silently drops its channels -- both are almost
-    # always caller typos, so fail loudly rather than misbuild the probe map.
-    flat = [str(src_id) for group in ntrode_groups for src_id in group]
+    # ntrode_groups must partition the source ntrodes (see Raises).
+    flat = [src_id for group in groups for src_id in group]
     missing = [src_id for src_id in dict.fromkeys(flat) if src_id not in source_by_id]
     if missing:
         raise KeyError(
@@ -206,50 +197,29 @@ def generate_reconfig_header(
             "Assign each one to a group."
         )
 
-    # Map each source ntrode id -> (merged ntrode id, channel offset within the
-    # merged ntrode). An ntrode reference (refNTrodeID/refChan) points at a source
-    # ntrode and a 1-based channel within it; after merging+renumbering it must be
-    # retargeted to the merged ntrode/channel that now holds that channel.
-    source_to_merged = {}
-    merged_ntrodes = []
-    # A single-ntrode group keeps its source id, so metadata keyed on the original
-    # ids still matches. Merged groups take, in order, the lowest positive ids no
-    # single-ntrode group keeps; when every group is merged that is 1..N.
-    kept_ids = {str(group[0]) for group in ntrode_groups if len(group) == 1}
+    # Output ids follow the numbering rule in the ntrode_groups docstring.
+    kept_ids = {group[0] for group in groups if len(group) == 1}
     free_ids = (str(i) for i in count(1) if str(i) not in kept_ids)
-    for group in ntrode_groups:
-        new_id = str(group[0]) if len(group) == 1 else next(free_ids)
-        # Base the merged ntrode on the first source ntrode so it keeps the
-        # group-level attributes (scaling, reference settings, ...).
-        merged = copy.deepcopy(source_by_id[str(group[0])])
-        merged.attrib["id"] = new_id
-        for channel in list(merged):
-            merged.remove(channel)
-        offset = 0
+    source_to_merged = {}  # source id -> (merged id, channel offset in merged)
+    merged_ntrodes = []
+    for group in groups:
+        new_id = group[0] if len(group) == 1 else next(free_ids)
+        # The merged ntrode keeps the first source ntrode's attributes.
+        first = source_by_id[group[0]]
+        merged = ElementTree.Element(first.tag, dict(first.attrib, id=new_id))
+        merged.text, merged.tail = first.text, first.tail
         for src_id in group:
-            source = source_by_id[str(src_id)]
-            source_to_merged[str(src_id)] = (new_id, offset)
-            for channel in source:
-                merged.append(copy.deepcopy(channel))
-            offset += len(source)
+            source_to_merged[src_id] = (new_id, len(merged))
+            merged.extend(source_by_id[src_id])
         merged_ntrodes.append(merged)
 
-    # Retarget each merged ntrode's reference (inherited from its first source
-    # ntrode) to the merged numbering. Leaving the source values would dangle --
-    # make_ref_electrode_map raises KeyError on a refNTrodeID absent from the
-    # reconfig metadata, or silently resolves to the wrong merged group when a
-    # stale source id happens to collide with a merged id.
-    for merged, group in zip(merged_ntrodes, ntrode_groups, strict=True):
+    # Retarget each inherited reference to the merged numbering (see docstring).
+    for merged, group in zip(merged_ntrodes, groups, strict=True):
         attrib = merged.attrib
         src_ref_id = attrib.get("refNTrodeID")
         if src_ref_id is not None and int(src_ref_id) <= 0:
-            # make_ref_electrode_map reads refNTrodeID <= 0 as "no reference";
-            # keep the reference attributes verbatim.
-            continue
+            continue  # "no reference": kept verbatim
         if "refNTrode" in attrib:
-            # refNTrode is a position in the workspace's ntrode order, with no
-            # documented base. Merging moves positions, so it cannot be retargeted
-            # without guessing.
             raise ValueError(
                 f"source ntrode {group[0]} stores its reference as the legacy "
                 f"refNTrode={attrib['refNTrode']} (a position in the ntrode "
@@ -267,24 +237,19 @@ def generate_reconfig_header(
             )
         new_ref_id, ref_offset = target
         ref_chan = attrib.get("refChan")
-        n_ref_channels = len(source_by_id[src_ref_id])
-        if ref_chan is not None and not 1 <= int(ref_chan) <= n_ref_channels:
-            # Shifting an out-of-range refChan by the merge offset would land on a
-            # neighbouring source ntrode's channel instead of failing.
-            raise ValueError(
-                f"source ntrode {group[0]} has refChan={ref_chan}, but its "
-                f"reference ntrode {src_ref_id} has only {n_ref_channels} "
-                "channels (refChan is 1-based)."
-            )
+        if ref_chan is not None:
+            # An out-of-range refChan would shift onto a neighbouring ntrode.
+            n_ref_channels = len(source_by_id[src_ref_id])
+            if not 1 <= int(ref_chan) <= n_ref_channels:
+                raise ValueError(
+                    f"source ntrode {group[0]} has refChan={ref_chan}, but its "
+                    f"reference ntrode {src_ref_id} has only {n_ref_channels} "
+                    "channels (refChan is 1-based)."
+                )
+            attrib["refChan"] = str(int(ref_chan) + ref_offset)
         attrib["refNTrodeID"] = new_ref_id
-        if "refChan" in attrib:
-            # refChan is 1-based within the referenced source ntrode; shift it by
-            # that ntrode's channel offset within its merged ntrode.
-            attrib["refChan"] = str(int(attrib["refChan"]) + ref_offset)
 
-    for ntrode in list(spike_config):
-        spike_config.remove(ntrode)
-    spike_config.extend(merged_ntrodes)
+    spike_config[:] = merged_ntrodes
     return new_header
 
 
@@ -311,13 +276,9 @@ def write_reconfig_trodesconf(
 
     Raises
     ------
-    ValueError
-        If the source header does not contain ``</Configuration>``, or for any
-        ``ValueError`` listed in :func:`generate_reconfig_header`. The message
-        starts with ``rec_header_path``.
-    KeyError
-        If an id in ``ntrode_groups`` is not present in the source header. The
-        message starts with ``rec_header_path``.
+    KeyError, ValueError
+        As :func:`generate_reconfig_header`, or ``ValueError`` if the source
+        header lacks ``</Configuration>``; messages start with ``rec_header_path``.
     """
     try:
         new_header = generate_reconfig_header(
