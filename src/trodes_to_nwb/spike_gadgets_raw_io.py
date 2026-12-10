@@ -28,15 +28,15 @@ BITS_PER_BYTE = 8
 TIMESTAMP_SIZE_BYTES = 4  # uint32
 SYSCLOCK_SIZE_BYTES = 8  # int64
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
+SYNC_BYTE = 0x55  # first byte of every valid packet
 EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
+TRODES_TIMESTAMP_PERIOD = 2**32  # the uint32 Trodes counter wraps here
 
 # Garbage-tail detection (#235). Some .rec files end in packets that are not data
 # (unclean shutdown or truncated write). These constants define a valid packet.
-SYNC_BYTE = 0x55  # first byte of every packet
-UINT32_PERIOD = 2**32  # the Trodes counter is a uint32 and wraps
 # A counter step is forward if it is less than half the uint32 period (serial-number
 # arithmetic), so a wrap (2**32 - 1 -> 0) is a step of one tick.
-UINT32_HALF_PERIOD = 2**31
+UINT32_HALF_PERIOD = TRODES_TIMESTAMP_PERIOD // 2
 NANOSECONDS_PER_DAY = 86_400 * 10**9
 # SysClock must lie within [creation - 1 day, creation + 30 days]. Lab files
 # (5,336 with SysClock) start 0.1 s to 1.7 h after systemTimeAtCreation and end
@@ -81,6 +81,25 @@ class GarbageTail:
     last_kept_trodes_timestamp: int
     last_kept_sysclock_ns: int | None
 
+    def describe_last_kept_packet(self) -> str:
+        """Describe the counter and SysClock of the last kept packet.
+
+        Returns
+        -------
+        str
+            "last kept packet: Trodes timestamp <t>, SysClock <ns> ns", or ending
+            in "SysClock not recorded" without SysClock.
+        """
+        sysclock = (
+            "not recorded"
+            if self.last_kept_sysclock_ns is None
+            else f"{self.last_kept_sysclock_ns} ns"
+        )
+        return (
+            f"last kept packet: Trodes timestamp {self.last_kept_trodes_timestamp}, "
+            f"SysClock {sysclock}"
+        )
+
 
 def _read_packet_fields(
     packets: np.ndarray,
@@ -110,12 +129,11 @@ def _read_packet_fields(
     sysclock : np.ndarray or None, shape (n_rows,)
         SysClock in Unix ns, or None if the file has no SysClock.
     """
-    block = packets[rows]
-    sync = np.asarray(block[:, 0])
+    # each field's bytes are contiguous within a packet, so .view works on the
+    # strided rows of a slice as well as on the copy made by fancy indexing
+    sync = np.asarray(packets[rows, 0])
     trodes_timestamp = (
-        np.ascontiguousarray(
-            block[:, timestamp_byte : timestamp_byte + TIMESTAMP_SIZE_BYTES]
-        )
+        packets[rows, timestamp_byte : timestamp_byte + TIMESTAMP_SIZE_BYTES]
         .view("<u4")
         .reshape(-1)
         .astype(np.int64)
@@ -123,13 +141,45 @@ def _read_packet_fields(
     sysclock = None
     if sysclock_byte:
         sysclock = (
-            np.ascontiguousarray(
-                block[:, sysclock_byte : sysclock_byte + SYSCLOCK_SIZE_BYTES]
-            )
+            packets[rows, sysclock_byte : sysclock_byte + SYSCLOCK_SIZE_BYTES]
             .view("<i8")
             .reshape(-1)
         )
     return sync, trodes_timestamp, sysclock
+
+
+def _is_forward_step(counter_step: np.ndarray) -> np.ndarray:
+    """Whether Trodes counter steps go forward: 1 to 2**31 - 1 ticks.
+
+    Parameters
+    ----------
+    counter_step : np.ndarray of int, shape (n,)
+        Steps of the Trodes counter, modulo 2**32.
+
+    Returns
+    -------
+    forward : np.ndarray of bool, shape (n,)
+    """
+    return (counter_step >= 1) & (counter_step < UINT32_HALF_PERIOD)
+
+
+def _in_sysclock_bounds(
+    sysclock: np.ndarray, sysclock_bounds_ns: tuple[int, int]
+) -> np.ndarray:
+    """Whether each SysClock value lies within inclusive bounds.
+
+    Parameters
+    ----------
+    sysclock : np.ndarray, shape (n,)
+        SysClock values, Unix ns.
+    sysclock_bounds_ns : tuple of int
+        Inclusive (low, high) bounds, Unix ns.
+
+    Returns
+    -------
+    in_bounds : np.ndarray of bool, shape (n,)
+    """
+    return (sysclock >= sysclock_bounds_ns[0]) & (sysclock <= sysclock_bounds_ns[1])
 
 
 def _is_plausible_packet(
@@ -170,12 +220,10 @@ def _is_plausible_packet(
     plausible = sync == SYNC_BYTE
     ticks_beyond_packets = (
         trodes_timestamp - first_trodes_timestamp - packet_index
-    ) % UINT32_PERIOD
+    ) % TRODES_TIMESTAMP_PERIOD
     plausible &= ticks_beyond_packets < UINT32_HALF_PERIOD
     if sysclock is not None:
-        plausible &= (sysclock >= sysclock_bounds_ns[0]) & (
-            sysclock <= sysclock_bounds_ns[1]
-        )
+        plausible &= _in_sysclock_bounds(sysclock, sysclock_bounds_ns)
     return plausible
 
 
@@ -200,8 +248,7 @@ def _is_valid_step(
     valid : np.ndarray of bool, shape (n - 1,)
         Whether the step from packet i to packet i + 1 is valid.
     """
-    counter_step = np.diff(trodes_timestamp) % UINT32_PERIOD
-    valid = (counter_step >= 1) & (counter_step < UINT32_HALF_PERIOD)
+    valid = _is_forward_step(np.diff(trodes_timestamp) % TRODES_TIMESTAMP_PERIOD)
     if sysclock is not None:
         # garbage SysClock steps may overflow int64; such packets are implausible
         # and rejected by _is_plausible_packet
@@ -210,64 +257,7 @@ def _is_valid_step(
     return valid
 
 
-def _is_counter_restart(
-    sync: np.ndarray,
-    trodes_timestamp: np.ndarray,
-    sysclock: np.ndarray | None,
-    *,
-    sysclock_bounds_ns: tuple[int, int] | None,
-    min_run: int = MIN_VALID_RUN_PACKETS,
-) -> bool:
-    """Whether the packets after a backward step of the Trodes counter are data.
-
-    Trodes cannot reset the hardware counter, but the counter starts over when
-    acquisition is stopped and restarted, so data recorded after a restart, or
-    from a second recording joined to the first, follow a backward step. Unlike
-    garbage, they are well-formed: the first `min_run` packets after the step
-    have the sync byte 0x55 and a counter that advances 1 to 2**31 - 1 ticks per
-    packet (modulo 2**32), and, with SysClock, SysClock lies within
-    `sysclock_bounds_ns` and does not go backward, from the packet before the
-    step on. The SysClock test rejects old packets replayed after newer ones.
-
-    Parameters
-    ----------
-    sync : np.ndarray, shape (n,)
-        First byte of the packet before the step, then of the packets after it.
-    trodes_timestamp : np.ndarray, shape (n,)
-        Trodes counter of the same packets, int64.
-    sysclock : np.ndarray or None, shape (n,)
-        SysClock of the same packets, Unix ns; None without SysClock.
-    sysclock_bounds_ns : tuple of int or None
-        Inclusive (low, high) bounds on SysClock; None without SysClock.
-    min_run : int, optional
-        Number of well-formed packets required after the step.
-
-    Returns
-    -------
-    bool
-        True if the counter steps backward from the first packet to the second
-        and the `min_run` packets after the step are well-formed.
-    """
-    if len(trodes_timestamp) < min_run + 1:
-        return False
-    counter_step = np.diff(trodes_timestamp[: min_run + 1]) % UINT32_PERIOD
-    if counter_step[0] < UINT32_HALF_PERIOD:  # not a backward step
-        return False
-    if not (
-        np.all(sync[1 : min_run + 1] == SYNC_BYTE)
-        and np.all((counter_step[1:] >= 1) & (counter_step[1:] < UINT32_HALF_PERIOD))
-    ):
-        return False
-    if sysclock is None:
-        return True
-    sysclock = sysclock[: min_run + 1]
-    in_bounds = np.all(
-        (sysclock >= sysclock_bounds_ns[0]) & (sysclock <= sysclock_bounds_ns[1])
-    )
-    return bool(in_bounds and np.all(np.diff(sysclock) >= 0))
-
-
-def _last_valid_run_end(
+def _read_valid_links(
     packets: np.ndarray,
     start: int,
     stop: int,
@@ -276,12 +266,8 @@ def _last_valid_run_end(
     sysclock_byte: int | bool,
     first_trodes_timestamp: int,
     sysclock_bounds_ns: tuple[int, int] | None,
-    min_run: int,
-) -> int | None:
-    """Find the last packet in [start, stop) that ends a long enough valid run.
-
-    A run is a sequence of plausible packets joined by valid steps. It qualifies if
-    it has at least `min_run` packets, or if it starts at the file's first packet.
+) -> tuple[np.ndarray, np.ndarray]:
+    """Read packets [start, stop) and check which are joined to the one before.
 
     Parameters
     ----------
@@ -293,13 +279,14 @@ def _last_valid_run_end(
         See `_read_packet_fields`.
     first_trodes_timestamp, sysclock_bounds_ns
         See `_is_plausible_packet`.
-    min_run : int
-        Minimum run length, >= 2.
 
     Returns
     -------
-    run_end : int or None
-        Index in the file of the last packet of the run, or None if none qualifies.
+    plausible : np.ndarray of bool, shape (stop - start,)
+        See `_is_plausible_packet`.
+    linked : np.ndarray of bool, shape (stop - start - 1,)
+        Whether packets start + i and start + i + 1 are both plausible and joined
+        by a valid step (see `_is_valid_step`).
     """
     sync, trodes_timestamp, sysclock = _read_packet_fields(
         packets, slice(start, stop), timestamp_byte, sysclock_byte
@@ -312,25 +299,160 @@ def _last_valid_run_end(
         first_trodes_timestamp=first_trodes_timestamp,
         sysclock_bounds_ns=sysclock_bounds_ns,
     )
+    linked = plausible[1:] & plausible[:-1] & _is_valid_step(trodes_timestamp, sysclock)
+    return plausible, linked
+
+
+def _last_valid_run_end(
+    packets: np.ndarray,
+    start: int,
+    stop: int,
+    *,
+    timestamp_byte: int,
+    sysclock_byte: int | bool,
+    first_trodes_timestamp: int,
+    sysclock_bounds_ns: tuple[int, int] | None,
+) -> int | None:
+    """Find the last packet in [start, stop) that ends a long enough valid run.
+
+    A run is a sequence of plausible packets joined by valid steps. It qualifies if
+    it has at least `MIN_VALID_RUN_PACKETS` packets, or if it starts at the file's
+    first packet.
+
+    Parameters
+    ----------
+    packets : np.ndarray, shape (n_packets, packet_size)
+        The packets of the file as uint8.
+    start, stop : int
+        Packets to read.
+    timestamp_byte, sysclock_byte : int
+        See `_read_packet_fields`.
+    first_trodes_timestamp, sysclock_bounds_ns
+        See `_is_plausible_packet`.
+
+    Returns
+    -------
+    run_end : int or None
+        Index in the file of the last packet of the run, or None if none qualifies.
+    """
+    plausible, linked = _read_valid_links(
+        packets,
+        start,
+        stop,
+        timestamp_byte=timestamp_byte,
+        sysclock_byte=sysclock_byte,
+        first_trodes_timestamp=first_trodes_timestamp,
+        sysclock_bounds_ns=sysclock_bounds_ns,
+    )
     # continues[i]: packet start + i is valid and follows a valid packet
     continues = np.zeros(stop - start, dtype=bool)
-    continues[1:] = (
-        plausible[1:] & plausible[:-1] & _is_valid_step(trodes_timestamp, sysclock)
-    )
+    continues[1:] = linked
     if start == 0:
         continues[0] = plausible[0]  # the file's first packet starts a run
 
-    # A run of min_run packets ends at e if continues[e - min_run + 2 : e + 1] are
-    # all True; a run from the file's first packet qualifies at any length.
+    # A run of MIN_VALID_RUN_PACKETS packets ends at e if
+    # continues[e - MIN_VALID_RUN_PACKETS + 2 : e + 1] are all True; a run from the
+    # file's first packet qualifies at any length.
     n_breaks = np.concatenate(([0], np.cumsum(~continues)))
     run_end = np.arange(stop - start)
-    run_start = run_end - (min_run - 2)
+    run_start = run_end - (MIN_VALID_RUN_PACKETS - 2)
     # continues[0] is unknown when start > 0; a run from packet 0 may be short
     has_window = (run_start >= 1) | (start == 0)
     run_start = np.maximum(run_start, 0)
     qualifies = has_window & (n_breaks[run_end + 1] == n_breaks[run_start])
     (ends,) = np.nonzero(qualifies)
     return start + int(ends[-1]) if len(ends) else None
+
+
+def _scan_for_valid_end(
+    packets: np.ndarray,
+    *,
+    timestamp_byte: int,
+    sysclock_byte: int | bool,
+    first_trodes_timestamp: int,
+    sysclock_bounds_ns: tuple[int, int] | None,
+) -> int | None:
+    """Find the last packet of the file that ends a qualifying valid run.
+
+    Every run of `MIN_VALID_RUN_PACKETS` packets contains a packet whose index is a
+    multiple of `MIN_VALID_RUN_PACKETS`, so the scan reads only those packets,
+    backward from the end in growing blocks. Around each plausible one (a
+    candidate) it reads `MIN_VALID_RUN_PACKETS` packets on each side to find the
+    last qualifying run end (see `_last_valid_run_end`).
+
+    A candidate after the first packet with no valid step to either neighbour is
+    skipped after reading only those 3 packets. A run of 2 or more packets that
+    contains it would need one of those steps, so every run end its window can
+    hold comes before it: the packet just before it, ending a run of
+    `MIN_VALID_RUN_PACKETS` packets, or, if the window starts at packet 0, the end
+    of a shorter run from packet 0. Such a run contains the next candidate,
+    `MIN_VALID_RUN_PACKETS` packets earlier, whose window holds the same run ends,
+    so skipping does not change the result.
+
+    Parameters
+    ----------
+    packets : np.ndarray, shape (n_packets, packet_size)
+        The packets of the file as uint8.
+    timestamp_byte, sysclock_byte : int
+        See `_read_packet_fields`.
+    first_trodes_timestamp, sysclock_bounds_ns
+        See `_is_plausible_packet`.
+
+    Returns
+    -------
+    run_end : int or None
+        Index of the last packet of the last qualifying run, or None if the file
+        has none.
+    """
+    n_packets = packets.shape[0]
+    fields = dict(
+        timestamp_byte=timestamp_byte,
+        sysclock_byte=sysclock_byte,
+        first_trodes_timestamp=first_trodes_timestamp,
+        sysclock_bounds_ns=sysclock_bounds_ns,
+    )
+    sample = (n_packets - 1) // MIN_VALID_RUN_PACKETS * MIN_VALID_RUN_PACKETS
+    n_samples = 1
+    while sample >= 0:
+        samples = np.arange(
+            sample,
+            max(sample - n_samples * MIN_VALID_RUN_PACKETS, -1),
+            -MIN_VALID_RUN_PACKETS,
+        )
+        sync, trodes_timestamp, sysclock = _read_packet_fields(
+            packets, samples, timestamp_byte, sysclock_byte
+        )
+        candidates = samples[
+            _is_plausible_packet(
+                samples,
+                sync,
+                trodes_timestamp,
+                sysclock,
+                first_trodes_timestamp=first_trodes_timestamp,
+                sysclock_bounds_ns=sysclock_bounds_ns,
+            )
+        ]
+        for candidate in candidates.tolist():
+            if candidate > 0:
+                _, linked = _read_valid_links(
+                    packets,
+                    candidate - 1,
+                    min(candidate + 2, n_packets),
+                    **fields,
+                )
+                if not linked.any():
+                    continue
+            run_end = _last_valid_run_end(
+                packets,
+                max(candidate - MIN_VALID_RUN_PACKETS, 0),
+                min(candidate + MIN_VALID_RUN_PACKETS, n_packets),
+                **fields,
+            )
+            if run_end is not None:
+                return run_end
+        sample = int(samples[-1]) - MIN_VALID_RUN_PACKETS
+        n_samples = min(2 * n_samples, MAX_TAIL_SCAN_SAMPLES)
+    return None
 
 
 def _raise_if_counter_restart(
@@ -341,11 +463,20 @@ def _raise_if_counter_restart(
     sysclock_byte: int | bool,
     sysclock_bounds_ns: tuple[int, int] | None,
     filename: str,
-    min_run: int,
 ) -> None:
     """Raise if the packets after a garbage-tail cut are data on a restarted counter.
 
-    Reads the packet before the cut and the `min_run` packets after it.
+    Trodes cannot reset the hardware counter, but the counter starts over when
+    acquisition is stopped and restarted, so data recorded after a restart, or
+    from a second recording joined to the first, follow a backward step. Unlike
+    garbage, they are well-formed: the first `MIN_VALID_RUN_PACKETS` packets after
+    the step have the sync byte 0x55 and a counter that advances 1 to 2**31 - 1
+    ticks per packet (modulo 2**32), and, with SysClock, SysClock lies within
+    `sysclock_bounds_ns` and does not go backward, from the packet before the
+    step on. The SysClock test rejects old packets replayed after newer ones.
+
+    Reads the packet before the cut and the `MIN_VALID_RUN_PACKETS` packets after
+    it.
 
     Parameters
     ----------
@@ -356,37 +487,54 @@ def _raise_if_counter_restart(
     timestamp_byte, sysclock_byte : int
         See `_read_packet_fields`.
     sysclock_bounds_ns : tuple of int or None
-        See `_is_counter_restart`.
+        Inclusive (low, high) bounds on SysClock; None without SysClock.
     filename : str
         Name of the file, for the error message.
-    min_run : int
-        Number of well-formed packets after the cut that make it a restart.
 
     Raises
     ------
     ValueError
-        If `_is_counter_restart` holds for the packets from `n_valid - 1` on.
+        If the counter steps backward from packet `n_valid - 1` to `n_valid` and
+        the `MIN_VALID_RUN_PACKETS` packets from `n_valid` on are well-formed.
     """
     sync, trodes_timestamp, sysclock = _read_packet_fields(
-        packets, slice(n_valid - 1, n_valid + min_run), timestamp_byte, sysclock_byte
+        packets,
+        slice(n_valid - 1, n_valid + MIN_VALID_RUN_PACKETS),
+        timestamp_byte,
+        sysclock_byte,
     )
-    if _is_counter_restart(
-        sync,
-        trodes_timestamp,
-        sysclock,
-        sysclock_bounds_ns=sysclock_bounds_ns,
-        min_run=min_run,
-    ):
+    if len(trodes_timestamp) < MIN_VALID_RUN_PACKETS + 1:
+        return
+    counter_step = np.diff(trodes_timestamp) % TRODES_TIMESTAMP_PERIOD
+    if counter_step[0] < UINT32_HALF_PERIOD:  # not a backward step
+        return
+    well_formed = np.all(sync[1:] == SYNC_BYTE) and np.all(
+        _is_forward_step(counter_step[1:])
+    )
+    if well_formed and sysclock is not None:
+        well_formed = np.all(_in_sysclock_bounds(sysclock, sysclock_bounds_ns)) and (
+            np.all(np.diff(sysclock) >= 0)
+        )
+    if well_formed:
         raise ValueError(
             f"{filename}: the Trodes counter steps back from {trodes_timestamp[0]} "
             f"to {trodes_timestamp[1]} at packet {n_valid} (counted from 0), and "
-            f"the first {min_run} of the {packets.shape[0] - n_valid} packets from "
-            "there to the end of the file are well-formed. This "
+            f"the first {MIN_VALID_RUN_PACKETS} of the {packets.shape[0] - n_valid} "
+            "packets from there to the end of the file are well-formed. This "
             "looks like a counter restart (acquisition restarted while the file "
             "was open, or two recordings joined into one file), not garbage, so "
             "the converter will not cut it as a garbage tail. Inspect the file "
             "before converting it."
         )
+
+
+def _too_much_garbage_error(filename: str, n_packets: int) -> ValueError:
+    """The error for a file whose invalid data is not a short garbage tail."""
+    return ValueError(
+        f"{filename}: no run of {MIN_VALID_RUN_PACKETS} valid packets in the last "
+        f"{MAX_GARBAGE_TAIL_FRACTION:.0%} of its {n_packets} packets, so the invalid "
+        "data is not a garbage tail. Inspect the file before converting it."
+    )
 
 
 def find_valid_packet_count(
@@ -396,19 +544,16 @@ def find_valid_packet_count(
     sysclock_byte: int | bool,
     system_time_at_creation_ms: int,
     filename: str,
-    min_run: int = MIN_VALID_RUN_PACKETS,
-    max_garbage_fraction: float = MAX_GARBAGE_TAIL_FRACTION,
 ) -> int:
     """Count the packets of a .rec file that come before a garbage tail.
 
     Scans backward from the end of the file for the last packet that ends a run of
-    at least `min_run` valid packets (see `_is_plausible_packet` and
-    `_is_valid_step`). Every such run contains a packet whose index is a multiple of
-    `min_run`, so the scan first reads only those packets, in blocks, and reads the
-    packets around a plausible one to measure its run. A clean file costs about
-    2 * `min_run` packets of reads, whatever its size. Before cutting, it reads the
-    `min_run` packets after the cut: if they are well-formed data on a restarted
-    counter (see `_is_counter_restart`), they are not garbage, and it raises.
+    at least `MIN_VALID_RUN_PACKETS` valid packets (see `_is_plausible_packet`,
+    `_is_valid_step` and `_scan_for_valid_end`). A clean file costs about
+    2 * `MIN_VALID_RUN_PACKETS` packets of reads, whatever its size. Before
+    cutting, it reads the `MIN_VALID_RUN_PACKETS` packets after the cut: if they
+    are well-formed data on a restarted counter (see `_raise_if_counter_restart`),
+    they are not garbage, and it raises.
 
     Parameters
     ----------
@@ -422,10 +567,6 @@ def find_valid_packet_count(
         Header systemTimeAtCreation, Unix ms.
     filename : str
         Name of the file, for error messages.
-    min_run : int, optional
-        Minimum number of consecutive valid packets that ends the valid data.
-    max_garbage_fraction : float, optional
-        Largest fraction of the file that may be cut.
 
     Returns
     -------
@@ -435,9 +576,9 @@ def find_valid_packet_count(
     Raises
     ------
     ValueError
-        If cutting the garbage would remove more than `max_garbage_fraction` of the
-        file, if no valid run is found, or if the packets after the cut are data on
-        a restarted counter.
+        If no valid run is found, if the packets after the cut are data on a
+        restarted counter, or if cutting the garbage would remove more than
+        `MAX_GARBAGE_TAIL_FRACTION` of the file.
     """
     n_packets = packets.shape[0]
     if n_packets == 0:
@@ -452,61 +593,31 @@ def find_valid_packet_count(
             creation_ns - SYSCLOCK_MAX_NS_BEFORE_CREATION,
             creation_ns + SYSCLOCK_MAX_NS_AFTER_CREATION,
         )
-    min_kept = n_packets - int(max_garbage_fraction * n_packets)
-    too_much_cut = ValueError(
-        f"{filename}: no run of {min_run} valid packets in the last "
-        f"{max_garbage_fraction:.0%} of its {n_packets} packets, so the invalid "
-        "data is not a garbage tail. Inspect the file before converting it."
-    )
 
-    sample = (n_packets - 1) // min_run * min_run
-    n_samples = 1
-    # scan past min_kept, so that a counter restart that would cut too much is
-    # found and reported as one
-    while sample >= 0:
-        samples = np.arange(sample, max(sample - n_samples * min_run, -1), -min_run)
-        sync, trodes_timestamp, sysclock = _read_packet_fields(
-            packets, samples, timestamp_byte, sysclock_byte
+    # the scan goes past the MAX_GARBAGE_TAIL_FRACTION limit, so that a counter
+    # restart that would cut too much is found and reported as one
+    run_end = _scan_for_valid_end(
+        packets,
+        timestamp_byte=timestamp_byte,
+        sysclock_byte=sysclock_byte,
+        first_trodes_timestamp=first_trodes_timestamp,
+        sysclock_bounds_ns=sysclock_bounds_ns,
+    )
+    if run_end is None:
+        raise _too_much_garbage_error(filename, n_packets)
+    n_valid = run_end + 1
+    if n_valid < n_packets:
+        _raise_if_counter_restart(
+            packets,
+            n_valid,
+            timestamp_byte=timestamp_byte,
+            sysclock_byte=sysclock_byte,
+            sysclock_bounds_ns=sysclock_bounds_ns,
+            filename=filename,
         )
-        candidates = samples[
-            _is_plausible_packet(
-                samples,
-                sync,
-                trodes_timestamp,
-                sysclock,
-                first_trodes_timestamp=first_trodes_timestamp,
-                sysclock_bounds_ns=sysclock_bounds_ns,
-            )
-        ]
-        for candidate in candidates:
-            run_end = _last_valid_run_end(
-                packets,
-                max(int(candidate) - min_run, 0),
-                min(int(candidate) + min_run, n_packets),
-                timestamp_byte=timestamp_byte,
-                sysclock_byte=sysclock_byte,
-                first_trodes_timestamp=first_trodes_timestamp,
-                sysclock_bounds_ns=sysclock_bounds_ns,
-                min_run=min_run,
-            )
-            if run_end is not None:
-                n_valid = run_end + 1
-                if n_valid < n_packets:
-                    _raise_if_counter_restart(
-                        packets,
-                        n_valid,
-                        timestamp_byte=timestamp_byte,
-                        sysclock_byte=sysclock_byte,
-                        sysclock_bounds_ns=sysclock_bounds_ns,
-                        filename=filename,
-                        min_run=min_run,
-                    )
-                if n_valid < min_kept:
-                    raise too_much_cut
-                return n_valid
-        sample = int(samples[-1]) - min_run
-        n_samples = min(2 * n_samples, MAX_TAIL_SCAN_SAMPLES)
-    raise too_much_cut
+    if n_valid < n_packets - int(MAX_GARBAGE_TAIL_FRACTION * n_packets):
+        raise _too_much_garbage_error(filename, n_packets)
+    return n_valid
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -724,32 +835,28 @@ class SpikeGadgetsRawIO(BaseRawIO):
         )
         if num_valid_packet < num_packet:
             self._raw_memmap = self._raw_memmap[:num_valid_packet]
-            last_sysclock = (
-                int(self.get_sys_clock(num_valid_packet - 1, num_valid_packet)[0])
-                if self.sysClock_byte
-                else None
-            )
-            last_timestamp = int(
-                self._raw_memmap[
-                    num_valid_packet - 1,
-                    self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES,
-                ].view("<u4")[0]
+            _, last_timestamp, last_sysclock = _read_packet_fields(
+                self._raw_memmap,
+                slice(num_valid_packet - 1, num_valid_packet),
+                self._timestamp_byte,
+                self.sysClock_byte,
             )
             self.garbage_tail = GarbageTail(
                 n_packets_in_file=num_packet,
                 n_packets_kept=num_valid_packet,
-                last_kept_trodes_timestamp=last_timestamp,
-                last_kept_sysclock_ns=last_sysclock,
+                last_kept_trodes_timestamp=int(last_timestamp[0]),
+                last_kept_sysclock_ns=(
+                    None if last_sysclock is None else int(last_sysclock[0])
+                ),
             )
             logging.getLogger("convert").warning(
                 "%s ends in %d garbage packets; keeping the first %d of %d packets "
-                "(last kept packet: Trodes timestamp %d, SysClock %s ns).",
+                "(%s).",
                 self.filename,
                 num_packet - num_valid_packet,
                 num_valid_packet,
                 num_packet,
-                last_timestamp,
-                last_sysclock,
+                self.garbage_tail.describe_last_kept_packet(),
             )
 
         # create signal channels - parallel lists

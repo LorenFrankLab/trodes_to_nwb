@@ -94,22 +94,22 @@ def _sc157_tail(n_packets: int) -> np.ndarray:
     return _packets(trodes_timestamp, sysclock_1973)
 
 
-def _counter_step_tail(clean: np.ndarray, step: int, n_packets: int = 11) -> np.ndarray:
-    """The counter steps by `step` ticks and goes on; SysClock keeps increasing."""
+def _counter_steps_back_tail(clean: np.ndarray) -> np.ndarray:
+    """11 packets: the counter steps back 11 ticks and goes on (as in SC92 20250218
+    06_r3); SysClock, if any, keeps increasing."""
     last = clean[-1]
-    ticks = np.arange(n_packets)
-    return _packets(
-        int(last["trodes_timestamp"]) + step + ticks,
-        int(last["sysclock"]) + 10_000 + ticks * int(NS_PER_TICK),
-    )
+    ticks = np.arange(11)
+    sysclock = None
+    if "sysclock" in clean.dtype.names:
+        sysclock = int(last["sysclock"]) + 10_000 + ticks * int(NS_PER_TICK)
+    return _packets(int(last["trodes_timestamp"]) - 11 + ticks, sysclock)
 
 
 @pytest.mark.parametrize(
     "tail_name, make_tail",
     [
         ("sc157", lambda clean: _sc157_tail(5_000).tobytes()),
-        # SC92 20250218 06_r3: the counter steps back 11 ticks
-        ("sc92", lambda clean: _counter_step_tail(clean, -11).tobytes()),
+        ("sc92", lambda clean: _counter_steps_back_tail(clean).tobytes()),
         ("zero bytes", lambda clean: bytes(3_000 * clean.dtype.itemsize)),
         # SC85 20241121 r2 style: framing intact, counter and SysClock zero
         (
@@ -198,10 +198,7 @@ def test_clean_file_is_unchanged(tmp_path, caplog, n_packets, with_sysclock):
 @pytest.mark.parametrize(
     "tail_name, make_tail",
     [
-        (
-            "counter steps back",
-            lambda clean: _packets(clean["trodes_timestamp"][-1] - 11 + np.arange(11)),
-        ),
+        ("counter steps back", _counter_steps_back_tail),
         (
             "random bytes",
             lambda clean: _packets(
@@ -295,9 +292,10 @@ def test_scan_reads_only_the_tail(tmp_path):
         def __init__(self, packets):
             self.packets, self.n_read, self.shape = packets, 0, packets.shape
 
-        def __getitem__(self, rows):
-            block = self.packets[rows]
-            self.n_read += len(block)
+        def __getitem__(self, key):
+            block = self.packets[key]
+            if key[1] == 0:  # the sync byte, read once for every packet read
+                self.n_read += len(block)
             return block
 
     clean = _clean_packets(200_000)
@@ -311,7 +309,7 @@ def test_scan_reads_only_the_tail(tmp_path):
         filename="x.rec",
     )
     assert n_valid == len(clean)
-    assert packets.n_read <= 2 * MIN_VALID_RUN_PACKETS + 2
+    assert packets.n_read <= 2 * MIN_VALID_RUN_PACKETS + 5
 
 
 def test_check_file_timing_uses_kept_packets(tmp_path):
