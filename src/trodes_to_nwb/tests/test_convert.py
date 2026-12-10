@@ -345,13 +345,6 @@ def test_convert_full_with_inspector_error(mocker, tmp_path):
     report = output_report_path.read_text()
     assert "Importance.CRITICAL: check_subject_exists" in report
 
-    # Escape hatch: strict=False writes the file anyway (previous behavior), and
-    # needs no overwrite=True because the strict failure wrote no .nwb.
-    convert_sample(output_dir, **conversion, strict=False)
-    assert output_file_path.exists()
-    # The successful write removes the stale .invalid from the failed run.
-    assert not invalid_file_path.exists()
-
 
 def check_module_entries(test, reference):
     todo = [

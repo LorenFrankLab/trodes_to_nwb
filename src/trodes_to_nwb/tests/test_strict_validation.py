@@ -126,6 +126,21 @@ def test_strict_false_writes_file_with_blocking_problem(tmp_path):
     assert str(output_path) in report
 
 
+def test_strict_false_rerun_replaces_stale_invalid_file(tmp_path):
+    # After a strict failure, rerunning with strict=False needs no overwrite=True
+    # (no .nwb was written), and the successful write removes the stale .invalid.
+    invalid_path = tmp_path / f"{_NAME}.invalid"
+    with pytest.raises(ValueError):
+        _write(_nwbfile(subject=False), tmp_path, strict=True)
+    assert invalid_path.exists()
+
+    output_path = _write(_nwbfile(subject=False), tmp_path, strict=False)
+
+    assert output_path.exists()
+    assert not invalid_path.exists()
+    assert_no_partial_files(tmp_path)
+
+
 def test_console_summary_matches_failure_decision(tmp_path, capsys):
     # An absolute external_file path is a BEST_PRACTICE_VIOLATION only. It must
     # neither fail strict nor be counted as a blocking problem on the console.
