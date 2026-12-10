@@ -1,13 +1,13 @@
-import functools
+import gc
 import os
 import shutil
+import weakref
 from pathlib import Path
 from unittest.mock import patch
 
-import cloudpickle
 import numpy as np
-import pandas as pd
 import pytest
+from distributed import Client
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
@@ -20,7 +20,7 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, session_file_info
 
 MICROVOLTS_PER_VOLT = 1e6
 
@@ -60,26 +60,10 @@ def test_get_included_device_metadata_paths():
 
 
 def test_get_included_device_metadata_paths_returns_reusable_list():
-    # Must be a list, not the rglob generator: it is reused across sessions and
-    # pickled for dask workers (issue #141).
+    # A list, not the rglob generator: it is reused across sessions (#141).
     paths = get_included_device_metadata_paths()
     assert isinstance(paths, list)
     assert len(list(paths)) == len(paths)  # not exhausted by a first iteration
-
-
-def test_convert_session_partial_serializes_with_cloudpickle():
-    # The #141 cause was that the per-session function was a *closure* inside
-    # create_nwbs, which recent distributed cannot deterministically hash.
-    # _convert_session is module-level, so the partial that binds the config
-    # serializes cleanly with cloudpickle (the serializer dask actually uses).
-    # Serialization alone is a weak proxy (closures also survive cloudpickle);
-    # the real guard is the parallel-path test below.
-    func = functools.partial(
-        _convert_session, output_dir="/tmp", device_metadata_paths=[]
-    )
-    restored = cloudpickle.loads(cloudpickle.dumps(func))
-    assert restored.func is _convert_session
-    assert restored.keywords["output_dir"] == "/tmp"
 
 
 def test_convert_session_reports_success_and_failure(mocker):
@@ -97,132 +81,101 @@ def test_convert_session_reports_success_and_failure(mocker):
     assert result == (("20230101", "rat"), error)
 
 
-def test_create_nwbs_aggregates_session_failures(mocker, tmp_path):
-    # Two sessions, both fail: create_nwbs must not silently succeed (parallel)
-    # or abort on the first (serial) -- it collects every failure and raises one
-    # summary (issue #141).
-    file_info = pd.DataFrame(
-        {
-            "date": [20230101, 20230102],
-            "animal": ["rat", "rat"],
-            "epoch": [1, 1],
-            "tag": ["a1", "a1"],
-            "tag_index": [1, 1],
-            "file_extension": [".rec", ".rec"],
-            "full_path": ["a.rec", "b.rec"],
-        }
-    )
-    mocker.patch("trodes_to_nwb.convert.get_file_info", return_value=file_info)
-    mocker.patch("trodes_to_nwb.convert._create_nwb", side_effect=RuntimeError("boom"))
-
-    with pytest.raises(RuntimeError, match="2 of 2 session.* failed to convert"):
-        create_nwbs(tmp_path, output_dir=str(tmp_path), device_metadata_paths=[])
+class _Large:
+    """Stands in for a session's large state (rec iterator, timestamps)."""
 
 
-class _FakeFuture:
-    """A dask-Future stand-in: .result() returns a value or re-raises."""
+def test_convert_session_failure_releases_session_frames(mocker):
+    # A failed session's returned exception must not keep the conversion frames
+    # (and their large locals) alive until the batch ends -- including through a
+    # chained cause.
+    refs = []
 
-    def __init__(self, value=None, exc=None):
-        self._value = value
-        self._exc = exc
+    def failing_create_nwb(session, session_df, **kwargs):
+        large = _Large()
+        refs.append(weakref.ref(large))
+        try:
+            raise KeyError("missing probe")
+        except KeyError as err:
+            raise ValueError("bad metadata") from err
 
-    def result(self):
-        if self._exc is not None:
-            raise self._exc
-        return self._value
+    mocker.patch("trodes_to_nwb.convert._create_nwb", side_effect=failing_create_nwb)
+    # pytest's log capture keeps each LogRecord (and its traceback); a mock
+    # logger leaves the returned exception as the only possible holder.
+    logger = mocker.patch("trodes_to_nwb.convert.logger")
+    _, error = _convert_session((("20230101", "rat"), MagicMock()), output_dir="/tmp")
+    gc.collect()
 
-
-class _FakeClient:
-    """Synchronous stand-in for dask's Client so the n_workers>1 branch runs
-    deterministically (no real cluster). map() runs the function inline; a task
-    that raises becomes a future that re-raises on .result() (a hard worker
-    death)."""
-
-    def __init__(self, *args, **kwargs):
-        self.closed = False
-
-    def map(self, func, iterable):
-        futures = []
-        for item in iterable:
-            try:
-                futures.append(_FakeFuture(value=func(item)))
-            except Exception as e:
-                futures.append(_FakeFuture(exc=e))
-        return futures
-
-    def close(self):
-        self.closed = True
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
-        return False
+    logger.exception.assert_called_once()
+    assert isinstance(error, ValueError)
+    assert error.__traceback__ is None
+    assert error.__cause__.__traceback__ is None
+    assert refs[0]() is None
 
 
-def _session_file_info(dates):
-    n = len(dates)
-    return pd.DataFrame(
-        {
-            "date": list(dates),
-            "animal": ["rat"] * n,
-            "epoch": [1] * n,
-            "tag": ["a1"] * n,
-            "tag_index": [1] * n,
-            "file_extension": [".rec"] * n,
-            "full_path": [f"{d}.rec" for d in dates],
-        }
-    )
+@pytest.fixture
+def local_dask_clients(mocker):
+    """Make create_nwbs start a real in-process dask Client (one worker thread).
 
+    The n_workers > 1 path then goes through dask's real task tokenization
+    without spawning worker processes. Returns the list of clients created.
+    """
+    clients = []
 
-def test_create_nwbs_parallel_path_aggregates_and_closes(mocker, tmp_path):
-    # The n_workers>1 branch (the literal #141 bug) run via a synchronous fake
-    # Client: failures must aggregate (not be swallowed) and the client must be
-    # closed.
-    created = []
-
-    def make_client(*a, **k):
-        client = _FakeClient(*a, **k)
-        created.append(client)
+    def make_client(*args, **kwargs):
+        client = Client(
+            processes=False, n_workers=1, threads_per_worker=1, dashboard_address=None
+        )
+        clients.append(client)
         return client
 
+    mocker.patch("trodes_to_nwb.convert.Client", make_client)
+    return clients
+
+
+@pytest.mark.parametrize("n_workers", [1, 2])
+def test_create_nwbs_aggregates_session_failures(
+    mocker, tmp_path, local_dask_clients, n_workers
+):
+    # Two sessions, both fail: create_nwbs must not silently succeed (parallel)
+    # or abort on the first (serial) -- it collects every failure and raises one
+    # summary. The parallel path's client must be closed afterwards.
     mocker.patch(
         "trodes_to_nwb.convert.get_file_info",
-        return_value=_session_file_info([20230101, 20230102]),
+        return_value=session_file_info([20230101, 20230102]),
     )
-    mocker.patch("trodes_to_nwb.convert.Client", make_client)
     mocker.patch("trodes_to_nwb.convert._create_nwb", side_effect=RuntimeError("boom"))
 
     with pytest.raises(RuntimeError, match="2 of 2 session.* failed to convert"):
         create_nwbs(
-            tmp_path, output_dir=str(tmp_path), device_metadata_paths=[], n_workers=2
+            tmp_path,
+            output_dir=str(tmp_path),
+            device_metadata_paths=[],
+            n_workers=n_workers,
         )
 
-    assert created and created[0].closed is True  # client/cluster torn down
+    expected_clients = ["closed"] if n_workers > 1 else []
+    assert [client.status for client in local_dask_clients] == expected_clients
+
+
+def _convert_or_die(session_item, **kwargs):
+    """_convert_session whose task raises for 20230102, as when a worker dies."""
+    if session_item[0][0] == 20230102:  # date is an int from get_file_info
+        raise RuntimeError("KilledWorker")
+    return _convert_session(session_item, **kwargs)
 
 
 def test_create_nwbs_parallel_surfaces_worker_death_with_other_failures(
-    mocker, tmp_path
+    mocker, tmp_path, local_dask_clients
 ):
     # A worker that dies hard makes future.result() raise; that session must still
-    # become a failure entry, and must NOT discard the other session's failure
-    # (silent-failure review C1).
+    # become a failure entry, and must NOT discard the other session's failure.
     mocker.patch(
         "trodes_to_nwb.convert.get_file_info",
-        return_value=_session_file_info([20230101, 20230102]),
+        return_value=session_file_info([20230101, 20230102]),
     )
-    mocker.patch("trodes_to_nwb.convert.Client", _FakeClient)
-
-    def convert_side_effect(session_item, **kwargs):
-        session = session_item[0]
-        if session[0] == 20230102:  # date is an int from get_file_info
-            raise RuntimeError("KilledWorker")  # hard death: escapes the task
-        return (session, RuntimeError("boom"))  # ordinary failure, returned
-
-    mocker.patch(
-        "trodes_to_nwb.convert._convert_session", side_effect=convert_side_effect
-    )
+    mocker.patch("trodes_to_nwb.convert._convert_session", _convert_or_die)
+    mocker.patch("trodes_to_nwb.convert._create_nwb", side_effect=RuntimeError("boom"))
 
     with pytest.raises(RuntimeError) as excinfo:
         create_nwbs(
@@ -230,16 +183,19 @@ def test_create_nwbs_parallel_surfaces_worker_death_with_other_failures(
         )
     message = str(excinfo.value)
     assert "2 of 2 session" in message
-    assert "20230101" in message  # ordinary failure NOT lost
-    assert "worker died" in message  # hard death surfaced as a failure
+    assert "(20230101, 'rat'): RuntimeError: boom" in message  # NOT lost
+    assert "(20230102, 'rat'): RuntimeError: KilledWorker" in message  # surfaced
 
 
-def test_create_nwbs_reports_only_failed_sessions(mocker, tmp_path):
+@pytest.mark.parametrize("n_workers", [1, 2])
+def test_create_nwbs_reports_only_failed_sessions(
+    mocker, tmp_path, local_dask_clients, n_workers
+):
     # Partial batch: only the failed session is named, and the success count is
     # reported so a caller knows the rest were written.
     mocker.patch(
         "trodes_to_nwb.convert.get_file_info",
-        return_value=_session_file_info([20230101, 20230102, 20230103]),
+        return_value=session_file_info([20230101, 20230102, 20230103]),
     )
 
     def create_side_effect(session, session_df, **kwargs):
@@ -250,7 +206,12 @@ def test_create_nwbs_reports_only_failed_sessions(mocker, tmp_path):
     mocker.patch("trodes_to_nwb.convert._create_nwb", side_effect=create_side_effect)
 
     with pytest.raises(RuntimeError) as excinfo:
-        create_nwbs(tmp_path, output_dir=str(tmp_path), device_metadata_paths=[])
+        create_nwbs(
+            tmp_path,
+            output_dir=str(tmp_path),
+            device_metadata_paths=[],
+            n_workers=n_workers,
+        )
     message = str(excinfo.value)
     assert "1 of 3 session" in message
     assert "2 succeeded" in message
@@ -260,16 +221,15 @@ def test_create_nwbs_reports_only_failed_sessions(mocker, tmp_path):
 
 @pytest.mark.parametrize("n_workers", [1, 2])
 def test_create_nwbs_failure_keeps_message_and_chains_cause(
-    mocker, tmp_path, n_workers
+    mocker, tmp_path, local_dask_clients, n_workers
 ):
     # The summary must carry each failure's message (which names the offending
     # file), not a repr that can hide it, and chain the first failure so its type
-    # and traceback stay reachable from the raised RuntimeError.
+    # stays reachable from the raised RuntimeError.
     mocker.patch(
         "trodes_to_nwb.convert.get_file_info",
-        return_value=_session_file_info([20230101]),
+        return_value=session_file_info([20230101]),
     )
-    mocker.patch("trodes_to_nwb.convert.Client", _FakeClient)
     error = ValueError("bad probe yaml: /data/probe.yml, line 3")
     mocker.patch("trodes_to_nwb.convert._create_nwb", side_effect=error)
 
@@ -284,24 +244,30 @@ def test_create_nwbs_failure_keeps_message_and_chains_cause(
     assert excinfo.value.__cause__ is error
 
 
-def test_create_nwbs_reuses_metadata_paths_across_sessions(mocker, tmp_path):
-    # A generator passed as device_metadata_paths must not be exhausted after the
-    # first session -- it is materialized to a list so session 2+ still gets the
-    # full set (#141).
+@pytest.mark.parametrize("n_workers", [1, 2])
+def test_create_nwbs_accepts_metadata_paths_generator(
+    mocker, tmp_path, local_dask_clients, n_workers
+):
+    # Regression for #141: a generator of device metadata paths (what
+    # Path.rglob returns) must reach every session in full -- serially it was
+    # exhausted after the first session, and with n_workers > 1 dask could not
+    # tokenize it, so no session converted.
     mocker.patch(
         "trodes_to_nwb.convert.get_file_info",
-        return_value=_session_file_info([20230101, 20230102]),
+        return_value=session_file_info([20230101, 20230102]),
     )
     spy = mocker.patch("trodes_to_nwb.convert._create_nwb", return_value=None)
     paths_generator = (Path(p) for p in ["x.yml", "y.yml"])
 
     create_nwbs(
-        tmp_path, output_dir=str(tmp_path), device_metadata_paths=paths_generator
+        tmp_path,
+        output_dir=str(tmp_path),
+        device_metadata_paths=paths_generator,
+        n_workers=n_workers,
     )
 
     seen = [call.kwargs["device_metadata_paths"] for call in spy.call_args_list]
-    assert len(seen) == 2
-    assert all(len(paths) == 2 for paths in seen)  # 2nd session not exhausted
+    assert seen == [[Path("x.yml"), Path("y.yml")]] * 2
 
 
 def test_convert_full():
