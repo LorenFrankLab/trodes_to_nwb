@@ -119,8 +119,8 @@ Each epoch's `.stateScriptLog` is parsed into one table, `nwbfile.processing["be
 | --- | --- |
 | `epoch` | epoch number of the log |
 | `line_num` | 1-based line number in the log |
-| `trodes_timestamp` | time written in the log: integer milliseconds on the Trodes hardware clock |
-| `trodes_timestamp_sec` | `trodes_timestamp / 1000` |
+| `trodes_timestamp` | time written in the log: the Trodes hardware counter / 30, whatever the sampling rate (true milliseconds only at 30 kHz) |
+| `trodes_timestamp_sec` | `trodes_timestamp / 1000` (true seconds only at 30 kHz; at 20 kHz they run 1.5x slow). Use `timestamp_sync` for event times |
 | `timestamp_sync` | event time in the NWB timebase (seconds, same as the ephys and DIO timestamps) |
 | `type` | line format: `ts_int_int` (`<ms> <int> <int>`, DIO input/output state bitmasks), `ts_str_int` (`<ms> <word> <int>`, e.g. `UP 2`), `ts_str_equals_int` (`<ms> <name> = <int>`), `ts_str` (`<ms> <text...>`) |
 | `text`, `value` | label and integer value of `ts_str_int` / `ts_str_equals_int` lines (`text` only for `ts_str`) |
