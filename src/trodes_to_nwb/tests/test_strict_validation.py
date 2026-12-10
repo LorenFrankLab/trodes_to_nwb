@@ -104,6 +104,7 @@ def test_strict_failure_keeps_invalid_file_and_lists_problems(tmp_path):
     assert "CRITICAL check_subject_exists at /" in message
     assert "Subject is missing." in message
     assert str(invalid_path) in message
+    assert f"rename {invalid_path} to {output_path} (no reconversion" in message
     assert "strict=False" in message
     assert "write the file anyway" not in message  # the old, misleading advice
 

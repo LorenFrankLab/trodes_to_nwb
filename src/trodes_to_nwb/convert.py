@@ -755,8 +755,9 @@ def _strict_failure_message(
     lines.append(
         f"{output_path.name} was not created; the inspected file was kept for "
         f"debugging as {invalid_path}. Full report: {report_file_path}. "
-        "To write it anyway, rerun this session with strict=False (it does not "
-        "need overwrite=True: no .nwb file was written for it)."
+        f"To use it anyway, rename {invalid_path} to {output_path} (no "
+        "reconversion needed), or rerun this session with strict=False "
+        "(overwrite=True is not needed)."
     )
     return "\n".join(lines)
 
