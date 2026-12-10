@@ -1,4 +1,5 @@
 import datetime
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -72,8 +73,11 @@ def _write_nwb(path, video_timestamps):
         io.write(nwbfile)
 
 
-def test_check_camera_timing_clean():
-    result = check_camera_timing(data_path, query_expression=SAMPLE)
+def test_check_camera_timing_clean(caplog):
+    with caplog.at_level(logging.ERROR):
+        result = check_camera_timing(data_path, query_expression=SAMPLE)
+    # no position tracking file is read, so nothing is logged as an error
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert list(result.camera_file) == [HW_SYNC.format(1), HW_SYNC.format(2)]
     assert list(result.epoch) == [1, 2]
     assert list(result.n_frames) == [270, 277]

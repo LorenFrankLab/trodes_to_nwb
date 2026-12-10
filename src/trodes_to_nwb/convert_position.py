@@ -2347,27 +2347,30 @@ def get_position_timestamps(
     ]
 
     # Get position tracking information
-    try:
-        position_tracking = pd.DataFrame(
-            convert_datafile_to_pandas(read_trodes_datafile(position_tracking_filepath))
-        ).set_index("time")
-        is_repeat_timestamp = detect_repeat_timestamps(position_tracking.index)
-        position_tracking = position_tracking.iloc[~is_repeat_timestamp]
+    if position_tracking_filepath is not None:
+        try:
+            position_tracking = pd.DataFrame(
+                convert_datafile_to_pandas(
+                    read_trodes_datafile(position_tracking_filepath)
+                )
+            ).set_index("time")
+            is_repeat_timestamp = detect_repeat_timestamps(position_tracking.index)
+            position_tracking = position_tracking.iloc[~is_repeat_timestamp]
 
-        # Match the camera frames to the position tracking
-        # Number of video frames can be different from online tracking because
-        # online tracking can be started or stopped before video is stopped.
-        # Additionally, for offline tracking, frames can be skipped if the
-        # frame is labeled as bad.
-        video_timestamps = pd.merge(
-            video_timestamps,
-            position_tracking,
-            right_index=True,
-            left_index=True,
-            how="left",
-        )
-    except (FileNotFoundError, TypeError):
-        pass
+            # Match the camera frames to the position tracking
+            # Number of video frames can be different from online tracking because
+            # online tracking can be started or stopped before video is stopped.
+            # Additionally, for offline tracking, frames can be skipped if the
+            # frame is labeled as bad.
+            video_timestamps = pd.merge(
+                video_timestamps,
+                position_tracking,
+                right_index=True,
+                left_index=True,
+                how="left",
+            )
+        except (FileNotFoundError, TypeError):
+            pass
 
     if ptp_enabled:
         if rec_clock is None or epoch_slice is None:
