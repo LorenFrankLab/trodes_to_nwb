@@ -1725,6 +1725,10 @@ class CameraTiming(NamedTuple):
         found on the frames' arrival times or, if the check could not run
         (``"not_checked"``), on the camera clock; None if there is no pause
         or no frame. Position drops the frames before it.
+    max_abs_offset : float
+        Largest absolute de-jittered offset (seconds; see
+        :class:`PTPOffsetSummary`) over all frames; NaN if the frames were not
+        checked (no frame, or ``"not_checked"``).
     """
 
     frame_timestamps: np.ndarray
@@ -1736,6 +1740,7 @@ class CameraTiming(NamedTuple):
     fallback_seconds: float
     n_stretches: int
     first_frame_after_pause: int | None
+    max_abs_offset: float = np.nan
 
     @property
     def has_fallback(self) -> bool:
@@ -1983,6 +1988,7 @@ def _get_ptp_frame_timestamps(
         fallback_seconds=fallback_seconds,
         n_stretches=label(is_fallback)[1],
         first_frame_after_pause=summary.first_frame_after_pause,
+        max_abs_offset=float(np.nanmax(np.abs(summary.offset_s))),
     )
     if action == "none":
         n_segments = int(summary.segment[-1]) + 1

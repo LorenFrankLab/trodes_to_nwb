@@ -228,3 +228,36 @@ def test_check_camera_timing_reads_only_camera_epochs(tmp_path, monkeypatch):
     assert read == [["20230622_sample_02_a1.rec"]]
     assert list(result.camera_file) == [HW_SYNC.format(2)]
     assert list(result.action) == ["none"]
+
+
+def test_check_camera_timing_camera_epoch_without_rec(tmp_path):
+    """A camera file whose epoch has no .rec file (the session's only .rec
+    file is another epoch's): its row says so instead of the check failing."""
+    for source in data_path.glob("20230622_sample_*"):
+        if source.name not in (HW_SYNC.format(1), "20230622_sample_02_a1.rec"):
+            (tmp_path / source.name).symlink_to(source)
+    result = check_camera_timing(tmp_path, SAMPLE)
+    assert list(result.camera_file) == [HW_SYNC.format(2)]
+    assert list(result.action) == ["error"]
+    assert result.error.iloc[0].startswith("Epoch 2 has no .rec file")
+    assert np.isnan(result.n_frames.iloc[0])
+
+
+def test_check_camera_timing_rec_files_out_of_order(tmp_path):
+    """.rec files that conversion rejects (here out of order): every camera
+    file's row gets conversion's error, and its frames are not timed."""
+    for source in data_path.glob("20230622_sample_*"):
+        if source.suffix != ".rec":
+            (tmp_path / source.name).symlink_to(source)
+    # epoch 1's .rec file is epoch 2's recording and vice versa
+    (tmp_path / "20230622_sample_01_a1.rec").symlink_to(
+        data_path / "20230622_sample_02_a1.rec"
+    )
+    (tmp_path / "20230622_sample_02_a1.rec").symlink_to(
+        data_path / "20230622_sample_01_a1.rec"
+    )
+    result = check_camera_timing(tmp_path, SAMPLE)
+    assert list(result.camera_file) == [HW_SYNC.format(1), HW_SYNC.format(2)]
+    assert list(result.action) == ["error", "error"]
+    assert all(error.startswith("Files are out of order") for error in result.error)
+    assert result.n_frames.isna().all()
