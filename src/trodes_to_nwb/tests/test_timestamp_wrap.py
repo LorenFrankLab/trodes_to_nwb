@@ -14,10 +14,13 @@ import pytest
 from trodes_to_nwb import convert_ephys
 from trodes_to_nwb.spike_gadgets_raw_io import (
     UINT32_WRAP,
-    SpikeGadgetsRawIO,
     _unwrap_uint32,
 )
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import (
+    data_path,
+    make_array_backed_io,
+    write_rec_with_clocks,
+)
 
 FS = 30000.0  # Hz
 
@@ -58,25 +61,6 @@ def test_unwrap_short_arrays(v):
 # --------------------------------------------------------------------------- #
 # get_regressed_systime through a wrap
 # --------------------------------------------------------------------------- #
-def _make_io(raw, systime_ns, global_offset=0, params=None):
-    """Build a bare SpikeGadgetsRawIO wired to fixed timestamp/sysclock arrays."""
-    io = SpikeGadgetsRawIO.__new__(SpikeGadgetsRawIO)
-    io.regressed_systime_parameters = {} if params is None else params
-    io._global_sample_offset = global_offset
-
-    def _ts(i_start, i_stop):
-        stop = len(raw) if i_stop is None else i_stop
-        return raw[i_start:stop]
-
-    def _sys(i_start, i_stop):
-        stop = len(systime_ns) if i_stop is None else i_stop
-        return systime_ns[i_start:stop]
-
-    io.get_analogsignal_timestamps = _ts
-    io.get_sys_clock = _sys
-    return io
-
-
 def _wrapping_session(n=1000, wrap_at=500):
     """A recording whose uint32 counter wraps at sample `wrap_at`."""
     true = (UINT32_WRAP - wrap_at) + np.arange(n, dtype=np.int64)  # global monotone
@@ -88,7 +72,7 @@ def _wrapping_session(n=1000, wrap_at=500):
 
 def test_full_file_regression_recovers_monotonic_time_across_wrap():
     raw, systime_ns, expected = _wrapping_session()
-    io = _make_io(raw, systime_ns)
+    io = make_array_backed_io(raw, systime_ns)
 
     out = io.get_regressed_systime(0, None)
 
@@ -98,13 +82,13 @@ def test_full_file_regression_recovers_monotonic_time_across_wrap():
 
 def test_partial_after_wrap_lands_on_same_axis_as_full():
     raw, systime_ns, expected = _wrapping_session()
-    full = _make_io(raw, systime_ns)
+    full = make_array_backed_io(raw, systime_ns)
     full.get_regressed_systime(0, None)  # fit
 
     # a partial iterator covering a post-wrap sub-range [600, 800) inherits the
     # fitted params and reads only its (small, post-wrap) raw counter values
     start, stop = 600, 800
-    partial = _make_io(
+    partial = make_array_backed_io(
         raw[start:stop],
         systime_ns[start:stop],  # unused (params already set) but keep aligned
         global_offset=start,
@@ -122,7 +106,7 @@ def test_non_wrapping_session_is_unchanged():
     true = 1_000 + np.arange(n, dtype=np.int64)
     raw = true.astype(np.uint32)
     systime_ns = true.astype(np.float64) * 1e9 / FS
-    io = _make_io(raw, systime_ns)
+    io = make_array_backed_io(raw, systime_ns)
 
     out = io.get_regressed_systime(0, None)
 
@@ -132,9 +116,9 @@ def test_non_wrapping_session_is_unchanged():
 def _fit_then_partial(raw, systime_ns, start, stop):
     """Fit on the full recording, then read a [start, stop) partial that inherits
     the fit (mirrors how split iterators are created)."""
-    full = _make_io(raw, systime_ns)
+    full = make_array_backed_io(raw, systime_ns)
     full.get_regressed_systime(0, None)  # fit
-    partial = _make_io(
+    partial = make_array_backed_io(
         raw[start:stop],
         systime_ns[start:stop],  # unused once params are set, kept aligned
         global_offset=start,
@@ -164,7 +148,7 @@ def test_multi_wrap_full_file():
     true = np.arange(300, dtype=np.int64) * (UINT32_WRAP // 100)
     raw = (true % UINT32_WRAP).astype(np.uint32)
     assert np.count_nonzero(np.diff(raw.astype(np.int64)) < 0) >= 2
-    io = _make_io(raw, true.astype(np.float64) * 1e9 / FS)
+    io = make_array_backed_io(raw, true.astype(np.float64) * 1e9 / FS)
 
     out = io.get_regressed_systime(0, None)
 
@@ -179,7 +163,7 @@ def test_partial_after_multiple_wraps():
     # the whole recording), then read a partial starting 2 wraps + 1000 samples in.
     first_counter = UINT32_WRAP - 500
     fit_counter = first_counter + np.arange(1000, dtype=np.int64)
-    full = _make_io(
+    full = make_array_backed_io(
         (fit_counter % UINT32_WRAP).astype(np.uint32),
         fit_counter.astype(np.float64) * 1e9 / FS,
     )
@@ -187,7 +171,7 @@ def test_partial_after_multiple_wraps():
 
     start = 2 * UINT32_WRAP + 1000
     partial_counter = first_counter + start + np.arange(200, dtype=np.int64)
-    partial = _make_io(
+    partial = make_array_backed_io(
         (partial_counter % UINT32_WRAP).astype(np.uint32),
         partial_counter.astype(np.float64) * 1e9 / FS,
         global_offset=start,
@@ -226,34 +210,6 @@ DROPPED_ROWS = [100, 200, 300]  # single dropped packet just before these rows
 WRAP_ROW = 998  # first raw row after the uint32 counter wraps
 
 
-def _write_synthetic_rec(path, true_counter):
-    """Copy the sample .rec's header and first ``len(true_counter)`` packets to
-    ``path``, overwriting each packet's uint32 Trodes timestamp with
-    ``true_counter % 2**32`` and its int64 sysClock (ns) with a clock exactly
-    linear in ``true_counter``."""
-    io = SpikeGadgetsRawIO(filename=str(SAMPLE_REC))
-    io.parse_header()
-    packet_size = io._raw_memmap.shape[1]
-    n_packets = true_counter.size
-    with open(SAMPLE_REC, "rb") as f:
-        while b"</Configuration>" not in f.readline():
-            pass
-        header_size = f.tell()
-        f.seek(0)
-        content = bytearray(f.read(header_size + n_packets * packet_size))
-    packets = np.frombuffer(content, dtype=np.uint8, offset=header_size).reshape(
-        n_packets, packet_size
-    )
-    ts_byte, sys_byte = io._timestamp_byte, io.sysClock_byte
-    packets[:, ts_byte : ts_byte + 4] = (
-        (true_counter % UINT32_WRAP).astype("<u4").view(np.uint8).reshape(-1, 4)
-    )
-    packets[:, sys_byte : sys_byte + 8] = (
-        _sys_clock_ns(true_counter).astype("<i8").view(np.uint8).reshape(-1, 8)
-    )
-    path.write_bytes(content)
-
-
 def _sys_clock_ns(counter):
     return SYS_CLOCK_START_NS + (counter * 1_000_000_000) // int(FS)
 
@@ -275,7 +231,7 @@ def test_split_iterator_with_dropped_packets_before_wrap(
     true_counter = np.cumsum(steps)
     true_counter += UINT32_WRAP - true_counter[WRAP_ROW]
     rec = tmp_path / "wrap.rec"
-    _write_synthetic_rec(rec, true_counter)
+    write_rec_with_clocks(rec, SAMPLE_REC, true_counter, _sys_clock_ns(true_counter))
 
     if interpolate_dropped_packets:
         # each single dropped packet is filled with an interpolated sample

@@ -1,24 +1,30 @@
 """The straight-line SysClock fit must raise when SysClock and the Trodes counter
 disagree somewhere in a file (#260).
 
-Each test copies a real sample .rec and edits its SysClock column in place, so the
-reader, header and packet layout are those of real data.
+The tests on real clocks take the counter and SysClock of a sample .rec and edit
+SysClock; one writes them back into a .rec to go through the reader, the others
+fit the arrays directly.
 """
 
 import re
-import shutil
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from trodes_to_nwb import spike_gadgets_raw_io
 from trodes_to_nwb.spike_gadgets_raw_io import (
     SYSCLOCK_FIT_MAX_RESIDUAL_S,
-    SYSCLOCK_SIZE_BYTES,
+    SYSCLOCK_RESIDUAL_BLOCK,
+    SYSCLOCK_RESIDUAL_CHUNK_SIZE,
     SpikeGadgetsRawIO,
     _describe_clock_disagreement,
 )
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import (
+    data_path,
+    make_array_backed_io,
+    write_rec_with_clocks,
+)
 
 SAMPLE_REC = Path(data_path) / "behavior_only.rec"
 NANOSECONDS_PER_SECOND = 10**9
@@ -30,28 +36,23 @@ def _reader(path: Path) -> SpikeGadgetsRawIO:
     return io
 
 
-def _copy_with_sys_clock(tmp_path: Path, edit) -> Path:
-    """Copy the sample .rec and replace its SysClock (ns) with ``edit(sys_clock)``."""
-    path = tmp_path / SAMPLE_REC.name
-    shutil.copyfile(SAMPLE_REC, path)
-    io = _reader(path)
-    offset, sys_byte = io._raw_memmap.offset, io.sysClock_byte
-    shape = io._raw_memmap.shape
-    del io
-    packets = np.memmap(path, mode="r+", offset=offset, dtype="<u1", shape=shape)
-    sys_clock = (
-        packets[:, sys_byte : sys_byte + SYSCLOCK_SIZE_BYTES]
-        .copy()
-        .view(np.int64)
-        .reshape(-1)
+@pytest.fixture(scope="module")
+def sample_clocks() -> tuple[np.ndarray, np.ndarray]:
+    """Trodes counter (as int64) and SysClock (ns) of each packet of the sample
+    .rec."""
+    io = _reader(SAMPLE_REC)
+    return (
+        np.array(io.get_analogsignal_timestamps(0, None), dtype=np.int64),
+        np.array(io.get_sys_clock(0, None)),
     )
-    new_sys_clock = np.asarray(edit(sys_clock), dtype=np.int64)
-    packets[:, sys_byte : sys_byte + SYSCLOCK_SIZE_BYTES] = new_sys_clock.view(
-        np.uint8
-    ).reshape(-1, SYSCLOCK_SIZE_BYTES)
-    packets.flush()
-    del packets
-    return path
+
+
+def _stretch(clock: np.ndarray, start: int, stop: int, factor: float) -> np.ndarray:
+    """``clock`` advancing ``factor`` times as fast from packet ``start`` to
+    ``stop``, and as before around it."""
+    step = np.diff(clock)
+    step[start:stop] *= factor
+    return np.concatenate(([clock[0]], clock[0] + np.cumsum(step)))
 
 
 def test_sample_file_fit_passes():
@@ -60,16 +61,15 @@ def test_sample_file_fit_passes():
     assert len(times) == io._raw_memmap.shape[0]
 
 
-def test_unequal_jump_raises(tmp_path):
+def test_unequal_jump_raises(tmp_path, sample_clocks):
     """SysClock jumps 60 s in the middle while the counter steps by one tick, as
     at a pause where the two clocks jump by different amounts."""
-
-    def jump(sys_clock):
-        out = sys_clock.copy()
-        out[len(out) // 2 :] += 60 * NANOSECONDS_PER_SECOND
-        return out
-
-    path = _copy_with_sys_clock(tmp_path, jump)
+    counter, sys_clock = sample_clocks
+    n_packets = len(sys_clock)
+    jumped = sys_clock.copy()
+    jumped[n_packets // 2 :] += 60 * NANOSECONDS_PER_SECOND
+    path = tmp_path / SAMPLE_REC.name
+    write_rec_with_clocks(path, SAMPLE_REC, counter, jumped)
     with pytest.raises(ValueError) as excinfo:
         _reader(path).get_regressed_systime(0, None)
     message = str(excinfo.value)
@@ -82,72 +82,67 @@ def test_unequal_jump_raises(tmp_path):
     match = re.search(r"SysClock jumps \+([0-9.]+) s after packet (\d+)", message)
     assert match is not None, message
     assert float(match.group(1)) == pytest.approx(60, abs=0.1)
-    n_packets = _reader(SAMPLE_REC)._raw_memmap.shape[0]
     assert int(match.group(2)) == n_packets // 2 - 1
     assert "counter is continuous" in message
 
 
-def test_rate_stretch_raises(tmp_path):
+def test_rate_stretch_raises(sample_clocks):
     """For 1% of the file SysClock runs 36x faster than the counter, as in the
     real files where SysClock advanced ~1.2 ms per packet instead of 33 us."""
-
-    def stretch(sys_clock):
-        step = np.diff(sys_clock)
-        start = len(step) // 3
-        stop = start + len(step) // 100
-        step[start:stop] *= 36
-        return np.concatenate(([sys_clock[0]], sys_clock[0] + np.cumsum(step)))
-
-    path = _copy_with_sys_clock(tmp_path, stretch)
+    counter, sys_clock = sample_clocks
+    start = (len(sys_clock) - 1) // 3
+    stretched = _stretch(sys_clock, start, start + (len(sys_clock) - 1) // 100, 36)
     with pytest.raises(ValueError, match="#260") as excinfo:
-        _reader(path).get_regressed_systime(0, None)
+        make_array_backed_io(counter, stretched).get_regressed_systime(0, None)
     assert "ran at different rates over a stretch" in str(excinfo.value)
 
 
-def test_small_disagreement_passes(tmp_path):
-    """A step just under the bound is accepted: the fit is off by about half the
-    step, so a step of 1.9x the bound leaves the residual below it."""
-    step_ns = int(1.9 * SYSCLOCK_FIT_MAX_RESIDUAL_S * NANOSECONDS_PER_SECOND)
-
-    def small_jump(sys_clock):
-        out = sys_clock.copy()
-        out[len(out) // 2 :] += step_ns
-        return out
-
-    path = _copy_with_sys_clock(tmp_path, small_jump)
-    io = _reader(path)
-    times = io.get_regressed_systime(0, None)
-    assert len(times) == io._raw_memmap.shape[0]
+def _step_under_bound(sys_clock: np.ndarray) -> np.ndarray:
+    """A step of 1.9x the bound: the fit is off by about half the step, so the
+    residual stays below the bound."""
+    out = sys_clock.copy()
+    out[len(out) // 2 :] += int(
+        1.9 * SYSCLOCK_FIT_MAX_RESIDUAL_S * NANOSECONDS_PER_SECOND
+    )
+    return out
 
 
-def test_single_packets_far_off_pass(tmp_path):
+def _single_packets_far_off(sys_clock: np.ndarray) -> np.ndarray:
     """At some .rec pauses the packet just before the pause carries the SysClock
     from after it, so that one packet is off the fit by the whole pause length.
-    A few such packets, even next to each other, must not raise."""
+    A few such packets, even next to each other."""
+    out = sys_clock.copy()
+    for index in (len(out) // 4, len(out) // 2, len(out) // 2 + 1):
+        out[index] += 60 * NANOSECONDS_PER_SECOND
+    return out
 
-    def spikes(sys_clock):
-        out = sys_clock.copy()
-        for index in (len(out) // 4, len(out) // 2, len(out) // 2 + 1):
-            out[index] += 60 * NANOSECONDS_PER_SECOND
-        return out
 
-    path = _copy_with_sys_clock(tmp_path, spikes)
-    io = _reader(path)
+@pytest.mark.parametrize("edit", [_step_under_bound, _single_packets_far_off])
+def test_disagreement_within_bound_passes(sample_clocks, edit):
+    counter, sys_clock = sample_clocks
+    io = make_array_backed_io(counter, edit(sys_clock))
     times = io.get_regressed_systime(0, None)
-    assert len(times) == io._raw_memmap.shape[0]
+    assert len(times) == len(sys_clock)
 
 
 SAMPLING_RATE = 30_000.0
 N_SYNTHETIC = 20 * 2**12  # 20 blocks
 
 
-def _synthetic_clocks(counter_jump_s=0.0, sys_clock_jump_s=0.0, at=N_SYNTHETIC // 2):
+def _synthetic_clocks(
+    counter_jump_s=0.0, sys_clock_jump_s=0.0, at=None, n_packets=N_SYNTHETIC
+):
     """Counter and SysClock advancing one packet each, with optional jumps after
-    packet ``at - 1``, and the straight-line fit between them."""
-    packet = np.arange(N_SYNTHETIC, dtype=np.float64)
+    packet ``at - 1`` (default the middle), and the straight-line fit between
+    them."""
+    if at is None:
+        at = n_packets // 2
+    packet = np.arange(n_packets, dtype=np.float64)
     trodestime = packet + (packet >= at) * counter_jump_s * SAMPLING_RATE
     sys_clock_ns = 1.7e18 + packet / SAMPLING_RATE * NANOSECONDS_PER_SECOND
-    sys_clock_ns = sys_clock_ns + (packet >= at) * sys_clock_jump_s * 1e9
+    sys_clock_ns = (
+        sys_clock_ns + (packet >= at) * sys_clock_jump_s * NANOSECONDS_PER_SECOND
+    )
     slope, intercept = np.polyfit(trodestime, sys_clock_ns, 1)
     return trodestime, sys_clock_ns, slope, intercept
 
@@ -205,14 +200,47 @@ def test_describe_clock_disagreement_pause_split_across_packets():
 
 
 def test_describe_clock_disagreement_rate_stretch():
-    trodestime, sys_clock_ns, slope, intercept = _synthetic_clocks()
-    step = np.diff(sys_clock_ns)
-    step[N_SYNTHETIC // 3 : N_SYNTHETIC // 3 + 3 * 2**12] *= 36
-    sys_clock_ns = np.concatenate(
-        ([sys_clock_ns[0]], sys_clock_ns[0] + np.cumsum(step))
+    trodestime, sys_clock_ns, _, _ = _synthetic_clocks()
+    sys_clock_ns = _stretch(
+        sys_clock_ns, N_SYNTHETIC // 3, N_SYNTHETIC // 3 + 3 * 2**12, 36
     )
     slope, intercept = np.polyfit(trodestime, sys_clock_ns, 1)
     description = _describe_clock_disagreement(
         trodestime, sys_clock_ns, slope, intercept, SAMPLING_RATE, i_start=0
     )
     assert "different rates over a stretch" in description
+
+
+@pytest.mark.parametrize(
+    "chunk_size", [2 * SYSCLOCK_RESIDUAL_BLOCK, SYSCLOCK_RESIDUAL_CHUNK_SIZE]
+)
+def test_last_packets_far_off_pass_whatever_the_chunks(monkeypatch, chunk_size):
+    """The packets after the last full block are judged over the last full-size
+    block, not on their own, however the residual is chunked: two packets far
+    off at the end count no more than two anywhere else."""
+    monkeypatch.setattr(
+        spike_gadgets_raw_io, "SYSCLOCK_RESIDUAL_CHUNK_SIZE", chunk_size
+    )
+    n_packets = 4 * SYSCLOCK_RESIDUAL_BLOCK + 2
+    trodestime, sys_clock_ns, _, _ = _synthetic_clocks(n_packets=n_packets)
+    sys_clock_ns[-2:] += 60 * NANOSECONDS_PER_SECOND
+    io = make_array_backed_io(trodestime, sys_clock_ns)
+    assert len(io.get_regressed_systime(0, None)) == n_packets
+
+
+def test_step_after_last_full_block_is_described_where_it_raises():
+    """A step after the last full block shows only in the block of the last
+    packets. The error reports that block and names the step in it."""
+    n_full = 20 * SYSCLOCK_RESIDUAL_BLOCK
+    n_packets = n_full + 3000
+    trodestime, sys_clock_ns, _, _ = _synthetic_clocks(
+        sys_clock_jump_s=60.0, at=n_full + 100, n_packets=n_packets
+    )
+    io = make_array_backed_io(trodestime, sys_clock_ns)
+    with pytest.raises(ValueError) as excinfo:
+        io.get_regressed_systime(0, None)
+    message = str(excinfo.value)
+    assert f"from packet {n_packets - SYSCLOCK_RESIDUAL_BLOCK}," in message
+    assert re.search(
+        rf"SysClock jumps \+60\.0 s after packet {n_full + 99} ", message
+    ), message

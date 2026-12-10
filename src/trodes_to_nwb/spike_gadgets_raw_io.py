@@ -22,6 +22,7 @@ from neo.rawio.baserawio import (  # TODO the import location was updated for th
 from scipy.stats import linregress
 
 INT_16_CONVERSION = 256
+NANOSECONDS_PER_SECOND = 1e9
 BITS_PER_BYTE = 8
 TIMESTAMP_SIZE_BYTES = 4  # uint32
 SYSCLOCK_SIZE_BYTES = 8  # int64
@@ -36,7 +37,7 @@ SYSCLOCK_FIT_MAX_RESIDUAL_S = 1.0
 SYSCLOCK_RESIDUAL_BLOCK = 2**12
 # Packets per chunk when measuring the fit residual, to bound memory. A multiple
 # of SYSCLOCK_RESIDUAL_BLOCK, so blocks do not straddle chunks.
-SYSCLOCK_RESIDUAL_CHUNK = 2**24
+SYSCLOCK_RESIDUAL_CHUNK_SIZE = 2**20
 # Packets on each side of a packet whose median residuals are compared, to find
 # where SysClock and the counter part ways while ignoring single packets far off.
 SYSCLOCK_STEP_WINDOW = 16
@@ -77,6 +78,102 @@ def _unwrap_uint32(values: np.ndarray) -> np.ndarray:
     return unwrapped + offsets
 
 
+def _sys_clock_fit_residual(
+    trodestime: np.ndarray,
+    sys_clock_ns: np.ndarray,
+    slope: float,
+    intercept: float,
+    out: np.ndarray | None = None,
+) -> np.ndarray:
+    """SysClock minus its straight-line fit on the Trodes counter.
+
+    Parameters
+    ----------
+    trodestime : np.ndarray, shape (n_packets,)
+        Trodes counter of each packet, as float64.
+    sys_clock_ns : np.ndarray, shape (n_packets,)
+        SysClock of each packet in nanoseconds.
+    slope, intercept : float
+        The fit of `sys_clock_ns` on `trodestime`.
+    out : np.ndarray, shape (n_packets,), optional
+        float64 array to write the residual into; a new one if None.
+
+    Returns
+    -------
+    np.ndarray, shape (n_packets,)
+        The residual in nanoseconds (`out` if given).
+    """
+    out = np.multiply(trodestime, slope, out=out)
+    out += intercept
+    return np.subtract(sys_clock_ns, out, out=out)
+
+
+def _sys_clock_block_medians(
+    trodestime: np.ndarray,
+    sys_clock_ns: np.ndarray,
+    slope: float,
+    intercept: float,
+    above_ns: float | None = None,
+) -> np.ndarray:
+    """Median fit residual over each block of ``SYSCLOCK_RESIDUAL_BLOCK`` packets.
+
+    Block ``i`` starts at packet ``SYSCLOCK_RESIDUAL_BLOCK * i``. If packets are
+    left over after the last full block, one more block covers the last
+    ``SYSCLOCK_RESIDUAL_BLOCK`` packets (all of them if there are fewer),
+    overlapping the block before it.
+
+    Parameters
+    ----------
+    trodestime : np.ndarray, shape (n_packets,)
+        Trodes counter of each packet, as float64.
+    sys_clock_ns : np.ndarray, shape (n_packets,)
+        SysClock of each packet in nanoseconds.
+    slope, intercept : float
+        The fit of `sys_clock_ns` on `trodestime`.
+    above_ns : float, optional
+        If None, the medians are of the signed residual. Otherwise they are of
+        the absolute residual, and only blocks that can exceed `above_ns` are
+        computed: in a chunk of ``SYSCLOCK_RESIDUAL_CHUNK_SIZE`` packets whose
+        absolute residual never exceeds it, no block median can, so its blocks
+        are left at 0.
+
+    Returns
+    -------
+    np.ndarray, shape (n_blocks,)
+        The block medians in nanoseconds, in order of block start.
+    """
+    n_packets = len(trodestime)
+    block = SYSCLOCK_RESIDUAL_BLOCK
+    n_full_blocks = n_packets // block
+    medians = np.zeros(n_full_blocks + bool(n_packets % block))
+    buffer = np.empty(min(SYSCLOCK_RESIDUAL_CHUNK_SIZE, n_packets))
+    for start in range(0, n_full_blocks * block, SYSCLOCK_RESIDUAL_CHUNK_SIZE):
+        stop = min(start + SYSCLOCK_RESIDUAL_CHUNK_SIZE, n_full_blocks * block)
+        residual = _sys_clock_fit_residual(
+            trodestime[start:stop],
+            sys_clock_ns[start:stop],
+            slope,
+            intercept,
+            out=buffer[: stop - start],
+        )
+        if above_ns is not None:
+            if max(residual.max(), -residual.min()) <= above_ns:
+                continue
+            np.abs(residual, out=residual)
+        medians[start // block : stop // block] = np.median(
+            residual.reshape(-1, block), axis=1
+        )
+    if n_packets % block:
+        tail = slice(max(n_packets - block, 0), n_packets)
+        residual = _sys_clock_fit_residual(
+            trodestime[tail], sys_clock_ns[tail], slope, intercept
+        )
+        if above_ns is not None:
+            np.abs(residual, out=residual)
+        medians[-1] = np.median(residual)
+    return medians
+
+
 def _describe_clock_disagreement(
     trodestime: np.ndarray,
     sys_clock_ns: np.ndarray,
@@ -111,29 +208,21 @@ def _describe_clock_disagreement(
     Returns
     -------
     str
-        One sentence naming the case, or "" if the range is shorter than two
-        blocks.
+        One sentence naming the case, or "" if the range is no longer than one
+        block.
     """
     block = SYSCLOCK_RESIDUAL_BLOCK
-    medians = []
-    for start in range(0, len(trodestime), SYSCLOCK_RESIDUAL_CHUNK):
-        stop = min(start + SYSCLOCK_RESIDUAL_CHUNK, len(trodestime))
-        residual = sys_clock_ns[start:stop] - (
-            intercept + slope * trodestime[start:stop]
-        )
-        n_blocks = len(residual) // block
-        if n_blocks:
-            medians.append(
-                np.median(residual[: n_blocks * block].reshape(n_blocks, -1), axis=1)
-            )
-    medians = np.concatenate(medians) if medians else np.array([])
+    medians = _sys_clock_block_medians(trodestime, sys_clock_ns, slope, intercept)
     if len(medians) < 2:
         return ""
     block_change = np.diff(medians)
     j = int(np.argmax(np.abs(block_change)))
-    # the two blocks around the largest change hold its step
-    window = slice(j * block, (j + 2) * block)
-    residual = sys_clock_ns[window] - (intercept + slope * trodestime[window])
+    # the two blocks around the largest change hold its step; the second may be
+    # the block of the last packets, which ends at the last packet
+    window = slice(j * block, min((j + 2) * block, len(trodestime)))
+    residual = _sys_clock_fit_residual(
+        trodestime[window], sys_clock_ns[window], slope, intercept
+    )
     sides = np.lib.stride_tricks.sliding_window_view(residual, SYSCLOCK_STEP_WINDOW)
     side_median = np.median(sides, axis=1)
     # step after packet k: median of k+1..k+W minus median of k-W+1..k
@@ -151,13 +240,15 @@ def _describe_clock_disagreement(
     first = max(packet - SYSCLOCK_STEP_WINDOW, 0)
     last = min(packet + SYSCLOCK_STEP_WINDOW + 1, len(trodestime) - 1)
     counter_jump_s = (trodestime[last] - trodestime[first]) / sampling_rate
-    sys_clock_jump_s = (sys_clock_ns[last] - sys_clock_ns[first]) / 1e9
+    sys_clock_jump_s = (
+        sys_clock_ns[last] - sys_clock_ns[first]
+    ) / NANOSECONDS_PER_SECOND
     counter_continuous = abs(counter_jump_s) < CLOCK_CONTINUOUS_MAX_STEP_S
     sys_clock_continuous = abs(sys_clock_jump_s) < CLOCK_CONTINUOUS_MAX_STEP_S
     # name the packet after which either clock makes its largest single jump
     single_jump_s = np.maximum(
         np.abs(np.diff(trodestime[first : last + 1])) / sampling_rate,
-        np.abs(np.diff(sys_clock_ns[first : last + 1])) / 1e9,
+        np.abs(np.diff(sys_clock_ns[first : last + 1])) / NANOSECONDS_PER_SECOND,
     )
     where = f"after packet {i_start + first + int(np.argmax(single_jump_s))}"
     if counter_continuous and not sys_clock_continuous:
@@ -1162,7 +1253,6 @@ class SpikeGadgetsRawIO(BaseRawIO):
             two clocks disagree in part of the file, so every time from the fit
             would be wrong (#260).
         """
-        NANOSECONDS_PER_SECOND = 1e9
         # Get the raw uint32 Trodes timestamps for this slice. The counter wraps
         # every 2**32 samples (~39.77 h at 30 kHz); unwrap it so the fit and
         # every split (partial) iterator -- which inherits the fitted
@@ -1243,30 +1333,21 @@ class SpikeGadgetsRawIO(BaseRawIO):
             If the largest block median exceeds `SYSCLOCK_FIT_MAX_RESIDUAL_S`.
         """
         n_packets = len(trodestime)
-        max_residual_ns, max_index = 0.0, 0
-        for start in range(0, n_packets, SYSCLOCK_RESIDUAL_CHUNK):
-            stop = min(start + SYSCLOCK_RESIDUAL_CHUNK, n_packets)
-            residual = np.abs(
-                sys_clock_ns[start:stop] - (intercept + slope * trodestime[start:stop])
-            )
-            n_blocks = max(len(residual) // SYSCLOCK_RESIDUAL_BLOCK, 1)
-            block_median = np.median(
-                residual[: n_blocks * SYSCLOCK_RESIDUAL_BLOCK].reshape(n_blocks, -1),
-                axis=1,
-            )
-            block_start = start + SYSCLOCK_RESIDUAL_BLOCK * np.arange(n_blocks)
-            if len(residual) > n_blocks * SYSCLOCK_RESIDUAL_BLOCK:
-                # the packets left over at the end form one more block, overlapping
-                # the one before it
-                block_median = np.append(
-                    block_median, np.median(residual[-SYSCLOCK_RESIDUAL_BLOCK:])
-                )
-                block_start = np.append(block_start, stop - SYSCLOCK_RESIDUAL_BLOCK)
-            block_index = int(np.argmax(block_median))
-            if block_median[block_index] > max_residual_ns:
-                max_residual_ns = block_median[block_index]
-                max_index = int(block_start[block_index])
-        max_residual_s = max_residual_ns / 1e9
+        block_median = _sys_clock_block_medians(
+            trodestime,
+            sys_clock_ns,
+            slope,
+            intercept,
+            above_ns=SYSCLOCK_FIT_MAX_RESIDUAL_S * NANOSECONDS_PER_SECOND,
+        )
+        block_index = int(np.argmax(block_median))
+        # block i starts at packet BLOCK * i; the last block may instead end at
+        # the last packet
+        max_index = min(
+            SYSCLOCK_RESIDUAL_BLOCK * block_index,
+            max(n_packets - SYSCLOCK_RESIDUAL_BLOCK, 0),
+        )
+        max_residual_s = block_median[block_index] / NANOSECONDS_PER_SECOND
         if max_residual_s > SYSCLOCK_FIT_MAX_RESIDUAL_S:
             raise ValueError(
                 f"{self.filename}: SysClock is {max_residual_s:.1f} s off the "
