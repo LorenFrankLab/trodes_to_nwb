@@ -378,6 +378,38 @@ def _first_frame_after_pause(
     return int(pause_start_ind[0] + 1) if len(pause_start_ind) else None
 
 
+def _first_frame_after_timing_pause(
+    times: np.ndarray, pos_timestamps: np.ndarray
+) -> int | None:
+    """Find a camera file's first frame after the acquisition timing pause.
+
+    The pause is looked for (:func:`_first_frame_after_pause`) among the
+    frames whose ``PosTimestamp`` differs from the previous frame's: a
+    repeated ``PosTimestamp`` (the .rec clock was paused or stopped) gives no
+    new arrival time.
+
+    Parameters
+    ----------
+    times : np.ndarray, shape (n_frames,)
+        Time of each frame of the camera file, in seconds: its arrival time
+        on the .rec clock or, if that is unknown, its camera clock time.
+    pos_timestamps : np.ndarray, shape (n_frames,)
+        Trodes timestamp (``PosTimestamp``) of each frame.
+
+    Returns
+    -------
+    int or None
+        Frame index in the camera file of the first frame after the pause, or
+        None if there is no pause.
+    """
+    pos_timestamps = np.asarray(pos_timestamps)
+    new_time_frames = np.flatnonzero(
+        np.concatenate(([True], pos_timestamps[1:] != pos_timestamps[:-1]))
+    )
+    pause = _first_frame_after_pause(np.asarray(times)[new_time_frames])
+    return None if pause is None else int(new_time_frames[pause])
+
+
 def find_large_frame_jumps(
     frame_count: np.ndarray, min_frame_jump: int = 15
 ) -> np.ndarray:
@@ -736,7 +768,6 @@ def get_video_timestamps(video_timestamps_filepath: Path) -> np.ndarray:
 def _get_position_timestamps_ptp(
     video_timestamps: pd.DataFrame,
     camera_timing: "CameraTiming",
-    arrival_time: np.ndarray,
     camera_filepath: Path,
     logger: logging.Logger,
 ) -> pd.DataFrame:
@@ -750,10 +781,8 @@ def _get_position_timestamps_ptp(
         DataFrame containing 'HWTimestamp' (nanoseconds), 'HWframeCount' and
         'video_frame_ind' columns. Index is typically Trodes time (sample count).
     camera_timing : CameraTiming
-        Times of the camera file's frames, from :func:`_get_ptp_frame_timestamps`.
-    arrival_time : np.ndarray, shape (n_frames_in_file,)
-        Arrival time (seconds) of each frame at the recording computer, used
-        to find the timing pause (see :func:`_first_frame_after_pause`).
+        Times of the camera file's frames and its first frame after the
+        timing pause (:func:`get_camera_timing`).
     camera_filepath : Path
         The .cameraHWSync file, named in errors.
     logger : logging.Logger
@@ -786,7 +815,7 @@ def _get_position_timestamps_ptp(
     # arrival times at the recording computer, not the camera clock: a camera
     # that locks to PTP time at the pause jumps from 1970 there, which hides
     # the pause in its clock.
-    first_frame = _first_frame_after_pause(arrival_time[frame_ind])
+    first_frame = camera_timing.first_frame_after_pause
     if first_frame is None:
         raise ValueError(
             f"{Path(camera_filepath).name}: no acquisition timing pause (a "
@@ -795,7 +824,7 @@ def _get_position_timestamps_ptp(
             "the frames before the camera's timing sync cannot be dropped from "
             f"the position. {UNEXPECTED_CAMERA_TIMING}"
         )
-    video_timestamps = video_timestamps.iloc[first_frame:]
+    video_timestamps = video_timestamps.loc[frame_ind >= first_frame]
     if len(video_timestamps.index) > 1:
         frame_rate = 1 / np.median(np.diff(video_timestamps.index))
         logger.info(
@@ -955,6 +984,10 @@ class PTPOffsetSummary(NamedTuple):
     is_bad : np.ndarray of bool, shape (n_frames,)
         Checked frames whose camera time is in 1970 or whose ``offset_s`` is
         outside the valid window.
+    first_frame_after_pause : int or None
+        Frame index of the first frame after the acquisition timing pause,
+        found on ``rec_time`` (:func:`_first_frame_after_timing_pause`), or
+        None if there is no pause.
     """
 
     rec_time: np.ndarray
@@ -962,6 +995,7 @@ class PTPOffsetSummary(NamedTuple):
     segment: np.ndarray
     offset_s: np.ndarray
     is_bad: np.ndarray
+    first_frame_after_pause: int | None
 
 
 class CounterRestartError(ValueError):
@@ -1256,8 +1290,8 @@ def compute_ptp_offsets(
     ``offset_window``. The line can have a slope other than 1 (a free-running
     camera clock drifts), so only part of a segment may be off PTP time. A
     segment with no comparable frame before the acquisition timing pause
-    (found by :func:`_first_frame_after_pause` as for position,
-    which drops those frames) is left unchecked: NaN offset, not bad.
+    (found on the arrival times by :func:`_first_frame_after_timing_pause`;
+    position drops those frames) is left unchecked: NaN offset, not bad.
 
     Parameters
     ----------
@@ -1281,7 +1315,7 @@ def compute_ptp_offsets(
     -------
     PTPOffsetSummary
         Per-frame arrival times, camera clock segments, de-jittered offsets,
-        and the frames off PTP time.
+        the frames off PTP time, and the first frame after the timing pause.
 
     Raises
     ------
@@ -1307,17 +1341,18 @@ def compute_ptp_offsets(
         (is_repeat, [False])
     )
     is_comparable = ~is_frozen & ~is_in_rec_gap
-    # the timing pause, as position finds it (position drops repeated
-    # PosTimestamps, which do not change the arrival time differences)
-    new_time_frames = np.flatnonzero(np.concatenate(([True], ~is_repeat)))
-    pause = _first_frame_after_pause(rec_time[new_time_frames])
+    # the timing pause, found on the arrival times; position drops the frames
+    # before it
+    first_frame_after_pause = _first_frame_after_timing_pause(rec_time, pos_timestamps)
     segment = _camera_clock_segments(
         hw_timestamps,
         frame_count,
         rec_time,
         is_comparable,
         camera_filepath=camera_filepath,
-        first_frame_after_pause=0 if pause is None else int(new_time_frames[pause]),
+        first_frame_after_pause=(
+            0 if first_frame_after_pause is None else first_frame_after_pause
+        ),
     )
     offset_s = _dejittered_offsets(
         hw_timestamps,
@@ -1338,6 +1373,7 @@ def compute_ptp_offsets(
         segment=segment,
         offset_s=offset_s,
         is_bad=is_bad,
+        first_frame_after_pause=first_frame_after_pause,
     )
 
 
@@ -1673,6 +1709,12 @@ class CameraTiming(NamedTuple):
         without frames does not count).
     n_stretches : int
         Number of stretches of consecutive frames timed from the .rec clock.
+    first_frame_after_pause : int or None
+        Frame index in the camera file of the first frame after the
+        acquisition timing pause (:func:`_first_frame_after_timing_pause`),
+        found on the frames' arrival times or, if the check could not run
+        (``"not_checked"``), on the camera clock; None if there is no pause
+        or no frame. Position drops the frames before it.
     """
 
     frame_timestamps: np.ndarray
@@ -1683,6 +1725,7 @@ class CameraTiming(NamedTuple):
     fallback_fraction: float
     fallback_seconds: float
     n_stretches: int
+    first_frame_after_pause: int | None
 
     @property
     def has_fallback(self) -> bool:
@@ -1701,7 +1744,9 @@ _FALLBACK_RUN_COLUMNS = [
 ]
 
 
-def _unchecked_camera_timing(hw_timestamps: np.ndarray, action: str) -> CameraTiming:
+def _unchecked_camera_timing(
+    hw_timestamps: np.ndarray, action: str, first_frame_after_pause: int | None
+) -> CameraTiming:
     """Camera timing that keeps the camera clock, without fallback."""
     return CameraTiming(
         frame_timestamps=np.array(hw_timestamps, dtype=np.float64),
@@ -1712,6 +1757,7 @@ def _unchecked_camera_timing(hw_timestamps: np.ndarray, action: str) -> CameraTi
         fallback_fraction=0.0,
         fallback_seconds=0.0,
         n_stretches=0,
+        first_frame_after_pause=first_frame_after_pause,
     )
 
 
@@ -1926,6 +1972,7 @@ def _get_ptp_frame_timestamps(
         fallback_fraction=float(is_fallback.mean()),
         fallback_seconds=fallback_seconds,
         n_stretches=label(is_fallback)[1],
+        first_frame_after_pause=summary.first_frame_after_pause,
     )
     if action == "none":
         n_segments = int(summary.segment[-1]) + 1
@@ -2140,7 +2187,7 @@ def _get_camera_timing(
     epoch_slice: slice,
     offset_window: tuple[float, float],
     camera_data: np.ndarray | None = None,
-) -> tuple[PTPOffsetSummary | None, CameraTiming]:
+) -> CameraTiming:
     """Check every frame of a PTP camera file against the .rec clock and time it.
 
     Parameters
@@ -2158,19 +2205,19 @@ def _get_camera_timing(
 
     Returns
     -------
-    summary : PTPOffsetSummary or None
-        Per-frame arrival times and offsets (:func:`compute_ptp_offsets`);
-        None if the file has no frames or the check could not run.
-    camera_timing : CameraTiming
-        Per-frame times (:func:`_get_ptp_frame_timestamps`). If the .rec
-        counter restarts within the epoch, the camera clock times with action
-        ``"not_checked"``, logged as a warning.
+    CameraTiming
+        Per-frame times (:func:`_get_ptp_frame_timestamps`) and the first
+        frame after the timing pause, found on the arrival times
+        (:func:`compute_ptp_offsets`). If the .rec counter restarts within
+        the epoch, the camera clock times with action ``"not_checked"``,
+        logged as a warning, and the pause found on the camera clock.
     """
     if camera_data is None:
         camera_data = read_trodes_datafile(camera_filepath)["data"]
     hw_timestamps = _hw_timestamps_s(camera_data)
     if not len(hw_timestamps):
-        return None, _unchecked_camera_timing(hw_timestamps, "none")
+        return _unchecked_camera_timing(hw_timestamps, "none", None)
+    pos_timestamps = np.asarray(camera_data["PosTimestamp"]).reshape(-1)
     # named as in get_position_timestamps
     frame_count_field = (
         "HWframeCount" if "HWframeCount" in camera_data.dtype.names else "frameCount"
@@ -2178,7 +2225,7 @@ def _get_camera_timing(
     try:
         summary = compute_ptp_offsets(
             hw_timestamps,
-            np.asarray(camera_data["PosTimestamp"]).reshape(-1),
+            pos_timestamps,
             np.asarray(camera_data[frame_count_field]).reshape(-1),
             camera_filepath=camera_filepath,
             rec_clock=rec_clock,
@@ -2186,12 +2233,18 @@ def _get_camera_timing(
             offset_window=offset_window,
         )
     except CounterRestartError:
-        camera_timing = _unchecked_camera_timing(hw_timestamps, "not_checked")
+        # without arrival times, find the pause on the camera clock, as
+        # before the check
+        camera_timing = _unchecked_camera_timing(
+            hw_timestamps,
+            "not_checked",
+            _first_frame_after_timing_pause(hw_timestamps, pos_timestamps),
+        )
         logging.getLogger("convert").warning(
             camera_timing_message(camera_filepath, camera_timing)
         )
-        return None, camera_timing
-    return summary, _get_ptp_frame_timestamps(camera_filepath, summary, hw_timestamps)
+        return camera_timing
+    return _get_ptp_frame_timestamps(camera_filepath, summary, hw_timestamps)
 
 
 def raise_on_ptp_mismatch(camera_timing: dict[str, CameraTiming]) -> None:
@@ -2267,6 +2320,193 @@ def _get_epoch_rec_filepaths(session_df: pd.DataFrame, epoch: int) -> list[str]:
     return rec_filepaths
 
 
+def _get_position_filepaths(
+    session_df: pd.DataFrame, epoch: int
+) -> tuple[str, str] | None:
+    """The position tracking file of an epoch and its camera's .cameraHWSync file.
+
+    Returns
+    -------
+    tuple[str, str] or None
+        ``(position_tracking_filepath, position_timestamps_filepath)``, or None
+        if the epoch has no position tracking file or no matching
+        .cameraHWSync file.
+    """
+    try:
+        position_tracking_filepath = session_df.loc[
+            np.logical_and(
+                session_df.epoch == epoch,
+                session_df.file_extension == ".videoPositionTracking",
+            )
+        ].full_path.to_list()[0]
+        # find the matching hw timestamps filepath
+        video_index = position_tracking_filepath.split(".")[-2]
+        video_hw_df = session_df.loc[
+            np.logical_and(
+                session_df.epoch == epoch,
+                session_df.file_extension == ".cameraHWSync",
+            )
+        ]
+        position_timestamps_filepath = video_hw_df[
+            [
+                full_path.split(".")[-3] == video_index
+                for full_path in video_hw_df.full_path
+            ]
+        ].full_path.to_list()[0]
+    except IndexError:
+        return None
+    return position_tracking_filepath, position_timestamps_filepath
+
+
+def _get_video_filepaths(
+    video_metadata: dict[str, Any], session_df: pd.DataFrame
+) -> tuple[str, str]:
+    """A video file of the metadata and its camera's .cameraHWSync file.
+
+    Parameters
+    ----------
+    video_metadata : dict
+        An item of the metadata's ``associated_video_files``.
+    session_df : pd.DataFrame
+        The session's files.
+
+    Returns
+    -------
+    video_path, video_timestamps_filepath : str
+
+    Raises
+    ------
+    FileNotFoundError
+        If the video file is not in ``session_df``.
+    ValueError
+        If no .cameraHWSync file of the video's epoch matches the video.
+    """
+    epoch = video_metadata["task_epochs"][0]
+    # get the video file path
+    video_path = None
+    for file in session_df[
+        np.logical_or(
+            session_df.file_extension == ".h264",
+            session_df.file_extension == ".mp4",
+        )
+    ].full_path:
+        if video_metadata["name"].rsplit(".", 1)[0] in file:
+            video_path = file
+            break
+    if video_path is None:
+        raise FileNotFoundError(
+            f"Could not find video file {video_metadata['name']} in session_df"
+        )
+
+    # find the matching hw timestamps filepath
+    video_index = video_path.split(".")[-2]
+    video_hw_df = session_df.loc[
+        np.logical_and(
+            session_df.epoch == epoch,
+            session_df.file_extension == ".cameraHWSync",
+        )
+    ]
+    video_timestamps_filepaths = [
+        full_path
+        for full_path in video_hw_df.full_path
+        if full_path.split(".")[-3] == video_index
+    ]
+    if not video_timestamps_filepaths:
+        raise ValueError(
+            f"No .cameraHWSync file found for video {video_path} (epoch "
+            f"{epoch}). Video timestamps are read from the matching "
+            f"'.{video_index}.videoTimeStamps.cameraHWSync' file; sessions "
+            "without it (e.g. only .videoTimeStamps) are not supported."
+        )
+    return video_path, video_timestamps_filepaths[0]
+
+
+def get_camera_timing(
+    metadata: dict[str, Any],
+    session_df: pd.DataFrame,
+    rec_clock: RecClock,
+    offset_window: tuple[float, float] = DEFAULT_PTP_OFFSET_WINDOW_S,
+) -> dict[str, CameraTiming]:
+    """Check and time every frame of the session's PTP camera files.
+
+    Each camera file used for position (:func:`add_position`) or video
+    (:func:`add_associated_video_files`) is checked once against the .rec
+    clock of its epoch (see :func:`compute_ptp_offsets`): frames whose camera
+    clock is on PTP time keep it; the others are timed from the .rec clock
+    (see :func:`_get_ptp_frame_timestamps`). Position and video then use
+    these times.
+
+    Parameters
+    ----------
+    metadata : dict
+        The session's metadata, with ``associated_video_files``.
+    session_df : pd.DataFrame
+        The session's files.
+    rec_clock : RecClock
+        The session's packets:
+        ``RecClock(rec_dci.neo_io, sample_count, rec_dci.timestamps)``.
+    offset_window : tuple[float, float], optional
+        Valid ``(min, max)`` PTP camera time minus .rec time, in seconds, by
+        default ``DEFAULT_PTP_OFFSET_WINDOW_S``.
+
+    Returns
+    -------
+    dict[str, CameraTiming]
+        Timing of each camera file, keyed by .cameraHWSync path: first the
+        position files in epoch order, then the other video files in metadata
+        order.
+
+    Raises
+    ------
+    FileNotFoundError
+        If a video file of the metadata is not in ``session_df``.
+    ValueError
+        If no .cameraHWSync file matches a video, an epoch with a camera file
+        has no .rec file, or frames cannot be timed (see
+        :func:`_get_ptp_frame_timestamps` and :func:`compute_ptp_offsets`).
+    """
+    camera_timing = {}
+
+    def add_timing(camera_filepath: str, epoch: int) -> None:
+        if camera_filepath not in camera_timing:
+            camera_timing[camera_filepath] = _get_camera_timing(
+                camera_filepath,
+                rec_clock=rec_clock,
+                epoch_slice=rec_clock.epoch_slice(
+                    _get_epoch_rec_filepaths(session_df, epoch)
+                ),
+                offset_window=offset_window,
+            )
+
+    for epoch in session_df.epoch.unique():
+        filepaths = _get_position_filepaths(session_df, epoch)
+        if filepaths is not None:
+            add_timing(filepaths[1], epoch)
+    for video_metadata in metadata["associated_video_files"]:
+        _, video_timestamps_filepath = _get_video_filepaths(video_metadata, session_df)
+        add_timing(video_timestamps_filepath, video_metadata["task_epochs"][0])
+    return camera_timing
+
+
+def _get_file_camera_timing(
+    camera_timing: dict[str, CameraTiming] | None, camera_filepath: Path | str
+) -> CameraTiming:
+    """The timing of a PTP camera file from :func:`get_camera_timing`.
+
+    Raises
+    ------
+    ValueError
+        If ``camera_timing`` has no timing for the file.
+    """
+    timing = (camera_timing or {}).get(str(camera_filepath))
+    if timing is None:
+        raise ValueError(
+            f"No PTP camera timing for {camera_filepath}: compute it with "
+            "get_camera_timing() and pass it as camera_timing"
+        )
+    return timing
+
+
 def get_position_timestamps(
     position_timestamps_filepath: Path,
     position_tracking_filepath: Path | None = None,
@@ -2276,17 +2516,17 @@ def get_position_timestamps(
     ptp_enabled: bool = True,
     epoch_interval: list[float] | None = None,  # units = seconds
     *,
-    ptp_offset_window: tuple[float, float] = DEFAULT_PTP_OFFSET_WINDOW_S,
-    rec_clock: RecClock | None = None,
-    epoch_slice: slice | None = None,
+    camera_timing: dict[str, CameraTiming] | None = None,
 ):
     """Get the timestamps for a position data file. Includes protocols for both ptp and non-ptp data.
 
-    With PTP, every frame of the camera file is checked against the host clock
-    time of its arrival, per camera clock segment (see
+    With PTP, the frame times come from ``camera_timing``
+    (:func:`get_camera_timing`): every frame of the camera file is checked
+    against the host clock time of its arrival, per camera clock segment (see
     :func:`compute_ptp_offsets`). Frames whose camera clock is on PTP time keep
     it; the others are timed from the .rec clock (see
-    :func:`_get_ptp_frame_timestamps`).
+    :func:`_get_ptp_frame_timestamps`). Frames before the acquisition timing
+    pause are dropped.
 
     Parameters
     ----------
@@ -2304,26 +2544,20 @@ def get_position_timestamps(
         whether ptp was enabled for position tracking, by default True
     epoch_interval : list[float]
         the time interval (seconds) of the camera's epoch. Required without PTP.
-    ptp_offset_window : tuple[float, float], optional
-        Valid ``(min, max)`` camera minus .rec clock offset in seconds, by
-        default ``DEFAULT_PTP_OFFSET_WINDOW_S``. Only used with PTP.
-    rec_clock : RecClock, optional
-        The session's packets. Required with PTP.
-    epoch_slice : slice, optional
-        The camera's epoch's packets (:meth:`RecClock.epoch_slice`). Required
-        with PTP.
+    camera_timing : dict[str, CameraTiming], optional
+        Timing of the session's PTP camera files, keyed by .cameraHWSync path
+        (:func:`get_camera_timing`). Required with PTP.
 
     Returns
     -------
     pd.DataFrame
-        position data indexed by time (seconds). With PTP, ``attrs["camera_timing"]``
-        is the :class:`CameraTiming` of every frame of the camera file.
+        position data indexed by time (seconds).
 
     Raises
     ------
     ValueError
-        With PTP, if frames cannot be timed (see
-        :func:`_get_ptp_frame_timestamps`) or there is no timing pause.
+        With PTP, if ``camera_timing`` has no timing for the camera file or
+        there is no timing pause.
     """
     logger = logging.getLogger("convert")
 
@@ -2378,33 +2612,13 @@ def get_position_timestamps(
         pass
 
     if ptp_enabled:
-        if rec_clock is None or epoch_slice is None:
-            raise ValueError(
-                "rec_clock and epoch_slice are required to check the PTP camera "
-                f"time in {position_timestamps_filepath}"
-            )
         # position and video both use these times
-        summary, camera_timing = _get_camera_timing(
-            position_timestamps_filepath,
-            rec_clock=rec_clock,
-            epoch_slice=epoch_slice,
-            offset_window=ptp_offset_window,
-            camera_data=datafile["data"],
-        )
-        # without a check (counter restart), find the pause on the camera
-        # clock, as before the check
-        arrival_time = (
-            summary.rec_time if summary is not None else camera_timing.frame_timestamps
-        )
-        position_df = _get_position_timestamps_ptp(
+        return _get_position_timestamps_ptp(
             video_timestamps,
-            camera_timing,
-            arrival_time,
+            _get_file_camera_timing(camera_timing, position_timestamps_filepath),
             position_timestamps_filepath,
             logger,
         )
-        position_df.attrs["camera_timing"] = camera_timing
-        return position_df
     else:
         return _get_position_timestamps_no_ptp(
             rec_dci_timestamps,
@@ -2630,9 +2844,8 @@ def add_position(
     rec_dci_timestamps: np.ndarray | None = None,
     sample_count: np.ndarray | None = None,
     *,
-    ptp_offset_window: tuple[float, float] = DEFAULT_PTP_OFFSET_WINDOW_S,
-    rec_clock: RecClock | None = None,
-) -> dict[str, "CameraTiming"]:
+    camera_timing: dict[str, CameraTiming] | None = None,
+) -> None:
     """Add position data to an NWBFile.
 
     Parameters
@@ -2649,22 +2862,17 @@ def add_position(
         The recording timestamps (seconds). Required without PTP.
     sample_count : np.ndarray, shape (n_samples,)
         The trodes sample count. Required without PTP.
-    ptp_offset_window : tuple[float, float], optional
-        Valid ``(min, max)`` PTP camera time minus .rec time, in seconds, by
-        default ``DEFAULT_PTP_OFFSET_WINDOW_S``. Only used with PTP; see
-        :func:`get_position_timestamps`.
-    rec_clock : RecClock, optional
-        The session's packets. Required with PTP.
+    camera_timing : dict[str, CameraTiming], optional
+        Timing of the session's PTP camera files, keyed by .cameraHWSync path
+        (:func:`get_camera_timing`). Required with PTP.
 
-    Returns
-    -------
-    dict[str, CameraTiming]
-        With PTP, the timing of every frame of each camera file used, keyed by
-        the .cameraHWSync path; for :func:`add_associated_video_files` and
-        :func:`add_camera_timing_fallback_intervals`. Empty without PTP.
+    Raises
+    ------
+    ValueError
+        With PTP, if ``camera_timing`` has no timing for a position camera
+        file or there is no timing pause (see :func:`get_position_timestamps`).
     """
     logger = logging.getLogger("convert")
-    camera_timing = {}
 
     LED_POS_NAMES = [
         [
@@ -2713,31 +2921,11 @@ def add_position(
         epoch_df = nwb_file.epochs.to_dataframe()
 
     for epoch in session_df.epoch.unique():
-        try:
-            position_tracking_filepath = session_df.loc[
-                np.logical_and(
-                    session_df.epoch == epoch,
-                    session_df.file_extension == ".videoPositionTracking",
-                )
-            ].full_path.to_list()[0]
-            # find the matching hw timestamps filepath
-            video_index = position_tracking_filepath.split(".")[-2]
-            video_hw_df = session_df.loc[
-                np.logical_and(
-                    session_df.epoch == epoch,
-                    session_df.file_extension == ".cameraHWSync",
-                )
-            ]
-            position_timestamps_filepath = video_hw_df[
-                [
-                    full_path.split(".")[-3] == video_index
-                    for full_path in video_hw_df.full_path
-                ]
-            ].full_path.to_list()[0]
-
-        except IndexError:
+        filepaths = _get_position_filepaths(session_df, epoch)
+        if filepaths is None:
             logging.warning(f"No position tracking data found for epoch {epoch}")
             continue
+        position_tracking_filepath, position_timestamps_filepath = filepaths
 
         logger.info(epoch)
         logger.info(f"\tposition_timestamps_filepath: {position_timestamps_filepath}")
@@ -2759,17 +2947,13 @@ def add_position(
             dio_camera_timestamps=dio_camera_timestamps_epoch,
             sample_count=sample_count,
             epoch_interval=epoch_interval,
-            ptp_offset_window=ptp_offset_window,
-            rec_clock=rec_clock,
-            epoch_slice=(
-                rec_clock.epoch_slice(_get_epoch_rec_filepaths(session_df, epoch))
-                if ptp_enabled and rec_clock is not None
-                else None
-            ),
+            camera_timing=camera_timing,
         )
-        timing = position_df.attrs.get("camera_timing")
-        if timing is not None:
-            camera_timing[position_timestamps_filepath] = timing
+        timing = (
+            _get_file_camera_timing(camera_timing, position_timestamps_filepath)
+            if ptp_enabled
+            else None
+        )
 
         # TODO: Doesn't handle multiple cameras currently
         camera_id = epoch_to_camera_ids.loc[epoch].camera_id[0]
@@ -2822,7 +3006,6 @@ def add_position(
                 timestamps=np.asarray(position_df.index),
             )
         )
-    return camera_timing
 
 
 def convert_h264_to_mp4(file: str, video_directory: str) -> str:
@@ -2924,11 +3107,8 @@ def add_associated_video_files(
     ptp_enabled: bool = True,
     rec_dci_timestamps: np.ndarray | None = None,
     sample_count: np.ndarray | None = None,
-    rec_clock: RecClock | None = None,
-    ptp_offset_window: tuple[float, float] = DEFAULT_PTP_OFFSET_WINDOW_S,
     camera_timing: dict[str, CameraTiming] | None = None,
-    on_ptp_mismatch: str = "fallback",
-) -> dict[str, CameraTiming]:
+) -> None:
     """
     Adds associated video files mentioned in metadata as ImageSeries to the NWB file.
     Copies or converts video files to the specified video directory.
@@ -2937,10 +3117,9 @@ def add_associated_video_files(
     which maps the camera clock onto system time with a linear fit to the
     frames aligned as the non-PTP position timestamps are. Non-PTP sessions
     therefore need the epochs and camera DIO channels added first. With PTP,
-    they are the same per-frame times as the position (see
-    :func:`get_position_timestamps`): taken from ``camera_timing`` (the output
-    of :func:`add_position`) or, for a camera file not in it, computed here.
-    All timing is computed before any video is copied or converted.
+    they are the same per-frame times as the position, from ``camera_timing``
+    (:func:`get_camera_timing`). All timing is found before any video is
+    copied or converted.
 
     Parameters
     ----------
@@ -2963,25 +3142,9 @@ def add_associated_video_files(
         enabled.
     sample_count : np.ndarray, shape (n_samples,), optional
         Trodes sample count of each rec sample. Only used if PTP is not enabled.
-    rec_clock : RecClock, optional
-        The session's packets. Required with PTP for camera files not in
-        ``camera_timing``.
-    ptp_offset_window : tuple[float, float], optional
-        Valid ``(min, max)`` PTP camera time minus .rec time, in seconds, by
-        default ``DEFAULT_PTP_OFFSET_WINDOW_S``.
     camera_timing : dict[str, CameraTiming], optional
-        With PTP, frame timing already computed by :func:`add_position`, keyed
-        by .cameraHWSync path.
-    on_ptp_mismatch : {"fallback", "raise"}, optional
-        With ``"raise"``, raise before copying any video if any camera file
-        (here or in ``camera_timing``) has frames whose camera clock is not on
-        PTP time (see :func:`raise_on_ptp_mismatch`). By default ``"fallback"``.
-
-    Returns
-    -------
-    dict[str, CameraTiming]
-        ``camera_timing`` plus, with PTP, the timing of each camera file used
-        for a video, keyed by .cameraHWSync path.
+        Timing of the session's PTP camera files, keyed by .cameraHWSync path
+        (:func:`get_camera_timing`). Required with PTP.
 
     Raises
     ------
@@ -2990,58 +3153,21 @@ def add_associated_video_files(
     ValueError
         If no .cameraHWSync file matches a video, if (without PTP) a video
         cannot be placed in time (see :func:`get_video_timestamps_no_ptp`),
-        or, with PTP, if frames cannot be timed (see
-        :func:`_get_ptp_frame_timestamps`) or ``on_ptp_mismatch="raise"`` and a
-        camera clock is not on PTP time.
+        or, with PTP, if ``camera_timing`` has no timing for a video's camera
+        file.
     """
     if not ptp_enabled and not nwb_file.epochs:
         raise ValueError(
             "add_epochs() must be run before add_associated_video_files() for "
             "non-ptp data"
         )
-    camera_timing = dict(camera_timing or {})
     # find every video and its timing before copying or converting any
     videos = []
     for video_metadata in metadata["associated_video_files"]:
         epoch = video_metadata["task_epochs"][0]
-        # get the video file path
-        video_path = None
-        for file in session_df[
-            np.logical_or(
-                session_df.file_extension == ".h264",
-                session_df.file_extension == ".mp4",
-            )
-        ].full_path:
-            if video_metadata["name"].rsplit(".", 1)[0] in file:
-                video_path = file
-                break
-        if video_path is None:
-            raise FileNotFoundError(
-                f"Could not find video file {video_metadata['name']} in session_df"
-            )
-
-        # get timestamps for this video
-        # find the matching hw timestamps filepath
-        video_index = video_path.split(".")[-2]
-        video_hw_df = session_df.loc[
-            np.logical_and(
-                session_df.epoch == epoch,
-                session_df.file_extension == ".cameraHWSync",
-            )
-        ]
-        video_timestamps_filepaths = [
-            full_path
-            for full_path in video_hw_df.full_path
-            if full_path.split(".")[-3] == video_index
-        ]
-        if not video_timestamps_filepaths:
-            raise ValueError(
-                f"No .cameraHWSync file found for video {video_path} (epoch "
-                f"{epoch}). Video timestamps are read from the matching "
-                f"'.{video_index}.videoTimeStamps.cameraHWSync' file; sessions "
-                "without it (e.g. only .videoTimeStamps) are not supported."
-            )
-        video_timestamps_filepath = video_timestamps_filepaths[0]
+        video_path, video_timestamps_filepath = _get_video_filepaths(
+            video_metadata, session_df
+        )
         # get the timestamps
         timing = None
         if not ptp_enabled:
@@ -3053,26 +3179,9 @@ def add_associated_video_files(
                 sample_count,
             )
         else:
-            if video_timestamps_filepath not in camera_timing:
-                if rec_clock is None:
-                    raise ValueError(
-                        "rec_clock is required to check the PTP camera time in "
-                        f"{video_timestamps_filepath}"
-                    )
-                _, camera_timing[video_timestamps_filepath] = _get_camera_timing(
-                    video_timestamps_filepath,
-                    rec_clock=rec_clock,
-                    epoch_slice=rec_clock.epoch_slice(
-                        _get_epoch_rec_filepaths(session_df, epoch)
-                    ),
-                    offset_window=ptp_offset_window,
-                )
-            timing = camera_timing[video_timestamps_filepath]
+            timing = _get_file_camera_timing(camera_timing, video_timestamps_filepath)
             video_timestamps = timing.frame_timestamps
         videos.append((video_metadata, video_path, video_timestamps, timing))
-
-    if ptp_enabled and on_ptp_mismatch == "raise":
-        raise_on_ptp_mismatch(camera_timing)
 
     # make processing module for video files
     nwb_file.create_processing_module(
@@ -3104,4 +3213,3 @@ def add_associated_video_files(
         raise KeyError(f"Missing video metadata for epoch {epoch}")
 
     nwb_file.processing["video_files"].add(video)
-    return camera_timing
