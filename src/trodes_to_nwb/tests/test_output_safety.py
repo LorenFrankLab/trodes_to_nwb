@@ -9,7 +9,11 @@ from pynwb import NWBHDF5IO
 
 from trodes_to_nwb import convert
 from trodes_to_nwb.convert import create_nwbs
-from trodes_to_nwb.tests.utils import data_path, session_file_info
+from trodes_to_nwb.tests.utils import (
+    assert_no_partial_files,
+    convert_sample,
+    session_file_info,
+)
 
 # Permission bits are advisory for the superuser, so a read-only directory is
 # still writable when the suite runs as root (common in CI containers).
@@ -118,25 +122,6 @@ def test_create_nwbs_reports_uncreatable_output_dir(tmp_path, two_sessions, mock
 _SAMPLE_OUTPUT = "sample20230622.nwb"
 
 
-def _convert_sample(output_dir, **kwargs):
-    exclude_reconfig_yaml = data_path / "20230622_sample_metadataProbeReconfig.yml"
-    create_nwbs(
-        path=data_path,
-        output_dir=str(output_dir),
-        fs_gui_dir=data_path,
-        n_workers=1,
-        query_expression=(
-            f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
-        ),
-        **kwargs,
-    )
-
-
-def _assert_no_partial_files(output_dir):
-    leftovers = [p.name for p in output_dir.iterdir() if p.name.startswith(".")]
-    assert leftovers == []
-
-
 def test_failed_write_leaves_no_output_and_rerun_succeeds(tmp_path, mocker):
     real_write = NWBHDF5IO.write
 
@@ -146,19 +131,19 @@ def test_failed_write_leaves_no_output_and_rerun_succeeds(tmp_path, mocker):
 
     patch = mocker.patch.object(NWBHDF5IO, "write", write_then_crash)
     with pytest.raises(RuntimeError, match="1 of 1 session"):
-        _convert_sample(tmp_path)
+        convert_sample(tmp_path)
 
     assert not (tmp_path / _SAMPLE_OUTPUT).exists()
-    _assert_no_partial_files(tmp_path)
+    assert_no_partial_files(tmp_path)
 
     # The rerun must not be blocked by the failed attempt (overwrite=False).
     mocker.stop(patch)
-    _convert_sample(tmp_path)
+    convert_sample(tmp_path)
 
     with NWBHDF5IO(tmp_path / _SAMPLE_OUTPUT, "r") as io:
         assert io.read().subject is not None
     assert (tmp_path / "sample20230622_nwbinspector_report.txt").exists()
-    _assert_no_partial_files(tmp_path)
+    assert_no_partial_files(tmp_path)
 
 
 @pytest.mark.parametrize("overwrite", [False, True])
@@ -175,17 +160,17 @@ def test_output_created_by_another_job_mid_conversion(tmp_path, mocker, overwrit
     mocker.patch.object(convert, "add_position", other_job_writes_output)
 
     if overwrite:
-        _convert_sample(tmp_path, overwrite=True)
+        convert_sample(tmp_path, overwrite=True)
         with NWBHDF5IO(output_path, "r") as io:
             assert io.read().subject is not None
     else:
         with pytest.raises(RuntimeError) as excinfo:
-            _convert_sample(tmp_path)
+            convert_sample(tmp_path)
         cause = excinfo.value.__cause__
         assert isinstance(cause, FileExistsError)
         assert str(output_path) in str(cause)
         assert output_path.read_text() == "other job"  # not replaced
-    _assert_no_partial_files(tmp_path)
+    assert_no_partial_files(tmp_path)
 
 
 def test_create_nwbs_checks_output_dir_before_scanning_input(tmp_path, monkeypatch):
@@ -212,4 +197,5 @@ def test_create_nwb_refuses_existing_output_before_converting(tmp_path, monkeypa
             (20230101, "rat"),
             session_file_info([20230101]),
             output_dir=str(tmp_path),
+            strict=True,
         )

@@ -20,7 +20,7 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path, session_file_info
+from trodes_to_nwb.tests.utils import convert_sample, data_path, session_file_info
 
 MICROVOLTS_PER_VOLT = 1e6
 
@@ -277,16 +277,7 @@ def test_convert_full():
     if not os.path.exists(video_directory):
         os.makedirs(video_directory)
 
-    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
-    create_nwbs(
-        path=data_path,
-        device_metadata_paths=device_metadata,
-        output_dir=str(data_path),
-        n_workers=1,
-        query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
-        fs_gui_dir=data_path,
-        overwrite=True,
-    )
+    convert_sample(data_path, device_metadata_paths=device_metadata, overwrite=True)
 
     output_file_path = data_path / "sample20230622.nwb"
     assert output_file_path.exists()
@@ -325,17 +316,9 @@ def test_convert_full_with_inspector_error(mocker, tmp_path):
     video_directory = tmp_path / "video"
     video_directory.mkdir()
 
-    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
     conversion = dict(
-        path=data_path,
         device_metadata_paths=get_included_device_metadata_paths(),
-        output_dir=str(output_dir),
         video_directory=str(video_directory),
-        fs_gui_dir=data_path,
-        n_workers=1,
-        query_expression=(
-            f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
-        ),
     )
 
     output_file_path = output_dir / "sample20230622.nwb"
@@ -348,7 +331,7 @@ def test_convert_full_with_inspector_error(mocker, tmp_path):
     # failures are aggregated into a RuntimeError chained from the session's
     # own error.
     with pytest.raises(RuntimeError) as excinfo:
-        create_nwbs(**conversion)
+        convert_sample(output_dir, **conversion)
     cause = excinfo.value.__cause__
     assert isinstance(cause, ValueError)
     assert "CRITICAL check_subject_exists at /" in str(cause)
@@ -364,7 +347,7 @@ def test_convert_full_with_inspector_error(mocker, tmp_path):
 
     # Escape hatch: strict=False writes the file anyway (previous behavior), and
     # needs no overwrite=True because the strict failure wrote no .nwb.
-    create_nwbs(**conversion, strict=False)
+    convert_sample(output_dir, **conversion, strict=False)
     assert output_file_path.exists()
     # The successful write removes the stale .invalid from the failed run.
     assert not invalid_file_path.exists()

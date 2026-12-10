@@ -447,7 +447,8 @@ def _create_nwb(
     disable_ptp: bool = False,
     behavior_only: bool = False,
     overwrite: bool = False,
-    strict: bool = True,
+    *,
+    strict: bool,
 ):
     # create loggers
     logger = setup_logger("convert", f"{_session_stem(session)}_convert.log")
@@ -615,7 +616,7 @@ def _write_nwb(
     output_path: Path,
     overwrite: bool,
     logger: logging.Logger,
-    strict: bool = True,
+    strict: bool,
 ) -> None:
     """Write and inspect ``nwb_file`` so ``output_path`` only holds a complete file.
 
@@ -639,9 +640,8 @@ def _write_nwb(
         Whether to replace ``output_path`` if it exists when the write finishes.
     logger : logging.Logger
         Logger for the inspection results.
-    strict : bool, optional
-        Whether a blocking NWB Inspector problem fails the write, by default
-        True.
+    strict : bool
+        Whether a blocking NWB Inspector problem fails the write.
 
     Raises
     ------
@@ -685,6 +685,7 @@ def _write_nwb(
         rejected = strict and bool(blocking)
         _inspect_nwb(
             messages,
+            blocking,
             invalid_path if rejected else output_path,
             report_file_path,
             logger,
@@ -762,6 +763,7 @@ def _strict_failure_message(
 
 def _inspect_nwb(
     messages: list[nwbinspector.InspectorMessage],
+    blocking: list[nwbinspector.InspectorMessage],
     nwbfile_path: Path,
     report_file_path: Path,
     logger: logging.Logger,
@@ -769,13 +771,16 @@ def _inspect_nwb(
     """Report NWB Inspector results: log, save to a report file and summarize.
 
     The console summary uses the same classification as the ``strict``
-    decision (:func:`_is_blocking`).
+    decision: ``blocking`` is passed in, and the other messages at a blocking
+    importance are those from ``_NON_BLOCKING_CHECKS``.
 
     Parameters
     ----------
     messages : list of nwbinspector.InspectorMessage
         Results of inspecting the file. Their ``file_path`` is set to
         ``nwbfile_path``.
+    blocking : list of nwbinspector.InspectorMessage
+        The messages in ``messages`` that block (see :func:`_is_blocking`).
     nwbfile_path : Path
         Where the inspected file ends up (it was inspected under a temporary
         name).
@@ -798,11 +803,11 @@ def _inspect_nwb(
         f"NWB Inspector report saved to {str(Path(report_file_path).absolute())}!"
     )
 
-    blocking = [message for message in messages if _is_blocking(message)]
     not_blocking = [
         message
         for message in messages
-        if message.importance in _BLOCKING_IMPORTANCES and not _is_blocking(message)
+        if message.importance in _BLOCKING_IMPORTANCES
+        and message.check_function_name in _NON_BLOCKING_CHECKS
     ]
     violations = [
         message

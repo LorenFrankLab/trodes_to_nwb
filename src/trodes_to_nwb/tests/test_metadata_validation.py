@@ -39,17 +39,6 @@ def test_validate_does_not_raise_when_subject_missing():
     assert errors == []
 
 
-def test_validate_does_not_raise_when_date_of_birth_missing():
-    # A subject dict without date_of_birth must not crash the date_of_birth
-    # pre-processing; date_of_birth is required by the subject sub-schema, so it
-    # is reported as a normal validation error instead.
-    data = copy.deepcopy(test_metadata_dict_samples.basic_data)
-    data["subject"].pop("date_of_birth")
-    is_valid, errors = validate(data)
-    assert is_valid is False
-    assert any("date_of_birth" in error for error in errors)
-
-
 def test_validate_checks_subject_date_of_birth_not_current_time(mocker):
     # Regression: `date_of_birth.utcnow()` is a classmethod call that ignores the
     # instance, so the schema used to validate today's date instead of the

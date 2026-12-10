@@ -24,6 +24,9 @@ else:
 
 del yaml_path
 
+# Probe metadata for the sample session's tetrodes (device_type "tetrode_12.5").
+TETRODE_PROBE_PATHS = [data_path / "tetrode_12.5.yml"]
+
 
 def session_file_info(dates, animal="rat"):
     """Fake ``get_file_info`` table: one ``.rec`` file per ``(date, animal)`` session."""
@@ -39,3 +42,28 @@ def session_file_info(dates, animal="rat"):
             "full_path": [f"{d}.rec" for d in dates],
         }
     )
+
+
+def convert_sample(output_dir, **kwargs):
+    """Convert the sample session (without the probe-reconfig metadata) serially."""
+    # Not a module-level import: convert imports this module (via
+    # convert_optogenetics), so importing convert here at load time is circular.
+    from trodes_to_nwb.convert import create_nwbs
+
+    exclude_reconfig_yaml = data_path / "20230622_sample_metadataProbeReconfig.yml"
+    create_nwbs(
+        path=data_path,
+        output_dir=str(output_dir),
+        fs_gui_dir=data_path,
+        n_workers=1,
+        query_expression=(
+            f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
+        ),
+        **kwargs,
+    )
+
+
+def assert_no_partial_files(output_dir):
+    """Assert that no hidden (e.g. temporary ``.partial``) file is in ``output_dir``."""
+    leftovers = [p.name for p in output_dir.iterdir() if p.name.startswith(".")]
+    assert leftovers == []

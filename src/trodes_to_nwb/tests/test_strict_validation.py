@@ -8,7 +8,6 @@ import logging
 from datetime import datetime, timezone
 
 import nwbinspector
-import pandas as pd
 import pytest
 from pynwb import NWBHDF5IO, NWBFile
 from pynwb.file import Subject
@@ -16,9 +15,11 @@ from pynwb.image import ImageSeries
 
 from trodes_to_nwb import convert
 from trodes_to_nwb.convert import create_nwbs
+from trodes_to_nwb.tests.utils import assert_no_partial_files, session_file_info
 
 _LOGGER = logging.getLogger("convert")
 _NAME = "rat20230101.nwb"
+_REPORT = "rat20230101_nwbinspector_report.txt"
 
 
 def _nwbfile(subject=True, external_video=None):
@@ -59,32 +60,29 @@ def _nwbfile(subject=True, external_video=None):
     return nwbfile
 
 
-def _hidden_files(directory):
-    return [p.name for p in directory.iterdir() if p.name.startswith(".")]
+def _write(nwbfile, tmp_path, *, strict):
+    """Write ``nwbfile`` as ``tmp_path / _NAME`` through the real write path."""
+    output_path = tmp_path / _NAME
+    convert._write_nwb(
+        nwbfile, output_path, overwrite=False, logger=_LOGGER, strict=strict
+    )
+    return output_path
 
 
 def test_video_not_next_to_nwb_does_not_block_strict(tmp_path, capsys):
     # Videos are stored by bare file name and live in video_directory, not next to
     # the NWB file, so check_image_series_external_file_valid (CRITICAL) fires on
     # every normal conversion. It must be reported but must not fail strict.
-    output_path = tmp_path / _NAME
-
-    convert._write_nwb(
-        _nwbfile(external_video="video.h264"),
-        output_path,
-        overwrite=False,
-        logger=_LOGGER,
-        strict=True,
-    )
+    output_path = _write(_nwbfile(external_video="video.h264"), tmp_path, strict=True)
 
     assert output_path.exists()
     assert not output_path.with_name(f"{_NAME}.invalid").exists()
-    report = (tmp_path / "rat20230101_nwbinspector_report.txt").read_text()
+    report = (tmp_path / _REPORT).read_text()
     assert "check_image_series_external_file_valid" in report
     console = capsys.readouterr().out
     assert "found 0 issue(s) that block DANDI upload" in console
     assert "check_image_series_external_file_valid" in console
-    assert _hidden_files(tmp_path) == []
+    assert_no_partial_files(tmp_path)
 
 
 def test_strict_failure_keeps_invalid_file_and_lists_problems(tmp_path):
@@ -92,20 +90,14 @@ def test_strict_failure_keeps_invalid_file_and_lists_problems(tmp_path):
     invalid_path = tmp_path / f"{_NAME}.invalid"
 
     with pytest.raises(ValueError) as excinfo:
-        convert._write_nwb(
-            _nwbfile(subject=False),
-            output_path,
-            overwrite=False,
-            logger=_LOGGER,
-            strict=True,
-        )
+        _write(_nwbfile(subject=False), tmp_path, strict=True)
 
     # No final .nwb is created; the inspected file is kept under a non-.nwb name.
     assert not output_path.exists()
     assert invalid_path.exists()
     with NWBHDF5IO(invalid_path, "r") as io:
         assert io.read().subject is None
-    assert _hidden_files(tmp_path) == []
+    assert_no_partial_files(tmp_path)
 
     message = str(excinfo.value)
     assert _NAME in message
@@ -117,7 +109,7 @@ def test_strict_failure_keeps_invalid_file_and_lists_problems(tmp_path):
 
     # The report names the file where it actually is, not the temporary file,
     # and does not flag the temporary file's missing ".nwb" extension.
-    report = (tmp_path / "rat20230101_nwbinspector_report.txt").read_text()
+    report = (tmp_path / _REPORT).read_text()
     assert "check_subject_exists" in report
     assert str(invalid_path) in report
     assert ".partial" not in report
@@ -125,19 +117,11 @@ def test_strict_failure_keeps_invalid_file_and_lists_problems(tmp_path):
 
 
 def test_strict_false_writes_file_with_blocking_problem(tmp_path):
-    output_path = tmp_path / _NAME
-
-    convert._write_nwb(
-        _nwbfile(subject=False),
-        output_path,
-        overwrite=False,
-        logger=_LOGGER,
-        strict=False,
-    )
+    output_path = _write(_nwbfile(subject=False), tmp_path, strict=False)
 
     assert output_path.exists()
     assert not output_path.with_name(f"{_NAME}.invalid").exists()
-    report = (tmp_path / "rat20230101_nwbinspector_report.txt").read_text()
+    report = (tmp_path / _REPORT).read_text()
     assert "check_subject_exists" in report
     assert str(output_path) in report
 
@@ -145,14 +129,8 @@ def test_strict_false_writes_file_with_blocking_problem(tmp_path):
 def test_console_summary_matches_failure_decision(tmp_path, capsys):
     # An absolute external_file path is a BEST_PRACTICE_VIOLATION only. It must
     # neither fail strict nor be counted as a blocking problem on the console.
-    output_path = tmp_path / _NAME
-
-    convert._write_nwb(
-        _nwbfile(external_video=str(tmp_path / "absolute.h264")),
-        output_path,
-        overwrite=False,
-        logger=_LOGGER,
-        strict=True,
+    output_path = _write(
+        _nwbfile(external_video=str(tmp_path / "absolute.h264")), tmp_path, strict=True
     )
 
     assert output_path.exists()
@@ -162,7 +140,7 @@ def test_console_summary_matches_failure_decision(tmp_path, capsys):
     assert "critical errors" not in console
 
 
-def _message(importance, check="check_something"):
+def _message(importance, check):
     return nwbinspector.InspectorMessage(
         message="problem",
         importance=importance,
@@ -172,24 +150,23 @@ def _message(importance, check="check_something"):
 
 
 @pytest.mark.parametrize(
-    "importance, blocking",
+    "importance, check, blocking",
     [
-        (nwbinspector.Importance.CRITICAL, True),
+        (nwbinspector.Importance.CRITICAL, "check_something", True),
         # A check that crashed, or a file pynwb could not read.
-        (nwbinspector.Importance.ERROR, True),
-        (nwbinspector.Importance.BEST_PRACTICE_VIOLATION, False),
-        (nwbinspector.Importance.BEST_PRACTICE_SUGGESTION, False),
+        (nwbinspector.Importance.ERROR, "check_something", True),
+        (nwbinspector.Importance.BEST_PRACTICE_VIOLATION, "check_something", False),
+        (nwbinspector.Importance.BEST_PRACTICE_SUGGESTION, "check_something", False),
+        # Reported but never blocking, even at a blocking importance.
+        (
+            nwbinspector.Importance.CRITICAL,
+            "check_image_series_external_file_valid",
+            False,
+        ),
     ],
 )
-def test_blocking_classification(importance, blocking):
-    assert convert._is_blocking(_message(importance)) is blocking
-
-
-def test_external_video_check_is_not_blocking():
-    message = _message(
-        nwbinspector.Importance.CRITICAL, "check_image_series_external_file_valid"
-    )
-    assert convert._is_blocking(message) is False
+def test_blocking_classification(importance, check, blocking):
+    assert convert._is_blocking(_message(importance, check)) is blocking
 
 
 def test_strict_failure_message_caps_listed_problems(tmp_path):
@@ -214,10 +191,9 @@ def test_strict_failure_message_caps_listed_problems(tmp_path):
 def test_strict_failure_does_not_stop_other_sessions(tmp_path, mocker):
     # Serial mode aggregates: a strict failure in the first session is reported
     # in the summary RuntimeError, and the second session is still written.
-    file_info = pd.DataFrame(
-        {"date": [20230101, 20230102], "animal": ["rat", "rat"]},
+    mocker.patch.object(
+        convert, "get_file_info", return_value=session_file_info([20230101, 20230102])
     )
-    mocker.patch.object(convert, "get_file_info", return_value=file_info)
 
     def fake_create_nwb(session, session_df, output_dir, overwrite, strict, **_):
         date, _animal = session
