@@ -39,6 +39,35 @@ SYSCLOCK_RESIDUAL_BLOCK = 2**12
 SYSCLOCK_RESIDUAL_CHUNK = 2**24
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
+UINT32_WRAP = 2**32  # Trodes timestamp is a uint32 sample counter; it wraps here
+
+
+def _unwrap_uint32(values: np.ndarray) -> np.ndarray:
+    """Unwrap a monotonically increasing uint32 counter that may have wrapped.
+
+    The Trodes per-packet timestamp is a uint32 sample counter that rolls over
+    after ``2**32`` samples (~39.77 h at 30 kHz). A rollover appears as a large
+    negative jump once the values are viewed as signed integers. This adds
+    ``2**32`` at and after each detected wrap and returns ``int64`` values that
+    are globally monotonic relative to ``values[0]``.
+
+    Parameters
+    ----------
+    values : np.ndarray
+        1D array of uint32 timestamp counter values.
+
+    Returns
+    -------
+    np.ndarray
+        ``int64`` array of the same shape, unwrapped.
+    """
+    unwrapped = np.asarray(values, dtype=np.int64)
+    if unwrapped.size < 2:
+        return unwrapped
+    wraps = np.diff(unwrapped) < -(UINT32_WRAP // 2)
+    offsets = np.zeros(unwrapped.size, dtype=np.int64)
+    offsets[1:] = np.cumsum(wraps) * UINT32_WRAP
+    return unwrapped + offsets
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -506,6 +535,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
         # initialize systime parameters as empty dict so can check if they have been set in a get_regressed_systime call
         self.regressed_systime_parameters = {}
+        # offset of this object's first sample within the full recording; 0 for a
+        # full file, set to start_index for partial iterators. Used to anchor the
+        # uint32 timestamp unwrap to a single global axis (see get_regressed_systime).
+        self._global_sample_offset = 0
 
         self._generate_minimal_annotations()
         # info from GlobalConfiguration in xml are copied to block and seg annotations
@@ -1016,11 +1049,19 @@ class SpikeGadgetsRawIO(BaseRawIO):
             would be wrong (#260).
         """
         NANOSECONDS_PER_SECOND = 1e9
-        # get trodes timestamp values
-        trodestime = self.get_analogsignal_timestamps(i_start, i_stop)
-        # Convert
-        trodestime_index = np.asarray(trodestime, dtype=np.float64)
+        # Get the raw uint32 Trodes timestamps for this slice. The counter wraps
+        # every 2**32 samples (~39.77 h at 30 kHz); unwrap it so the fit and
+        # every split (partial) iterator -- which inherits the fitted
+        # slope/intercept and may read a post-wrap sub-range -- share one
+        # monotonic counter axis (see #169).
+        trodestime = np.asarray(self.get_analogsignal_timestamps(i_start, i_stop))
+        unwrapped = _unwrap_uint32(trodestime)
+        # row of this slice's first sample in the full recording; a partial's
+        # offset is a raw (non-interpolated) memmap row of the full file
+        global_start = self._global_sample_offset + i_start
         if not self.regressed_systime_parameters:
+            # Fitting call (the full recording, in the normal pipeline).
+            trodestime_index = unwrapped.astype(np.float64)
             # get raw systime values
             systime_seconds = self.get_sys_clock(i_start, i_stop)
             # regress
@@ -1031,10 +1072,28 @@ class SpikeGadgetsRawIO(BaseRawIO):
             self.regressed_systime_parameters = {
                 "slope": slope,
                 "intercept": intercept,
+                # unwrapped counter minus row index at the start of the fit:
+                # the counter at any later row is about anchor + row
+                "anchor": int(unwrapped[0]) - global_start,
             }
         else:
             slope = self.regressed_systime_parameters["slope"]
             intercept = self.regressed_systime_parameters["intercept"]
+            # Count prior wraps from the counter value, not a row index: the
+            # full file's rows can include interpolated (inserted) packets,
+            # while a partial's offset is a raw row. The true unwrapped counter
+            # at this slice's first row is anchor + global_start + d, where d is
+            # the net number of counter ticks without a row (dropped packets
+            # and gaps, minus interpolated rows) before it. Rounding to the
+            # nearest multiple of 2**32 gives the exact number of prior wraps
+            # whenever |d| < 2**31 samples (~19.9 h at 30 kHz).
+            expected_first = self.regressed_systime_parameters["anchor"] + global_start
+            prior_wraps = (
+                expected_first - int(unwrapped[0]) + UINT32_WRAP // 2
+            ) // UINT32_WRAP
+            trodestime_index = (unwrapped + prior_wraps * UINT32_WRAP).astype(
+                np.float64
+            )
         adjusted_timestamps = intercept + slope * trodestime_index
         return (adjusted_timestamps) / NANOSECONDS_PER_SECOND
 
@@ -1315,6 +1374,9 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self.selected_streams = full_io.selected_streams
         self._generate_minimal_annotations()
         self.regressed_systime_parameters = full_io.regressed_systime_parameters
+        # this partial starts at start_index within the full recording; anchor
+        # the timestamp unwrap to the same global axis as the full-file fit.
+        self._global_sample_offset = start_index
 
         # crop key information to range of interest
         header_size = None
