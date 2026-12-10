@@ -1024,8 +1024,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """
         Retrieves system time based on Trodes timestamps.
 
-        This method computes the system time by using the Trodes timestamps
-        and the system time at creation.
+        This method computes the system time from the Trodes timestamps, the
+        sampling rate and the header's clock pair (``systemTimeAtCreation`` at
+        Trodes timestamp ``timestampAtCreation``); see
+        ``_trodes_timestamps_to_systime``.
 
         Parameters
         ----------
@@ -1039,13 +1041,83 @@ class SpikeGadgetsRawIO(BaseRawIO):
         np.ndarray
             A NumPy array containing the computed system time values.
         """
-        MILLISECONDS_PER_SECOND = 1e3
-        # get values
         trodestime = self.get_analogsignal_timestamps(i_start, i_stop)
-        initial_time = self.get_analogsignal_timestamps(0, 1)[0]
-        return (trodestime - initial_time) * (1.0 / self._sampling_rate) + int(
-            self.system_time_at_creation
-        ) / MILLISECONDS_PER_SECOND
+        first_trodestime = self.get_analogsignal_timestamps(0, 1)[0]
+        return self._trodes_timestamps_to_systime(trodestime, first_trodestime)
+
+    def _trodes_timestamps_to_systime(
+        self, trodestime: np.ndarray, first_trodestime: np.uint32
+    ) -> np.ndarray:
+        """Convert Trodes timestamps to Unix time in seconds.
+
+        The header records the wall-clock time ``systemTimeAtCreation`` (ms)
+        together with the Trodes timestamp ``timestampAtCreation`` when the file
+        is created, before the first data packet. Times are anchored at that
+        pair: ``(trodestime - timestampAtCreation) / sampling_rate +
+        systemTimeAtCreation / 1000``.
+
+        The uint32 counter can wrap between creation and the first sample, or
+        during the data. Both steps are taken modulo ``2**32``, which is exact
+        while the first sample is less than one counter period (~39.77 h at
+        30 kHz) after creation and the samples less than one period after the
+        first sample.
+
+        Parameters
+        ----------
+        trodestime : np.ndarray, shape (n_samples,)
+            uint32 Trodes timestamps to convert.
+        first_trodestime : np.uint32
+            Trodes timestamp of the recording's first sample. For a partial
+            reader, the full recording's first sample.
+
+        Returns
+        -------
+        np.ndarray, shape (n_samples,)
+            Unix time in seconds of each sample.
+
+        Raises
+        ------
+        ValueError
+            If ``timestampAtCreation`` is 0 or negative, or the first sample is
+            not plausibly after it (half a counter period or more after it,
+            modulo ``2**32``).
+        """
+        MILLISECONDS_PER_SECOND = 1e3
+        COUNTER_PERIOD = 2**32  # the uint32 Trodes timestamp wraps here
+        # Trodes writes timestampAtCreation 0 when it has no counter value yet
+        # (e.g. the file is created before streaming starts), so the header
+        # does not say which counter value systemTimeAtCreation belongs to.
+        if int(self.timestamp_at_creation) <= 0:
+            raise ValueError(
+                f"{self.filename}: the header's timestampAtCreation is"
+                f" {int(self.timestamp_at_creation)}, so it does not give the"
+                " Trodes timestamp at systemTimeAtCreation, and the file has no"
+                " SysClock. The samples' wall-clock times cannot be determined."
+            )
+        creation_to_first = (
+            int(first_trodestime) - int(self.timestamp_at_creation)
+        ) % COUNTER_PERIOD
+        # A first sample that precedes timestampAtCreation is indistinguishable
+        # from a wrap and would show up here as a delay of nearly one period.
+        # Real files start their first sample seconds after creation (at most
+        # ~67 s in the test data), so a delay of half a period (~19.9 h at
+        # 30 kHz) or more can only mean a header inconsistent with the data.
+        if creation_to_first >= COUNTER_PERIOD // 2:
+            raise ValueError(
+                f"{self.filename}: the first Trodes timestamp ({int(first_trodestime)})"
+                f" is not plausibly after timestampAtCreation"
+                f" ({int(self.timestamp_at_creation)}); it is"
+                f" {creation_to_first} samples later modulo 2**32, more than half"
+                " the counter period. The header's creation time cannot anchor"
+                " this recording's times."
+            )
+        # uint32 subtraction wraps modulo 2**32
+        first_to_sample = np.asarray(
+            trodestime - np.uint32(first_trodestime), dtype=np.uint32
+        )
+        return (creation_to_first + first_to_sample.astype(np.int64)) * (
+            1.0 / self._sampling_rate
+        ) + int(self.system_time_at_creation) / MILLISECONDS_PER_SECOND
 
     def _interpolate_raw_memmap(
         self,
@@ -1208,9 +1280,9 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self.interpolate_index = None
         self.previous_multiplex_state = previous_multiplex_state
         # Anchor this partial to the FULL recording's first Trodes timestamp so
-        # get_systime_from_trodes_timestamps stays continuous across split
-        # boundaries instead of resetting to system_time_at_creation at each
-        # partial. Read it from the underlying full raw memmap's first row: the
+        # get_systime_from_trodes_timestamps measures every partial from the
+        # same sample as the full file and stays continuous across split
+        # boundaries. Read it from the underlying full raw memmap's first row: the
         # first timestamp is not an inserted packet, so this is
         # interpolation-independent and O(1).
         _full_raw_memmap = (
@@ -1352,15 +1424,14 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         Retrieves system time based on Trodes timestamps, corrected for this
         partial's position within the full recording file.
 
-        Overrides the base-class method, which anchors elapsed time to the
-        first sample of the object's own (here: partial) memmap and so restarts
-        each partial at ``system_time_at_creation``. This override instead
-        anchors to the full recording's first Trodes timestamp
-        (``full_initial_trodestime``), keeping system time continuous across
-        partial boundaries and giving the same timestamps as the unsplit
-        full-file computation for the same samples. The offset comes from
-        Trodes-counter differences (which account for dropped packets), not
-        the partial's raw-row offset.
+        Overrides the base-class method, which measures elapsed time from the
+        first sample of the object's own (here: partial) memmap. This override
+        instead measures it from the full recording's first Trodes timestamp
+        (``full_initial_trodestime``), so every partial shares the full file's
+        anchor, stays continuous across partial boundaries and gives the same
+        timestamps as the unsplit full-file computation for the same samples.
+        The offset comes from Trodes-counter differences (which account for
+        dropped packets), not the partial's raw-row offset.
 
         Parameters
         ----------
@@ -1375,11 +1446,10 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         np.ndarray
             A NumPy array containing the computed system time values.
         """
-        MILLISECONDS_PER_SECOND = 1e3
         trodestime = self.get_analogsignal_timestamps(i_start, i_stop)
-        return (trodestime - self.full_initial_trodestime) * (
-            1.0 / self._sampling_rate
-        ) + int(self.system_time_at_creation) / MILLISECONDS_PER_SECOND
+        return self._trodes_timestamps_to_systime(
+            trodestime, self.full_initial_trodestime
+        )
 
     def get_digitalsignal(
         self, stream_id: int, channel_id: int

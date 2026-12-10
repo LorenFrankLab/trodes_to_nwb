@@ -42,7 +42,6 @@ from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 NANOSECONDS_PER_SECOND = 1e9
-MILLISECONDS_PER_SECOND = 1e3
 
 
 def setup_logger(name_logfile: str, path_logfile: str) -> logging.Logger:
@@ -141,10 +140,11 @@ def check_file_timing(filepaths: list[str], logger: logging.Logger):
     start_times = []
     end_times = []
     for i, io in enumerate(io_list):
+        # the first sample's time
         st_time = (
             io.get_sys_clock(0, 1)[0] / NANOSECONDS_PER_SECOND
             if sys_clock
-            else float(io.system_time_at_creation) / MILLISECONDS_PER_SECOND
+            else float(io.get_systime_from_trodes_timestamps(0, 1)[0])
         )
         if len(start_times) > 0 and st_time <= start_times[-1]:
             relation = "equal to" if st_time == start_times[-1] else "before"
