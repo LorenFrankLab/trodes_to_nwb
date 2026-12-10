@@ -133,7 +133,9 @@ def parse_trodes_camera_name(camera_name: str) -> tuple[str | None, str | None]:
 
     - Vimba: ``"Allied Vision <model> <serial number>"``, e.g.
       ``"Allied Vision Manta G-158C (E0022756) 50-0503429241"``. The serial
-      number is empty if the driver could not read it.
+      number is empty if the driver could not read it. The model's trailing
+      order code (``"(E0022756)"``) is dropped, so the model is the same as
+      PvAPI's name for the same camera.
     - PvAPI: ``"<camera name> (<UniqueId>)"``, e.g. ``"Manta G-158C (5099802)"``.
       The camera name is user-settable but is usually the model (part) name,
       so it is returned as the model. The UniqueId is the driver's camera id,
@@ -160,8 +162,12 @@ def parse_trodes_camera_name(camera_name: str) -> tuple[str | None, str | None]:
         model, _, serial_number = rest.rpartition(" ")
         # without a serial number the last word is the model's "(...)" suffix
         if not model or serial_number.startswith("("):
-            return rest, None
-        return model, serial_number
+            model, serial_number = rest, None
+        # Vimba's model name ends in the order code, e.g. "Manta G-158C
+        # (E0022756)"; drop it so the model matches the PvAPI camera name of
+        # the same camera ("Manta G-158C"). The full string stays in the
+        # device description.
+        return re.sub(r" \([^()]*\)$", "", model), serial_number
     pvapi = re.fullmatch(r"(.+) \((\d+)\)", camera_name)
     if pvapi is not None:
         return pvapi.group(1), None

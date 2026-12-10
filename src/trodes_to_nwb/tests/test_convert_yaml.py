@@ -71,14 +71,17 @@ def test_camera_creation():
     [
         # PvAPI: "<model> (<UniqueId>)"; the UniqueId is not the label serial
         ("Manta G-158C (5099802)", ("Manta G-158C", None)),
-        # Vimba: "Allied Vision <modelName> <serialNumber>"
+        # Vimba: "Allied Vision <modelName> <serialNumber>"; the model name's
+        # order code is dropped so the model matches PvAPI's for the same camera
         (
             "Allied Vision Manta G-158C (E0022756) 50-0503429241",
-            ("Manta G-158C (E0022756)", "50-0503429241"),
+            ("Manta G-158C", "50-0503429241"),
         ),
         # Vimba when the serial number could not be read: trailing space,
         # stripped when the settings line is read
-        ("Allied Vision Manta G-158C (E0022756)", ("Manta G-158C (E0022756)", None)),
+        ("Allied Vision Manta G-158C (E0022756)", ("Manta G-158C", None)),
+        # Vimba model name without an order code
+        ("Allied Vision Mako G-030B 50-0536900000", ("Mako G-030B", "50-0536900000")),
         # webcam: "<description> (<device id>)"; not parsed
         ("FaceTime HD Camera (0x8020000005ac8514)", (None, None)),
     ],
@@ -96,7 +99,7 @@ def test_camera_creation_with_trodes_camera_names(caplog):
         convert_yaml.add_cameras(nwb_file, metadata, trodes_camera_names)
 
     camera = nwb_file.devices["camera_device 0"]
-    assert camera.model.name == "Manta G-158C (E0022756)"
+    assert camera.model.name == "Manta G-158C"
     assert camera.model.manufacturer == "Allied Vision"
     assert camera.serial_number == "50-0503429241"
     assert trodes_camera_names[0] in camera.description
