@@ -17,6 +17,7 @@ from trodes_to_nwb.convert_position import (
     CameraTiming,
     RecClock,
     _dio_arrival_times,
+    _fallback_runs,
     _frame_count_runs,
     _get_camera_timing,
     _select_camera_dio_channel,
@@ -54,6 +55,33 @@ def test_dio_arrival_times_backwards_rec_timestamps_raises():
             sample_count,
             [0.0, 4.0],
         )
+
+
+def test_fallback_runs_split_where_reason_changes():
+    """Like SC100 20250529 08_r4: the first frame after a .rec pause has no
+    pulse and the next 6 are a short stretch whose pulses are off the line.
+    Each reason gets its own row."""
+    n_frames = 12
+    hw = np.arange(n_frames) / 30.0
+    is_fallback = np.zeros(n_frames, dtype=bool)
+    is_fallback[3:10] = True
+    reason = np.where(is_fallback, 5, 0)
+    reason[3] = 4
+    runs, seconds, n_stretches = _fallback_runs(
+        np.arange(n_frames),
+        hw + 100.0,
+        hw,
+        is_fallback,
+        np.zeros(n_frames, dtype=int),
+        reason=reason,
+        method_ind=3,
+        latency=np.nan,
+    )
+    assert list(runs.start_frame) == [3, 4]
+    assert list(runs.stop_frame) == [3, 9]
+    assert list(runs.reason) == ["no_dio_pulse", "dio_pulse_off_line"]
+    assert n_stretches == 1
+    assert seconds == pytest.approx(7 / 30.0)
 
 
 def test_wrapped_digitize():

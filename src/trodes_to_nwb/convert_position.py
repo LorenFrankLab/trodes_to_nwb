@@ -1629,8 +1629,8 @@ def _fallback_runs(
     Returns
     -------
     fallback_runs : pd.DataFrame, shape (n_runs, 7)
-        One row per run of consecutive fallback frames within one segment,
-        split where the camera has no frames; see
+        One row per run of consecutive fallback frames within one segment
+        with one reason, split where the camera has no frames; see
         ``CameraTiming.fallback_runs``.
     fallback_seconds : float
         Total time (seconds) of the fallback frames, each counted until the
@@ -1639,17 +1639,21 @@ def _fallback_runs(
         Number of those stretches.
     """
     n_frames = len(hw_timestamps)
-    # runs of consecutive fallback frames within one segment, split where the
-    # camera has no frames (the frame times are more than FRAME_GAP_INTERVALS
-    # frame intervals apart), so a row does not cover a gap
+    # runs of consecutive fallback frames within one segment with one reason,
+    # split where the camera has no frames (the frame times are more than
+    # FRAME_GAP_INTERVALS frame intervals apart), so a row does not cover a gap
     frame_interval = float(np.median(np.diff(hw_timestamps))) if n_frames > 1 else 0.0
     frame_step = np.diff(frame_timestamps)
     is_gap_before = np.concatenate(
         ([False], frame_step > FRAME_GAP_INTERVALS * frame_interval)
     )
     is_new_segment = np.diff(segment, prepend=-1) != 0
+    is_new_reason = np.diff(reason, prepend=-1) != 0
     is_first = is_fallback & (
-        is_new_segment | is_gap_before | ~np.concatenate(([False], is_fallback[:-1]))
+        is_new_segment
+        | is_new_reason
+        | is_gap_before
+        | ~np.concatenate(([False], is_fallback[:-1]))
     )
     is_last = is_fallback & np.concatenate((is_first[1:] | ~is_fallback[1:], [True]))
     run_first, run_last = np.flatnonzero(is_first), np.flatnonzero(is_last)
