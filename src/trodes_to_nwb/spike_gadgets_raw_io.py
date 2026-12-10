@@ -89,10 +89,11 @@ def _describe_clock_disagreement(
 
     The packet where the signed fit residual (median over the
     ``SYSCLOCK_STEP_WINDOW`` packets on each side) changes most, within the two
-    blocks between which the block medians change most, is the step. Across it,
-    a clock that advances less than ``CLOCK_CONTINUOUS_MAX_STEP_S`` is
-    continuous. If no single step accounts for at least half of the largest
-    change between blocks, the clocks ran at different rates over a stretch.
+    blocks between which the block medians change most, is the step. A clock
+    that advances less than ``CLOCK_CONTINUOUS_MAX_STEP_S`` over the
+    ``SYSCLOCK_STEP_WINDOW`` packets on each side of it is continuous there.
+    If no single step accounts for at least half of the largest change between
+    blocks, the clocks ran at different rates over a stretch.
 
     Parameters
     ----------
@@ -144,11 +145,21 @@ def _describe_clock_disagreement(
             "rates over a stretch."
         )
     packet = window.start + k + SYSCLOCK_STEP_WINDOW - 1
-    counter_jump_s = (trodestime[packet + 1] - trodestime[packet]) / sampling_rate
-    sys_clock_jump_s = (sys_clock_ns[packet + 1] - sys_clock_ns[packet]) / 1e9
+    # The side medians place the step only to within a few packets, and at a
+    # pause the two clocks can jump in neighbouring packets, so take each
+    # clock's net advance over the packets around it.
+    first = max(packet - SYSCLOCK_STEP_WINDOW, 0)
+    last = min(packet + SYSCLOCK_STEP_WINDOW + 1, len(trodestime) - 1)
+    counter_jump_s = (trodestime[last] - trodestime[first]) / sampling_rate
+    sys_clock_jump_s = (sys_clock_ns[last] - sys_clock_ns[first]) / 1e9
     counter_continuous = abs(counter_jump_s) < CLOCK_CONTINUOUS_MAX_STEP_S
     sys_clock_continuous = abs(sys_clock_jump_s) < CLOCK_CONTINUOUS_MAX_STEP_S
-    where = f"after packet {i_start + packet}"
+    # name the packet after which either clock makes its largest single jump
+    single_jump_s = np.maximum(
+        np.abs(np.diff(trodestime[first : last + 1])) / sampling_rate,
+        np.abs(np.diff(sys_clock_ns[first : last + 1])) / 1e9,
+    )
+    where = f"after packet {i_start + first + int(np.argmax(single_jump_s))}"
     if counter_continuous and not sys_clock_continuous:
         return (
             f"SysClock jumps {sys_clock_jump_s:+.1f} s {where} while the Trodes "

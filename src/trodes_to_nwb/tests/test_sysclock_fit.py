@@ -186,6 +186,24 @@ def test_describe_clock_disagreement_names_the_jump(
     assert re.search(expected, description), description
 
 
+def test_describe_clock_disagreement_pause_split_across_packets():
+    """At a real pause (Marcus 20260727 10_s10) SysClock jumped 1.9 s after one
+    packet and the counter 43.4 s after the next. Both jumps count."""
+    trodestime, _, _, _ = _synthetic_clocks(counter_jump_s=43.4)
+    _, sys_clock_ns, _, _ = _synthetic_clocks(
+        sys_clock_jump_s=1.9, at=N_SYNTHETIC // 2 - 1
+    )
+    slope, intercept = np.polyfit(trodestime, sys_clock_ns, 1)
+    description = _describe_clock_disagreement(
+        trodestime, sys_clock_ns, slope, intercept, SAMPLING_RATE, i_start=0
+    )
+    assert re.search(
+        r"Both clocks jump after packet 40959 .*counter by \+43\.4 s and "
+        r"SysClock by \+1\.9 s",
+        description,
+    ), description
+
+
 def test_describe_clock_disagreement_rate_stretch():
     trodestime, sys_clock_ns, slope, intercept = _synthetic_clocks()
     step = np.diff(sys_clock_ns)
