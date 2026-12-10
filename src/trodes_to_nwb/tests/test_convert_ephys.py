@@ -331,6 +331,13 @@ def _iterator(paths, **kwargs):
     return RecFileDataChunkIterator(paths, stream_id="trodes", **kwargs)
 
 
+def _raised_message(paths, **kwargs):
+    """Text of the ValueError raised when making an iterator over ``paths``."""
+    with pytest.raises(ValueError) as error:
+        _iterator(paths, **kwargs)
+    return str(error.value)
+
+
 def test_backward_seam_between_files_raises(tmp_path):
     # the second file starts while the first is still recording
     first = _write_rec(
@@ -340,11 +347,7 @@ def test_backward_seam_between_files_raises(tmp_path):
         tmp_path / "20230622_sample_02_a1.rec", 1100 + np.arange(N_PACKETS)
     )
 
-    with pytest.raises(ValueError) as error:
-        _iterator([first, second])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([first, second])
     assert f"at the seam between {first} and {second}" in message
     assert "step backward 1 time(s)" in message
     assert f"sample {N_PACKETS - 1} is at" in message
@@ -358,11 +361,7 @@ def test_backward_step_inside_file_raises(tmp_path):
     counter[150:] -= 100
     path = _write_rec(tmp_path / "20230622_sample_01_a1.rec", counter)
 
-    with pytest.raises(ValueError) as error:
-        _iterator([path])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([path])
     assert f"inside {path}" in message
     assert "step backward 1 time(s)" in message
     assert "sample 149 is at" in message
@@ -389,11 +388,7 @@ def test_counter_wrap_inside_file_names_wrap(tmp_path):
     path = tmp_path / "20230622_sample_01_a1.rec"
     _write_rec(path, true_counter % 2**32, sys_clock_true_counter=true_counter)
 
-    with pytest.raises(ValueError) as error:
-        _iterator([str(path)])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([str(path)])
     assert f"inside {path}" in message
     assert "step backward 1 time(s)" in message
     assert f"goes from {2**32 - 1} to 0 there" in message
@@ -410,11 +405,7 @@ def test_negative_sys_clock_slope_names_wrap(tmp_path):
     path = tmp_path / "20230622_sample_01_a1.rec"
     _write_rec(path, true_counter % 2**32, sys_clock_true_counter=true_counter)
 
-    with pytest.raises(ValueError) as error:
-        _iterator([str(path)])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([str(path)])
     assert f"inside {path}" in message
     assert "sample 0 is at" in message
     assert "negative slope" in message
@@ -434,10 +425,7 @@ def test_negative_slope_with_one_tick_steps_is_not_called_a_wrap(tmp_path):
     path = tmp_path / "20230622_sample_01_a1.rec"
     _write_rec(path, true_counter % 2**32, sys_clock_true_counter=true_counter)
 
-    with pytest.raises(ValueError) as error:
-        _iterator([str(path)])
-
-    message = str(error.value)
+    message = _raised_message([str(path)])
     assert f"goes from {2**32 - 2**30} to {2**32 - 2**30 + 1} there" in message
     assert "negative slope" in message
     assert "wrapped past" not in message
@@ -449,11 +437,7 @@ def test_garbage_tail_names_garbage(tmp_path):
     counter[-2:] = [0, 7]
     path = _write_rec(tmp_path / "20230622_sample_01_a1.rec", counter)
 
-    with pytest.raises(ValueError) as error:
-        _iterator([path])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([path])
     assert f"inside {path}" in message
     assert f"sample {N_PACKETS - 3} is at" in message
     assert "garbage packets (issue #235)" in message
@@ -495,11 +479,7 @@ def test_garbage_tail_that_flips_the_fit_names_garbage(
         bad_sync_packets=range(N_PACKETS - 3, N_PACKETS) if bad_sync else (),
     )
 
-    with pytest.raises(ValueError) as error:
-        _iterator([path])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([path])
     assert f"inside {path}" in message
     assert "sample 0 is at" in message
     assert "garbage packets (issue #235)" in message
@@ -538,11 +518,7 @@ def test_corrupt_blocks_near_end_of_file_are_not_called_a_garbage_tail(tmp_path)
         tmp_path / "20230622_sample_01_a1.rec", [(220, 225), (295, 298)]
     )
 
-    with pytest.raises(ValueError) as error:
-        _iterator([path])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([path])
     assert f"first inside {path}" in message
     assert f"{path} is corrupted inside, not only at its end" in message
     assert "8 packet(s) in 2 block(s)" in message
@@ -575,11 +551,7 @@ def test_corrupt_block_includes_edge_packet_with_intact_clocks(
         bad_sync_only=[edge_packet],
     )
 
-    with pytest.raises(ValueError) as error:
-        _iterator([path])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([path])
     assert "6 packet(s) in 1 block(s)" in message
     assert f"packet(s) {packets} " in message
     assert "overwritten in place" in message
@@ -590,11 +562,7 @@ def test_corrupt_block_early_in_file_is_not_called_a_wrap(tmp_path):
         tmp_path / "20230622_sample_01_a1.rec", [(20, 25)]
     )
 
-    with pytest.raises(ValueError) as error:
-        _iterator([path])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([path])
     assert f"{path} is corrupted inside, not only at its end" in message
     assert "5 packet(s) in 1 block(s)" in message
     assert "packet(s) 20-24" in message
@@ -630,11 +598,7 @@ def test_single_out_of_sequence_packet_is_named(tmp_path, counter_after, how):
         sys_clock_true_counter=1000 + np.arange(N_PACKETS),
     )
 
-    with pytest.raises(ValueError) as error:
-        _iterator([path])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([path])
     assert f"{path} is corrupted inside, not only at its end" in message
     assert "1 packet(s) in 1 block(s)" in message
     assert "packet(s) 225 " in message
@@ -652,11 +616,7 @@ def test_sub_microsecond_step_is_printed_in_ns(tmp_path):
     # sample 200 is 0.3 us before sample 199
     timestamps[200:] -= timestamps[200] - timestamps[199] + 3e-7
 
-    with pytest.raises(ValueError) as error:
-        _iterator([path], timestamps=timestamps)
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([path], timestamps=timestamps)
     step_ns = (timestamps[199] - timestamps[200]) * 1e9
     assert f"{step_ns:.3g} ns earlier" in message
 
@@ -671,11 +631,7 @@ def test_partial_copy_joined_into_session_raises(tmp_path):
     )
     original = _write_rec(tmp_path / "20230622_sample_16_h1.rec", later)
 
-    with pytest.raises(ValueError) as error:
-        _iterator([copy, earlier, original])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([copy, earlier, original])
     assert f"at the seam between {copy} and {earlier}" in message
     assert "step backward 1 time(s)" in message
     assert f"{copy} and {original} start at the same Trodes timestamp" in message
@@ -740,11 +696,7 @@ def test_split_file_without_sys_clock_names_chunk_bug(tmp_path, monkeypatch):
         has_sys_clock=False,
     )
 
-    with pytest.raises(ValueError) as error:
-        _iterator([path])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([path])
     assert f"inside {path}" in message
     assert "step backward 2 time(s)" in message
     assert "#199" in message
@@ -784,11 +736,7 @@ def test_counter_restart_mid_file_names_restart(tmp_path, counter_after, has_sys
         sys_clock_true_counter=1000 + np.arange(N_RESTART_PACKETS),
     )
 
-    with pytest.raises(ValueError) as error:
-        _iterator([path])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([path])
     assert (
         f"The Trodes counter starts over at sample {RESTART_SAMPLE} (from "
         f"{1000 + RESTART_SAMPLE - 1} to {counter_after}), and the "
@@ -865,11 +813,7 @@ def _restart_counter():
 def test_garbage_after_backward_step_is_not_called_a_restart(tmp_path, write):
     path = write(tmp_path / "20230622_sample_01_a1.rec")
 
-    with pytest.raises(ValueError) as error:
-        _iterator([path])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([path])
     assert "starts over" not in message
     assert "counter restart" not in message
 
@@ -961,7 +905,9 @@ def test_corrupt_blocks_from_recorded_steps_match_full_read(
     monkeypatch.setattr(convert_ephys, "_check_timestamps_increase", lambda *a: None)
     iterator = _iterator([mixed_rec], interpolate_dropped_packets=interpolate)
 
-    blocks = convert_ephys._find_corrupt_blocks(iterator.neo_io, iterator.n_time)
+    blocks = convert_ephys._find_corrupt_blocks(
+        iterator.neo_io, np.cumsum([0] + iterator.n_time)
+    )
 
     expected = _naive_corrupt_blocks(mixed_rec)
     assert [(start, stop) for start, stop, _ in expected] == [
@@ -982,11 +928,7 @@ def test_too_many_irregular_steps_are_not_searched(tmp_path, monkeypatch):
         tmp_path / "20230622_sample_01_a1.rec", [(220, 225), (295, 298)]
     )
 
-    with pytest.raises(ValueError) as error:
-        _iterator([path])
-
-    message = str(error.value)
-    print(message)
+    message = _raised_message([path])
     assert f"{path} has too many irregular steps" in message
     assert "without a full read" in message
     assert "#272" in message

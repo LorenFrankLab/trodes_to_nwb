@@ -3,6 +3,7 @@ into an NWB ElectricalSeries object. Includes a DataChunkIterator for efficient 
 """
 
 import logging
+from collections.abc import Callable
 from warnings import warn
 
 import numpy as np
@@ -14,6 +15,8 @@ from pynwb.ecephys import ElectricalSeries
 from trodes_to_nwb import convert_rec_header
 
 from .spike_gadgets_raw_io import (
+    SYNC_BYTE,
+    TRODES_TIMESTAMP_PERIOD,
     InsertedMemmap,
     SpikeGadgetsRawIO,
     SpikeGadgetsRawIOPartial,
@@ -23,6 +26,7 @@ MICROVOLTS_PER_VOLT = 1e6
 VOLTS_PER_MICROVOLT = 1e-6
 MILLISECONDS_PER_SECOND = 1e3
 NANOSECONDS_PER_SECOND = 1e9
+NANOSECONDS_PER_MILLISECOND = 10**6
 
 DEFAULT_SAMPLING_RATE = 30000  # 30 kHz
 SECONDS_PER_MINUTE = 60
@@ -42,14 +46,11 @@ TIMESTAMP_CHECK_CHUNK_SIZE = 2**24
 # a backward step in this last fraction of a file's samples is read as
 # garbage packets at the end of the file
 GARBAGE_TAIL_FRACTION = 0.01
-TRODES_TIMESTAMP_PERIOD = 2**32  # the uint32 Trodes counter wraps here
-SYNC_BYTE = 0x55  # first byte of every valid packet
 N_CORRUPT_BLOCKS_SHOWN = 5  # corrupt blocks listed in an error message
 # packets on either side of a corrupt block whose sync bytes are read; a
 # block's edge packets can keep an intact Trodes timestamp
 N_EDGE_SYNC_PACKETS = 2
-# A counter step is forward if it is less than half the uint32 period
-# (serial-number arithmetic), so a wrap (2**32 - 1 -> 0) is a step of one tick.
+# a counter step of at least this many ticks modulo 2**32 is backward
 UINT32_HALF_PERIOD = TRODES_TIMESTAMP_PERIOD // 2
 # A backward step of the Trodes counter followed by this many well-formed packets
 # (33 ms at 30 kHz) is a counter restart, not garbage (issue #235).
@@ -62,20 +63,16 @@ SYSCLOCK_MAX_NS_BEFORE_CREATION = NANOSECONDS_PER_DAY
 SYSCLOCK_MAX_NS_AFTER_CREATION = 30 * NANOSECONDS_PER_DAY
 
 
-def _count_timestamp_steps(
-    timestamps: np.ndarray, chunk_size: int = TIMESTAMP_CHECK_CHUNK_SIZE
-) -> tuple[int, int | None, int]:
+def _count_timestamp_steps(timestamps: np.ndarray) -> tuple[int, int | None, int]:
     """Count backward and repeated steps between consecutive timestamps.
 
-    Compares neighbors in chunks so that memory use does not grow with the
-    length of ``timestamps``.
+    Compares ``TIMESTAMP_CHECK_CHUNK_SIZE`` neighbors per pass so that memory
+    use does not grow with the length of ``timestamps``.
 
     Parameters
     ----------
     timestamps : np.ndarray, shape (n_time,)
         Timestamps in seconds.
-    chunk_size : int, optional
-        Number of consecutive pairs compared per pass.
 
     Returns
     -------
@@ -90,8 +87,8 @@ def _count_timestamp_steps(
     first_backward = None
     n_repeated = 0
     n_pairs = len(timestamps) - 1
-    for start in range(0, n_pairs, chunk_size):
-        stop = min(start + chunk_size, n_pairs)
+    for start in range(0, n_pairs, TIMESTAMP_CHECK_CHUNK_SIZE):
+        stop = min(start + TIMESTAMP_CHECK_CHUNK_SIZE, n_pairs)
         current = timestamps[start:stop]
         following = timestamps[start + 1 : stop + 1]
         backward = following < current
@@ -102,6 +99,42 @@ def _count_timestamp_steps(
         del backward
         n_repeated += int(np.count_nonzero(following == current))
     return n_backward, first_backward, n_repeated
+
+
+def _counter_step(before, after):
+    """Ticks from one Trodes timestamp to the next, modulo 2**32.
+
+    Parameters
+    ----------
+    before, after : int or np.ndarray of int64
+        Trodes timestamps; signed, so that their difference does not wrap
+        before the modulo.
+
+    Returns
+    -------
+    int or np.ndarray of int64
+        The step, in [0, 2**32); a wrap from 2**32 - 1 to 0 is one tick.
+    """
+    return (after - before) % TRODES_TIMESTAMP_PERIOD
+
+
+def _is_backward(step):
+    """Whether a step of the Trodes counter, from `_counter_step`, is backward.
+
+    A step is forward if it is less than half the uint32 period (serial-number
+    arithmetic), so a wrap (2**32 - 1 -> 0) is a forward step of one tick.
+
+    Parameters
+    ----------
+    step : int or np.ndarray of int64
+        Step modulo 2**32.
+
+    Returns
+    -------
+    bool or np.ndarray of bool
+        True where the step is at least 2**31 ticks.
+    """
+    return step >= UINT32_HALF_PERIOD
 
 
 def _first_packet_clocks(neo_io: SpikeGadgetsRawIO) -> tuple[int, int | str]:
@@ -144,8 +177,8 @@ def _format_step(seconds: float) -> str:
     return f"{seconds:.6f} s"
 
 
-def group_same_start_files(readers: list[SpikeGadgetsRawIO]) -> list[list[str]]:
-    """Find .rec files that start at the same time.
+def same_start_hint(readers: list[SpikeGadgetsRawIO]) -> str:
+    """Name .rec files that start at the same time as probable copies.
 
     Files whose first packets have the same Trodes timestamp and SysClock
     (``systemTimeAtCreation`` without SysClock) are copies of one recording.
@@ -159,8 +192,9 @@ def group_same_start_files(readers: list[SpikeGadgetsRawIO]) -> list[list[str]]:
 
     Returns
     -------
-    list of list of str
-        File names of each group of two or more files with the same start.
+    str
+        One line per group of two or more files with the same start, each
+        starting with a newline; empty if there are none.
     """
     first_readers = {}
     for reader in readers:
@@ -168,28 +202,86 @@ def group_same_start_files(readers: list[SpikeGadgetsRawIO]) -> list[list[str]]:
     files_by_start = {}
     for filename, reader in first_readers.items():
         files_by_start.setdefault(_first_packet_clocks(reader), []).append(filename)
-    return [files for files in files_by_start.values() if len(files) > 1]
-
-
-def same_start_hint(groups: list[list[str]]) -> str:
-    """Explain groups of .rec files that start at the same time.
-
-    Parameters
-    ----------
-    groups : list of list of str
-        Output of `group_same_start_files`.
-
-    Returns
-    -------
-    str
-        One line per group, each starting with a newline; empty if no groups.
-    """
     return "".join(
         f"\n{' and '.join(files)} start at the same Trodes timestamp and "
         "system time, so all but one are probably duplicates or partial "
         "copies. Remove the copies from the session folder."
-        for files in groups
+        for files in files_by_start.values()
+        if len(files) > 1
     )
+
+
+def _read_range(
+    readers: list[SpikeGadgetsRawIO],
+    sample_starts: np.ndarray,
+    start: int,
+    stop: int,
+    read: Callable[[SpikeGadgetsRawIO, int, int], np.ndarray],
+) -> np.ndarray:
+    """Read samples ``start:stop`` of a file across its readers.
+
+    Parameters
+    ----------
+    readers : list of SpikeGadgetsRawIO
+        The consecutive readers of one file, in order.
+    sample_starts : np.ndarray, shape (n_readers + 1,)
+        Index of each reader's first sample in the file, then the file's
+        number of samples.
+    start, stop : int
+        Samples of the file to read, with ``start < stop``.
+    read : callable
+        ``read(reader, i_start, i_stop)`` returns samples ``i_start:i_stop``
+        of one reader.
+
+    Returns
+    -------
+    np.ndarray, shape (stop - start,)
+        The samples, concatenated across the readers.
+    """
+    return np.concatenate(
+        [
+            read(
+                reader,
+                max(start, reader_start) - reader_start,
+                min(stop, reader_stop) - reader_start,
+            )
+            for reader, reader_start, reader_stop in zip(
+                readers, sample_starts[:-1], sample_starts[1:]
+            )
+            if start < reader_stop and stop > reader_start
+        ]
+    )
+
+
+def _readers_of_file(
+    neo_io: list[SpikeGadgetsRawIO], sample_starts: np.ndarray, filename: str
+) -> tuple[list[SpikeGadgetsRawIO], np.ndarray, int]:
+    """Find the readers of one .rec file and where their samples start.
+
+    Parameters
+    ----------
+    neo_io : list of SpikeGadgetsRawIO
+        Readers in the order their samples appear in the timestamps. A file's
+        readers are consecutive.
+    sample_starts : np.ndarray, shape (len(neo_io) + 1,)
+        Index of each reader's first sample in the timestamps, then the number
+        of timestamps.
+    filename : str
+        Path to the .rec file, as ``str(reader.filename)``.
+
+    Returns
+    -------
+    readers : list of SpikeGadgetsRawIO
+        The file's readers, in order.
+    file_sample_starts : np.ndarray, shape (len(readers) + 1,)
+        Index of each of them's first sample in the file, then the file's
+        number of samples.
+    file_start : int
+        Index of the file's first sample in the timestamps.
+    """
+    in_file = [i for i, io in enumerate(neo_io) if str(io.filename) == filename]
+    starts = sample_starts[in_file[0] : in_file[-1] + 2]
+    return [neo_io[i] for i in in_file], starts - starts[0], int(starts[0])
 
 
 def _sync_byte_is_bad(
@@ -212,35 +304,30 @@ def _sync_byte_is_bad(
     bool
         True if a packet of these samples does not start with ``SYNC_BYTE``.
     """
-    for reader, reader_start, reader_stop in zip(
-        readers, sample_starts[:-1], sample_starts[1:]
-    ):
-        if start < reader_stop and stop > reader_start:
-            sync = reader._raw_memmap[
-                max(start, reader_start)
-                - reader_start : min(stop, reader_stop)
-                - reader_start,
-                0,
-            ]
-            if np.any(sync != SYNC_BYTE):
-                return True
-    return False
+    sync = _read_range(
+        readers,
+        sample_starts,
+        start,
+        stop,
+        lambda reader, i, j: reader.get_sync_byte(i, j),
+    )
+    return bool(np.any(sync != SYNC_BYTE))
 
 
 def _counter_at(
     readers: list[SpikeGadgetsRawIO], sample_starts: np.ndarray, sample: int
 ) -> int:
-    """Trodes timestamp of one sample of a file.
+    """Trodes timestamp of one sample of consecutive readers.
 
     Parameters
     ----------
     readers : list of SpikeGadgetsRawIO
-        The consecutive readers of one file, in order.
+        Consecutive readers, in order: those of one file, or all readers of
+        the timestamps.
     sample_starts : np.ndarray, shape (n_readers + 1,)
-        Index of each reader's first sample in the file, then the file's
-        number of samples.
+        Index of each reader's first sample, then the number of samples.
     sample : int
-        Sample of the file.
+        Sample, counted from the first reader's first sample.
 
     Returns
     -------
@@ -288,8 +375,51 @@ def _file_packet(
     return packet
 
 
+def _file_counter_steps(
+    readers: list[SpikeGadgetsRawIO], sample_starts: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Find where a .rec file's Trodes timestamp does not step by one tick.
+
+    Uses the irregular steps that the readers recorded when their timestamps
+    were read, and reads only the boundaries between the readers.
+
+    Parameters
+    ----------
+    readers : list of SpikeGadgetsRawIO
+        The consecutive readers of one file, in order. Each must have recorded
+        its irregular steps (``irregular_step_index`` is not None) without
+        truncation.
+    sample_starts : np.ndarray, shape (n_readers + 1,)
+        Index of each reader's first sample in the file, then the file's
+        number of samples.
+
+    Returns
+    -------
+    steps : np.ndarray, shape (n_steps,)
+        Samples of the file whose next sample's Trodes timestamp is not one
+        tick (modulo 2**32) later, in order.
+    before, after : np.ndarray of uint32, shape (n_steps,)
+        Trodes timestamps of those samples and of the samples after them.
+    """
+    steps, before, after = [], [], []
+    for i, reader in enumerate(readers):
+        steps.append(sample_starts[i] + reader.irregular_step_index)
+        before.append(reader.irregular_step_counter[:, 0])
+        after.append(reader.irregular_step_counter[:, 1])
+        if i + 1 < len(readers):
+            # the step into the file's next reader
+            n_reader = int(sample_starts[i + 1] - sample_starts[i])
+            last = reader.get_analogsignal_timestamps(n_reader - 1, n_reader)
+            first = readers[i + 1].get_analogsignal_timestamps(0, 1)
+            if _counter_step(int(last[0]), int(first[0])) != 1:
+                steps.append(np.array([sample_starts[i + 1] - 1]))
+                before.append(np.asarray(last, dtype=np.uint32))
+                after.append(np.asarray(first, dtype=np.uint32))
+    return np.concatenate(steps), np.concatenate(before), np.concatenate(after)
+
+
 def _find_corrupt_blocks(
-    readers: list[SpikeGadgetsRawIO], n_time: list[int]
+    readers: list[SpikeGadgetsRawIO], sample_starts: np.ndarray
 ) -> list[tuple[int, int, int | None]]:
     """Find blocks of corrupt packets inside a .rec file, before its end.
 
@@ -323,8 +453,9 @@ def _find_corrupt_blocks(
         The consecutive readers of one file, in order. Each must have recorded
         its irregular steps (``irregular_step_index`` is not None) without
         truncation.
-    n_time : list of int
-        Number of samples of each reader.
+    sample_starts : np.ndarray, shape (n_readers + 1,)
+        Index of each reader's first sample in the file, then the file's
+        number of samples.
 
     Returns
     -------
@@ -335,24 +466,8 @@ def _find_corrupt_blocks(
         packet before the block to the packet after it. ``resume`` is None for
         a block at the start of the file.
     """
-    sample_starts = np.cumsum([0] + list(n_time))
     n_samples = int(sample_starts[-1])
-    steps, before, after = [], [], []
-    for i, reader in enumerate(readers):
-        steps.append(sample_starts[i] + reader.irregular_step_index)
-        before.append(reader.irregular_step_counter[:, 0])
-        after.append(reader.irregular_step_counter[:, 1])
-        if i + 1 < len(readers):
-            # the step into the file's next reader
-            last = reader.get_analogsignal_timestamps(n_time[i] - 1, n_time[i])
-            first = readers[i + 1].get_analogsignal_timestamps(0, 1)
-            if (int(first[0]) - int(last[0])) % TRODES_TIMESTAMP_PERIOD != 1:
-                steps.append(np.array([sample_starts[i + 1] - 1]))
-                before.append(np.asarray(last, dtype=np.uint32))
-                after.append(np.asarray(first, dtype=np.uint32))
-    steps = np.concatenate(steps)
-    before = np.concatenate(before)
-    after = np.concatenate(after)
+    steps, before, after = _file_counter_steps(readers, sample_starts)
 
     # samples whose steps on both sides are irregular; the file's ends count
     out = np.intersect1d(np.append(0, steps + 1), np.append(steps, n_samples - 1))
@@ -406,10 +521,10 @@ def _find_corrupt_blocks(
         if start == 0:
             ticks = None
         elif ticks == -1:
-            ticks = (
-                _counter_at(readers, sample_starts, stop)
-                - _counter_at(readers, sample_starts, start - 1)
-            ) % TRODES_TIMESTAMP_PERIOD
+            ticks = _counter_step(
+                _counter_at(readers, sample_starts, start - 1),
+                _counter_at(readers, sample_starts, stop),
+            )
         result.append(
             (
                 _file_packet(readers, sample_starts, start),
@@ -508,7 +623,8 @@ def _check_timestamps_increase(
     if not n_backward:
         return
 
-    reader_ends = np.cumsum(n_time)
+    sample_starts = np.cumsum([0] + list(n_time))
+    reader_ends = sample_starts[1:]
     before = int(np.searchsorted(reader_ends, first, side="right"))
     after = int(np.searchsorted(reader_ends, first + 1, side="right"))
     file_before = str(neo_io[before].filename)
@@ -521,12 +637,13 @@ def _check_timestamps_increase(
     else:
         where = f"at the seam between {file_before} and {file_after}"
 
-    same_start = group_same_start_files(neo_io)
+    same_start = same_start_hint(neo_io)
     corruption = ""
     too_many_steps = ""
     for filename in dict.fromkeys([file_before, file_after]):
-        in_file = [i for i, io in enumerate(neo_io) if str(io.filename) == filename]
-        readers = [neo_io[i] for i in in_file]
+        readers, file_sample_starts, _ = _readers_of_file(
+            neo_io, sample_starts, filename
+        )
         # with timestamps passed in, the readers have no record of the steps
         if any(reader.irregular_step_index is None for reader in readers):
             continue
@@ -537,7 +654,7 @@ def _check_timestamps_increase(
                 "was not checked for corrupt packets inside it (issue #272)."
             )
             continue
-        blocks = _find_corrupt_blocks(readers, [n_time[i] for i in in_file])
+        blocks = _find_corrupt_blocks(readers, file_sample_starts)
         if blocks:
             corruption += _corruption_hint(filename, blocks)
     # corrupt packets distort the timestamps, so the step's location and the
@@ -545,9 +662,7 @@ def _check_timestamps_increase(
     if corruption:
         raise ValueError(
             "Timestamps must increase, but they step backward "
-            f"{n_backward} time(s), first {where}."
-            + corruption
-            + same_start_hint(same_start)
+            f"{n_backward} time(s), first {where}." + corruption + same_start
         )
 
     message = (
@@ -556,9 +671,9 @@ def _check_timestamps_increase(
         f"{time_before:.6f} s and sample {first + 1} is at {time_after:.6f} s, "
         f"{_format_step(time_before - time_after)} earlier."
     )
-    message += same_start_hint(same_start)
+    message += same_start
     if file_before == file_after:
-        message += _inside_file_hint(neo_io, n_time, first, before, after)
+        message += _inside_file_hint(neo_io, sample_starts, first, before, after)
     elif not same_start:
         message += (
             "\nThe two files probably come from different sessions or "
@@ -573,20 +688,20 @@ def _is_counter_restart(
     sync: np.ndarray,
     trodes_timestamp: np.ndarray,
     sysclock: np.ndarray | None,
-    *,
-    sysclock_bounds_ns: tuple[int, int] | None,
-    min_run: int = MIN_VALID_RUN_PACKETS,
+    system_time_at_creation_ms: int,
 ) -> bool:
     """Whether the packets after a backward step of the Trodes counter are data.
 
     Trodes cannot reset the hardware counter, but the counter starts over when
     acquisition is stopped and restarted, so data recorded after a restart, or
     from a second recording joined to the first, follow a backward step. Unlike
-    garbage, they are well-formed: the first `min_run` packets after the step
-    have the sync byte 0x55 and a counter that advances 1 to 2**31 - 1 ticks per
-    packet (modulo 2**32), and, with SysClock, SysClock lies within
-    `sysclock_bounds_ns` and does not go backward, from the packet before the
-    step on. The SysClock test rejects old packets replayed after newer ones.
+    garbage, they are well-formed: the first ``MIN_VALID_RUN_PACKETS`` packets
+    after the step have the sync byte 0x55 and a counter that advances 1 to
+    2**31 - 1 ticks per packet (modulo 2**32), and, with SysClock, SysClock
+    lies within ``SYSCLOCK_MAX_NS_BEFORE_CREATION`` before and
+    ``SYSCLOCK_MAX_NS_AFTER_CREATION`` after the file's creation time and does
+    not go backward, from the packet before the step on. The SysClock test
+    rejects old packets replayed after newer ones.
 
     Parameters
     ----------
@@ -596,38 +711,41 @@ def _is_counter_restart(
         Trodes counter of the same packets, int64.
     sysclock : np.ndarray or None, shape (n,)
         SysClock of the same packets, Unix ns; None without SysClock.
-    sysclock_bounds_ns : tuple of int or None
-        Inclusive (low, high) bounds on SysClock; None without SysClock.
-    min_run : int, optional
-        Number of well-formed packets required after the step.
+    system_time_at_creation_ms : int
+        The file's ``systemTimeAtCreation``, Unix ms.
 
     Returns
     -------
     bool
         True if the counter steps backward from the first packet to the second
-        and the `min_run` packets after the step are well-formed.
+        and the ``MIN_VALID_RUN_PACKETS`` packets after the step are
+        well-formed.
     """
-    if len(trodes_timestamp) < min_run + 1:
+    n_run = MIN_VALID_RUN_PACKETS
+    if len(trodes_timestamp) < n_run + 1:
         return False
-    counter_step = np.diff(trodes_timestamp[: min_run + 1]) % TRODES_TIMESTAMP_PERIOD
-    if counter_step[0] < UINT32_HALF_PERIOD:  # not a backward step
+    counter = trodes_timestamp[: n_run + 1]
+    counter_step = _counter_step(counter[:-1], counter[1:])
+    if not _is_backward(counter_step[0]):
         return False
     if not (
-        np.all(sync[1 : min_run + 1] == SYNC_BYTE)
-        and np.all((counter_step[1:] >= 1) & (counter_step[1:] < UINT32_HALF_PERIOD))
+        np.all(sync[1 : n_run + 1] == SYNC_BYTE)
+        and np.all((counter_step[1:] >= 1) & ~_is_backward(counter_step[1:]))
     ):
         return False
     if sysclock is None:
         return True
-    sysclock = sysclock[: min_run + 1]
+    creation_ns = system_time_at_creation_ms * NANOSECONDS_PER_MILLISECOND
+    sysclock = sysclock[: n_run + 1]
     in_bounds = np.all(
-        (sysclock >= sysclock_bounds_ns[0]) & (sysclock <= sysclock_bounds_ns[1])
+        (sysclock >= creation_ns - SYSCLOCK_MAX_NS_BEFORE_CREATION)
+        & (sysclock <= creation_ns + SYSCLOCK_MAX_NS_AFTER_CREATION)
     )
     return bool(in_bounds and np.all(np.diff(sysclock) >= 0))
 
 
 def _first_counter_drop(
-    readers: list[SpikeGadgetsRawIO], n_time: list[int]
+    readers: list[SpikeGadgetsRawIO], sample_starts: np.ndarray
 ) -> int | None:
     """Find the first backward step of a .rec file's Trodes counter.
 
@@ -639,8 +757,9 @@ def _first_counter_drop(
     ----------
     readers : list of SpikeGadgetsRawIO
         The consecutive readers of one file, in order.
-    n_time : list of int
-        Number of samples of each reader.
+    sample_starts : np.ndarray, shape (n_readers + 1,)
+        Index of each reader's first sample in the file, then the file's
+        number of samples.
 
     Returns
     -------
@@ -648,29 +767,25 @@ def _first_counter_drop(
         Sample of the file before the step; None if the counter never steps
         backward, or if a reader did not record all its irregular steps.
     """
-    sample_starts = np.cumsum([0] + list(n_time))
-    for i, reader in enumerate(readers):
-        if reader.irregular_step_index is None or reader.irregular_steps_truncated:
-            return None
-        sides = reader.irregular_step_counter.astype(np.int64)
-        backward = (sides[:, 1] - sides[:, 0]) % TRODES_TIMESTAMP_PERIOD
-        backward = backward >= UINT32_HALF_PERIOD
-        if np.any(backward):
-            return int(
-                sample_starts[i] + reader.irregular_step_index[np.argmax(backward)]
-            )
-        if i + 1 < len(readers):
-            last = int(sample_starts[i + 1]) - 1
-            step = _counter_at(readers, sample_starts, last + 1) - _counter_at(
-                readers, sample_starts, last
-            )
-            if step % TRODES_TIMESTAMP_PERIOD >= UINT32_HALF_PERIOD:
-                return last
-    return None
+    if any(
+        reader.irregular_step_index is None or reader.irregular_steps_truncated
+        for reader in readers
+    ):
+        return None
+    steps, before, after = _file_counter_steps(readers, sample_starts)
+    backward = _is_backward(
+        _counter_step(before.astype(np.int64), after.astype(np.int64))
+    )
+    if not np.any(backward):
+        return None
+    return int(steps[np.argmax(backward)])
 
 
 def _counter_restart_hint(
-    readers: list[SpikeGadgetsRawIO], n_time: list[int], step: int, file_start: int
+    readers: list[SpikeGadgetsRawIO],
+    sample_starts: np.ndarray,
+    step: int,
+    file_start: int,
 ) -> str:
     """Describe a backward step of the Trodes counter if data follow it.
 
@@ -681,8 +796,9 @@ def _counter_restart_hint(
     ----------
     readers : list of SpikeGadgetsRawIO
         The consecutive readers of one file, in order.
-    n_time : list of int
-        Number of samples of each reader.
+    sample_starts : np.ndarray, shape (n_readers + 1,)
+        Index of each reader's first sample in the file, then the file's
+        number of samples.
     step : int
         Sample of the file before the backward step.
     file_start : int
@@ -694,39 +810,20 @@ def _counter_restart_hint(
         The counter restart, starting with a space, if `_is_counter_restart`
         holds for the packets from ``step`` on; otherwise empty.
     """
-    sample_starts = np.cumsum([0] + list(n_time))
     stop = min(step + 1 + MIN_VALID_RUN_PACKETS, int(sample_starts[-1]))
-    sync, counter, sysclock = [], [], []
-    for reader, reader_start, reader_stop in zip(
-        readers, sample_starts[:-1], sample_starts[1:]
-    ):
-        if step < reader_stop and stop > reader_start:
-            start_in_reader = max(step, reader_start) - reader_start
-            stop_in_reader = min(stop, reader_stop) - reader_start
-            sync.append(
-                np.asarray(reader._raw_memmap[start_in_reader:stop_in_reader, 0])
-            )
-            counter.append(
-                reader.get_analogsignal_timestamps(start_in_reader, stop_in_reader)
-            )
-            if reader.sysClock_byte:
-                sysclock.append(reader.get_sys_clock(start_in_reader, stop_in_reader))
-    counter = np.concatenate(counter).astype(np.int64)
-    sysclock_bounds_ns = None
-    if sysclock:
-        sysclock = np.concatenate(sysclock)
-        creation_ns = int(readers[0].system_time_at_creation) * 10**6
-        sysclock_bounds_ns = (
-            creation_ns - SYSCLOCK_MAX_NS_BEFORE_CREATION,
-            creation_ns + SYSCLOCK_MAX_NS_AFTER_CREATION,
-        )
-    else:
-        sysclock = None
+
+    def read(get):
+        return _read_range(readers, sample_starts, step, stop, get)
+
+    sync = read(lambda reader, i, j: reader.get_sync_byte(i, j))
+    counter = read(
+        lambda reader, i, j: reader.get_analogsignal_timestamps(i, j)
+    ).astype(np.int64)
+    sysclock = None
+    if readers[0].sysClock_byte:
+        sysclock = read(lambda reader, i, j: reader.get_sys_clock(i, j))
     if not _is_counter_restart(
-        np.concatenate(sync),
-        counter,
-        sysclock,
-        sysclock_bounds_ns=sysclock_bounds_ns,
+        sync, counter, sysclock, int(readers[0].system_time_at_creation)
     ):
         return ""
     return (
@@ -740,7 +837,7 @@ def _counter_restart_hint(
 
 def _inside_file_hint(
     neo_io: list[SpikeGadgetsRawIO],
-    n_time: list[int],
+    sample_starts: np.ndarray,
     first: int,
     before: int,
     after: int,
@@ -756,8 +853,9 @@ def _inside_file_hint(
     ----------
     neo_io : list of SpikeGadgetsRawIO
         Readers in the order their samples appear in the timestamps.
-    n_time : list of int
-        Number of samples of each reader.
+    sample_starts : np.ndarray, shape (len(neo_io) + 1,)
+        Index of each reader's first sample in the timestamps, then the number
+        of timestamps.
     first : int
         Index of the sample before the backward step.
     before, after : int
@@ -777,47 +875,32 @@ def _inside_file_hint(
             "#199), not a problem with the file."
         )
 
-    reader_starts = np.cumsum([0] + list(n_time))
-    counter_before = int(
-        reader.get_analogsignal_timestamps(
-            first - reader_starts[before], first - reader_starts[before] + 1
-        )[0]
-    )
-    counter_after = int(
-        neo_io[after].get_analogsignal_timestamps(
-            first + 1 - reader_starts[after], first + 2 - reader_starts[after]
-        )[0]
-    )
+    counter_before = _counter_at(neo_io, sample_starts, first)
+    counter_after = _counter_at(neo_io, sample_starts, first + 1)
     hint = (
         f"\nThe Trodes timestamp goes from {counter_before} to {counter_after} there."
     )
 
-    # a file's readers are consecutive
-    in_file = [
-        i for i, io in enumerate(neo_io) if str(io.filename) == str(reader.filename)
-    ]
-    file_start = reader_starts[in_file[0]]
-    file_stop = reader_starts[in_file[-1] + 1]
+    file_readers, file_sample_starts, file_start = _readers_of_file(
+        neo_io, sample_starts, str(reader.filename)
+    )
+    file_stop = file_start + int(file_sample_starts[-1])
     slope = reader.regressed_systime_parameters.get("slope")
-    file_readers = [neo_io[i] for i in in_file]
-    file_n_time = [n_time[i] for i in in_file]
+    counter_step = _counter_step(counter_before, counter_after)
     # with SysClock, a counter restart turns the fit's slope negative, so time
     # can step back at another sample than the counter
-    if (counter_after - counter_before) % TRODES_TIMESTAMP_PERIOD >= UINT32_HALF_PERIOD:
+    if _is_backward(counter_step):
         counter_drop = first - file_start
     else:
-        counter_drop = _first_counter_drop(file_readers, file_n_time)
+        counter_drop = _first_counter_drop(file_readers, file_sample_starts)
     restart = ""
     if counter_drop is not None:
         restart = _counter_restart_hint(
-            file_readers, file_n_time, counter_drop, file_start
+            file_readers, file_sample_starts, counter_drop, file_start
         )
     # the counter itself drops at a wrap; with a negative slope it can step
     # forward by one tick where time steps back
-    if counter_after < counter_before and (
-        (counter_after - counter_before) % TRODES_TIMESTAMP_PERIOD
-        < reader._sampling_rate
-    ):
+    if counter_after < counter_before and counter_step < reader._sampling_rate:
         hint += " The counter wrapped past 2**32 (issue #169)."
     elif restart:
         hint += restart
@@ -826,9 +909,7 @@ def _inside_file_hint(
             " The step is near the end of the file, which probably ends in "
             "garbage packets (issue #235)."
         )
-    elif _file_ends_in_garbage(
-        [neo_io[i] for i in in_file], [n_time[i] for i in in_file]
-    ):
+    elif _file_ends_in_garbage(file_readers, file_sample_starts):
         hint += (
             " The file probably ends in garbage packets (issue #235), which "
             "distort the fit of SysClock against the Trodes timestamp for the "
@@ -843,7 +924,9 @@ def _inside_file_hint(
     return hint
 
 
-def _file_ends_in_garbage(readers: list[SpikeGadgetsRawIO], n_time: list[int]) -> bool:
+def _file_ends_in_garbage(
+    readers: list[SpikeGadgetsRawIO], sample_starts: np.ndarray
+) -> bool:
     """Whether a .rec file's last packets look like garbage.
 
     Reads only the file's first packet and its last packets.
@@ -852,8 +935,9 @@ def _file_ends_in_garbage(readers: list[SpikeGadgetsRawIO], n_time: list[int]) -
     ----------
     readers : list of SpikeGadgetsRawIO
         The consecutive readers of one file, in order.
-    n_time : list of int
-        Number of samples of each reader.
+    sample_starts : np.ndarray, shape (n_readers + 1,)
+        Index of each reader's first sample in the file, then the file's
+        number of samples.
 
     Returns
     -------
@@ -862,20 +946,22 @@ def _file_ends_in_garbage(readers: list[SpikeGadgetsRawIO], n_time: list[int]) -
         ``GARBAGE_TAIL_FRACTION`` of the file's packets, or if the last
         packet's SysClock is before the first packet's.
     """
+    n_samples = int(sample_starts[-1])
     # one more packet than the tail, to include the step into it
-    n_left = int(np.ceil(GARBAGE_TAIL_FRACTION * sum(n_time))) + 1
-    tail = []
-    for reader, n_reader in zip(readers[::-1], n_time[::-1]):
-        start = max(n_reader - n_left, 0)
-        tail.insert(0, reader.get_analogsignal_timestamps(start, n_reader))
-        n_left -= n_reader - start
-        if n_left <= 0:
-            break
-    if np.any(np.diff(np.concatenate(tail).astype(np.int64)) < 0):
+    n_tail = int(np.ceil(GARBAGE_TAIL_FRACTION * n_samples)) + 1
+    tail = _read_range(
+        readers,
+        sample_starts,
+        max(n_samples - n_tail, 0),
+        n_samples,
+        lambda reader, i, j: reader.get_analogsignal_timestamps(i, j),
+    )
+    if np.any(np.diff(tail.astype(np.int64)) < 0):
         return True
     if not readers[0].sysClock_byte:
         return False
-    last_sys_clock = readers[-1].get_sys_clock(n_time[-1] - 1, n_time[-1])[0]
+    n_last = int(sample_starts[-1] - sample_starts[-2])
+    last_sys_clock = readers[-1].get_sys_clock(n_last - 1, n_last)[0]
     return bool(last_sys_clock < readers[0].get_sys_clock(0, 1)[0])
 
 
@@ -1050,13 +1136,18 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
 
         elif self.neo_io[0].sysClock_byte:  # use this if have sysClock
             self.timestamps = np.concatenate(
-                [neo_io.get_regressed_systime(0, None) for neo_io in self.neo_io]
+                [
+                    neo_io.get_regressed_systime(0, None, record_irregular_steps=True)
+                    for neo_io in self.neo_io
+                ]
             )
 
         else:  # use this to convert Trodes timestamps into systime based on sampling rate
             self.timestamps = np.concatenate(
                 [
-                    neo_io.get_systime_from_trodes_timestamps(0, None)
+                    neo_io.get_systime_from_trodes_timestamps(
+                        0, None, record_irregular_steps=True
+                    )
                     for neo_io in self.neo_io
                 ]
             )

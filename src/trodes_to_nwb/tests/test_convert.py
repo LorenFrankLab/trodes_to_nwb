@@ -436,6 +436,5 @@ def test_check_file_timing_names_partial_copy(tmp_path):
         )
 
     message = str(error.value)
-    print(message)
-    assert "Files are out of order" in message
+    assert message.startswith("Files start at the same time:")
     assert f"{copy} and {original} start at the same Trodes timestamp" in message
