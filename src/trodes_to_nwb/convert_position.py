@@ -51,7 +51,14 @@ CAMERA_TIMING_FALLBACK_TABLE = "camera_timing_fallback"
 # Why a frame is timed from the .rec clock, or without PTP not by its own
 # camera DIO pulse (index 0: it is not)
 FALLBACK_REASONS = np.array(
-    ["", "clock_1970", "clock_offset", "no_camera_dio", "no_dio_pulse"]
+    [
+        "",
+        "clock_1970",
+        "clock_offset",
+        "no_camera_dio",
+        "no_dio_pulse",
+        "dio_pulse_off_line",
+    ]
 )
 # How it is timed (index 0: camera clock on PTP time, or its camera DIO pulse)
 FALLBACK_METHODS = np.array(
@@ -1861,10 +1868,12 @@ def camera_timing_message(
             f"{name}: {camera_timing.n_bad} frames after the acquisition timing "
             f"pause ({camera_timing.fallback_fraction:.1%} of frames, "
             f"{camera_timing.fallback_seconds:.1f} s in "
-            f"{camera_timing.n_stretches} {stretches}) have no camera DIO pulse "
-            "(they were exposed during a .rec pause or outside the recording); "
-            "they are timed on the line through the pulse times of the frames "
-            f"around them against the camera clock. {see}"
+            f"{camera_timing.n_stretches} {stretches}) have no usable camera DIO "
+            "pulse (they were exposed during a .rec pause or outside the "
+            "recording, or, in a short stretch beside a .rec pause, their pulses "
+            "disagree with the camera clock); they are timed on the line through "
+            "the pulse times of the frames around them against the camera clock. "
+            f"{see}"
         )
     latency_ms = camera_timing.latency * 1e3
     sign = "minus" if latency_ms <= 0 else "plus"
@@ -2009,7 +2018,9 @@ def add_camera_timing_fallback_intervals(
             "acquisition timing pause gets the time of the camera DIO pulse "
             "that triggered it, matched on a line of pulse time against camera "
             "clock; 'no_dio_pulse' rows list the frames that have no pulse "
-            "(exposed during a .rec pause or outside the recording), timed on "
+            "(exposed during a .rec pause or outside the recording), and "
+            "'dio_pulse_off_line' rows the frames of a short stretch beside a "
+            ".rec pause whose pulses disagree with the camera clock, both timed on "
             "the line through the pulse times of the matched frames within "
             f"{DIO_FIT_S:g} s of camera clock before and after them "
             "('dio_pulse_line'), accurate "
@@ -2029,7 +2040,10 @@ def add_camera_timing_fallback_intervals(
             "camera DIO channel ('camera ticks') to align the camera with; "
             "'no_dio_pulse' = recording without PTP whose camera DIO channel has "
             "no pulse for the frames (exposed during a .rec pause or outside the "
-            "recording)"
+            "recording); 'dio_pulse_off_line' = recording without PTP whose camera "
+            f"DIO pulses, in a stretch of at most {MAX_UNTRUSTED_STRETCH_FRAMES} "
+            "frames beside a .rec pause, are more than a quarter frame period off "
+            "the line through the other pulses against the camera clock"
         ),
     )
     table.add_column(
@@ -2674,6 +2688,9 @@ class DioMatch(NamedTuple):
     latency : float
         Median arrival time minus pulse time (seconds) of the matched
         frames whose arrival time is known.
+    is_untrusted : np.ndarray of bool, shape (n_frames,)
+        Frames of a short stretch beside a .rec pause whose pulses disagree
+        with the camera clock line; they are not matched.
     """
 
     frame_timestamps: np.ndarray
@@ -2682,6 +2699,7 @@ class DioMatch(NamedTuple):
     residual: np.ndarray
     frame_period: float
     latency: float
+    is_untrusted: np.ndarray
 
 
 # HWframeCount is a 16-bit counter in a 32-bit field: it wraps from 65535 to 1.
@@ -2706,11 +2724,17 @@ DIO_BLOCK_S = 10.0
 # frame counts (see `_frame_count_runs`).
 MAX_PERIOD_FIT_COUNT_STEP = 10
 # A stretch of the pulse train (between gaps) with fewer matched frames than
-# this, beside a .rec pause or the end of an acquisition run, whose pulses
-# disagree with the camera clock line is left unmatched rather than raising
-# (see `_match_frames_to_dio_pulses`); its arrival latency median is not
-# compared either.
+# this has its arrival latency median left out of the latency-shift check
+# (see `_match_frames_to_dio_pulses`): over fewer frames it is too noisy.
 MIN_TRUSTED_STRETCH_FRAMES = 50
+# A stretch of the pulse train (between gaps) beside a .rec pause or the end
+# of an acquisition run, away from the anchored frames, whose pulses disagree
+# with the camera clock line is timed on the line with a warning, rather than
+# raising, if it has at most this many frames and spans at most this many
+# seconds of camera clock. On lab data such stretches are 3-9 frames (0.3 s),
+# where the pulse train is irregular as the .rec file resumes.
+MAX_UNTRUSTED_STRETCH_FRAMES = 10
+MAX_UNTRUSTED_STRETCH_S = 1.0
 
 
 def _nearest(sorted_values: np.ndarray, values: np.ndarray) -> np.ndarray:
@@ -2984,10 +3008,11 @@ def _match_frames_to_dio_pulses(
        more than a quarter of a frame period.
 
     A pulse more than a quarter of a frame period off the line is an error,
-    except in a stretch of the pulse train (between gaps) with fewer than
-    ``MIN_TRUSTED_STRETCH_FRAMES`` matched frames and no anchored ones: such
-    a stretch follows a .rec pause, where the pulse train can be irregular,
-    so none of its frames are matched.
+    except in a stretch of the pulse train (between gaps) with no anchored
+    frames and at most ``MAX_UNTRUSTED_STRETCH_FRAMES`` matched frames over
+    at most ``MAX_UNTRUSTED_STRETCH_S`` of camera clock: such a stretch
+    follows a .rec pause, where the pulse train can be irregular, so none of
+    its frames are matched (``is_untrusted``).
 
     A frame with a pulse gets its pulse's time. Every other frame gets the
     line through the pulse times of the matched frames within ``DIO_FIT_S``
@@ -3030,7 +3055,7 @@ def _match_frames_to_dio_pulses(
         the step and the last matched frame before it; a matched pulse is
         more than a quarter of a frame period from the time predicted for its
         frame (the camera clock and the pulses disagree), other than in a
-        short stretch as above; after a gap in the pulse train, the median
+        short stretch as above (a longer one raises); after a gap in the pulse train, the median
         arrival time minus pulse time of a stretch of at least
         ``MIN_TRUSTED_STRETCH_FRAMES`` of a run's frames differs from that of
         its anchored frames by more than half a frame period (the line
@@ -3177,8 +3202,9 @@ def _match_frames_to_dio_pulses(
     # the end of the run or camera clock segment) away from the anchored
     # frames, the pulse train can be irregular where the .rec file resumes
     # (an extra edge 22 ms after the first pulse on lab data), so none of the
-    # stretch's frames are trusted: they are left unmatched. Anywhere else,
-    # raise.
+    # stretch's frames are trusted: they are left unmatched, if the stretch
+    # has at most MAX_UNTRUSTED_STRETCH_FRAMES frames over at most
+    # MAX_UNTRUSTED_STRETCH_S. A longer stretch, or anywhere else, raises.
     segment = np.cumsum(is_segment_start) - 1
     stretch = np.concatenate(([0], np.cumsum(is_gap_after[:-1])))
     is_matched = pulse_ind >= 0
@@ -3191,6 +3217,7 @@ def _match_frames_to_dio_pulses(
                 "stretch": frame_stretch,
                 "is_anchored": is_anchored,
                 "is_off": is_off,
+                "hw": hw,
             }
         )[is_matched]
         .groupby(["segment", "stretch"])
@@ -3198,10 +3225,16 @@ def _match_frames_to_dio_pulses(
             n=("is_off", "size"),
             is_anchored=("is_anchored", "any"),
             is_off=("is_off", "any"),
+            hw_first=("hw", "min"),
+            hw_last=("hw", "max"),
         )
     )
+    span_s = groups.hw_last - groups.hw_first + frame_period
     untrusted = groups.index[
-        groups.is_off & ~groups.is_anchored & (groups.n < MIN_TRUSTED_STRETCH_FRAMES)
+        groups.is_off
+        & ~groups.is_anchored
+        & (groups.n <= MAX_UNTRUSTED_STRETCH_FRAMES)
+        & (span_s <= MAX_UNTRUSTED_STRETCH_S)
     ]
     is_untrusted = is_matched & pd.MultiIndex.from_arrays(
         [segment, frame_stretch]
@@ -3308,6 +3341,7 @@ def _match_frames_to_dio_pulses(
         residual=residual,
         frame_period=frame_period,
         latency=float(np.nanmedian(latency_s)),
+        is_untrusted=is_untrusted,
     )
 
 
@@ -3448,8 +3482,10 @@ def _get_camera_dio_timing(
     See :func:`_match_frames_to_dio_pulses`. Frames after the acquisition
     timing pause without a pulse (exposed during a .rec pause, or outside the
     recording) are listed in the fallback rows, with reason
-    ``"no_dio_pulse"`` and method ``"dio_pulse_line"``; a camera file with
-    any is logged as one warning. Frames before the pause, which position
+    ``"no_dio_pulse"`` and method ``"dio_pulse_line"``; those of a short
+    stretch beside a .rec pause whose pulses disagree with the camera clock
+    line, with reason ``"dio_pulse_off_line"``. A camera file with any is
+    logged as one warning. Frames before the pause, which position
     drops, are timed on the line of the frames after it, as before, and not
     listed.
 
@@ -3501,7 +3537,8 @@ def _get_camera_dio_timing(
         hw_timestamps,
         is_fallback,
         match.run,
-        reason=np.where(is_fallback, 4, 0),
+        # no_dio_pulse, or dio_pulse_off_line for an untrusted short stretch
+        reason=np.where(match.is_untrusted, 5, np.where(is_fallback, 4, 0)),
         method_ind=3,
         latency=np.nan,
     )

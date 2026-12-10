@@ -2714,10 +2714,11 @@ def test_non_ptp_camera_dio_rec_pause(tmp_path, caplog):
     assert caplog.messages == [
         f"{camera_name}: {len(no_pulse)} frames after the acquisition timing "
         f"pause ({len(no_pulse) / len(times):.1%} of frames, "
-        f"{timing.fallback_seconds:.1f} s in 1 stretch) have no camera DIO "
-        "pulse (they were exposed during a .rec pause or outside the "
-        "recording); they are timed on the line through the pulse times of the "
-        "frames around them against the camera clock. See "
+        f"{timing.fallback_seconds:.1f} s in 1 stretch) have no usable camera "
+        "DIO pulse (they were exposed during a .rec pause or outside the "
+        "recording, or, in a short stretch beside a .rec pause, their pulses "
+        "disagree with the camera clock); they are timed on the line through "
+        "the pulse times of the frames around them against the camera clock. See "
         "intervals/camera_timing_fallback."
     ]
     position = nwbfile.processing["behavior"]["position"]
@@ -2899,28 +2900,30 @@ def test_non_ptp_camera_dio_camera_clock_step_in_rec_pause_raises(tmp_path):
         add_position(nwbfile, metadata, session_df, **kwargs)
 
 
-@pytest.mark.parametrize("restart", [True, False])
-def test_non_ptp_camera_dio_short_stretch_after_rec_pause(tmp_path, restart):
+@pytest.mark.parametrize(
+    "n_stretch, raises", [(7, False), (10, False), (11, True), (None, True)]
+)
+def test_non_ptp_camera_dio_short_stretch_after_rec_pause(tmp_path, n_stretch, raises):
     """Like SC100 20250529 08_r4: after a 40.34 s .rec pause, during which no
     frame reaches the computer, the pulses are 0.4 frame periods off the
     camera clock line, and an extra edge follows the first pulse by 22 ms.
-    With the camera restarting acquisition 7 frames later, those 7 frames
-    (bounded by the pause and the end of their run) are not trusted: none
-    gets a pulse, the spurious edge included, and they are timed on the line
-    and listed as fallback, while the frames before the pause and after the
-    restart get their pulses. Without the restart, the stretch is long and
-    raises."""
+    With the camera restarting acquisition 7 (or 10) frames later, those
+    frames (bounded by the pause and the end of their run) are not trusted:
+    none gets a pulse, the spurious edge included, and they are timed on the
+    line and listed as fallback, while the frames before the pause and after
+    the restart get their pulses. With 11 frames, or without the restart (a
+    long stretch), it raises."""
     pause = (100.0, 140.34)
     session = _camera_dio_session(
         tmp_path,
         rec_pauses=[pause],
         time_base_steps=[0.4 * DIO_FRAME_PERIOD],
         drop_window=pause,
-        restarts=(pause[1] + 7 * DIO_FRAME_PERIOD,) if restart else (),
+        restarts=((pause[1] + n_stretch * DIO_FRAME_PERIOD,) if n_stretch else ()),
         spurious_edges=(pause[1] + 0.4 * DIO_FRAME_PERIOD + 0.022,),
     )
     nwbfile, metadata, session_df, kwargs, pulse, exposure, _ = session
-    if not restart:
+    if raises:
         with pytest.raises(
             ValueError,
             match=rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: frame \d+'s camera DIO pulse "
@@ -2937,11 +2940,11 @@ def test_non_ptp_camera_dio_short_stretch_after_rec_pause(tmp_path, restart):
     # the frames between the .rec pause and the restart
     _, rec_pause, restart_gap = np.flatnonzero(np.diff(exposure) > 0.3)
     stretch = np.arange(rec_pause + 1, restart_gap + 1)
-    assert len(stretch) == 7
+    assert len(stretch) == n_stretch
     timing = camera_timing[session_df.full_path.iloc[1]]
     assert list(timing.fallback_runs.start_frame) == [stretch[0]]
     assert list(timing.fallback_runs.stop_frame) == [stretch[-1]]
-    assert list(timing.fallback_runs.reason) == ["no_dio_pulse"]
+    assert list(timing.fallback_runs.reason) == ["dio_pulse_off_line"]
     assert not np.isin(times, spurious).any()
     error = times[stretch] - exposure[stretch]
     print(f"stretch frames {error.min() * 1e3:+.1f} to {error.max() * 1e3:+.1f} ms")
