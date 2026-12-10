@@ -1163,8 +1163,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 "The two clocks disagree in part of this file, so every time "
                 "computed from the fit would be wrong. Possible causes: a stretch "
                 "where they run at different rates, unequal jumps at a pause, "
-                "garbage packets at the end of the file (#235), or a Trodes "
-                "counter wrap (#169). See issue #260."
+                "or garbage packets at the end of the file (#235). See issue "
+                "#260."
             )
 
     @functools.lru_cache(maxsize=1)
