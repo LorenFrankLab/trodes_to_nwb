@@ -10,8 +10,7 @@
         "lab",
         "institution",
         "data_acq_device",
-        "times_period_multiplier",
-        "raw_data_to_volts"
+        "times_period_multiplier"
     ],
     "properties": {
         "experimenter_name": {
@@ -672,7 +671,8 @@
             "examples": [
                 1.95e-7
             ],
-            "default": 0.0
+            "default": 0.0,
+            "description": "Volts per raw sample unit. Only used when the .rec header has no rawScalingToUv (older Trodes versions); otherwise the header value is used."
         },
         "default_header_file_path": {
             "$id": "#root/default_header_file_path",

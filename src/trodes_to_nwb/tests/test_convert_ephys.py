@@ -1,10 +1,13 @@
+import logging
 import os
+from xml.etree import ElementTree
 
 import numpy as np
 import pynwb
+import pytest
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
-from trodes_to_nwb.convert_ephys import add_raw_ephys
+from trodes_to_nwb.convert_ephys import add_raw_ephys, get_raw_scaling_to_uv
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
 
@@ -250,3 +253,89 @@ def test_add_raw_ephys_two_epoch():
             )
 
     os.remove(filename)
+
+
+def _spike_config(*raw_scaling_to_uv: str | None) -> ElementTree.Element:
+    """A SpikeConfiguration with one ntrode per ``rawScalingToUv`` value (None:
+    attribute absent)."""
+    spike_config = ElementTree.Element("SpikeConfiguration")
+    for ntrode_id, value in enumerate(raw_scaling_to_uv, start=1):
+        attrib = {"id": str(ntrode_id)}
+        if value is not None:
+            attrib["rawScalingToUv"] = value
+        ElementTree.SubElement(spike_config, "SpikeNTrode", attrib)
+    return spike_config
+
+
+def test_raw_scaling_from_header_without_yaml_value():
+    assert get_raw_scaling_to_uv(_spike_config("0.195"), {}, "a.rec") == 0.195
+
+
+def test_raw_scaling_falls_back_to_yaml():
+    metadata = {"raw_data_to_volts": 1.95e-7}
+    scaling = get_raw_scaling_to_uv(_spike_config(None), metadata, "a.rec")
+    assert scaling == pytest.approx(0.195)
+
+
+def test_raw_scaling_missing_everywhere_raises_naming_file():
+    with pytest.raises(ValueError, match=r"old\.rec.*raw_data_to_volts"):
+        get_raw_scaling_to_uv(_spike_config(None), {}, "old.rec")
+
+
+def test_raw_scaling_header_wins_and_warns_on_yaml_mismatch(caplog):
+    metadata = {"raw_data_to_volts": 1.0}
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        scaling = get_raw_scaling_to_uv(_spike_config("0.195"), metadata, "a.rec")
+    assert scaling == 0.195
+    assert "raw_data_to_volts" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "values",
+    [("0.195", "0.195", "0.38"), ("0.195", None)],
+    ids=["different", "partly_missing"],
+)
+def test_raw_scaling_ntrodes_disagree_raises(values):
+    with pytest.raises(ValueError, match=r"a\.rec.*different rawScalingToUv"):
+        get_raw_scaling_to_uv(
+            _spike_config(*values), {"raw_data_to_volts": 1.95e-7}, "a.rec"
+        )
+
+
+@pytest.mark.parametrize("yaml_volts", [0.0, -1.95e-7])
+def test_raw_scaling_yaml_fallback_not_positive_raises(yaml_volts):
+    with pytest.raises(ValueError, match=r"old\.rec.*raw_data_to_volts"):
+        get_raw_scaling_to_uv(
+            _spike_config(None), {"raw_data_to_volts": yaml_volts}, "old.rec"
+        )
+
+
+def test_raw_scaling_ntrodes_agree():
+    scaling = get_raw_scaling_to_uv(_spike_config("0.195", "0.195"), {}, "a.rec")
+    assert scaling == 0.195
+
+
+def test_raw_scaling_yaml_fallback_warns_when_not_trodes_default(caplog):
+    """Without rawScalingToUv Trodes uses 0.195 uV; a YAML value of 1 (V) would
+    scale the data by 10**6 relative to that, so it warns (and is used)."""
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        scaling = get_raw_scaling_to_uv(
+            _spike_config(None), {"raw_data_to_volts": 1.0}, "old.rec"
+        )
+    assert scaling == pytest.approx(1e6)
+    assert "old.rec" in caplog.text and "0.195" in caplog.text
+
+
+def test_raw_scaling_yaml_fallback_trodes_default_does_not_warn(caplog):
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        get_raw_scaling_to_uv(
+            _spike_config(None), {"raw_data_to_volts": 1.95e-7}, "old.rec"
+        )
+    assert caplog.text == ""
+
+
+def test_raw_scaling_matching_yaml_value_does_not_warn(caplog):
+    metadata = {"raw_data_to_volts": 1.95e-7}
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        get_raw_scaling_to_uv(_spike_config("0.19500000000000001"), metadata, "a.rec")
+    assert caplog.text == ""

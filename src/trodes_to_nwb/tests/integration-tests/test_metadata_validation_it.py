@@ -42,6 +42,13 @@ def test_metadata_validation_verification_on_valid_data(metadata):
     assert is_valid, "".join(errors)
 
 
+def test_metadata_validation_allows_missing_raw_data_to_volts():
+    metadata = {k: v for k, v in basic_data.items() if k != "raw_data_to_volts"}
+    is_valid, errors = validate(metadata)
+
+    assert is_valid, "".join(errors)
+
+
 @pytest.mark.parametrize(
     "metadata, key, expected",
     [

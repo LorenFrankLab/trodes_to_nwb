@@ -3,7 +3,9 @@ into an NWB ElectricalSeries object. Includes a DataChunkIterator for efficient 
 """
 
 import logging
+from pathlib import Path
 from warnings import warn
+from xml.etree import ElementTree
 
 import numpy as np
 from hdmf.backends.hdf5 import H5DataIO
@@ -16,6 +18,9 @@ from trodes_to_nwb import convert_rec_header
 from .spike_gadgets_raw_io import SpikeGadgetsRawIO, SpikeGadgetsRawIOPartial
 
 MICROVOLTS_PER_VOLT = 1e6
+# Trodes reads a missing rawScalingToUv as 0.195 uV (Intan); see
+# SpikeConfiguration parsing in Trodes' configuration.cpp
+TRODES_DEFAULT_RAW_SCALING_TO_UV = 0.195
 VOLTS_PER_MICROVOLT = 1e-6
 MILLISECONDS_PER_SECOND = 1e3
 NANOSECONDS_PER_SECOND = 1e9
@@ -344,6 +349,86 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         return np.dtype("int16")
 
 
+def get_raw_scaling_to_uv(
+    spike_config: ElementTree.Element, metadata: dict, recfile: str | Path
+) -> float:
+    """Return the factor that converts raw ephys samples to microvolts.
+
+    The .rec header's ``rawScalingToUv`` is used when present. Trodes stores it
+    per ntrode, and all ntrodes must agree, because the converter writes one
+    scaling for the whole e-series. The metadata YAML's ``raw_data_to_volts``
+    is only needed for older .rec files whose header lacks it. Trodes itself
+    reads a missing value as 0.195 uV, so a different YAML value logs a warning.
+
+    Parameters
+    ----------
+    spike_config : ElementTree.Element
+        ``SpikeConfiguration`` element of the .rec header.
+    metadata : dict
+        Metadata from the YAML file.
+    recfile : str or Path
+        Path of the .rec file the header came from, used in messages.
+
+    Returns
+    -------
+    float
+        Microvolts per raw sample unit.
+
+    Raises
+    ------
+    ValueError
+        If the ntrodes' ``rawScalingToUv`` values differ or only some ntrodes
+        have one, or the header has none and the metadata's
+        ``raw_data_to_volts`` is missing or not positive.
+    """
+    yaml_volts = metadata.get("raw_data_to_volts")
+    header_values = [ntrode.attrib.get("rawScalingToUv") for ntrode in spike_config]
+    present = [float(value) for value in header_values if value is not None]
+    if present and (
+        len(present) < len(header_values)
+        or not np.allclose(present, present[0], rtol=1e-9, atol=0)
+    ):
+        raise ValueError(
+            f"{recfile}: the .rec header's ntrodes have different rawScalingToUv "
+            f"values ({sorted(set(header_values), key=str)}), but the converter "
+            "writes one scaling for all channels."
+        )
+    if not present:
+        if yaml_volts is None:
+            raise ValueError(
+                f"{recfile}: the .rec header has no rawScalingToUv, so the "
+                "metadata YAML must set raw_data_to_volts (volts per raw sample "
+                "unit, e.g. 1.95e-07 for Intan headstages)."
+            )
+        if yaml_volts <= 0:
+            raise ValueError(
+                f"{recfile}: the .rec header has no rawScalingToUv and the "
+                f"metadata raw_data_to_volts is {yaml_volts}, which would zero or "
+                "invert the data; set it to the headstage's volts per raw sample "
+                "unit (1.95e-07 for Intan headstages)."
+            )
+        yaml_uv = yaml_volts * MICROVOLTS_PER_VOLT
+        if not np.isclose(yaml_uv, TRODES_DEFAULT_RAW_SCALING_TO_UV):
+            logging.getLogger("convert").warning(
+                f"{recfile}: the .rec header has no rawScalingToUv, which Trodes "
+                f"reads as {TRODES_DEFAULT_RAW_SCALING_TO_UV} uV; using the "
+                f"metadata raw_data_to_volts={yaml_volts} ({yaml_uv} uV) instead. "
+                "Check that this headstage's scaling really differs."
+            )
+        return yaml_uv
+
+    header_uv = present[0]
+    if yaml_volts is not None and not np.isclose(
+        yaml_volts * MICROVOLTS_PER_VOLT, header_uv
+    ):
+        logging.getLogger("convert").warning(
+            f"{recfile}: ignoring metadata raw_data_to_volts={yaml_volts}; "
+            f"using the .rec header's rawScalingToUv={header_uv} "
+            f"({header_uv / MICROVOLTS_PER_VOLT} V)."
+        )
+    return header_uv
+
+
 def add_raw_ephys(
     nwbfile: NWBFile,
     recfile: list[str],
@@ -374,13 +459,9 @@ def add_raw_ephys(
     ]
     # get conversion factor from rec file
     rec_header = convert_rec_header.read_header(recfile[0])
-    spike_config = rec_header.find("SpikeConfiguration")
-    if "rawScalingToUv" in spike_config[0].attrib:
-        conversion = float(spike_config[0].attrib["rawScalingToUv"])
-    else:
-        conversion = (
-            metadata["raw_data_to_volts"] * MICROVOLTS_PER_VOLT
-        )  # Use metadata-provided conversion if not available in rec file
+    conversion = get_raw_scaling_to_uv(
+        rec_header.find("SpikeConfiguration"), metadata or {}, recfile[0]
+    )
 
     # make the data iterator
     rec_dci = RecFileDataChunkIterator(
