@@ -1002,15 +1002,30 @@ class SpikeGadgetsRawIO(BaseRawIO):
         # Convert
         trodestime_index = np.asarray(trodestime, dtype=np.float64)
         if not self.regressed_systime_parameters:
-            # get raw systime values
-            systime_seconds = self.get_sys_clock(i_start, i_stop)
-            # regress
-            slope, intercept, _, _, _ = linregress(trodestime_index, systime_seconds)
-            self.regressed_systime_parameters = {
-                "slope": slope,
-                "intercept": intercept,
-            }
+            self._fit_systime_regression(
+                trodestime_index, self.get_sys_clock(i_start, i_stop)
+            )
         return self._apply_regressed_systime(trodestime_index)
+
+    def _fit_systime_regression(
+        self, trodestime: np.ndarray, systime: np.ndarray
+    ) -> None:
+        """Fit and store the linear map from Trodes timestamps to the SysClock.
+
+        Parameters
+        ----------
+        trodestime : np.ndarray, shape (n_samples,)
+            Trodes timestamps of the samples.
+        systime : np.ndarray, shape (n_samples,)
+            SysClock values (ns) of the same samples.
+        """
+        slope, intercept, _, _, _ = linregress(
+            np.asarray(trodestime, dtype=np.float64), systime
+        )
+        self.regressed_systime_parameters = {
+            "slope": slope,
+            "intercept": intercept,
+        }
 
     def _apply_regressed_systime(self, trodestime_index: np.ndarray) -> np.ndarray:
         """Map Trodes timestamps to seconds with the stored SysClock regression."""
@@ -1079,7 +1094,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
         if self.sysClock_byte:
             if not self.regressed_systime_parameters:
                 # fit the regression on the whole file, as get_digitalsignal does
-                self.get_regressed_systime(0, None)
+                self._fit_systime_regression(
+                    self.get_analogsignal_timestamps(0, None),
+                    self.get_sys_clock(0, None),
+                )
             return self._apply_regressed_systime(trodes_timestamps)
         return self._apply_header_systime(trodes_timestamps)
 

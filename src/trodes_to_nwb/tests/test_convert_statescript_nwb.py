@@ -1,14 +1,20 @@
 """Tests for adding parsed StateScript events to an NWB file."""
 
+import logging
+from unittest.mock import patch
+
 import numpy as np
 import pandas as pd
 import pytest
 from hdmf.common.table import DynamicTable
 from pynwb import NWBHDF5IO
 
-from trodes_to_nwb import convert_dios, convert_yaml
+from trodes_to_nwb import convert_dios, convert_ephys, convert_yaml
 from trodes_to_nwb.convert_statescript import StateScriptLogProcessor, add_statescript
-from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
+from trodes_to_nwb.spike_gadgets_raw_io import (
+    SpikeGadgetsRawIO,
+    SpikeGadgetsRawIOPartial,
+)
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
 
@@ -28,6 +34,20 @@ def _session_df(*epoch_files):
             for epoch, path in epoch_files
         ]
     )
+
+
+def _rec_io(session_df):
+    """Parsed readers of the session's .rec files, one per file (as
+    RecFileDataChunkIterator.neo_io holds them for files that are not split)."""
+    rec_paths = session_df.loc[session_df["file_extension"] == ".rec", "full_path"]
+    neo_io = [SpikeGadgetsRawIO(filename=path) for path in rec_paths]
+    for io in neo_io:
+        io.parse_header()
+    return neo_io
+
+
+def _add_statescript(nwbfile, session_df):
+    add_statescript(nwbfile, session_df, _rec_io(session_df))
 
 
 def _empty_nwb():
@@ -69,7 +89,7 @@ def test_add_statescript_maps_known_trodes_timestamps_exactly(tmp_path):
     log.write_text("".join(f"{ms} UP 1\n" for ms in log_ms))
 
     nwbfile = _empty_nwb()
-    add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
+    _add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
 
     table_df = _statescript_df(nwbfile)
     np.testing.assert_array_equal(table_df["trodes_timestamp"], log_ms)
@@ -97,7 +117,7 @@ def test_add_statescript_tick_factor_does_not_depend_on_sampling_rate(
 
     monkeypatch.setattr(SpikeGadgetsRawIO, "parse_header", parse_header_20khz)
     nwbfile = _empty_nwb()
-    add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
+    _add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
 
     np.testing.assert_array_equal(
         _statescript_df(nwbfile)["timestamp_sync"], sample_nwb_times[picked]
@@ -109,7 +129,7 @@ def test_add_statescript_times_match_recorded_dio_events():
     the Din2 changes recorded in the .rec (the ECU logs them ~1 ms before the
     change reaches the recording)."""
     nwbfile = _nwb_with_dios()
-    add_statescript(nwbfile, _session_df((1, SAMPLE_LOG), (1, SAMPLE_REC)))
+    _add_statescript(nwbfile, _session_df((1, SAMPLE_LOG), (1, SAMPLE_REC)))
 
     table_df = _statescript_df(nwbfile)
     port_events = table_df[
@@ -151,7 +171,7 @@ def test_add_statescript_split_epoch_uses_each_files_mapping(tmp_path):
     log.write_text("".join(f"{ms} 1 0\n" for ms in log_ms))
 
     nwbfile = _empty_nwb()
-    add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC), (1, SAMPLE_REC_2)))
+    _add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC), (1, SAMPLE_REC_2)))
     times = _statescript_df(nwbfile)["timestamp_sync"].to_numpy()
 
     io_a = SpikeGadgetsRawIO(filename=str(SAMPLE_REC))
@@ -174,7 +194,7 @@ def test_add_statescript_events_after_recording_end_are_extrapolated():
     """The real epoch-2 log ends 15 ms after its .rec does; those events still
     get finite times past the last recorded sample."""
     nwbfile = _empty_nwb()
-    add_statescript(nwbfile, _session_df((2, SAMPLE_LOG_2), (2, SAMPLE_REC_2)))
+    _add_statescript(nwbfile, _session_df((2, SAMPLE_LOG_2), (2, SAMPLE_REC_2)))
     table_df = _statescript_df(nwbfile)
     _, sample_nwb_times = _sample_times(SAMPLE_REC_2)
     assert np.isfinite(table_df["timestamp_sync"]).all()
@@ -195,7 +215,7 @@ def test_add_statescript_extrapolates_far_outside_the_recording(tmp_path):
     log.write_text("".join(f"{ms} UP 1\n" for ms in log_ms))
 
     nwbfile = _empty_nwb()
-    add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
+    _add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
     times = _statescript_df(nwbfile)["timestamp_sync"].to_numpy()
 
     io = SpikeGadgetsRawIO(filename=str(SAMPLE_REC))
@@ -219,12 +239,12 @@ def test_add_statescript_no_event_inside_recording_raises(tmp_path, side):
     log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
     log.write_text(f"{base} UP 1\n{base + 10} 1 0\n")
     with pytest.raises(ValueError, match=log.name):
-        add_statescript(_empty_nwb(), _session_df((1, log), (1, SAMPLE_REC)))
+        _add_statescript(_empty_nwb(), _session_df((1, log), (1, SAMPLE_REC)))
 
 
 def test_add_statescript_epoch_without_rec_raises():
     with pytest.raises(ValueError, match=SAMPLE_LOG.name):
-        add_statescript(_empty_nwb(), _session_df((1, SAMPLE_LOG)))
+        _add_statescript(_empty_nwb(), _session_df((1, SAMPLE_LOG)))
 
 
 # --- writer ------------------------------------------------------------------
@@ -232,7 +252,7 @@ def test_add_statescript_epoch_without_rec_raises():
 
 def test_add_statescript_builds_table():
     nwbfile = _empty_nwb()
-    add_statescript(nwbfile, _session_df((1, SAMPLE_LOG), (1, SAMPLE_REC)))
+    _add_statescript(nwbfile, _session_df((1, SAMPLE_LOG), (1, SAMPLE_REC)))
 
     assert "behavior" in nwbfile.processing
     table = nwbfile.processing["behavior"]["statescript_events"]
@@ -262,7 +282,7 @@ def test_add_statescript_builds_table():
 def test_add_statescript_persists_to_nwb(tmp_path):
     """The table (with ragged DIO columns) survives a write/read round-trip."""
     nwbfile = _nwb_with_dios()
-    add_statescript(nwbfile, _session_df((1, SAMPLE_LOG), (1, SAMPLE_REC)))
+    _add_statescript(nwbfile, _session_df((1, SAMPLE_LOG), (1, SAMPLE_REC)))
 
     nwb_path = tmp_path / "statescript_roundtrip.nwb"
     with NWBHDF5IO(nwb_path, mode="w") as io:
@@ -279,14 +299,14 @@ def test_add_statescript_persists_to_nwb(tmp_path):
 
 def test_add_statescript_no_log_is_noop():
     nwbfile = _empty_nwb()
-    add_statescript(nwbfile, _session_df((1, SAMPLE_REC)))
+    _add_statescript(nwbfile, _session_df((1, SAMPLE_REC)))
     assert "behavior" not in nwbfile.processing
 
 
 def test_add_statescript_multi_epoch():
     """Two epochs are concatenated into one table with a correct epoch column."""
     nwbfile = _empty_nwb()
-    add_statescript(
+    _add_statescript(
         nwbfile,
         _session_df(
             (1, SAMPLE_LOG), (1, SAMPLE_REC), (2, SAMPLE_LOG_2), (2, SAMPLE_REC_2)
@@ -310,7 +330,7 @@ def test_add_statescript_comment_only_log_adds_no_rows(tmp_path):
     empty_log.write_text("# only a comment\n\n# another comment\n")
 
     nwbfile = _nwb_with_dios()
-    add_statescript(
+    _add_statescript(
         nwbfile, _session_df((1, SAMPLE_LOG), (1, SAMPLE_REC), (9, empty_log))
     )
 
@@ -333,7 +353,7 @@ def test_add_statescript_unreadable_file_raises():
         ]
     )
     with pytest.raises(FileNotFoundError, match=missing):
-        add_statescript(_nwb_with_dios(), session_df)
+        _add_statescript(_nwb_with_dios(), session_df)
 
 
 def test_add_statescript_without_dio_state_lines_writes(tmp_path):
@@ -342,7 +362,7 @@ def test_add_statescript_without_dio_state_lines_writes(tmp_path):
     log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
     log.write_text("1722349 DOWN 2\n1722379 UP 2\n1722380 count = 3\n")
     nwbfile = _empty_nwb()
-    add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
+    _add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
 
     nwb_path = tmp_path / "no_dio_state_lines.nwb"
     with NWBHDF5IO(nwb_path, mode="w") as io:
@@ -361,7 +381,68 @@ def test_add_statescript_drops_isolated_garbage_line(tmp_path):
         "1722349 DOWN 2\n1722349 0 4\n3288466688 0 128\n1722379 UP 2\n1722379 2 4\n"
     )
     nwbfile = _empty_nwb()
-    add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
+    _add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
     table_df = _statescript_df(nwbfile)
     assert table_df["line_num"].tolist() == [1, 2, 4, 5]
     assert np.isfinite(table_df["timestamp_sync"]).all()
+
+
+def _parse_header_without_sysclock(self, parse_header=SpikeGadgetsRawIO.parse_header):
+    parse_header(self)
+    self.sysClock_byte = False
+
+
+@pytest.mark.parametrize("sysclock", [True, False])
+def test_add_statescript_file_split_into_partial_readers(
+    tmp_path, monkeypatch, caplog, sysclock
+):
+    """A .rec file larger than MAXIMUM_ITERATOR_SIZE reaches add_statescript as
+    several SpikeGadgetsRawIOPartial readers. Its events get the same times as
+    with one reader: the header formula stays anchored at the file's first
+    packet, and the recorded range spans all the partial readers."""
+    trodes_ts, _ = _sample_times(SAMPLE_REC)
+    if not sysclock:
+        monkeypatch.setattr(
+            SpikeGadgetsRawIO, "parse_header", _parse_header_without_sysclock
+        )
+    on_ms = np.flatnonzero(trodes_ts % SAMPLES_PER_MS == 0)
+    first_ms, last_ms = trodes_ts[0] // 30, trodes_ts[-1] // 30
+    log_ms = [
+        first_ms - 1000,  # before the file
+        trodes_ts[on_ms[10]] // SAMPLES_PER_MS,  # in the first partial reader
+        trodes_ts[on_ms[len(on_ms) // 2]] // SAMPLES_PER_MS,  # in a middle one
+        last_ms + 1000,  # after the file
+    ]
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_text("".join(f"{ms} UP 1\n" for ms in log_ms))
+    session_df = _session_df((1, log), (1, SAMPLE_REC))
+
+    with patch.object(convert_ephys, "MAXIMUM_ITERATOR_SIZE", 100_000):
+        neo_io = convert_ephys.RecFileDataChunkIterator(
+            [str(SAMPLE_REC)], interpolate_dropped_packets=False, stream_id="trodes"
+        ).neo_io
+    assert len(neo_io) == 4
+    assert all(isinstance(io, SpikeGadgetsRawIOPartial) for io in neo_io)
+
+    split_nwb = _empty_nwb()
+    with caplog.at_level(logging.INFO, logger="convert"):
+        add_statescript(split_nwb, session_df, neo_io)
+    assert "2 of 4 events lie outside" in caplog.text
+    whole_nwb = _empty_nwb()
+    _add_statescript(whole_nwb, session_df)
+
+    np.testing.assert_array_equal(
+        _statescript_df(split_nwb)["timestamp_sync"],
+        _statescript_df(whole_nwb)["timestamp_sync"],
+    )
+
+
+def test_add_statescript_keeps_literal_nan_text(tmp_path):
+    """Event text that is literally 'nan' is stored as is, not as missing."""
+    trodes_ts, _ = _sample_times(SAMPLE_REC)
+    ms = int(trodes_ts[1000]) // SAMPLES_PER_MS
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_text(f"{ms} nan 3\n{ms + 1} nan\n{ms + 2} 1 0\n")
+    nwbfile = _empty_nwb()
+    _add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
+    assert _statescript_df(nwbfile)["text"].tolist() == ["nan", "nan", ""]

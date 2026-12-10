@@ -8,13 +8,9 @@ import pytest
 
 from trodes_to_nwb.convert_statescript import (
     StateScriptLogProcessor,
-    _interpret_DIO_mask,
+    _active_dio_pins,
     _parse_int,
     parse_statescript_line,
-    parse_ts_int_int,
-    parse_ts_str,
-    parse_ts_str_equals_int,
-    parse_ts_str_int,
 )
 
 # --- Fixtures ---
@@ -99,127 +95,85 @@ def test_parse_int():
     assert _parse_int("") is None
 
 
-def test_interpret_dio_mask():
-    """Test the _interpret_DIO_mask function."""
-    assert _interpret_DIO_mask(9, max_DIOs=8) == [1, 4]  # Binary 1001
-    assert _interpret_DIO_mask(0) == []
-    assert _interpret_DIO_mask(None) == []
-    assert _interpret_DIO_mask(pd.NA) == []
-    assert _interpret_DIO_mask(1) == [1]
-    assert _interpret_DIO_mask(65536, max_DIOs=32) == [17]  # 2^16
-    assert _interpret_DIO_mask(65535, max_DIOs=16) == list(
-        range(1, 17)
-    )  # All 16 bits set
-    assert _interpret_DIO_mask(65535, max_DIOs=32) == list(
-        range(1, 17)
-    )  # Check max_DIOs limit
-    assert _interpret_DIO_mask("abc") == []  # Invalid input type
+@pytest.mark.parametrize(
+    "mask, max_DIOs, expected",
+    [
+        (9, 8, [1, 4]),  # Binary 1001
+        (0, 32, []),
+        (None, 32, []),
+        (pd.NA, 32, []),
+        (1, 32, [1]),
+        (65536, 32, [17]),  # 2^16
+        (65535, 16, list(range(1, 17))),  # All 16 bits set
+        (65535, 32, list(range(1, 17))),  # Check max_DIOs limit
+        (2**40 + 2, 32, [2]),  # bits past max_DIOs are ignored
+        (-1, 32, list(range(1, 33))),  # two's complement: every bit set
+    ],
+)
+def test_active_dio_pins_single_mask(mask, max_DIOs, expected):
+    pins, index = _active_dio_pins(pd.Series([mask], dtype="Int64"), max_DIOs)
+    assert pins.tolist() == expected
+    assert index.tolist() == [len(expected)]
+    assert pins.dtype == index.dtype == np.int64
 
 
-# --- Tests for Level 1 Parsers ---
+def test_active_dio_pins_ragged_rows():
+    """Pins of several rows are concatenated, with each row's end offset."""
+    masks = pd.Series([9, pd.NA, 0, 65536, 3], dtype="Int64")
+    pins, index = _active_dio_pins(masks)
+    assert pins.tolist() == [1, 4, 17, 1, 2]
+    assert index.tolist() == [2, 2, 2, 3, 5]
 
 
-def test_parse_ts_int_int():
-    """Test parse_ts_int_int directly."""
-    parts = ["8386500", "0", "0"]
-    expected = {
-        "type": "ts_int_int",
-        "timestamp": 8386500,
-        "value1": 0,
-        "value2": 0,
+# --- Tests for parse_statescript_line ---
+
+
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        ("8386500 0 0", {"type": "ts_int_int", "value1": 0, "value2": 0}),
+        ("8386500 128 512", {"type": "ts_int_int", "value1": 128, "value2": 512}),
+        ("123 456 789", {"type": "ts_int_int", "value1": 456, "value2": 789}),
+        ("123 0", {"type": "unknown"}),  # integer alone after the timestamp
+        ("123 abc 0", {"type": "ts_str_int", "text": "abc", "value": 0}),
+        ("123 4.5 0", {"type": "ts_str_int", "text": "4.5", "value": 0}),
+        ("8386500 DOWN 3", {"type": "ts_str_int", "text": "DOWN", "value": 3}),
+        ("123 UP", {"type": "ts_str", "text": "UP"}),
+        ("123 UP abc", {"type": "ts_str", "text": "UP abc"}),
+        (
+            "100078 counter_handlePoke = 1",
+            {"type": "ts_str_equals_int", "text": "counter_handlePoke", "value": 1},
+        ),
+        # only a single word before '='
+        (
+            "3610855 total rewards = 70",
+            {"type": "ts_str", "text": "total rewards = 70"},
+        ),
+        ("123 = 1", {"type": "ts_str_int", "text": "=", "value": 1}),
+        ("123 text 1", {"type": "ts_str_int", "text": "text", "value": 1}),
+        ("123 text 1 =", {"type": "ts_str", "text": "text 1 ="}),
+        ("123 text = abc", {"type": "ts_str", "text": "text = abc"}),
+        ("123 5 = 3", {"type": "ts_str_equals_int", "text": "5", "value": 3}),
+        ("76566 center_poke", {"type": "ts_str", "text": "center_poke"}),
+        (
+            "1271815 some multi word event",
+            {"type": "ts_str", "text": "some multi word event"},
+        ),
+        ("123", {"type": "unknown"}),  # timestamp alone
+        ("123 456", {"type": "unknown"}),
+        ("123 456 abc", {"type": "unknown"}),
+        ("200 1 2 3", {"type": "unknown"}),  # integers, but not exactly two
+    ],
+)
+def test_parse_statescript_line_event_formats(line, expected):
+    """Each timestamped line maps to one format, with exactly these fields."""
+    timestamp = int(line.split()[0]) if expected["type"] != "unknown" else None
+    assert parse_statescript_line(line, line_num=7) == {
+        "timestamp": timestamp,
+        **expected,
+        "raw_line": line,
+        "line_num": 7,
     }
-    assert parse_ts_int_int(parts) == expected
-
-    parts_wrong_len = ["123", "0"]
-    assert parse_ts_int_int(parts_wrong_len) is None
-
-    parts_not_int = ["123", "abc", "0"]
-    assert parse_ts_int_int(parts_not_int) is None
-
-    parts_float = ["123", "4.5", "0"]
-    assert parse_ts_int_int(parts_float) is None
-
-
-def test_parse_ts_str_int():
-    """Test parse_ts_str_int directly."""
-    parts = ["8386500", "DOWN", "3"]
-    expected = {
-        "type": "ts_str_int",
-        "timestamp": 8386500,
-        "text": "DOWN",
-        "value": 3,
-    }
-    assert parse_ts_str_int(parts) == expected
-
-    parts_wrong_len = ["123", "UP"]
-    assert parse_ts_str_int(parts_wrong_len) is None
-
-    # This should be parsed by parse_ts_int_int due to precedence,
-    # so parse_ts_str_int should return None here because str part is int.
-    parts_str_is_int = ["123", "456", "789"]
-    assert parse_ts_str_int(parts_str_is_int) is None
-
-    parts_val_not_int = ["123", "UP", "abc"]
-    assert parse_ts_str_int(parts_val_not_int) is None
-
-
-def test_parse_ts_str_equals_int():
-    """Test parse_ts_str_equals_int directly.
-    NOTE: The code only handles a single word before '='.
-    """
-    parts = ["100078", "counter_handlePoke", "=", "1"]
-    expected = {
-        "type": "ts_str_equals_int",
-        "timestamp": 100078,  # Raw timestamp key
-        "text": "counter_handlePoke",  # Correctly uses parts[1]
-        "value": 1,
-    }
-    assert parse_ts_str_equals_int(parts) == expected
-
-    # This case is NOT handled by the current implementation (len(parts) != 4)
-    parts_multi_word = ["3610855", "total", "rewards", "=", "70"]
-    assert parse_ts_str_equals_int(parts_multi_word) is None
-
-    parts_wrong_len = ["123", "=", "1"]
-    assert parse_ts_str_equals_int(parts_wrong_len) is None
-
-    parts_no_equals = ["123", "text", "1"]  # len=3 != 4
-    assert parse_ts_str_equals_int(parts_no_equals) is None
-
-    parts_wrong_equals_pos = ["123", "text", "1", "="]  # '=' is parts[3], not parts[2]
-    assert parse_ts_str_equals_int(parts_wrong_equals_pos) is None
-
-    parts_val_not_int = ["123", "text", "=", "abc"]
-    assert parse_ts_str_equals_int(parts_val_not_int) is None
-
-
-def test_parse_ts_str():
-    """Test parse_ts_str directly."""
-    parts = ["76566", "center_poke"]
-    expected = {
-        "type": "ts_str",
-        "timestamp": 76566,
-        "text": "center_poke",
-    }
-    assert parse_ts_str(parts) == expected
-
-    parts_multi_word = ["1271815", "some", "multi", "word", "event"]
-    expected_multi = {
-        "type": "ts_str",
-        "timestamp": 1271815,
-        "text": "some multi word event",
-    }
-    assert parse_ts_str(parts_multi_word) == expected_multi
-
-    parts_wrong_len = ["123"]
-    assert parse_ts_str(parts_wrong_len) is None
-
-    # Second part is int, should fail this parser (handled by ts_int_int or ts_str_int)
-    parts_second_is_int = ["123", "456"]
-    assert parse_ts_str(parts_second_is_int) is None
-
-
-# --- Tests for parse_statescript_line (Covers integration and dispatching) ---
 
 
 def test_parse_statescript_line_dispatching():
@@ -285,7 +239,6 @@ def test_init_from_string(processor, sample_log_content):
     assert processor.log_content == sample_log_content
     assert processor.source_description == "from string"
     assert processor.raw_events == []
-    assert processor.processed_events_df is None
 
 
 def test_init_from_file(temp_log_file, sample_log_content):
@@ -336,7 +289,6 @@ def test_parse_raw_events(processor, sample_log_content):
 def test_get_events_dataframe_defaults(processor):
     """Test default behavior: exclude non-event lines."""
     df = processor.get_events_dataframe()
-    assert processor.processed_events_df is df  # Check internal storage
     assert isinstance(df, pd.DataFrame)
     # Expected: 12 lines total - 2 comments - 1 controller message = 9 events
     assert len(df) == 9
@@ -480,30 +432,6 @@ def test_comment_only_log(comment_only_processor):
     assert df_included["trodes_timestamp_sec"].isna().all()
 
 
-def test_repr(processor):
-    """Test the __repr__ method reflects state."""
-    # Initial state
-    initial_repr = repr(processor)
-    assert isinstance(initial_repr, str)
-    assert "<StateScriptLogProcessor" in initial_repr
-    assert "status=not parsed" in initial_repr
-    assert "DataFrame not generated" in initial_repr
-    assert "source='from string'" in initial_repr
-
-    # After parsing
-    processor.parse_raw_events()
-    num_raw = len(processor.raw_events)
-    parsed_repr = repr(processor)
-    assert "status=parsed" in parsed_repr
-    assert f"raw_events={num_raw}" in parsed_repr
-    assert "DataFrame not generated" in parsed_repr
-
-    # After DataFrame generation
-    processor.get_events_dataframe()
-    df_repr = repr(processor)
-    assert "DataFrame generated" in df_repr
-
-
 def test_from_file_non_utf8_raises_naming_file_and_byte(tmp_path):
     """Bytes that are not UTF-8 raise a ValueError naming the file, line and byte
     offset rather than being carried into the NWB file."""
@@ -515,6 +443,13 @@ def test_from_file_non_utf8_raises_naming_file_and_byte(tmp_path):
     assert str(log) in message
     assert "byte offset 12" in message
     assert "line 2" in message
+
+
+def test_text_nan_is_kept_as_text():
+    """An event whose text is literally 'nan' keeps it; only absent text is NA."""
+    df = StateScriptLogProcessor("100 nan 3\n101 nan\n102 1 0\n").get_events_dataframe()
+    assert df["text"].tolist()[:2] == ["nan", "nan"]
+    assert df.loc[3, "text"] is pd.NA
 
 
 def test_from_file_keeps_utf8_text(tmp_path):

@@ -404,7 +404,7 @@ def _create_nwb(
     )
     add_optogenetic_epochs(nwb_file, metadata, fs_gui_dir)
     logger.info("ADDING STATESCRIPT")
-    add_statescript(nwb_file, session_df)
+    add_statescript(nwb_file, session_df, neo_io=rec_dci.neo_io)
     logger.info("ADDING POSITION")
     # add position
     ptp_enabled = False if disable_ptp else detect_ptp_from_header(rec_header)

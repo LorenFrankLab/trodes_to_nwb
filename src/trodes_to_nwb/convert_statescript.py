@@ -75,7 +75,7 @@ Component Definitions:
 import logging
 import pathlib
 import re
-from typing import Any, Dict, List, Optional, Type, TypeVar, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -103,6 +103,8 @@ _MAX_TIME_STEP_MS = 1000
 # controller assumes a 30 kHz counter.
 _TRODES_TICKS_PER_LOG_MS = 30
 
+MILLISECONDS_PER_SECOND = 1e3
+
 # A log timestamp: non-negative integer milliseconds, written with ASCII digits.
 _TIMESTAMP_RE = re.compile(r"[0-9]+")
 # Untimestamped messages the StateScript controller writes into the log. In a
@@ -118,10 +120,6 @@ _CONTROLLER_MESSAGE_RE = re.compile(
     r"|Variable not found"
     rf"|Syntax error: {_MESSAGE_TEXT}"
     rf"|terminate called after throwing an instance of '{_MESSAGE_TEXT}'"
-)
-
-T_StateScriptLogProcessor = TypeVar(
-    "T_StateScriptLogProcessor", bound="StateScriptLogProcessor"
 )
 
 
@@ -144,175 +142,69 @@ def _parse_int(s: str) -> Optional[int]:
         return None
 
 
-def parse_ts_int_int(parts: list) -> Optional[Dict[str, Any]]:
-    """Parses lines with <timestamp_int> <int> <int> structure.
+def _parse_event_fields(timestamp: int, fields: List[str]) -> Optional[Dict[str, Any]]:
+    """Parse the whitespace-separated fields that follow a log line's timestamp.
 
-    This pattern typically represents a timestamp followed by two integer values.
-    These integers are bitwise masks or state values, often used for logging
-    DIO states or other binary values.
+    The line formats, in order of precedence (see the module docstring):
 
-    Example:
-        8386500 0 0 -> {'ts': 8386500, 'value1': 0, 'value2': 0}
+    - ``<str> = <int>`` -> 'ts_str_equals_int' (``text``, ``value``)
+    - ``<int> <int>`` -> 'ts_int_int' (``value1``, ``value2``)
+    - ``<str> <int>``, ``<str>`` not an integer -> 'ts_str_int' (``text``, ``value``)
+    - ``<str...>``, the first ``<str>`` not an integer -> 'ts_str' (``text``: the
+      fields joined by single spaces)
 
     Parameters
     ----------
-    parts : list
-        A list of strings obtained by splitting a log line by whitespace.
-        Expected to contain exactly 3 parts for this pattern.
+    timestamp : int
+        The line's timestamp (log milliseconds).
+    fields : List[str]
+        The fields of the line after the timestamp.
 
     Returns
     -------
     Optional[Dict[str, Any]]
-        A dictionary containing the parsed data:
-        {'type': 'ts_int_int', 'timestamp': int, 'value1': int, 'value2': int}
-        if the line matches the expected structure and all parts are valid integers.
-        Returns None otherwise.
+        ``{'type': ..., 'timestamp': timestamp, ...}`` with the keys listed
+        above, or None if the fields match none of the formats.
     """
-    if len(parts) != 3:
-        return None
-    # Attempt to parse all three parts as integers
-    timestamp, val1, val2 = (_parse_int(part) for part in parts)
-    if timestamp is None or val1 is None or val2 is None:
-        return None
-    return {
-        "type": "ts_int_int",
-        "timestamp": timestamp,
-        "value1": val1,
-        "value2": val2,
-    }
-
-
-def parse_ts_str_int(parts: list) -> Optional[Dict[str, Any]]:
-    """Parses log lines structured as: <timestamp_int> <str> <int>.
-
-    This pattern consists of a timestamp, a string, and a final
-    integer value. Often used for logging state changes associated
-    with an identifier (e.g., DIO pin state).
-
-    Example:
-        8386500 DOWN 3  -> {'ts': 8386500, 'text': 'DOWN', 'value': 3}
-
-    Interpretation: At timestamp 8386500, the state associated with
-    identifier 3 changed to 'DOWN'.
-
-    Parameters
-    ----------
-    parts : list
-        A list of strings obtained by splitting a log line by whitespace.
-        Expected to contain exactly 3 parts for this pattern.
-
-    Returns
-    -------
-    Optional[Dict[str, Any]]
-        A dictionary containing the parsed data:
-        {'type': 'ts_str_int', 'timestamp': int, 'text': str, 'value': int}
-        if the line matches the structure (int, non-int string, int).
-        Returns None otherwise.
-    """
-    if len(parts) == 3:
-        # Parse the first and third parts as integers
-        timestamp = _parse_int(parts[0])
-        text_part = parts[1]  # Middle part is expected to be text
-        val_int = _parse_int(parts[2])
-
-        # Check conditions: timestamp and value are ints, text part is not an int
-        if (
-            timestamp is not None
-            and _parse_int(text_part) is None
-            and val_int is not None
-        ):
-            return {
-                "type": "ts_str_int",
-                "timestamp": timestamp,
-                "text": text_part,
-                "value": val_int,
-            }
-
-
-def parse_ts_str_equals_int(parts: list) -> Optional[Dict[str, Any]]:
-    """Parses log lines structured as: <timestamp_int> <str> = <int>.
-
-    This pattern includes a timestamp, followed by one or more strings forming a label,
-    an equals sign, and a final integer value. Used for logging named integer variables.
-
-    Example Log Lines:
-        3610855 totRewards = 70 -> {'ts': 3610855, 'text': 'totRewards', 'value': 70}
-        100078 counter_handlePoke = 1 -> {'ts': 100078, 'text': 'counter_handlePoke', 'value': 1}
-
-    Parameters
-    ----------
-    parts : list
-        A list of strings obtained by splitting a log line by whitespace.
-        Expected to contain 4 parts, with '=' as the third part.
-
-    Returns
-    -------
-    Optional[Dict[str, Any]]
-        A dictionary containing the parsed data:
-        {'type': 'ts_str_equals_int', 'timestamp': int, 'text': str, 'value': int}
-        if the line matches the expected structure (int, string, '=', int).
-        Returns None otherwise.
-    """
-    # Check length and presence of '=' in the correct position
-    if len(parts) == 4 and parts[2] == "=":
-        timestamp = _parse_int(parts[0])
-        text = parts[1]
-        value = _parse_int(parts[3])  # Expect integer value only
-
-        # Check if timestamp and value were successfully parsed as integers
-        if timestamp is not None and value is not None:
+    if len(fields) == 3 and fields[1] == "=":
+        value = _parse_int(fields[2])
+        if value is not None:
             return {
                 "type": "ts_str_equals_int",
                 "timestamp": timestamp,
-                "text": text,
+                "text": fields[0],
                 "value": value,
             }
+    if not fields:
+        return None
+    first = _parse_int(fields[0])
+    if len(fields) == 2:
+        second = _parse_int(fields[1])
+        if second is not None and first is not None:
+            return {
+                "type": "ts_int_int",
+                "timestamp": timestamp,
+                "value1": first,
+                "value2": second,
+            }
+        if second is not None:
+            return {
+                "type": "ts_str_int",
+                "timestamp": timestamp,
+                "text": fields[0],
+                "value": second,
+            }
+    if first is None:
+        return {"type": "ts_str", "timestamp": timestamp, "text": " ".join(fields)}
+    return None
 
 
-def parse_ts_str(parts: list) -> Optional[Dict[str, Any]]:
-    """Parses log lines structured as: <timestamp_int> <str...>.
+def parse_statescript_line(line: str, line_num: int = 0) -> Dict[str, Any]:
+    """Parse a single StateScript log line.
 
-    This pattern represents a timestamp followed by one or more string parts,
-    where the first string part after the timestamp is *not* parseable as an integer.
-    Often used for logging timestamped events or messages.
-
-    Example Log Lines:
-        1678886401 LOCKEND -> {'ts': 1678886401, 'text': 'LOCKEND'}
-        76566 center_poke initiated -> {'ts': 76566, 'text': 'center_poke initiated'}
-
-    Parameters
-    ----------
-    parts : list
-        A list of strings obtained by splitting a log line by whitespace.
-        Expected to contain at least 2 parts.
-
-    Returns
-    -------
-    Optional[Dict[str, Any]]
-        A dictionary containing the parsed data:
-        {'type': 'ts_str', 'timestamp': int, 'text': str}
-        if the line matches the structure (int, non-int string, [optional strings...]).
-        'text' contains the joined string parts after the timestamp.
-        Returns None otherwise.
-    """
-    # Check minimum length
-    if len(parts) >= 2:
-        timestamp = _parse_int(parts[0])
-        # Check if the second part is parseable as an integer
-        first_word_is_int = _parse_int(parts[1]) is not None
-
-        # Proceed only if timestamp is valid AND the second part is NOT an integer
-        if timestamp is not None and not first_word_is_int:
-            # Join all parts after the timestamp
-            text_part = " ".join(parts[1:])
-            return {"type": "ts_str", "timestamp": timestamp, "text": text_part}
-
-
-def parse_statescript_line(line: str, line_num: int = 0) -> Optional[Dict[str, Any]]:
-    """Attempts to parse a single StateScript log line using a set of parsers.
-
-    It tries parsing the line against known structures in a specific order
-    of precedence to handle potentially overlapping patterns:
+    A line whose first field is a timestamp is matched against the event
+    formats in this order of precedence, so that overlapping patterns resolve
+    consistently:
     1. `<ts> <str> = <int>` ('ts_str_equals_int')
     2. `<ts> <int> <int>` ('ts_int_int')
     3. `<ts> <str> <int>` ('ts_str_int', where <str> is not an int)
@@ -338,118 +230,64 @@ def parse_statescript_line(line: str, line_num: int = 0) -> Optional[Dict[str, A
         - 'type': A string indicating the matched pattern
                   ('ts_str_equals_int', 'ts_int_int', 'ts_str_int', 'ts_str',
                    'comment_or_empty', 'controller_message', 'unknown').
-        - 'raw_line': The original input line string.
-        For successfully parsed types, it includes additional keys like
-        'timestamp', 'text', 'value', 'value1', 'value2' as appropriate.
+        - 'timestamp': the log time (int), or None for the last three types.
+        - 'raw_line': The original input line string, stripped.
+        - 'line_num': ``line_num``.
+        For event types, it includes 'text' and 'value' or 'value1' and
+        'value2' as appropriate.
     """
     line = line.strip()
 
     # Handle comments and empty lines first
     if not line or line.startswith("#"):
-        return {
-            "type": "comment_or_empty",
-            "raw_line": line,
-            "line_num": line_num,
-            "timestamp": None,
-        }
-
-    if _CONTROLLER_MESSAGE_RE.fullmatch(line):
-        return {
-            "type": "controller_message",
-            "raw_line": line,
-            "line_num": line_num,
-            "timestamp": None,
-        }
-
-    # Define the parsing functions in order of desired precedence
-    # More specific patterns should come before more general ones
-    parsers = [
-        parse_ts_str_equals_int,
-        parse_ts_int_int,
-        parse_ts_str_int,
-        parse_ts_str,
-    ]
-    parts = line.split()  # Split line into parts based on whitespace
-
-    # Iterate through parsers and return the first successful match
-    if _TIMESTAMP_RE.fullmatch(parts[0]):
-        for parser in parsers:
-            parsed = parser(parts)
-            if parsed:
-                # Add the original line to the parsed result
+        line_type = "comment_or_empty"
+    elif _CONTROLLER_MESSAGE_RE.fullmatch(line):
+        line_type = "controller_message"
+    else:
+        timestamp, *fields = line.split()
+        if _TIMESTAMP_RE.fullmatch(timestamp):
+            parsed = _parse_event_fields(int(timestamp), fields)
+            if parsed is not None:
                 parsed["raw_line"] = line
-                parsed["line_num"] = line_num  # Include line number for reference
+                parsed["line_num"] = line_num
                 return parsed
-
+        line_type = "unknown"
     return {
-        "type": "unknown",
+        "type": line_type,
         "raw_line": line,
         "line_num": line_num,
         "timestamp": None,
     }
 
 
-def _interpret_DIO_mask(
-    DIO_state_value: Optional[int], max_DIOs: int = 32
-) -> List[int]:
-    """
-    Interprets an integer value as a bitmask representing active DIOs.
-    Assumes a 1-based DIO numbering system (e.g., bit 0 corresponds to DIO 1).
+def _active_dio_pins(
+    masks: pd.Series, max_DIOs: int = 32
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Decode DIO bitmasks into the 1-based numbers of the pins that are set.
 
-    For example, if there are 32 DIOs, the integer value 9 (binary 1001)
-    indicates that DIOs 1 and 4 are active (bits 0 and 3 are set).
-
-    If there are 16 DIOs, the integer value 65536 (binary 10000000000000000)
-    indicates that DIO 17 is active (bit 16 is set).
-
+    Bit ``k`` of a mask (``k < max_DIOs``) is pin ``k + 1``; e.g. 9 (binary
+    1001) is pins 1 and 4, 65536 (2**16) is pin 17. A missing mask (NA/NaN)
+    has no pins.
 
     Parameters
     ----------
-    DIO_state_value : Optional[int]
-        The integer value representing the combined state of multiple ports.
-        Handles None or pandas NA values.
+    masks : pd.Series, shape (n_rows,)
+        Integer bitmasks, possibly with missing values.
     max_DIOs : int, optional
-        The maximum port number to check (bits 0 to max_DIOs-1), by default 32.
+        Number of bits (pins) to decode, by default 32.
 
     Returns
     -------
-    List[int]
-        A sorted list of 1-based port numbers that are active (bit is set).
-        Returns an empty list if the value is 0, None, or NA.
-
-    Example
-    -------
-    >>> _interpret_DIO_mask(9) # 1001 in binary -> Ports 1 and 4
-    [1, 4]
-    >>> _interpret_DIO_mask(65536) # 2^16 -> Port 17
-    [17]
+    pins : np.ndarray of int64, shape (n_set_bits,)
+        Pin numbers of every row, concatenated in row order and ascending
+        within a row.
+    index : np.ndarray of int64, shape (n_rows,)
+        End offset of each row's pins in ``pins`` (a ragged-array index).
     """
-    if pd.isna(DIO_state_value) or DIO_state_value == 0:
-        return []
-
-    # Ensure value is treated as an integer after NA check
-    try:
-        DIO_state_value = int(DIO_state_value)
-    except (ValueError, TypeError):
-        # Should not happen if input is from Int64Dtype column after NA check,
-        # but included for robustness if called directly with invalid input.
-        return []
-
-    # Create bit masks for positions 0 to max_DIOs-1
-    # E.g., [1, 2, 4, 8, ...]
-    bit_masks = np.left_shift(1, np.arange(max_DIOs))
-
-    # Check which bits are set in the input value using bitwise AND
-    active_bits_mask = np.bitwise_and(DIO_state_value, bit_masks) > 0
-
-    # Get the 0-based indices (bit positions) where bits are active
-    active_indices = np.where(active_bits_mask)[0]
-
-    # Convert 0-based indices to 1-based DIO numbers and return as a list
-    active_ports = (active_indices + 1).tolist()
-
-    # np.where returns sorted indices, so list is already sorted
-    return active_ports
+    values = masks.to_numpy(dtype=np.int64, na_value=0)
+    bits = (values[:, None] >> np.arange(max_DIOs)) & 1
+    pins = np.nonzero(bits)[1].astype(np.int64) + 1
+    return pins, np.cumsum(bits.sum(axis=1), dtype=np.int64)
 
 
 # -- Main Class for Processing StateScript Logs --
@@ -471,20 +309,11 @@ class StateScriptLogProcessor:
         (including comments and controller messages). Generated by
         `parse_raw_events`.
         Timestamps in this list are raw integers from the log.
-    processed_events_df : Optional[pd.DataFrame]
-        DataFrame containing structured event data, typically excluding
-        non-event lines. Generated by `get_events_dataframe`.
-        Includes 'trodes_timestamp_sec' (float): the raw timestamps / 1000,
-        seconds on the controller's clock, which are true seconds only when
-        the Trodes counter runs at 30 kHz (see ``_TRODES_TICKS_PER_LOG_MS``).
     """
-
-    MILLISECONDS_PER_SECOND = 1000
 
     log_content: str
     source_description: str
     raw_events: List[Dict[str, Any]]
-    processed_events_df: Optional[pd.DataFrame]
 
     def __init__(self, log_content: str, source_info: str = "from string"):
         """Initializes the processor with log content and source information.
@@ -500,15 +329,13 @@ class StateScriptLogProcessor:
         self.log_content = log_content
         self.source_description = source_info
 
-        # Initialize attributes that will be populated by methods
+        # Populated by parse_raw_events
         self.raw_events = []
-        self.processed_events_df = None
 
     @classmethod
     def from_file(
-        cls: Type[T_StateScriptLogProcessor],
-        file_path: Union[str, pathlib.Path],
-    ) -> T_StateScriptLogProcessor:
+        cls, file_path: Union[str, pathlib.Path]
+    ) -> "StateScriptLogProcessor":
         """Creates a StateScriptLogProcessor instance by reading a log file.
 
         Parameters
@@ -518,7 +345,7 @@ class StateScriptLogProcessor:
 
         Returns
         -------
-        T_StateScriptLogProcessor
+        StateScriptLogProcessor
             An instance of the StateScriptLogProcessor initialized with the
             content of the specified file.
 
@@ -567,37 +394,6 @@ class StateScriptLogProcessor:
                 f"{data[err.start : err.start + 1]!r}."
             ) from err
         return cls(log_content=content, source_info=f"from file: {file_path}")
-
-    def __repr__(self) -> str:
-        """Provides a concise, unambiguous string representation of the processor.
-
-        Includes information about the source, parsing status, number of raw events,
-        and DataFrame generation status.
-
-        Returns
-        -------
-        str
-            String representation of the StateScriptLogProcessor instance.
-        """
-        cls_name = self.__class__.__name__
-        source = self.source_description
-
-        # Describe parsing status
-        if not self.raw_events:
-            parse_status = "not parsed"
-            num_raw = ""
-        else:
-            parse_status = "parsed"
-            num_raw = f", raw_events={len(self.raw_events)}"
-
-        # Describe DataFrame status
-        df_status = (
-            "DataFrame generated"
-            if self.processed_events_df is not None
-            else "DataFrame not generated"
-        )
-
-        return f"<{cls_name}(source='{source}', status={parse_status}{num_raw}, {df_status})>"
 
     def parse_raw_events(self) -> List[Dict[str, Any]]:
         """Parses the loaded log content line by line.
@@ -697,7 +493,6 @@ class StateScriptLogProcessor:
     def get_events_dataframe(
         self,
         exclude_non_events: bool = True,
-        exclude_int_int: bool = False,
         max_DIOs: int = 32,
     ) -> pd.DataFrame:
         """Constructs and returns a pandas DataFrame from the parsed log events.
@@ -709,10 +504,6 @@ class StateScriptLogProcessor:
             'controller_message', 'dropped_outlier') are excluded from the
             DataFrame. If False, all entries from `raw_events` are included
             (useful for debugging parsing).
-        exclude_int_int : bool, optional
-            If True, lines parsed as 'ts_int_int' are excluded from
-            the DataFrame. These are often used for DIO state changes and may not
-            be relevant for most analyses.
         max_DIOs : int, optional
             The maximum number of DIOs to consider when interpreting bitmasks
             for active DIO inputs/outputs. Default is 32. This is used to
@@ -721,61 +512,39 @@ class StateScriptLogProcessor:
         Returns
         -------
         pd.DataFrame
-            A DataFrame containing the structured event data. Columns are:
+            A DataFrame indexed by 'line_num' (the 1-based line number in the
+            log), containing the structured event data. Columns, in this order,
+            where present in the log:
             - 'trodes_timestamp' (int, controller ms: the Trodes counter / 30)
             - 'trodes_timestamp_sec' (float, trodes_timestamp / 1000; true
               seconds only for a 30 kHz counter)
-            - 'raw_line' (str)
             - 'type' (str)
             - 'text' (str)
-            - 'value' (int, if pattern `text = value`, type 'ts_str_equals_int')
+            - 'value' (int, from 'ts_str_int' and 'ts_str_equals_int' lines)
             - 'active_DIO_inputs_bitmask' (int, from 'ts_int_int')
             - 'active_DIO_outputs_bitmask' (int, from 'ts_int_int')
             - 'active_DIO_inputs' (list of int)
             - 'active_DIO_outputs' (list of int)
+            - 'raw_line' (str)
 
             Returns an empty DataFrame if no valid events are found after filtering.
         """
         # Ensure raw events are available
         if not self.raw_events:
             self.parse_raw_events()
-            if not self.raw_events:
-                self.processed_events_df = pd.DataFrame()  # Store empty df
-                return self.processed_events_df
 
-        # Determine which event types to filter out
-        exclude_types = []
-        if exclude_non_events:
-            exclude_types += [
-                "comment_or_empty",
-                "controller_message",
-                "dropped_outlier",
-            ]
-        if exclude_int_int:
-            exclude_types += ["ts_int_int"]
-
+        exclude_types = (
+            ("comment_or_empty", "controller_message", "dropped_outlier")
+            if exclude_non_events
+            else ()
+        )
         filtered_events = [
-            event for event in self.raw_events if event.get("type") not in exclude_types
+            event for event in self.raw_events if event["type"] not in exclude_types
         ]
 
         # Handle case where filtering leaves no events
         if not filtered_events:
-            self.processed_events_df = pd.DataFrame()  # Store empty df
-            return self.processed_events_df
-
-        # Define a preferred column order for better readability
-        # Include all potential columns generated by the parsers + derived columns
-        preferred_column_order = [
-            "line_num",  # Line number in the original log
-            "raw_line",  # Original line content
-            "type",  # Type of parsed line pattern
-            "trodes_timestamp",  # controller ms: the Trodes counter / 30
-            "trodes_timestamp_sec",  # trodes_timestamp / 1000
-            "text",  # Text part (from ts_str, ts_str_int, ts_str_equals_int)
-            "value",  # Integer value after equals (from ts_str_int, ts_str_equals_int)
-            "active_DIO_inputs_bitmask",  # DIO input bitmask (from ts_int_int)
-            "active_DIO_outputs_bitmask",  # DIO output bitmask (from ts_int_int)
-        ]
+            return pd.DataFrame()
 
         # Create DataFrame. Pandas handles missing columns gracefully.
         df = pd.DataFrame(filtered_events).rename(
@@ -785,149 +554,109 @@ class StateScriptLogProcessor:
                 "value2": "active_DIO_outputs_bitmask",
             }
         )
-        if "active_DIO_inputs_bitmask" in df.columns:
-            df["active_DIO_inputs"] = df["active_DIO_inputs_bitmask"].apply(
-                lambda mask: _interpret_DIO_mask(mask, max_DIOs)
-            )
-        if "active_DIO_outputs_bitmask" in df.columns:
-            df["active_DIO_outputs"] = df["active_DIO_outputs_bitmask"].apply(
-                lambda mask: _interpret_DIO_mask(mask, max_DIOs)
-            )
 
         # --- Timestamp Processing ---
-        # Ensure 'timestamp' column exists and convert to numeric/int
-        if "trodes_timestamp" in df.columns:
-            # Nullable integer: non-event lines (if included) have no timestamp
-            df["trodes_timestamp"] = pd.to_numeric(
-                df["trodes_timestamp"], errors="coerce"
-            ).astype(pd.Int64Dtype())
-            # Calculate timestamp in seconds
-            df["trodes_timestamp_sec"] = (
-                df["trodes_timestamp"].astype(float) / self.MILLISECONDS_PER_SECOND
-            )
-        else:
-            # Add empty columns if trodes_timestamp was missing (e.g., only comments)
-            df["trodes_timestamp"] = pd.NA
-            df["trodes_timestamp_sec"] = np.nan
+        # Nullable integer: non-event lines (if included) have no timestamp
+        df["trodes_timestamp"] = pd.to_numeric(
+            df["trodes_timestamp"], errors="coerce"
+        ).astype(pd.Int64Dtype())
+        # Calculate timestamp in seconds
+        df["trodes_timestamp_sec"] = (
+            df["trodes_timestamp"].astype(float) / MILLISECONDS_PER_SECOND
+        )
 
         # --- Data Type Consolidation ---
         # Standardize types for common data columns if they exist
-        int_cols = [
-            "value",
-            "active_DIO_inputs_bitmask",
-            "active_DIO_outputs_bitmask",
-        ]
-        text_cols = ["text"]
-
-        for col in int_cols:
+        for col in ("value", "active_DIO_inputs_bitmask", "active_DIO_outputs_bitmask"):
             if col in df.columns:
                 # Convert to numeric (allowing NaNs), then use nullable Int64 type
                 df[col] = pd.to_numeric(df[col], errors="coerce").astype(
                     pd.Int64Dtype()
                 )
 
-        for col in text_cols:
-            if col in df.columns:
-                # Ensure text columns are object type (string) and
-                # fill potential float NaNs with pandas NA
-                df[col] = df[col].astype(str).replace("nan", pd.NA).astype("object")
+        for col in ("active_DIO_inputs", "active_DIO_outputs"):
+            if f"{col}_bitmask" in df.columns:
+                pins, index = _active_dio_pins(df[f"{col}_bitmask"], max_DIOs)
+                df[col] = [row.tolist() for row in np.split(pins, index[:-1])]
 
-        # Reorder columns according to preference, keeping only existing columns
-        existing_cols_in_order = [
-            col for col in preferred_column_order if col in df.columns
-        ]
-        # Add any remaining columns not in the preferred list
-        other_cols = [col for col in df.columns if col not in existing_cols_in_order]
-        final_column_order = existing_cols_in_order + other_cols
-        df = df[final_column_order]
+        if "text" in df.columns:
+            # Object column with missing text (rows without a label) as pd.NA
+            df["text"] = df["text"].astype(object).where(df["text"].notna(), pd.NA)
 
-        # Store the final DataFrame and return it
-        self.processed_events_df = df.set_index("line_num")
-        return self.processed_events_df
+        # Columns in the order of the NWB table (all of them are table columns)
+        df = df[[col for col in _STATESCRIPT_COLUMNS if col in df.columns]]
+        return df.set_index("line_num")
 
 
 # --- NWB conversion --------------------------------------------------------
 
-# Columns of the events DataFrame, in the order they appear in the NWB table.
-# active_DIO_inputs/outputs are per-row lists (ragged), so they become indexed columns.
-_STATESCRIPT_LIST_COLUMNS = ("active_DIO_inputs", "active_DIO_outputs")
-_STATESCRIPT_COLUMN_ORDER = (
-    "epoch",
-    "line_num",
-    "trodes_timestamp",
-    "trodes_timestamp_sec",
-    "timestamp_sync",
-    "type",
-    "text",
-    "value",
-    "active_DIO_inputs_bitmask",
-    "active_DIO_outputs_bitmask",
-    "active_DIO_inputs",
-    "active_DIO_outputs",
-    "raw_line",
-)
-_STATESCRIPT_COLUMN_DESCRIPTIONS = {
-    "epoch": "the session epoch the event belongs to",
-    "line_num": "1-based line number of the event in the source .stateScriptLog file",
-    "trodes_timestamp": "event time from the log, in the StateScript controller's milliseconds: the Trodes hardware counter that also stamps the .rec samples, divided by 30 whatever the sampling rate (true milliseconds only when the counter runs at 30 kHz)",
-    "trodes_timestamp_sec": "trodes_timestamp / 1000: seconds on the controller's clock, which are true elapsed seconds only when the counter runs at 30 kHz (at 20 kHz they run 1.5x slow); use timestamp_sync for event times",
-    "timestamp_sync": "event time in the NWB timebase (seconds): trodes_timestamp converted to a Trodes timestamp (x 30, independent of the sampling rate) and mapped to system time with the same mapping as the epoch's .rec ephys and DIO timestamps (SysClock regression, or the header-anchored formula without a SysClock)",
-    "type": "the parsed line type (e.g. ts_int_int, ts_str_int, ts_str_equals_int, ts_str)",
-    "text": "string label/message for the event, if any",
-    "value": "integer value associated with the event, if any (stored as float; NaN when absent)",
-    "active_DIO_inputs_bitmask": "bitmask of active DIO inputs (from ts_int_int lines)",
-    "active_DIO_outputs_bitmask": "bitmask of active DIO outputs (from ts_int_int lines)",
-    "active_DIO_inputs": "list of active DIO input pin numbers",
-    "active_DIO_outputs": "list of active DIO output pin numbers",
-    "raw_line": "the original, unparsed log line",
+# Columns of the NWB statescript_events table, in table order:
+# name -> (kind, description). The kind selects the stored data:
+# "int" (int64), "float" (float64, missing values as NaN, as HDF5 has no
+# nullable integer), "text" (str, missing as "") or "pins" (ragged int64 DIO pin
+# numbers decoded from the column's "<name>_bitmask" column).
+_STATESCRIPT_COLUMNS = {
+    "epoch": ("int", "the session epoch the event belongs to"),
+    "line_num": (
+        "int",
+        "1-based line number of the event in the source .stateScriptLog file",
+    ),
+    "trodes_timestamp": (
+        "int",
+        "event time from the log, in the StateScript controller's milliseconds: the Trodes hardware counter that also stamps the .rec samples, divided by 30 whatever the sampling rate (true milliseconds only when the counter runs at 30 kHz)",
+    ),
+    "trodes_timestamp_sec": (
+        "float",
+        "trodes_timestamp / 1000: seconds on the controller's clock, which are true elapsed seconds only when the counter runs at 30 kHz (at 20 kHz they run 1.5x slow); use timestamp_sync for event times",
+    ),
+    "timestamp_sync": (
+        "float",
+        "event time in the NWB timebase (seconds): trodes_timestamp converted to a Trodes timestamp (x 30, independent of the sampling rate) and mapped to system time with the same mapping as the epoch's .rec ephys and DIO timestamps (SysClock regression, or the header-anchored formula without a SysClock)",
+    ),
+    "type": (
+        "text",
+        "the parsed line type (e.g. ts_int_int, ts_str_int, ts_str_equals_int, ts_str)",
+    ),
+    "text": ("text", "string label/message for the event, if any"),
+    "value": (
+        "float",
+        "integer value associated with the event, if any (stored as float; NaN when absent)",
+    ),
+    "active_DIO_inputs_bitmask": (
+        "float",
+        "bitmask of active DIO inputs (from ts_int_int lines)",
+    ),
+    "active_DIO_outputs_bitmask": (
+        "float",
+        "bitmask of active DIO outputs (from ts_int_int lines)",
+    ),
+    "active_DIO_inputs": ("pins", "list of active DIO input pin numbers"),
+    "active_DIO_outputs": ("pins", "list of active DIO output pin numbers"),
+    "raw_line": ("text", "the original, unparsed log line"),
 }
-# Columns kept as floating point so missing values can be represented as NaN
-# (HDF5 has no native nullable-integer type).
-_STATESCRIPT_FLOAT_COLUMNS = (
-    "trodes_timestamp_sec",
-    "timestamp_sync",
-    "value",
-    "active_DIO_inputs_bitmask",
-    "active_DIO_outputs_bitmask",
-)
-_STATESCRIPT_INT_COLUMNS = ("epoch", "line_num", "trodes_timestamp")
-_STATESCRIPT_TEXT_COLUMNS = ("type", "text", "raw_line")
 
 
-def _statescript_column_data(column: str, values: pd.Series) -> Any:
+def _statescript_column_data(kind: str, values: pd.Series) -> Any:
     """Convert an events-DataFrame column to data the NWB table can store.
 
     Parameters
     ----------
-    column : str
-        Column name; selects the conversion (list, text, integer, float).
+    kind : {"text", "int", "float"}
+        The column's kind in `_STATESCRIPT_COLUMNS`.
     values : pd.Series, shape (n_events,)
         The column.
 
     Returns
     -------
     Any
-        For list columns, a tuple ``(flat, index)`` of int64 arrays: the
-        concatenated pin numbers and the end offset of each row in ``flat``.
-        Otherwise the column as a list of str, or an int64 / float64 array
-        (missing values as NaN).
+        The column as a list of str (missing as ""), or an int64 / float64
+        array (missing values as NaN).
     """
-    if column in _STATESCRIPT_LIST_COLUMNS:
-        rows = [v if isinstance(v, (list, tuple, np.ndarray)) else [] for v in values]
-        index = np.cumsum([len(row) for row in rows], dtype=np.int64)
-        # Explicit dtype: the flat data is empty when no log has a
-        # `<ts> <int> <int>` line, and an empty list has no writable dtype.
-        flat = np.fromiter(
-            (int(v) for row in rows for v in row), dtype=np.int64, count=index[-1]
-        )
-        return flat, index
-    if column in _STATESCRIPT_TEXT_COLUMNS:
+    if kind == "text":
         return [str(v) for v in values.astype(object).where(values.notna(), "")]
-    if column in _STATESCRIPT_INT_COLUMNS:
+    if kind == "int":
         return values.to_numpy(dtype=np.int64)
-    if column in _STATESCRIPT_FLOAT_COLUMNS:
-        return pd.to_numeric(values).to_numpy(dtype=np.float64, na_value=np.nan)
-    return values.tolist()
+    return pd.to_numeric(values).to_numpy(dtype=np.float64, na_value=np.nan)
 
 
 def _add_statescript_table(nwbfile: NWBFile, events_df: pd.DataFrame) -> DynamicTable:
@@ -935,41 +664,52 @@ def _add_statescript_table(nwbfile: NWBFile, events_df: pd.DataFrame) -> Dynamic
 
     The columns are built whole and the table is created in one step; adding
     rows one at a time scales quadratically with the number of events.
+
+    Parameters
+    ----------
+    nwbfile : NWBFile
+        The NWB file being assembled.
+    events_df : pd.DataFrame, shape (n_events, n_columns)
+        The events of all epochs, with every column of `_STATESCRIPT_COLUMNS`.
+
+    Returns
+    -------
+    DynamicTable
+        The table added to ``nwbfile.processing["behavior"]``.
     """
     if "behavior" not in nwbfile.processing:
         nwbfile.create_processing_module(
             name="behavior", description="Contains all behavior-related data"
         )
 
-    column_names = [c for c in _STATESCRIPT_COLUMN_ORDER if c in events_df.columns]
-    column_names += [c for c in events_df.columns if c not in column_names]
-
     columns = []
-    for column in column_names:
-        description = _STATESCRIPT_COLUMN_DESCRIPTIONS.get(column, column)
-        data = _statescript_column_data(column, events_df[column])
-        if column in _STATESCRIPT_LIST_COLUMNS:
-            flat, index = data
-            target = VectorData(name=column, description=description, data=flat)
+    for column, (kind, description) in _STATESCRIPT_COLUMNS.items():
+        if kind == "pins":
+            pins, index = _active_dio_pins(events_df[f"{column}_bitmask"])
+            target = VectorData(name=column, description=description, data=pins)
             columns += [
                 target,
                 VectorIndex(name=f"{column}_index", target=target, data=index),
             ]
         else:
+            data = _statescript_column_data(kind, events_df[column])
             columns.append(VectorData(name=column, description=description, data=data))
 
     table = DynamicTable(
         name="statescript_events",
         description="Parsed StateScript log events, one row per event",
         columns=columns,
-        colnames=column_names,
+        colnames=list(_STATESCRIPT_COLUMNS),
     )
     nwbfile.processing["behavior"].add(table)
     return table
 
 
 def _statescript_times_to_nwb(
-    trodes_ms: np.ndarray, rec_paths: List[str], log_path: str
+    trodes_ms: np.ndarray,
+    rec_paths: List[str],
+    neo_io: List[SpikeGadgetsRawIO],
+    log_path: str,
 ) -> np.ndarray:
     """Map StateScript log times to NWB times through the epoch's .rec file(s).
 
@@ -995,6 +735,11 @@ def _statescript_times_to_nwb(
         Log times in milliseconds on the Trodes clock.
     rec_paths : List[str]
         The epoch's .rec files.
+    neo_io : List[SpikeGadgetsRawIO]
+        The session's parsed .rec readers (``RecFileDataChunkIterator.neo_io``),
+        matched to ``rec_paths`` by filename. A file read as several
+        ``SpikeGadgetsRawIOPartial`` objects has them in file order; they share
+        the whole file's SysClock regression.
     log_path : str
         The .stateScriptLog file, for error messages.
 
@@ -1014,64 +759,73 @@ def _statescript_times_to_nwb(
             f"StateScript log {log_path} has no .rec file in its epoch, so its "
             "times (milliseconds on the Trodes clock) cannot be mapped to NWB time."
         )
-    neo_io = [SpikeGadgetsRawIO(filename=path) for path in rec_paths]
-    for io in neo_io:
-        io.parse_header()
-    samples_per_ms = _TRODES_TICKS_PER_LOG_MS
-    trodes_samples = np.asarray(trodes_ms, dtype=np.float64) * samples_per_ms
+    # The readers of each file, in order: the first starts at the file's first
+    # packet (the header-formula anchor), the last ends at its last packet.
+    file_io = [[io for io in neo_io if io.filename == path] for path in rec_paths]
+    trodes_samples = np.asarray(trodes_ms, dtype=np.float64) * _TRODES_TICKS_PER_LOG_MS
+
+    def distance_outside(first_sample, last_sample):
+        return np.maximum(first_sample - trodes_samples, 0) + np.maximum(
+            trodes_samples - last_sample, 0
+        )
 
     # Recorded sample-count range of each file, shape (n_files, 1)
     first_sample = np.array(
-        [[io.get_analogsignal_timestamps(0, 1)[0]] for io in neo_io], dtype=np.float64
+        [[ios[0].get_analogsignal_timestamps(0, 1)[0]] for ios in file_io],
+        dtype=np.float64,
     )
-    n_samples = [io._raw_memmap.shape[0] for io in neo_io]
+    n_last = [ios[-1]._raw_memmap.shape[0] for ios in file_io]
     last_sample = np.array(
         [
-            [io.get_analogsignal_timestamps(n - 1, n)[0]]
-            for io, n in zip(neo_io, n_samples)
+            [ios[-1].get_analogsignal_timestamps(n - 1, n)[0]]
+            for ios, n in zip(file_io, n_last)
         ],
         dtype=np.float64,
     )
     # distance of each event outside each file's range, shape (n_files, n_events)
-    distance = np.maximum(first_sample - trodes_samples, 0) + np.maximum(
-        trodes_samples - last_sample, 0
-    )
+    distance = distance_outside(first_sample, last_sample)
     file_index = np.argmin(distance, axis=0)
 
     # distance outside the epoch's whole recorded range (gaps between the files
     # of a split epoch are inside it), shape (n_events,)
-    outside_epoch = np.maximum(first_sample.min() - trodes_samples, 0) + np.maximum(
-        trodes_samples - last_sample.max(), 0
-    )
+    outside_epoch = distance_outside(first_sample.min(), last_sample.max())
     if not (outside_epoch == 0).any():
+        nearest_s = (
+            outside_epoch.min() / _TRODES_TICKS_PER_LOG_MS / MILLISECONDS_PER_SECOND
+        )
         raise ValueError(
             f"StateScript log {log_path}: none of its {outside_epoch.size} events "
             f"lies inside the recorded range of its epoch's .rec file(s) "
-            f"{rec_paths} (the nearest is "
-            f"{outside_epoch.min() / samples_per_ms / 1000:.1f} s outside). The log "
+            f"{rec_paths} (the nearest is {nearest_s:.1f} s outside). The log "
             "probably belongs to another epoch or recording; check the file names."
         )
 
     nwb_times = np.empty_like(trodes_samples)
-    for i, io in enumerate(neo_io):
+    for i, ios in enumerate(file_io):
         in_file = file_index == i
         if in_file.any():
-            nwb_times[in_file] = io.trodes_timestamps_to_systime(
+            nwb_times[in_file] = ios[0].trodes_timestamps_to_systime(
                 trodes_samples[in_file]
             )
 
-    outside = distance.min(axis=0) > 0
+    nearest_distance = distance.min(axis=0)
+    outside = nearest_distance > 0
     if outside.any():
+        farthest_s = (
+            nearest_distance.max() / _TRODES_TICKS_PER_LOG_MS / MILLISECONDS_PER_SECOND
+        )
         logger.info(
             f"StateScript log {log_path}: {outside.sum()} of {outside.size} events "
             "lie outside the recorded range of the epoch's .rec file(s) (by up to "
-            f"{distance.min(axis=0).max() / samples_per_ms / 1000:.3f} s); "
+            f"{farthest_s:.3f} s); "
             "their times use the nearest file's clock mapping."
         )
     return nwb_times
 
 
-def add_statescript(nwbfile: NWBFile, session_df: pd.DataFrame) -> None:
+def add_statescript(
+    nwbfile: NWBFile, session_df: pd.DataFrame, neo_io: List[SpikeGadgetsRawIO]
+) -> None:
     """Add parsed StateScript log events to the NWB file as a single DynamicTable.
 
     For every ``.stateScriptLog`` file in ``session_df``, the log is parsed and its
@@ -1089,6 +843,10 @@ def add_statescript(nwbfile: NWBFile, session_df: pd.DataFrame) -> None:
         File-info table for the session (from ``data_scanner.get_file_info``),
         containing ``epoch``, ``file_extension`` and ``full_path`` columns. Every
         epoch with a ``.stateScriptLog`` must also have a ``.rec`` file.
+    neo_io : List[SpikeGadgetsRawIO]
+        Parsed readers of the session's ``.rec`` files, as in
+        ``RecFileDataChunkIterator.neo_io`` (which has already fitted their
+        SysClock regressions); matched to the files by ``filename``.
     """
     statescript_rows = session_df[session_df["file_extension"] == ".stateScriptLog"]
     if statescript_rows.empty:
@@ -1114,6 +872,7 @@ def add_statescript(nwbfile: NWBFile, session_df: pd.DataFrame) -> None:
         events_df["timestamp_sync"] = _statescript_times_to_nwb(
             events_df["trodes_timestamp"].to_numpy(dtype=np.int64),
             rec_paths,
+            neo_io,
             log_path,
         )
         events_df = events_df.reset_index()
@@ -1126,15 +885,9 @@ def add_statescript(nwbfile: NWBFile, session_df: pd.DataFrame) -> None:
         )
         return
 
-    combined = pd.concat(per_epoch_frames, ignore_index=True)
     # Always materialize the documented columns (in order) so the NWB schema is
     # stable across sessions regardless of which event types a log contained.
-    for column in _STATESCRIPT_COLUMN_ORDER:
-        if column not in combined.columns:
-            if column in _STATESCRIPT_LIST_COLUMNS:
-                combined[column] = [[] for _ in range(len(combined))]
-            elif column in _STATESCRIPT_TEXT_COLUMNS:
-                combined[column] = ""
-            else:
-                combined[column] = float("nan")
+    combined = pd.concat(per_epoch_frames, ignore_index=True).reindex(
+        columns=list(_STATESCRIPT_COLUMNS)
+    )
     _add_statescript_table(nwbfile, combined)
