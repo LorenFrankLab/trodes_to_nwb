@@ -193,6 +193,26 @@ def test_counter_reset_passes(tmp_path):
     check_header_sampling_rate(_io(path))
 
 
+def test_long_pause_with_counter_reset_passes(tmp_path):
+    """A long pause whose counter step is a few % off doesn't dominate the rate.
+
+    SC1002 20231002 12_h1: one sampled interval spans a 15 h pause in which the
+    counter also reset, giving that interval a rate 2.7% low. Inside a 10% inlier
+    window it was pooled and, as the longest interval by far, pulled the file's
+    rate 2.5% low.
+    """
+    counter, sys_clock_ns = _clocks(30000.0)
+    half = N_PACKETS // 2
+    pause_s = 54_759
+    counter[half:] += round(29_189.9 * pause_s)
+    sys_clock_ns[half:] += pause_s * 10**9
+    path = _write_rec(tmp_path / "long_pause.rec", 30000, counter, sys_clock_ns)
+
+    rate, _ = _io(path).estimate_timestamp_rate()
+    assert rate == pytest.approx(30000.0, rel=0.01)
+    check_header_sampling_rate(_io(path))
+
+
 @pytest.mark.parametrize("garbage", ["zeros", "random"])
 @pytest.mark.parametrize(
     "header_rate, counter_rate, raises",

@@ -33,7 +33,14 @@ UINT32_PERIOD = 2**32  # the Trodes timestamp is a uint32 counter that wraps
 # as it reads them in blocks, so a stamp lags the packet by up to a few ms.
 SYSCLOCK_STAMP_ERROR_SECONDS = 0.01
 # Intervals whose rate is within this fraction of the median rate are pooled.
-RATE_INLIER_FRACTION = 0.1
+# Normal files measure within 0.11% of their header and wrong headers are off by
+# at least 33%, so 1% keeps the real intervals and drops ones spoiled by a counter
+# reset or step, even a long one only a few % off (SC1002 20231002 12_h1: a 15 h
+# pause with a counter reset, 2.7% low).
+RATE_INLIER_FRACTION = 0.01
+# Intervals more than this many times longer than the median interval span a
+# recording pause, where the counter may also have reset; they are not pooled.
+MAX_INTERVAL_TO_MEDIAN = 10
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -738,8 +745,11 @@ class SpikeGadgetsRawIO(BaseRawIO):
         within `RATE_INLIER_FRACTION` of the median rate, plus the slack that
         `SYSCLOCK_STAMP_ERROR_SECONDS` at both ends allows, are pooled; the
         others (counter resets, garbage that passed the filter, clock steps)
-        are left out. Pauses advance both clocks and stay in. The pooled rate
-        is the summed counter steps over the summed SysClock steps.
+        are left out. So are intervals more than `MAX_INTERVAL_TO_MEDIAN` times
+        the median interval: they span a recording pause, where the counter may
+        also have reset, and as the longest intervals they would dominate the
+        pool. The pooled rate is the summed counter steps over the summed
+        SysClock steps.
 
         Parameters
         ----------
@@ -791,8 +801,13 @@ class SpikeGadgetsRawIO(BaseRawIO):
         allowed_fraction = RATE_INLIER_FRACTION + 2 * SYSCLOCK_STAMP_ERROR_SECONDS / (
             np.maximum(sys_clock_step_ns, 1) / 1e9
         )
-        pooled = measurable & (
-            np.abs(interval_rate - median_rate) <= allowed_fraction * median_rate
+        spans_pause = sys_clock_step_ns > MAX_INTERVAL_TO_MEDIAN * np.median(
+            sys_clock_step_ns[measurable]
+        )
+        pooled = (
+            measurable
+            & ~spans_pause
+            & (np.abs(interval_rate - median_rate) <= allowed_fraction * median_rate)
         )
         if not np.any(pooled):
             return np.nan, np.inf
