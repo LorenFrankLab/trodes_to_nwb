@@ -249,7 +249,8 @@ def add_electrode_groups(
     from the ``ntrode_electrode_group_channel_map`` entry whose ``map``
     contains that probe electrode; ``bad_channels`` are keys of that ``map``.
     ``ref_elect_id`` is the electrodes-table id of that ntrode's reference
-    electrode, or -1 for no reference.
+    electrode as configured in Trodes (the .rec data itself is unreferenced),
+    or -1 if referencing was off or no reference is set.
 
     Parameters
     ----------
@@ -263,7 +264,8 @@ def add_electrode_groups(
         A dictionary of dictionaries mapping {nwb_group_id->{nwb_electrode_id->hwChan}}
     ref_electrode_map : dict
         {ntrode_id (str) -> (ref nwb_group_id, ref probe electrode id)}, with
-        (-1, -1) for no reference; see ``make_ref_electrode_map``
+        (-1, -1) if referencing was off or no reference is set; see
+        ``make_ref_electrode_map``
     metadata_path : str or Path, optional
         path of the metadata file, named in error messages
 

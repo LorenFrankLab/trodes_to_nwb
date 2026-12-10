@@ -199,10 +199,24 @@ def make_ref_electrode_map(
 ) -> dict[str, tuple]:
     """Map each ntrode to its reference electrode (nwb_group_id, electrode_id).
 
-    An ntrode's reference is channel ``refChan`` (1-based) of ntrode
-    ``refNTrodeID``, resolved to a probe electrode through that ntrode's
-    ``map`` in ``ntrode_electrode_group_channel_map``. ``(-1, -1)`` means no
-    reference: ``refNTrodeID`` is absent or <= 0.
+    The .rec file stores unreferenced data. This map records the reference
+    configured in Trodes for display and spike detection, which becomes the
+    electrodes table's ``ref_elect_id``.
+
+    For each ntrode in ``spike_config``:
+
+    - If ``refOn`` is ``"0"`` (spike-band referencing off), the reference is
+      ``(-1, -1)``, whatever ``refNTrodeID`` and ``refChan`` say. A missing
+      ``refOn`` counts as on, as in Trodes.
+    - If referencing is on and ``groupRefOn`` is ``"1"`` with ``refGroup`` > 0,
+      the ntrode uses common-average referencing to a group, which cannot be
+      stored as one reference electrode, so a ``ValueError`` is raised.
+    - Otherwise the reference is channel ``refChan`` (1-based) of ntrode
+      ``refNTrodeID``, resolved to a probe electrode through that ntrode's
+      ``map`` in ``ntrode_electrode_group_channel_map``. A ``refNTrodeID``
+      that is absent or <= 0 gives ``(-1, -1)``.
+
+    ``(-1, -1)`` therefore means referencing was off or no reference is set.
 
     Parameters
     ----------
@@ -221,7 +235,8 @@ def make_ref_electrode_map(
     Raises
     ------
     ValueError
-        If an ntrode id appears more than once in the header, or an ntrode's
+        If an ntrode id appears more than once in the header, an ntrode with
+        referencing on uses a common-average reference group, or an ntrode's
         reference names an ntrode that is not in the metadata or a ``refChan``
         that is not one of that ntrode's channels.
     """
@@ -232,6 +247,21 @@ def make_ref_electrode_map(
             raise ValueError(
                 f"Header {header_path}: ntrode {ntrode_id} appears more than once "
                 f"in SpikeConfiguration."
+            )
+        # spike-band referencing off: no reference, whatever refNTrodeID says
+        if group.attrib.get("refOn") == "0":
+            ref_electrode_map[ntrode_id] = (-1, -1)
+            continue
+        ref_group = group.attrib.get("refGroup")
+        if (
+            group.attrib.get("groupRefOn") == "1"
+            and ref_group is not None
+            and int(ref_group) > 0
+        ):
+            raise ValueError(
+                f"Header {header_path}: ntrode {ntrode_id} uses common-average "
+                f"reference group {ref_group}, which cannot be stored as one "
+                f"reference electrode."
             )
         ref_ntrode_id = group.attrib.get("refNTrodeID")
         # no reference, or reference defined on the null ntrode
