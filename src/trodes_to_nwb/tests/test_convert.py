@@ -1,3 +1,4 @@
+import logging
 import os
 import shutil
 from pathlib import Path
@@ -5,6 +6,8 @@ from unittest.mock import patch
 
 import numpy as np
 from pynwb import NWBHDF5IO
+import pytest
+import yaml
 
 from unittest.mock import MagicMock
 
@@ -14,6 +17,8 @@ from trodes_to_nwb.convert import (
     get_included_device_metadata_paths,
     setup_logger,
 )
+from trodes_to_nwb.convert_optogenetics import get_virus_device
+from trodes_to_nwb.convert_yaml import load_metadata
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.utils import data_path
 
@@ -414,3 +419,113 @@ def test_check_file_timing_parses_header():
         MockRawIO.return_value = mock_io
         check_file_timing(["file.rec"], logger=setup_logger("test", "test.log"))
         mock_io.parse_header.assert_called_once()
+
+
+@pytest.fixture
+def custom_probe_path(tmp_path):
+    """A probe metadata yml whose probe_type is not among the included probes."""
+    probe = {
+        "probe_type": "custom_probe_for_test",
+        "units": "um",
+        "probe_description": "custom test probe",
+        "num_shanks": 1,
+        "contact_side_numbering": True,
+        "contact_size": 10.0,
+        "shanks": [],
+    }
+    path = tmp_path / "custom_probe_for_test.yml"
+    path.write_text(yaml.safe_dump(probe))
+    return path
+
+
+def _load_device_metadata_in_create_nwbs(mocker, device_metadata_paths):
+    """Run create_nwbs on the sample session up to loading its metadata.
+
+    Returns the device metadata that ``load_metadata`` loads from the paths
+    ``create_nwbs`` passes on.
+    """
+    loaded = {}
+
+    def load_only(session, session_df, header_reconfig_path, paths, *args, **kwargs):
+        _, loaded["device_metadata"] = load_metadata(
+            data_path / "20230622_sample_metadata.yml", paths
+        )
+
+    mocker.patch("trodes_to_nwb.convert._create_nwb", side_effect=load_only)
+    create_nwbs(
+        path=data_path,
+        device_metadata_paths=device_metadata_paths,
+        output_dir=str(data_path),
+        query_expression="animal == 'sample'",
+    )
+    return loaded["device_metadata"]
+
+
+@pytest.mark.parametrize("path_type", [str, Path])
+def test_create_nwbs_accepts_single_device_metadata_path(
+    mocker, custom_probe_path, path_type
+):
+    device_metadata = _load_device_metadata_in_create_nwbs(
+        mocker, path_type(custom_probe_path)
+    )
+    probe_types = [device.get("probe_type") for device in device_metadata]
+    assert "custom_probe_for_test" in probe_types
+
+
+def test_create_nwbs_adds_device_metadata_to_included(mocker, custom_probe_path):
+    device_metadata = _load_device_metadata_in_create_nwbs(mocker, [custom_probe_path])
+
+    probe_types = [device.get("probe_type") for device in device_metadata]
+    assert "custom_probe_for_test" in probe_types
+    assert "tetrode_12.5" in probe_types  # an included probe
+    # the sample session's virus is in the included metadata only
+    assert get_virus_device("demo_virus_1", device_metadata)["virus_name"] == (
+        "demo_virus_1"
+    )
+
+
+def test_create_nwbs_device_metadata_overrides_included(mocker, tmp_path, caplog):
+    included_path = next(
+        path
+        for path in get_included_device_metadata_paths()
+        if path.name == "tetrode_12.5.yml"
+    )
+    override = yaml.safe_load(included_path.read_text())
+    override["probe_description"] = "user override of tetrode_12.5"
+    override_path = tmp_path / "my_tetrode.yml"
+    override_path.write_text(yaml.safe_dump(override))
+
+    with caplog.at_level(logging.INFO, logger="convert"):
+        device_metadata = _load_device_metadata_in_create_nwbs(mocker, override_path)
+
+    tetrodes = [d for d in device_metadata if d.get("probe_type") == "tetrode_12.5"]
+    assert [d["probe_description"] for d in tetrodes] == [
+        "user override of tetrode_12.5"
+    ]
+    assert "overrides the included" in caplog.text
+    assert str(override_path.resolve()) in caplog.text
+    assert str(included_path.resolve()) in caplog.text
+
+    # the user's file wins whatever its position in the list
+    _, reordered = load_metadata(
+        data_path / "20230622_sample_metadata.yml",
+        [override_path, *get_included_device_metadata_paths()],
+    )
+    tetrodes = [d for d in reordered if d.get("probe_type") == "tetrode_12.5"]
+    assert [d["probe_description"] for d in tetrodes] == [
+        "user override of tetrode_12.5"
+    ]
+
+
+def test_create_nwbs_duplicate_user_device_metadata_raises(
+    mocker, tmp_path, custom_probe_path
+):
+    duplicate_path = tmp_path / "copy_of_custom_probe.yml"
+    duplicate_path.write_text(custom_probe_path.read_text())
+
+    with pytest.raises(ValueError, match="both define probe_type") as excinfo:
+        _load_device_metadata_in_create_nwbs(
+            mocker, [custom_probe_path, duplicate_path]
+        )
+    assert str(custom_probe_path.resolve()) in str(excinfo.value)
+    assert str(duplicate_path.resolve()) in str(excinfo.value)

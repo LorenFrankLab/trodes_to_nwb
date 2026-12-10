@@ -7,6 +7,7 @@ import logging
 import uuid
 from copy import deepcopy
 from datetime import datetime
+from pathlib import Path
 from xml.etree import ElementTree
 
 import pandas as pd
@@ -29,10 +30,22 @@ from pynwb.file import ProcessingModule, Subject
 import trodes_to_nwb.metadata_validation
 from trodes_to_nwb import __version__
 
+# Device metadata included in the package.
+INCLUDED_DEVICE_METADATA_DIR = Path(__file__).parent.resolve() / "device_metadata"
+
+# The field that names each kind of device metadata, by which it is looked up:
+# probes, viruses, optical fibers and optical sources.
+DEVICE_METADATA_NAME_FIELDS = (
+    "probe_type",
+    "virus_name",
+    "hardware_name",
+    "model_name",
+)
+
 
 def load_metadata(
     metadata_path: str,
-    device_metadata_paths: list[str],
+    device_metadata_paths: list[str | Path],
 ) -> tuple[dict, list[dict]]:
     """Loads metadata files as dictionaries.
 
@@ -40,9 +53,10 @@ def load_metadata(
     ----------
     metadata_path : str
         Path to file made by yaml generator.
-    device_metadata_paths : list[str]
+    device_metadata_paths : list[str | Path]
         List of paths to yaml files with information on standard devices (e.g. probes,
-        optical fibers, viruses).
+        optical fibers, viruses). See :func:`load_device_metadata` for how files
+        that define the same device are resolved.
 
     Returns
     -------
@@ -59,10 +73,7 @@ def load_metadata(
     if not is_metadata_valid:
         logger = logging.getLogger("convert")
         logger.exception("".join(metadata_errors))
-    device_metadata = []
-    for path in device_metadata_paths:
-        with open(path) as stream:
-            device_metadata.append(yaml.safe_load(stream))
+    device_metadata = load_device_metadata(device_metadata_paths)
     if metadata["associated_files"] is not None:
         for file in metadata["associated_files"]:
             file["task_epochs"] = [file["task_epochs"]]
@@ -70,6 +81,68 @@ def load_metadata(
         for file in metadata["associated_video_files"]:
             file["task_epochs"] = [file["task_epochs"]]
     return metadata, device_metadata
+
+
+def load_device_metadata(device_metadata_paths: list[str | Path]) -> list[dict]:
+    """Load device metadata files, keeping one entry per device.
+
+    A device is identified by its name field (``probe_type`` for probes,
+    ``virus_name`` for viruses, ``hardware_name`` for optical fibers,
+    ``model_name`` for optical sources). A file outside the package's included
+    device metadata overrides an included file that defines the same device,
+    whatever their order in ``device_metadata_paths``; the override is logged.
+    A path listed more than once is loaded once.
+
+    Parameters
+    ----------
+    device_metadata_paths : list[str | Path]
+        Paths to device metadata yaml files.
+
+    Returns
+    -------
+    list[dict]
+        The device metadata, one entry per device.
+
+    Raises
+    ------
+    ValueError
+        If a file has none of the name fields, or if two included files, or two
+        files outside the included device metadata, define the same device.
+    """
+    logger = logging.getLogger("convert")
+    loaded = {}  # (name field, name) -> (path, device metadata)
+    for path in dict.fromkeys(Path(path).resolve() for path in device_metadata_paths):
+        with open(path) as stream:
+            device = yaml.safe_load(stream)
+        name_field = next(
+            (field for field in DEVICE_METADATA_NAME_FIELDS if field in device), None
+        )
+        if name_field is None:
+            raise ValueError(
+                f"Device metadata file {path} has none of the fields "
+                f"{DEVICE_METADATA_NAME_FIELDS} that name a device."
+            )
+        key = (name_field, device[name_field])
+        if key not in loaded:
+            loaded[key] = (path, device)
+            continue
+        other_path = loaded[key][0]
+        is_included = path.is_relative_to(INCLUDED_DEVICE_METADATA_DIR)
+        if is_included == other_path.is_relative_to(INCLUDED_DEVICE_METADATA_DIR):
+            raise ValueError(
+                f"Device metadata files {other_path} and {path} both define "
+                f"{name_field} {device[name_field]!r}. Pass only one of them."
+            )
+        user_path, included_path = (
+            (other_path, path) if is_included else (path, other_path)
+        )
+        logger.info(
+            f"Device metadata file {user_path} overrides the included "
+            f"{included_path} for {name_field} {device[name_field]!r}"
+        )
+        if not is_included:
+            loaded[key] = (path, device)
+    return [device for _, device in loaded.values()]
 
 
 def initialize_nwb(metadata: dict, first_epoch_config: ElementTree) -> NWBFile:
