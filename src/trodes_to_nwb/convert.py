@@ -160,8 +160,8 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
 
     # not for raw video: only the videos the metadata lists are converted
     tracking = session_df[session_df.file_extension == ".videoPositionTracking"]
-    for epoch, tracking_path in zip(tracking.epoch, tracking.full_path, strict=True):
-        find_camera_hw_sync(session_df, epoch, tracking_path)
+    for tracking_path in tracking.full_path:
+        find_camera_hw_sync(session_df, tracking_path)
 
     metadata_paths = _get_file_paths(session_df, ".yml")
     if len(metadata_paths) != 1:

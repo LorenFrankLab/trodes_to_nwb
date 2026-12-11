@@ -413,10 +413,12 @@ def test_add_associated_video_files_raises_without_matching_hw_sync(tmp_path):
     path_df = get_file_info(data_path)
     session_df = path_df[path_df.animal == "sample"]
     # epoch 2's only .cameraHWSync is for another video index
+    renamed = session_df.full_path.str.contains("_02_a1.1.videoTimeStamps", regex=False)
     session_df = session_df.assign(
         full_path=session_df.full_path.str.replace(
             "_02_a1.1.videoTimeStamps", "_02_a1.2.videoTimeStamps", regex=False
-        )
+        ),
+        tag_index=session_df.tag_index.mask(renamed, 2),
     )
     with pytest.raises(
         FileNotFoundError, match=r"No \.cameraHWSync file matches .*_02_a1\.1\.h264"

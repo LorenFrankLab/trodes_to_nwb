@@ -550,3 +550,21 @@ def test_check_session_inputs_allows_raw_video_without_hw_sync(tmp_path):
         (data_dir / "20230622_sample_02_a1.1.h264").resolve()
     )
     check_session_inputs((20230622, "sample"), get_file_info(data_dir))
+
+
+def test_check_session_inputs_matches_hw_sync_without_video_timestamps_name(tmp_path):
+    # some recordings name the sync file X.1.cameraHWSync, without
+    # .videoTimeStamps; it is matched by epoch, tag and camera, not by name split
+    data_dir = sample_session_dir(tmp_path)
+    sync = data_dir / "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync"
+    sync.rename(data_dir / "20230622_sample_02_a1.1.cameraHWSync")
+    check_session_inputs((20230622, "sample"), get_file_info(data_dir))
+
+
+def test_check_session_inputs_raises_for_hw_sync_of_another_tag(tmp_path):
+    # a sync file from another recording (different tag) does not time the video
+    data_dir = sample_session_dir(tmp_path)
+    sync = data_dir / "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync"
+    sync.rename(data_dir / "20230622_sample_02_b1.1.videoTimeStamps.cameraHWSync")
+    with pytest.raises(FileNotFoundError, match=r"_02_a1\.1\.videoPositionTracking"):
+        check_session_inputs((20230622, "sample"), get_file_info(data_dir))
