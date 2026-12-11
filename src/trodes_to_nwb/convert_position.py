@@ -222,15 +222,16 @@ def get_trodes_camera_names(metadata: dict, session_df: pd.DataFrame) -> dict[in
                 raise ValueError(
                     f"{path}: could not read the Trodes settings block: {e}"
                 ) from e
-            if camera_name and not camera_name.isprintable():
+            if not camera_name:
+                continue
+            if not camera_name.isprintable():
                 # some Trodes recordings wrote uninitialized memory here
                 logger.warning(
                     f"{path}: ignoring Camera_name setting that is not text: "
                     f"{camera_name!r}"
                 )
                 continue
-            if camera_name:
-                names.setdefault(video["camera_id"], {}).setdefault(camera_name, path)
+            names.setdefault(video["camera_id"], {}).setdefault(camera_name, path)
 
     for camera_id, found in names.items():
         if len(found) > 1:

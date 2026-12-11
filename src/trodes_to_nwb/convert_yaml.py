@@ -156,17 +156,13 @@ def parse_trodes_camera_name(camera_name: str) -> tuple[str | None, str | None]:
     serial_number : str or None
         Serial number, or None if the format does not include it.
     """
-    vimba_prefix = "Allied Vision "
-    if camera_name.startswith(vimba_prefix):
-        rest = camera_name.removeprefix(vimba_prefix)
-        model, _, serial_number = rest.rpartition(" ")
+    vimba = camera_name.removeprefix("Allied Vision ")
+    if vimba != camera_name:
+        model, _, serial_number = vimba.rpartition(" ")
         # without a serial number the last word is the model's "(...)" suffix
         if not model or serial_number.startswith("("):
-            model, serial_number = rest, None
-        # Vimba's model name ends in the order code, e.g. "Manta G-158C
-        # (E0022756)"; drop it so the model matches the PvAPI camera name of
-        # the same camera ("Manta G-158C"). The full string stays in the
-        # device description.
+            model, serial_number = vimba, None
+        # drop the order code: "Manta G-158C (E0022756)" -> PvAPI's "Manta G-158C"
         return re.sub(r" \([^()]*\)$", "", model), serial_number
     pvapi = re.fullmatch(r"(.+) \((\d+)\)", camera_name)
     if pvapi is not None:

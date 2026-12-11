@@ -9,7 +9,6 @@ from pynwb.behavior import Position
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import (
-    get_trodes_camera_names,
     add_position,
     convert_datafile_to_pandas,
     correct_timestamps_for_camera_to_mcu_lag,
@@ -20,6 +19,7 @@ from trodes_to_nwb.convert_position import (
     find_acquisition_timing_pause,
     find_large_frame_jumps,
     get_framerate,
+    get_trodes_camera_names,
     parse_dtype,
     read_trodes_datafile,
     remove_acquisition_timing_pause_non_ptp,
@@ -361,11 +361,9 @@ def test_add_position_non_ptp():
             assert validated, f"Could not find matching series for {series}"
 
 
-def _write_camera_file(path, camera_name=None):
+def _write_camera_file(path, camera_name: bytes | None = None):
     lines = [b"<Start settings>", b"Clock rate: 30000"]
     if camera_name is not None:
-        if isinstance(camera_name, str):
-            camera_name = camera_name.encode()
         lines.append(b"Camera_name: " + camera_name)
     lines.append(b"<End settings>")
     path.write_bytes(b"\n".join(lines) + b"\n" + b"\x00\x01binary")
@@ -386,16 +384,16 @@ def test_get_trodes_camera_names(tmp_path):
         {
             "full_path": [
                 _write_camera_file(
-                    tmp_path / "20250101_rat_01_s1.1.videoTimeStamps", "Cam A (1)"
+                    tmp_path / "20250101_rat_01_s1.1.videoTimeStamps", b"Cam A (1)"
                 ),
                 _write_camera_file(
                     tmp_path / "20250101_rat_01_s1.1.videoTimeStamps.cameraHWSync",
-                    "Cam A (1)",
+                    b"Cam A (1)",
                 ),
                 # second epoch, same camera: only the HWSync file exists
                 _write_camera_file(
                     tmp_path / "20250101_rat_02_r1.1.videoTimeStamps.cameraHWSync",
-                    "Cam A (1)",
+                    b"Cam A (1)",
                 ),
                 # older Trodes: no Camera_name line
                 _write_camera_file(tmp_path / "20250101_rat_03_s2.1.videoTimeStamps"),
@@ -415,10 +413,10 @@ def test_get_trodes_camera_names_conflict_raises(tmp_path):
         {
             "full_path": [
                 _write_camera_file(
-                    tmp_path / "20250101_rat_01_s1.1.videoTimeStamps", "Cam A (1)"
+                    tmp_path / "20250101_rat_01_s1.1.videoTimeStamps", b"Cam A (1)"
                 ),
                 _write_camera_file(
-                    tmp_path / "20250101_rat_02_r1.1.videoTimeStamps", "Cam B (2)"
+                    tmp_path / "20250101_rat_02_r1.1.videoTimeStamps", b"Cam B (2)"
                 ),
             ]
         }
@@ -430,34 +428,38 @@ def test_get_trodes_camera_names_conflict_raises(tmp_path):
         get_trodes_camera_names(metadata, session_df)
 
 
-def test_get_trodes_camera_names_ignores_garbage_name(tmp_path, caplog):
-    # bytes from SC115 20250828_SC115_01_s1.2.videoTimeStamps: Trodes wrote
-    # uninitialized memory as the camera name
-    garbage = (
-        b"\xe6\xad\xb0\xc6\xa5\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00"
-        b"\xc7\xb7\x00\xc7\xaa\x00\x00\x00\x00\x00\xc7\xb7\x00"
-    )
-    path = _write_camera_file(
-        tmp_path / "20250101_rat_01_s1.2.videoTimeStamps", garbage
-    )
-    session_df = pd.DataFrame({"full_path": [path]})
-    metadata = _video_metadata(("20250101_rat_01_s1.2.h264", 0))
+def _one_video_camera_names(path):
+    """Camera names for one video timed by the camera file at ``path``."""
+    session_df = pd.DataFrame({"full_path": [str(path)]})
+    metadata = _video_metadata((path.name.split(".videoTimeStamps")[0] + ".h264", 0))
+    return get_trodes_camera_names(metadata, session_df)
+
+
+@pytest.mark.parametrize(
+    "camera_name, warns",
+    [
+        # bytes from SC115 20250828_SC115_01_s1.2.videoTimeStamps: Trodes wrote
+        # uninitialized memory as the camera name
+        (
+            b"\xe6\xad\xb0\xc6\xa5\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00"
+            b"\xc7\xb7\x00\xc7\xaa\x00\x00\x00\x00\x00\xc7\xb7\x00",
+            True,
+        ),
+        (b"", False),
+    ],
+)
+def test_get_trodes_camera_names_ignores_unusable_name(
+    tmp_path, caplog, camera_name, warns
+):
+    path = tmp_path / "20250101_rat_01_s1.1.videoTimeStamps"
+    _write_camera_file(path, camera_name)
     with caplog.at_level(logging.WARNING, logger="convert"):
-        assert get_trodes_camera_names(metadata, session_df) == {}
-    assert path in caplog.text
-
-
-def test_get_trodes_camera_names_empty_name_is_absent(tmp_path):
-    path = _write_camera_file(tmp_path / "20250101_rat_01_s1.1.videoTimeStamps", "")
-    session_df = pd.DataFrame({"full_path": [path]})
-    metadata = _video_metadata(("20250101_rat_01_s1.1.h264", 0))
-    assert get_trodes_camera_names(metadata, session_df) == {}
+        assert _one_video_camera_names(path) == {}
+    assert (str(path) in caplog.text) == warns
 
 
 def test_get_trodes_camera_names_unreadable_file_names_path(tmp_path):
     path = tmp_path / "20250101_rat_01_s1.1.videoTimeStamps"
     path.write_bytes(b"")  # no settings block
-    session_df = pd.DataFrame({"full_path": [str(path)]})
-    metadata = _video_metadata(("20250101_rat_01_s1.1.h264", 0))
     with pytest.raises(ValueError, match=str(path)):
-        get_trodes_camera_names(metadata, session_df)
+        _one_video_camera_names(path)
