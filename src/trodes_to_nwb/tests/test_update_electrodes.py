@@ -15,6 +15,7 @@ from pynwb.ecephys import ElectricalSeries
 from trodes_to_nwb import convert_rec_header, convert_yaml
 from trodes_to_nwb.tests.utils import data_path
 from trodes_to_nwb.update_electrodes import (
+    _VALUE_COLUMNS,
     UPDATABLE_COLUMNS,
     _canonical_hwchan,
     _to_str,
@@ -45,7 +46,7 @@ def _swap_hwchans(nwb_path, i=0, j=1):
         f[ELECTRODES_PATH]["hwChan"][...] = [v.encode("utf-8") for v in decoded]
 
 
-def _create_test_nwb(nwb_path, with_eseries=False):
+def _create_test_nwb(nwb_path, with_eseries=False, trodesconf_path=TRODESCONF_FILE):
     """Create a test NWB file with an electrodes table from reconfig data.
 
     Parameters
@@ -57,6 +58,8 @@ def _create_test_nwb(nwb_path, with_eseries=False):
         constant ``i`` (its electrode-table row index), so tests can verify the
         electrode-row <-> data-column binding is preserved by an update.
         Defaults to False.
+    trodesconf_path : str or Path, optional
+        Trodes config the electrodes table is built from.
 
     Returns
     -------
@@ -80,11 +83,11 @@ def _create_test_nwb(nwb_path, with_eseries=False):
         experiment_description=metadata["experiment_description"],
     )
 
-    rec_header = convert_rec_header.read_header(TRODESCONF_FILE)
+    rec_header = convert_rec_header.read_header(trodesconf_path)
     hw_channel_map = convert_rec_header.make_hw_channel_map(
         metadata, rec_header.find("SpikeConfiguration")
     )
-    ref_electrode_map = convert_rec_header.make_ref_electrode_map(
+    ref_electrode_map, _ = convert_rec_header.make_ref_electrode_map(
         metadata, rec_header.find("SpikeConfiguration")
     )
 
@@ -136,7 +139,7 @@ def test_build_electrodes_from_config():
     assert "rel_z" in entry
     assert "probe_shank" in entry
     assert "probe_electrode" in entry
-    assert "ref_elect_id" in entry
+    assert "ref_hwChan" in entry
     assert "ntrode_id" in entry
     assert "channel_id" in entry
     assert "bad_channel" in entry
@@ -216,6 +219,46 @@ def test_update_electrodes_from_config_swapped():
             if original_df.iloc[0][col] != original_df.iloc[1][col]
         ]
         assert changed, "test fixture rows 0/1 are identical; swap is not observable"
+
+
+def test_update_electrodes_swapped_keeps_reference_electrode(tmp_path):
+    """ref_elect_id points at a row, so after a remap it must point at the row
+    of the same reference electrode (matched by hwChan), not at the old row."""
+    # turn spike referencing on, so the ntrodes' refNTrodeID/refChan apply
+    trodesconf_path = tmp_path / "ref_on.trodesconf"
+    trodesconf_path.write_text(
+        TRODESCONF_FILE.read_text().replace('refOn="0"', 'refOn="1"')
+    )
+    nwb_path = tmp_path / "test.nwb"
+    original_df = _create_test_nwb(
+        nwb_path, trodesconf_path=trodesconf_path
+    ).electrodes.to_dataframe()
+    assert (original_df["ref_elect_id"] != -1).all()
+    _swap_hwchans(nwb_path)
+
+    update_electrodes_from_config(
+        nwb_path, METADATA_PATH, PROBE_METADATA_PATHS, trodesconf_path
+    )
+
+    with NWBHDF5IO(str(nwb_path), "r") as io:
+        updated_df = io.read().electrodes.to_dataframe()
+
+    def reference_hwchan(df):
+        return dict(zip(df["hwChan"], df.loc[df["ref_elect_id"], "hwChan"]))
+
+    assert reference_hwchan(updated_df) == reference_hwchan(original_df)
+
+
+def test_build_electrodes_header_ntrode_missing_from_metadata_raises(tmp_path):
+    """The header is checked against the metadata, as in create_nwbs."""
+    trodesconf_path = tmp_path / "renumbered.trodesconf"
+    text = TRODESCONF_FILE.read_text()
+    assert text.count(' id="4" ') == 1
+    trodesconf_path.write_text(text.replace(' id="4" ', ' id="9" '))
+    with pytest.raises(KeyError, match="ntrode 9"):
+        build_electrodes_from_config(
+            METADATA_PATH, PROBE_METADATA_PATHS, trodesconf_path
+        )
 
 
 def test_update_electrodes_file_not_found():
@@ -333,11 +376,18 @@ def test_update_preserves_electrical_series_alignment():
         # Each electrode row must now describe the electrode at its hwChan.
         for i, hw_chan in enumerate(row_hw_chans):
             meta = expected[_canonical_hwchan(hw_chan)]
-            for col in UPDATABLE_COLUMNS:
+            for col in _VALUE_COLUMNS:
                 assert updated_df.iloc[i][col] == meta[col], (
                     f"Row {i} (hwChan {hw_chan}) column {col} does not match "
                     "the corrected config"
                 )
+            ref_id = updated_df.iloc[i]["ref_elect_id"]
+            ref_hw_chan = (
+                None
+                if ref_id == -1
+                else _canonical_hwchan(updated_df.loc[ref_id, "hwChan"])
+            )
+            assert ref_hw_chan == meta["ref_hwChan"]
 
 
 def test_update_electrodes_missing_required_column_raises():

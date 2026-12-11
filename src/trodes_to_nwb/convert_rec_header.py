@@ -101,6 +101,17 @@ def add_header_device(nwbfile: NWBFile, rec_header: ElementTree.Element) -> None
     )
 
 
+def _channel_maps_by_ntrode(metadata: dict) -> dict[str, dict]:
+    """Index ``ntrode_electrode_group_channel_map`` by ntrode id (as str).
+
+    If an ntrode id appears more than once, its first entry is kept.
+    """
+    channel_maps = {}
+    for channel_map in metadata["ntrode_electrode_group_channel_map"]:
+        channel_maps.setdefault(str(channel_map["ntrode_id"]), channel_map)
+    return channel_maps
+
+
 def validate_yaml_header_electrode_map(
     metadata: dict, spike_config: ElementTree.Element
 ) -> None:
@@ -115,14 +126,10 @@ def validate_yaml_header_electrode_map(
     """
     # validate every ntrode in header corresponds with egroup in yaml
     validated_channel_maps = []
+    channel_maps = _channel_maps_by_ntrode(metadata)
     for group in spike_config:
         ntrode_id = group.attrib["id"]
-        # find appropriate channel map metadata
-        channel_map = None
-        for test_meta in metadata["ntrode_electrode_group_channel_map"]:
-            if str(test_meta["ntrode_id"]) == ntrode_id:
-                channel_map = test_meta
-                break
+        channel_map = channel_maps.get(ntrode_id)
         if channel_map is None:
             raise KeyError(
                 f"ntrode {ntrode_id} is present in the rec/reconfig header but has no "
@@ -170,14 +177,9 @@ def make_hw_channel_map(
         A dictionary of dictionaries mapping {nwb_group_id->{nwb_electrode_id->hwChan}}
     """
     hw_channel_map = {}  # {nwb_group_id->{nwb_electrode_id->hwChan}}
+    channel_maps = _channel_maps_by_ntrode(metadata)
     for group in spike_config:
-        ntrode_id = group.attrib["id"]
-        # find appropriate channel map metadata
-        channel_map = None
-        for test_meta in metadata["ntrode_electrode_group_channel_map"]:
-            if str(test_meta["ntrode_id"]) == ntrode_id:
-                channel_map = test_meta
-                break
+        channel_map = channel_maps[group.attrib["id"]]
         nwb_group_id = channel_map["electrode_group_id"]
         # make a dictinary for the nwbgroup to map nwb_electrode_id -> hwchan, may not be necessary for probes with multiple ntrode groups per nwb group
         if nwb_group_id not in hw_channel_map:
@@ -193,10 +195,47 @@ def make_hw_channel_map(
 
 
 def make_ref_electrode_map(
-    metadata: dict, spike_config: ElementTree.Element
-) -> dict[tuple]:
-    """Generates a dictionary mapping an nwb electrode group to its reference electrode tuple(nwb_group_id,electrode_id).
-    Values of -1 in the tuple indicate no reference electrode
+    metadata: dict,
+    spike_config: ElementTree.Element,
+    header_path: str | Path | None = None,
+) -> tuple[dict[str, tuple], dict[str, str]]:
+    """Map each ntrode to its reference electrode (nwb_group_id, electrode_id).
+
+    The .rec file stores unreferenced data. This map records the reference
+    configured in Trodes for display and spike detection, which becomes the
+    electrodes table's ``ref_elect_id``.
+
+    For each ntrode in ``spike_config``:
+
+    - If ``refOn`` is ``"0"`` (spike-band referencing off), the reference is
+      ``(-1, -1)``, whatever ``refNTrodeID`` and ``refChan`` say. A missing
+      ``refOn`` counts as on, as in Trodes.
+    - If referencing is on and ``groupRefOn`` is ``"1"`` with ``refGroup`` > 0,
+      the ntrode uses common-average referencing to a group, which cannot be
+      stored as one reference electrode, so a ``ValueError`` is raised.
+    - Otherwise the reference is channel ``refChan`` (1-based) of ntrode
+      ``refNTrodeID``, resolved to a probe electrode through that ntrode's
+      ``map`` in ``ntrode_electrode_group_channel_map``. A ``refNTrodeID``
+      that is absent or <= 0 gives ``(-1, -1)``.
+    - A reference that cannot be resolved gives ``(-1, -1)`` and is listed in
+      ``unresolved_references``: a ``refNTrodeID`` > 0 that is not one of the
+      header's ntrodes (e.g. a workspace subset that left out the reference
+      ntrode), or a ``refChan`` outside the reference ntrode's channels (e.g.
+      a workspace whose reference ntrode was later shrunk). Trodes itself does
+      not check ``refChan``: it indexes the reference ntrode's ``hw_chan``
+      list (a ``QList``) with it unchecked, which is undefined behaviour
+      (``Trodes/src-threads/streamProcessorThread.cpp``,
+      ``refOfIndex(nt)->hw_chan[...->refChan]``, at Release_2.4.0 499429f3 and
+      Release_2.5.3 295ecadb, the builds of the lab headers with such a
+      ``refChan``), so there is no Trodes behaviour to follow. One warning lists all unresolved references.
+
+    Expects a header and metadata already checked by
+    ``validate_yaml_header_electrode_map``, so every header ntrode has a
+    metadata entry.
+
+    ``(-1, -1)`` therefore means referencing was off, no reference is set, or
+    the reference could not be resolved (then the ntrode is in
+    ``unresolved_references``).
 
     Parameters
     ----------
@@ -204,46 +243,109 @@ def make_ref_electrode_map(
         metadata from the yaml generator
     spike_config : xml.etree.ElementTree.Element
         Information from the xml header on ntrode grouping of channels and hwChan info for each
+    header_path : str or Path, optional
+        path of the rec/reconfig header file, named in messages
+
     Returns
     -------
-    ref_electrode_map: dict
-        A dictionary mapping a nwb_group_id to its ref electrode e.g. {nwb_group_id->(nwb_group_id,nwb_electrode_id)}
-    """
-    ref_electrode_map = {}  # {nwb_group_id -> ref_id = (nwbb_group_id,electid)}
-    # make dictionary for {ntrodeid:nwbid}
-    ntrode_id_to_nwb = {}
-    for test_meta in metadata["ntrode_electrode_group_channel_map"]:
-        ntrode_id_to_nwb[str(test_meta["ntrode_id"])] = str(
-            test_meta["electrode_group_id"]
-        )
+    ref_electrode_map : dict
+        {ntrode_id (str) -> (ref nwb_group_id (str), ref probe electrode id)}
+    unresolved_references : dict
+        {ntrode_id (str) -> the header's reference and why it was not
+        resolved}, for ``add_electrode_groups`` to record in the NWB file
 
+    Raises
+    ------
+    ValueError
+        If an ntrode id appears more than once in the header, an ntrode uses a
+        common-average reference group, or a reference has no ``refChan``.
+    """
+    ref_electrode_map = {}
+    unresolved_references = {}
+    channel_maps = _channel_maps_by_ntrode(metadata)
     for group in spike_config:
-        # define the current ntrode group's nwb id
         ntrode_id = group.attrib["id"]
-        nwb_group_id = ntrode_id_to_nwb[ntrode_id]
-        if "refNTrodeID" in group.attrib:
-            ntrode_ref_group_id = group.attrib["refNTrodeID"]
-            # if reference defined on null ntrode value, set to -1
-            if int(ntrode_ref_group_id) <= 0:
-                ref_electrode_map[nwb_group_id] = (-1, -1)
-                continue
-            # find channel map for ref group
-            ref_channel_map = None
-            for test_meta in metadata["ntrode_electrode_group_channel_map"]:
-                if str(test_meta["ntrode_id"]) == ntrode_ref_group_id:
-                    ref_channel_map = test_meta
-                    break
-            # get the nwb group and electrode for the reference channel
-            ref_group_nwb = ntrode_id_to_nwb[ntrode_ref_group_id]
-            ref_electrode_nwb = ref_channel_map["map"][
-                str(int(group.attrib["refChan"]) - 1)
-            ]  # adjusted because trodes is 1-indexed
-            # add it to the map (only need one per group)
-            ref_electrode_map[nwb_group_id] = (ref_group_nwb, ref_electrode_nwb)
-        else:  # pragma: no cover
-            # no reference defined
-            ref_electrode_map[nwb_group_id] = (-1, -1)
-    return ref_electrode_map
+        if ntrode_id in ref_electrode_map:
+            raise ValueError(
+                f"Header {header_path}: ntrode {ntrode_id} appears more than once "
+                "in SpikeConfiguration. Save a header with unique ntrode ids "
+                "(e.g. from the Trodes workspace) and pass it to create_nwbs as "
+                "`header_reconfig_path`."
+            )
+        # spike-band referencing off: no reference, whatever refNTrodeID says
+        if group.attrib.get("refOn") == "0":
+            ref_electrode_map[ntrode_id] = (-1, -1)
+            continue
+        ref_group = group.attrib.get("refGroup", "0")
+        if group.attrib.get("groupRefOn") == "1" and int(ref_group) > 0:
+            raise ValueError(
+                f"Header {header_path}: ntrode {ntrode_id} uses common-average "
+                f"reference group {ref_group}, which cannot be stored as one "
+                f"reference electrode."
+            )
+        ref_ntrode_id = group.attrib.get("refNTrodeID")
+        # no reference, or reference defined on the null ntrode
+        if ref_ntrode_id is None or int(ref_ntrode_id) <= 0:
+            ref_electrode_map[ntrode_id] = (-1, -1)
+            continue
+        ref_chan = group.attrib.get("refChan")
+        header_reference = f"refNTrodeID {ref_ntrode_id}, refChan {ref_chan}"
+        # every header ntrode has a metadata entry, so a missing one is not
+        # in the recording
+        ref_channel_map = channel_maps.get(ref_ntrode_id)
+        if ref_channel_map is None:
+            unresolved_references[ntrode_id] = (
+                f"{header_reference}: ntrode {ref_ntrode_id} is not in this "
+                f"recording"
+            )
+            ref_electrode_map[ntrode_id] = (-1, -1)
+            continue
+        if ref_chan is None:
+            raise ValueError(
+                f"Header {header_path}: ntrode {ntrode_id} has refNTrodeID "
+                f"{ref_ntrode_id} but no refChan."
+            )
+        # refChan is 1-based; map keys are 0-based ntrode-local channels
+        ref_channel = str(int(ref_chan) - 1)
+        if ref_channel not in ref_channel_map["map"]:
+            unresolved_references[ntrode_id] = (
+                f"{header_reference}: ntrode {ref_ntrode_id} has channels 1 to "
+                f"{len(ref_channel_map['map'])}"
+            )
+            ref_electrode_map[ntrode_id] = (-1, -1)
+            continue
+        ref_electrode_map[ntrode_id] = (
+            str(ref_channel_map["electrode_group_id"]),
+            ref_channel_map["map"][ref_channel],
+        )
+    if unresolved_references:
+        logging.getLogger("convert").warning(
+            f"Header {header_path}: the reference of {len(unresolved_references)} "
+            f"ntrode(s) cannot be resolved, so their ref_elect_id is -1: "
+            f"{format_unresolved_references(unresolved_references)}. Spyglass "
+            f"users should pass `references` explicitly."
+        )
+    return ref_electrode_map, unresolved_references
+
+
+def format_unresolved_references(unresolved_references: dict[str, str]) -> str:
+    """Format ``make_ref_electrode_map``'s unresolved references as one line.
+
+    Parameters
+    ----------
+    unresolved_references : dict
+        {ntrode_id (str) -> the header's reference and why it was not resolved}
+
+    Returns
+    -------
+    str
+        e.g. ``"ntrode 1 (refNTrodeID 2, refChan 3: ntrode 2 has channels 1 to
+        2)"``, entries separated by ``"; "``
+    """
+    return "; ".join(
+        f"ntrode {ntrode_id} ({reason})"
+        for ntrode_id, reason in unresolved_references.items()
+    )
 
 
 def detect_ptp_from_header(header: ElementTree.ElementTree) -> bool:
