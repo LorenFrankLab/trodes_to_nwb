@@ -502,6 +502,7 @@ def test_parse_header_without_configuration_end_raises(tmp_path, content):
     )
     assert result.returncode != 0
     assert "does not contain '</Configuration>'" in result.stderr
+    assert "out of the data folder" in result.stderr
     assert str(rec_path) in result.stderr
 
 
@@ -529,6 +530,8 @@ def test_parse_header_without_complete_packet_raises(
     rec_path = tmp_path / "20250618_rat_01_r1.rec"
     rec_path.write_bytes(sample_rec_header_bytes + data)
     io = SpikeGadgetsRawIO(filename=str(rec_path))
-    with pytest.raises(ValueError, match="no complete data packet") as excinfo:
+    with pytest.raises(
+        ValueError, match="(?s)no complete data packet.*holds no data. Move it"
+    ) as excinfo:
         io.parse_header()
     assert str(rec_path) in str(excinfo.value)

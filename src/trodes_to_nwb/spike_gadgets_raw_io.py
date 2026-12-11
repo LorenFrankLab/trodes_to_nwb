@@ -169,7 +169,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
             if header_size is None:
                 raise ValueError(
                     "SpikeGadgets: the xml header does not contain '</Configuration>': "
-                    f"{self.filename}"
+                    f"{self.filename}. The .rec is empty or its header is truncated, "
+                    "so it holds no readable data. Move it, and that epoch's other "
+                    "files (video, tracking, logs), out of the data folder."
                 )
 
             f.seek(0)
@@ -234,7 +236,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
             raise ValueError(
                 f"SpikeGadgets: {self.filename} has no complete data packet after the "
                 f"xml header ({raw_memmap.size} bytes of data, packet size "
-                f"{packet_size} bytes)"
+                f"{packet_size} bytes), so it holds no data. Move it, and that "
+                "epoch's other files (video, tracking, logs), out of the data folder."
             )
         raw_memmap = raw_memmap[: num_packet * packet_size]
         self._raw_memmap = raw_memmap.reshape(-1, packet_size)

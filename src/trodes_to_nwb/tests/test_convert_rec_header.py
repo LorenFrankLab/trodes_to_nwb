@@ -65,7 +65,8 @@ def test_add_header_device():
     recfile = data_path / "bad_header.trodesconf"
     with pytest.raises(
         ValueError,
-        match="SpikeGadgets: the xml header does not contain '</Configuration>'",
+        match="(?s)SpikeGadgets: the xml header does not contain '</Configuration>'"
+        ".*out of the data folder",
     ) as excinfo:
         convert_rec_header.read_header(recfile)
     assert str(recfile) in str(excinfo.value)
