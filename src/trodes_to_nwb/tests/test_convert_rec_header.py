@@ -1,3 +1,4 @@
+import logging
 from xml.etree import ElementTree
 
 from ndx_franklab_novela import HeaderDevice
@@ -283,24 +284,27 @@ def test_write_reconfig_trodesconf_errors_name_source_file(
     assert match in str(excinfo.value)
 
 
-def test_write_reconfig_trodesconf_out_of_range_refChan_names_file(tmp_path):
-    """An out-of-range refChan read from a file raises naming the file, the
-    ntrode and the refChan."""
+def test_write_reconfig_trodesconf_out_of_range_refChan_warns_naming_file(
+    tmp_path, caplog
+):
+    """An out-of-range refChan read from a file is warned about, naming the
+    file, the ntrode and the header's reference."""
     raw = default_test_xml_tree()
     first = list(raw.find("SpikeConfiguration"))[0]
+    first.attrib["refOn"] = "1"
     first.attrib["refNTrodeID"] = "2"
     first.attrib["refChan"] = "5"  # ntrode 2 has 4 channels
     source = tmp_path / "bad_refchan.trodesconf"
     ElementTree.ElementTree(raw).write(source, encoding="unicode")
 
-    with pytest.raises(ValueError) as excinfo:
+    with caplog.at_level(logging.WARNING, logger="convert"):
         convert_rec_header.write_reconfig_trodesconf(
             source, tmp_path / "out.trodesconf", PROBE_GROUPS
         )
-    msg = str(excinfo.value)
-    assert str(source) in msg
-    assert "source ntrode 1 " in msg
-    assert "refChan=5" in msg
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert str(source) in warnings[0]
+    assert "source ntrode 1 (refNTrodeID 2, refChan 5" in warnings[0]
 
 
 def test_group_ntrodes_uniformly():
@@ -373,27 +377,10 @@ def test_generate_reconfig_header_retargets_references_to_merged_numbering(
             r"source ntrode 1\b.*refNTrode",
             id="legacy-refNTrode-with-refNTrodeID",
         ),
-        pytest.param(
-            {"refNTrodeID": "2", "refChan": "5"},  # ntrode 2 has 4 channels
-            r"ntrode 1\b.*refChan=5\b",
-            id="refChan-above-range",
-        ),
-        pytest.param(
-            {"refNTrodeID": "2", "refChan": "0"},
-            r"ntrode 1\b.*refChan=0\b",
-            id="refChan-zero",
-        ),
-        pytest.param(
-            {"refOn": "1", "refNTrodeID": "99", "refChan": "1"},  # ids are 1-32
-            "cannot be retargeted",
-            id="reference-to-missing-ntrode",
-        ),
     ],
 )
-def test_generate_reconfig_header_rejects_unretargetable_reference(
-    first_ntrode_attrib, match
-):
-    """References that cannot be retargeted reliably raise instead of guessing."""
+def test_generate_reconfig_header_rejects_legacy_reference(first_ntrode_attrib, match):
+    """A legacy refNTrode reference cannot be retargeted, so it raises."""
     raw = default_test_xml_tree()
     first = list(raw.find("SpikeConfiguration"))[0]
     for key, value in first_ntrode_attrib.items():
@@ -404,6 +391,91 @@ def test_generate_reconfig_header_rejects_unretargetable_reference(
 
     with pytest.raises(ValueError, match=match):
         convert_rec_header.generate_reconfig_header(raw, PROBE_GROUPS)
+
+
+# PROBE_GROUPS merges 32 tetrodes into ntrodes 1-4 of 32 channels each.
+@pytest.mark.parametrize(
+    ("ref_attrib", "written_ref", "reason"),
+    [
+        # Ntrode 99 is in neither header: written through unchanged, so
+        # conversion gives -1 and records it.
+        pytest.param(
+            {"refNTrodeID": "99", "refChan": "1"},
+            ("99", "1"),
+            "ntrode 99 is not in the header",
+            id="reference-to-missing-ntrode",
+        ),
+        # refChan 0 is invalid in any ntrode: written through unchanged.
+        pytest.param(
+            {"refNTrodeID": "2", "refChan": "0"},
+            ("2", "0"),
+            "ntrode 2 has channels 1 to 4",
+            id="refChan-zero",
+        ),
+        # Unchanged, refNTrodeID 2 / refChan 5 would name channel 5 of merged
+        # ntrode 2 (source tetrode 10, channel 1): a valid but wrong channel.
+        # So the reference is dropped.
+        pytest.param(
+            {"refNTrodeID": "2", "refChan": "5"},
+            ("0", "5"),
+            "ntrode 2 has channels 1 to 4",
+            id="refChan-above-range-would-resolve-wrongly",
+        ),
+        # Unchanged, refNTrodeID 4 would name merged ntrode 4 (source tetrodes
+        # 25-32), not source ntrode 4, which is absent here. So it is dropped.
+        pytest.param(
+            {"refNTrodeID": "4", "refChan": "1"},
+            ("0", "1"),
+            "ntrode 4 is not in the header",
+            id="reference-to-missing-ntrode-would-resolve-wrongly",
+        ),
+    ],
+)
+@pytest.mark.parametrize("ref_on", ["1", "0"])
+def test_generate_reconfig_header_unretargetable_reference_never_resolves_wrongly(
+    ref_attrib, written_ref, reason, ref_on, caplog
+):
+    """A reference that cannot be retargeted no longer raises. It is written
+    through unchanged when it cannot resolve in the merged header either, and
+    dropped (refNTrodeID 0) when it would resolve to a different channel there.
+    With referencing on, one warning names the source ntrode and its header
+    reference; with referencing off (refOn="0") the reference is unused, so
+    there is no warning."""
+    raw = default_test_xml_tree()
+    spike_config = raw.find("SpikeConfiguration")
+    if ref_attrib["refNTrodeID"] == "4":
+        # make ntrode 4 absent: relabel it 33 (it still merges as ntrode 33)
+        list(spike_config)[3].attrib["id"] = "33"
+    first = list(spike_config)[0]
+    first.attrib.update(ref_attrib, refOn=ref_on)
+    groups = [
+        [33 if (i == 4 and ref_attrib["refNTrodeID"] == "4") else i for i in group]
+        for group in PROBE_GROUPS
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        new_header = convert_rec_header.generate_reconfig_header(
+            raw, groups, header_path="synthetic.rec"
+        )
+    merged = list(new_header.find("SpikeConfiguration"))
+    assert _refs(merged[0]) == written_ref
+    # the other merged ntrodes keep their retargeted ntrode 1 / channel 1
+    assert all(_refs(nt) == ("1", "1") for nt in merged[1:])
+    # the written reference never names an existing channel of the merged header
+    channels = {nt.attrib["id"]: len(nt) for nt in merged}
+    ref_id, ref_chan = written_ref
+    assert not (ref_id in channels and 1 <= int(ref_chan) <= channels[ref_id])
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    if ref_on == "0":
+        assert not warnings
+    else:
+        assert len(warnings) == 1
+        assert "synthetic.rec" in warnings[0]
+        header_ref = (
+            f"refNTrodeID {ref_attrib['refNTrodeID']}, refChan {ref_attrib['refChan']}"
+        )
+        assert f"source ntrode 1 ({header_ref}: {reason})" in warnings[0]
 
 
 @pytest.mark.parametrize(

@@ -95,6 +95,7 @@ def group_ntrodes_uniformly(n_source: int, per_group: int) -> list[list[int]]:
 def generate_reconfig_header(
     rec_header: ElementTree.Element,
     ntrode_groups: list[list[int]],
+    header_path: Path | str | None = None,
 ) -> ElementTree.Element:
     """Build a reconfigured header by merging SpikeNTrode groups.
 
@@ -113,6 +114,17 @@ def generate_reconfig_header(
     "no reference" and is kept verbatim. The legacy ``refNTrode`` attribute (a
     position in the ntrode order, with no documented base) cannot be retargeted
     reliably, so an active reference that carries it raises.
+
+    A reference to an ntrode that is not in the header, or a ``refChan``
+    outside its reference ntrode's channels, cannot be retargeted either (the
+    shifted ``refChan`` would land on a neighbouring ntrode). It is written
+    unchanged when it names no channel of the merged header, so the converter
+    gives that ntrode ``ref_elect_id`` -1 and records the reference in the NWB
+    file. When, unchanged, it would name a channel of the merged header (whose
+    ntrode ids are renumbered), it would resolve to a wrong electrode, so it
+    is dropped (``refNTrodeID`` set to 0, which the converter also stores as
+    -1). Unless the ntrode's referencing is off (``refOn="0"``), one warning
+    lists these references.
 
     Parameters
     ----------
@@ -134,6 +146,8 @@ def generate_reconfig_header(
           is merged the ids are ``1..len(ntrode_groups)``; e.g. keeping ntrodes
           1-24 as they are and merging ntrodes 33-96 into eight groups gives the
           merged ntrodes ids 25-32.
+    header_path : Path or str, optional
+        Path of the source header, named in the warning.
 
     Returns
     -------
@@ -151,11 +165,7 @@ def generate_reconfig_header(
         - a source ntrode is assigned to more than one group (which would place
           one channel in two electrode groups);
         - a source ntrode is not assigned to any group;
-        - a merged ntrode's active reference uses the legacy ``refNTrode``;
-        - a merged ntrode's ``refNTrodeID`` names an ntrode that is not in the
-          header;
-        - a merged ntrode's ``refChan`` is outside ``1..n`` for its ``n``-channel
-          reference ntrode.
+        - a merged ntrode's active reference uses the legacy ``refNTrode``.
     KeyError
         If an id in ``ntrode_groups`` is not present in the header.
     """
@@ -214,6 +224,8 @@ def generate_reconfig_header(
         merged_ntrodes.append(merged)
 
     # Retarget each inherited reference to the merged numbering (see docstring).
+    n_merged_channels = {merged.attrib["id"]: len(merged) for merged in merged_ntrodes}
+    unretargetable = {}  # source ntrode id -> header reference and reason
     for merged, group in zip(merged_ntrodes, groups, strict=True):
         attrib = merged.attrib
         src_ref_id = attrib.get("refNTrodeID")
@@ -228,26 +240,48 @@ def generate_reconfig_header(
             )
         if src_ref_id is None:
             continue  # no reference defined
+        ref_chan = attrib.get("refChan")
         target = source_to_merged.get(src_ref_id)
         if target is None:
-            raise ValueError(
-                f"ntrode reference points to ntrode {src_ref_id}, which is not in "
-                "the header SpikeConfiguration, so the reference cannot be "
-                "retargeted to the merged header."
+            reason = f"ntrode {src_ref_id} is not in the header"
+        elif ref_chan is not None and not (
+            1 <= int(ref_chan) <= len(source_by_id[src_ref_id])
+        ):
+            # shifting it would move it onto a neighbouring ntrode's channel
+            reason = (
+                f"ntrode {src_ref_id} has channels 1 to "
+                f"{len(source_by_id[src_ref_id])}"
             )
-        new_ref_id, ref_offset = target
-        ref_chan = attrib.get("refChan")
-        if ref_chan is not None:
-            # An out-of-range refChan would shift onto a neighbouring ntrode.
-            n_ref_channels = len(source_by_id[src_ref_id])
-            if not 1 <= int(ref_chan) <= n_ref_channels:
-                raise ValueError(
-                    f"source ntrode {group[0]} has refChan={ref_chan}, but its "
-                    f"reference ntrode {src_ref_id} has only {n_ref_channels} "
-                    "channels (refChan is 1-based)."
-                )
-            attrib["refChan"] = str(int(ref_chan) + ref_offset)
-        attrib["refNTrodeID"] = new_ref_id
+        else:
+            new_ref_id, ref_offset = target
+            if ref_chan is not None:
+                attrib["refChan"] = str(int(ref_chan) + ref_offset)
+            attrib["refNTrodeID"] = new_ref_id
+            continue
+        # Cannot be retargeted. Keep it unchanged only if it cannot name a
+        # channel of the merged header either, so conversion gives -1 and
+        # records it; otherwise it would name a different channel: drop it.
+        ref_out_of_range = ref_chan is not None and not (
+            1 <= int(ref_chan) <= n_merged_channels.get(src_ref_id, 0)
+        )
+        if not ref_out_of_range:
+            attrib["refNTrodeID"] = "0"
+        if attrib.get("refOn") != "0":  # referencing off: reference unused
+            unretargetable[group[0]] = (
+                f"refNTrodeID {src_ref_id}, refChan {ref_chan}: {reason}"
+            )
+    if unretargetable:
+        logging.getLogger("convert").warning(
+            f"Header {header_path}: the reference of "
+            f"{len(unretargetable)} merged ntrode(s) cannot be retargeted, so "
+            "it is written unchanged where it names no channel of the merged "
+            "header and dropped (refNTrodeID 0) where it would name a different "
+            "channel; conversion gives these ntrodes ref_elect_id -1: "
+            + "; ".join(
+                f"source ntrode {src_id} ({note})"
+                for src_id, note in unretargetable.items()
+            )
+        )
 
     spike_config[:] = merged_ntrodes
     return new_header
@@ -282,7 +316,7 @@ def write_reconfig_trodesconf(
     """
     try:
         new_header = generate_reconfig_header(
-            read_header(rec_header_path), ntrode_groups
+            read_header(rec_header_path), ntrode_groups, header_path=rec_header_path
         )
     except (KeyError, ValueError) as err:
         raise type(err)(f"{rec_header_path}: {err.args[0]}") from err
