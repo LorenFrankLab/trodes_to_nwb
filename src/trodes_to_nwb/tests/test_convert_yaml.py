@@ -497,7 +497,9 @@ def test_make_ref_electrode_map_duplicate_ntrode_raises():
             {"id": "1", "refNTrodeID": "2", "refChan": "1"},
         ]
     )
-    with pytest.raises(ValueError, match=r"(?s)synthetic\.rec.*ntrode 1"):
+    with pytest.raises(
+        ValueError, match=r"(?s)synthetic\.rec.*ntrode 1.*header_reconfig_path"
+    ):
         convert_rec_header.make_ref_electrode_map(
             metadata, spike_config, header_path="synthetic.rec"
         )

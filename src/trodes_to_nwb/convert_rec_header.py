@@ -255,7 +255,9 @@ def make_ref_electrode_map(
         if ntrode_id in ref_electrode_map:
             raise ValueError(
                 f"Header {header_path}: ntrode {ntrode_id} appears more than once "
-                f"in SpikeConfiguration."
+                "in SpikeConfiguration. Save a header with unique ntrode ids "
+                "(e.g. from the Trodes workspace) and pass it to create_nwbs as "
+                "`header_reconfig_path`."
             )
         # spike-band referencing off: no reference, whatever refNTrodeID says
         if group.attrib.get("refOn") == "0":
