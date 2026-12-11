@@ -8,9 +8,6 @@ from pynwb.behavior import Position
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import (
-    _find_camera_hwsync_file,
-    _find_position_tracking_file,
-    _find_video_file,
     add_position,
     convert_datafile_to_pandas,
     correct_timestamps_for_camera_to_mcu_lag,
@@ -19,7 +16,10 @@ from trodes_to_nwb.convert_position import (
     estimate_camera_time_from_mcu_time,
     estimate_camera_to_mcu_lag,
     find_acquisition_timing_pause,
+    find_camera_hw_sync,
     find_large_frame_jumps,
+    find_position_tracking_file,
+    find_video_file,
     get_framerate,
     parse_dtype,
     read_trodes_datafile,
@@ -374,9 +374,9 @@ def test_find_video_file_matches_exact_name(tmp_path):
     session_df = _session_df(
         tmp_path, ["20250618_rat_01_r1.1.h264", "20250618_rat_01_r1.10.h264"]
     )
-    row = _find_video_file(session_df, "20250618_rat_01_r1.1.h264")
-    assert row.full_path == str(tmp_path / "20250618_rat_01_r1.1.h264")
-    assert row.tag_index == 1
+    assert find_video_file(session_df, "20250618_rat_01_r1.1.h264") == str(
+        tmp_path / "20250618_rat_01_r1.1.h264"
+    )
 
 
 @pytest.mark.parametrize(
@@ -390,18 +390,23 @@ def test_find_video_file_matches_exact_name(tmp_path):
 def test_find_video_file_does_not_match_substrings(tmp_path, names):
     session_df = _session_df(tmp_path, names)
     with pytest.raises(FileNotFoundError):
-        _find_video_file(session_df, "20250618_rat_01_r1.1.h264")
+        find_video_file(session_df, "20250618_rat_01_r1.1.h264")
 
 
 def test_find_video_file_falls_back_to_other_video_extension(tmp_path):
     session_df = _session_df(tmp_path, ["20250618_rat_01_r1.1.mp4"])
-    row = _find_video_file(session_df, "20250618_rat_01_r1.1.h264")
-    assert row.full_path == str(tmp_path / "20250618_rat_01_r1.1.mp4")
+    assert find_video_file(session_df, "20250618_rat_01_r1.1.h264") == str(
+        tmp_path / "20250618_rat_01_r1.1.mp4"
+    )
 
-    # the exact name wins over the other extension
-    session_df = _session_df(tmp_path, ["20250618_rat_01_r1.1.h264"])
-    row = _find_video_file(session_df, "20250618_rat_01_r1.1.h264")
-    assert row.full_path == str(tmp_path / "20250618_rat_01_r1.1.h264")
+
+def test_find_video_file_prefers_exact_name_over_other_extension(tmp_path):
+    session_df = _session_df(
+        tmp_path, ["20250618_rat_01_r1.1.mp4", "20250618_rat_01_r1.1.h264"]
+    )
+    assert find_video_file(session_df, "20250618_rat_01_r1.1.h264") == str(
+        tmp_path / "20250618_rat_01_r1.1.h264"
+    )
 
 
 def test_find_video_file_raises_on_multiple_matches(tmp_path):
@@ -409,10 +414,10 @@ def test_find_video_file_raises_on_multiple_matches(tmp_path):
         tmp_path, ["20250618_rat_01_r1.1.h264", "copy/20250618_rat_01_r1.1.h264"]
     )
     with pytest.raises(ValueError, match="copy"):
-        _find_video_file(session_df, "20250618_rat_01_r1.1.h264")
+        find_video_file(session_df, "20250618_rat_01_r1.1.h264")
 
 
-def test_find_camera_hwsync_file(tmp_path):
+def test_find_camera_hw_sync(tmp_path):
     session_df = _session_df(
         tmp_path,
         [
@@ -421,22 +426,34 @@ def test_find_camera_hwsync_file(tmp_path):
             "20250618_rat_02_r2.1.videoTimeStamps.cameraHWSync",
         ],
     )
-    assert _find_camera_hwsync_file(session_df, epoch=1, camera_index=2) == str(
+    assert find_camera_hw_sync(session_df, epoch=1, camera_index=2) == str(
         tmp_path / "20250618_rat_01_r1.2.videoTimeStamps.cameraHWSync"
     )
-    assert _find_camera_hwsync_file(session_df, epoch=1, camera_index=3) is None
+    assert find_camera_hw_sync(session_df, epoch=1, camera_index=3) is None
 
 
-def test_find_camera_hwsync_file_raises_on_other_tag_copy(tmp_path):
+@pytest.mark.parametrize(
+    "finder, kwargs, extension",
+    [
+        (
+            find_camera_hw_sync,
+            {"epoch": 1, "camera_index": 1},
+            "videoTimeStamps.cameraHWSync",
+        ),
+        (find_position_tracking_file, {"epoch": 1}, "videoPositionTracking"),
+    ],
+    ids=["camera_hw_sync", "position_tracking"],
+)
+def test_find_raises_on_other_tag_copy(tmp_path, finder, kwargs, extension):
     session_df = _session_df(
         tmp_path,
         [
-            "20250618_rat_01_r1.1.videoTimeStamps.cameraHWSync",
-            "old/20250618_rat_01_r1b.1.videoTimeStamps.cameraHWSync",
+            f"20250618_rat_01_r1.1.{extension}",
+            f"old/20250618_rat_01_r1b.1.{extension}",
         ],
     )
     with pytest.raises(ValueError, match="r1b"):
-        _find_camera_hwsync_file(session_df, epoch=1, camera_index=1)
+        finder(session_df, **kwargs)
 
 
 def test_find_position_tracking_file_uses_first_camera(tmp_path):
@@ -449,22 +466,10 @@ def test_find_position_tracking_file_uses_first_camera(tmp_path):
     )
     # reversed so the choice does not depend on get_file_info's sort order
     session_df = session_df.iloc[::-1]
-    row = _find_position_tracking_file(session_df, epoch=1)
-    assert row.full_path == str(tmp_path / "20250618_rat_01_r1.1.videoPositionTracking")
-    assert row.tag_index == 1
-    assert _find_position_tracking_file(session_df, epoch=2) is None
-
-
-def test_find_position_tracking_file_raises_on_other_tag_copy(tmp_path):
-    session_df = _session_df(
-        tmp_path,
-        [
-            "20250618_rat_01_r1.1.videoPositionTracking",
-            "old/20250618_rat_01_r1b.1.videoPositionTracking",
-        ],
+    assert find_position_tracking_file(session_df, epoch=1) == str(
+        tmp_path / "20250618_rat_01_r1.1.videoPositionTracking"
     )
-    with pytest.raises(ValueError, match="r1b"):
-        _find_position_tracking_file(session_df, epoch=1)
+    assert find_position_tracking_file(session_df, epoch=2) is None
 
 
 def test_find_video_file_ignores_links_to_the_same_file(tmp_path):
@@ -475,6 +480,4 @@ def test_find_video_file_ignores_links_to_the_same_file(tmp_path):
     video.touch()
     link.symlink_to(video)
 
-    row = _find_video_file(get_file_info(tmp_path), video.name)
-
-    assert row.full_path == str(video)
+    assert find_video_file(get_file_info(tmp_path), video.name) == str(video)

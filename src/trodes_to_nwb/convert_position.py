@@ -941,10 +941,8 @@ VIDEO_FILE_EXTENSIONS = (".h264", ".mp4")
 def _single_row(rows: pd.DataFrame, description: str) -> pd.Series | None:
     """Return the only file in `rows`; None if empty, raise if several.
 
-    Several distinct files means copies of the same session file (e.g. an
-    aborted recording in a subfolder) and there is no right one to pick.
     Symlinks to a file already in `rows` (e.g. a DeepLabCut project's video
-    folder) are the same file and are ignored in favor of the non-link path.
+    folder) are the same file and are dropped in favor of the non-link path.
 
     Parameters
     ----------
@@ -961,8 +959,11 @@ def _single_row(rows: pd.DataFrame, description: str) -> pd.Series | None:
     Raises
     ------
     ValueError
-        If `rows` holds more than one distinct file.
+        If `rows` holds more than one distinct file, e.g. an aborted recording
+        in a subfolder.
     """
+    if len(rows) <= 1:
+        return rows.iloc[0] if len(rows) else None
     paths = [Path(path) for path in rows.full_path]
     is_link = pd.Series([path.is_symlink() for path in paths], dtype=bool)
     target = pd.Series([str(path.resolve()) for path in paths], dtype=object)
@@ -974,10 +975,10 @@ def _single_row(rows: pd.DataFrame, description: str) -> pd.Series | None:
             "Move or remove the extra copies:\n"
             + "\n".join(f"  {path}" for path in rows.full_path)
         )
-    return rows.iloc[0] if len(rows) else None
+    return rows.iloc[0]
 
 
-def _find_video_file(session_df: pd.DataFrame, name: str) -> pd.Series:
+def find_video_file(session_df: pd.DataFrame, name: str) -> str:
     """Find the session file for a video named in the metadata.
 
     Matches the file name exactly. If there is none, a file with the same
@@ -993,8 +994,8 @@ def _find_video_file(session_df: pd.DataFrame, name: str) -> pd.Series:
 
     Returns
     -------
-    pd.Series
-        The matching `session_df` row.
+    str
+        Path of the matching file.
 
     Raises
     ------
@@ -1004,20 +1005,18 @@ def _find_video_file(session_df: pd.DataFrame, name: str) -> pd.Series:
         If more than one file matches.
     """
     videos = session_df[session_df.file_extension.isin(VIDEO_FILE_EXTENSIONS)]
-    file_names = videos.full_path.map(lambda path: Path(path).name)
-    matches = videos[file_names == name]
+    paths = videos.full_path.map(Path)
+    matches = videos[paths.map(lambda path: path.name) == name]
     if matches.empty and Path(name).suffix in VIDEO_FILE_EXTENSIONS:
-        other_names = [
-            str(Path(name).with_suffix(ext)) for ext in VIDEO_FILE_EXTENSIONS
-        ]
-        matches = videos[file_names.isin(other_names)]
+        stem = str(Path(name).with_suffix(""))
+        matches = videos[paths.map(lambda path: path.stem) == stem]
     row = _single_row(matches, f"video {name}")
     if row is None:
         raise FileNotFoundError(f"Could not find video file {name} in session_df")
-    return row
+    return row.full_path
 
 
-def _find_camera_hwsync_file(
+def find_camera_hw_sync(
     session_df: pd.DataFrame, epoch: int, camera_index: int
 ) -> str | None:
     """Find the cameraHWSync file for an epoch and camera.
@@ -1050,9 +1049,7 @@ def _find_camera_hwsync_file(
     return None if row is None else row.full_path
 
 
-def _find_position_tracking_file(
-    session_df: pd.DataFrame, epoch: int
-) -> pd.Series | None:
+def find_position_tracking_file(session_df: pd.DataFrame, epoch: int) -> str | None:
     """Find the videoPositionTracking file of the lowest-numbered camera.
 
     Parameters
@@ -1064,8 +1061,8 @@ def _find_position_tracking_file(
 
     Returns
     -------
-    pd.Series or None
-        The matching `session_df` row, or None if the epoch has none.
+    str or None
+        Path of the file, or None if the epoch has none.
 
     Raises
     ------
@@ -1082,7 +1079,7 @@ def _find_position_tracking_file(
     return _single_row(
         rows[rows.tag_index == camera_index],
         f"videoPositionTracking (epoch {epoch}, camera {camera_index})",
-    )
+    ).full_path
 
 
 def add_position(
@@ -1159,17 +1156,19 @@ def add_position(
         epoch_df = nwb_file.epochs.to_dataframe()
 
     for epoch in session_df.epoch.unique():
-        position_tracking = _find_position_tracking_file(session_df, epoch)
-        if position_tracking is None:
+        position_tracking_filepath = find_position_tracking_file(session_df, epoch)
+        if position_tracking_filepath is None:
             logging.warning(f"No position tracking data found for epoch {epoch}")
             continue
-        position_timestamps_filepath = _find_camera_hwsync_file(
-            session_df, epoch, position_tracking.tag_index
+        camera_index = session_df.tag_index[
+            session_df.full_path == position_tracking_filepath
+        ].iloc[0]
+        position_timestamps_filepath = find_camera_hw_sync(
+            session_df, epoch, camera_index
         )
         if position_timestamps_filepath is None:
             logging.warning(f"No position tracking data found for epoch {epoch}")
             continue
-        position_tracking_filepath = position_tracking.full_path
 
         logger.info(epoch)
         logger.info(f"\tposition_timestamps_filepath: {position_timestamps_filepath}")
@@ -1363,7 +1362,8 @@ def add_associated_video_files(
     FileNotFoundError
         If a video file cannot be found in session_df.
     ValueError
-        If no cameraHWSync file is found for a given epoch.
+        If no cameraHWSync file is found for a given epoch, or if more than one
+        file matches a video or its cameraHWSync.
     """
     # make processing module for video files
     nwb_file.create_processing_module(
@@ -1374,13 +1374,11 @@ def add_associated_video_files(
     # add the video file data
     for video_metadata in metadata["associated_video_files"]:
         epoch = video_metadata["task_epochs"][0]
-        video_file = _find_video_file(session_df, video_metadata["name"])
-        video_path = video_file.full_path
+        video_path = find_video_file(session_df, video_metadata["name"])
 
         # get timestamps for this video
-        video_timestamps_filepath = _find_camera_hwsync_file(
-            session_df, epoch, video_file.tag_index
-        )
+        camera_index = session_df.tag_index[session_df.full_path == video_path].iloc[0]
+        video_timestamps_filepath = find_camera_hw_sync(session_df, epoch, camera_index)
         if video_timestamps_filepath is None:
             raise ValueError(
                 f"No cameraHWSync found for epoch {epoch}, "
