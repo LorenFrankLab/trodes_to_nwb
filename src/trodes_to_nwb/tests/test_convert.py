@@ -480,3 +480,23 @@ def test_associated_file_check_does_not_validate_metadata(tmp_path, absolute):
         pytest.raises(FileNotFoundError, match="associated2.txt"),
     ):
         _create_sample_nwbs(data_dir, tmp_path)
+
+
+@pytest.mark.parametrize("n_workers", [1, 2])
+@pytest.mark.parametrize("n_metadata", [0, 2])
+def test_create_nwbs_raises_without_exactly_one_metadata_file(
+    tmp_path, n_workers, n_metadata
+):
+    data_dir = sample_session_dir(tmp_path)
+    metadata_path = data_dir / "20230622_sample_metadata.yml"
+    if n_metadata == 0:
+        metadata_path.unlink()
+    else:
+        shutil.copy(metadata_path, data_dir / "20230622_sample_metadata2.yml")
+    with (
+        patch("trodes_to_nwb.convert.RecFileDataChunkIterator") as rec_iterator,
+        pytest.raises(ValueError, match="exactly one metadata file per session"),
+    ):
+        _create_sample_nwbs(data_dir, tmp_path, n_workers=n_workers)
+    rec_iterator.assert_not_called()
+    assert not list(tmp_path.glob("*.nwb"))

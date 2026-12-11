@@ -121,8 +121,8 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
     which its interval and timing come from. A missing one usually has a
     different date or animal in its name and was grouped into another session.
 
-    If the session has exactly one metadata file, also checks that the files
-    in its ``associated_files`` exist.
+    Also checks that the session has exactly one metadata file and that the
+    files in its ``associated_files`` exist.
 
     Parameters
     ----------
@@ -134,7 +134,8 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
     Raises
     ------
     ValueError
-        If an epoch has position or video files but no ``.rec`` file.
+        If an epoch has position or video files but no ``.rec`` file, or the
+        session does not have exactly one metadata file.
     FileNotFoundError
         If an associated file is missing.
     """
@@ -153,7 +154,11 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
 
     metadata_paths = _get_file_paths(session_df, ".yml")
     if len(metadata_paths) != 1:
-        return  # _create_nwb raises for a missing or ambiguous metadata file
+        raise ValueError(
+            "There must be exactly one metadata file per session. Session "
+            f"{session} has {len(metadata_paths)}. Files:\n"
+            + "\n".join(f"  {path}" for path in session_df.full_path)
+        )
     # read the file directly: load_metadata's schema validation runs later,
     # in _create_nwb, with the caller's device metadata
     with open(metadata_paths[0]) as stream:
@@ -398,19 +403,12 @@ def _create_nwb(
     if header_reconfig_path is not None:
         reconfig_header = read_header(header_reconfig_path)
 
-    metadata_filepaths = _get_file_paths(session_df, ".yml")
-    if len(metadata_filepaths) != 1:
-        try:
-            raise ValueError("There must be exactly one metadata file per session")
-        except ValueError as e:
-            logger.exception("ERROR:")
-            raise e
-    else:
-        metadata_filepaths = metadata_filepaths[0]
-    logger.info(f"\tmetadata_filepath: {metadata_filepaths}")
+    # check_session_inputs has checked there is exactly one
+    metadata_filepath = _get_file_paths(session_df, ".yml")[0]
+    logger.info(f"\tmetadata_filepath: {metadata_filepath}")
 
     metadata, device_metadata = load_metadata(
-        metadata_filepaths, device_metadata_paths=device_metadata_paths
+        metadata_filepath, device_metadata_paths=device_metadata_paths
     )
 
     logger.info("CREATING HARDWARE MAPS")
