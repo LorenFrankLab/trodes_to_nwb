@@ -1,4 +1,5 @@
 import os
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -18,6 +19,7 @@ from trodes_to_nwb.convert_position import (
     find_acquisition_timing_pause,
     find_large_frame_jumps,
     get_framerate,
+    get_position_timestamps,
     parse_dtype,
     read_trodes_datafile,
     remove_acquisition_timing_pause_non_ptp,
@@ -83,6 +85,38 @@ def test_read_trodes_datafile_correct_settings(tmp_path):
     assert np.array_equal(expected_data.field2, np.array([2, 4], dtype=np.uint32))
 
 
+def test_read_trodes_datafile_empty_and_colon_values(tmp_path):
+    """Trodes writes "Camera_name: %1", which has no value when the camera has
+    no name, and a path value may itself contain ": "."""
+    filename = tmp_path / "camera.cameraHWSync"
+    content = (
+        "<Start settings>\n"
+        "Clock rate: 30000\n"
+        "Camera_name: \n"
+        "Linear track saved in file: D: drive/track.trackgeometry\n"
+        "Fields: <PosTimestamp uint32>\n"
+        "<End settings>\n"
+    )
+    with open(filename, "wb") as file:
+        file.write(content.encode())
+        file.write(np.array([1, 2], dtype=np.uint32).tobytes())
+
+    result = read_trodes_datafile(filename)
+    assert result["camera_name"] == ""
+    assert result["linear track saved in file"] == "D: drive/track.trackgeometry"
+    assert result["clock rate"] == "30000"
+    assert np.array_equal(result["data"]["PosTimestamp"].ravel(), [1, 2])
+
+
+def test_read_trodes_datafile_line_without_colon_raises(tmp_path):
+    filename = tmp_path / "bad_line.cameraHWSync"
+    with open(filename, "wb") as file:
+        file.write(b"<Start settings>\nClock rate 30000\n<End settings>\n")
+
+    with pytest.raises(ValueError, match=f"Malformed settings line.*{filename.name}"):
+        read_trodes_datafile(filename)
+
+
 def test_read_trodes_datafile_incorrect_settings(tmp_path):
     filename = tmp_path / "incorrect_test_file.bin"
     content = "Incorrect content\n"
@@ -104,6 +138,72 @@ def test_read_trodes_datafile_missing_fields(tmp_path):
     result = read_trodes_datafile(filename)
     expected_data = np.array(data, dtype=np.float64)
     assert np.array_equal(result["data"], expected_data)
+
+
+SAMPLE_HW_SYNC = "20230622_sample_01_a1.1.videoTimeStamps.cameraHWSync"
+SAMPLE_TRACKING = "20230622_sample_01_a1.1.videoPositionTracking"
+
+
+@pytest.fixture
+def unreadable_tracking_file(tmp_path):
+    """A copy of a valid position tracking file with all permissions removed."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root can read files without read permission")
+    locked = tmp_path / "locked.videoPositionTracking"
+    shutil.copy(data_path / SAMPLE_TRACKING, locked)
+    os.chmod(locked, 0)
+    if os.access(locked, os.R_OK):
+        pytest.skip("file permissions are not enforced on this filesystem")
+    yield locked
+    os.chmod(locked, 0o644)
+
+
+@pytest.fixture
+def truncated_tracking_file(tmp_path):
+    """A position tracking file cut off inside its settings header."""
+    truncated = tmp_path / "truncated.videoPositionTracking"
+    header = (data_path / SAMPLE_TRACKING).read_bytes().split(b"<End settings>")[0]
+    truncated.write_bytes(header)
+    return truncated
+
+
+def test_read_trodes_datafile_unreadable_raises(unreadable_tracking_file):
+    with pytest.raises(PermissionError, match=unreadable_tracking_file.name):
+        read_trodes_datafile(unreadable_tracking_file)
+
+
+def test_read_trodes_datafile_truncated_header_raises(truncated_tracking_file):
+    with pytest.raises(ValueError, match=truncated_tracking_file.name):
+        read_trodes_datafile(truncated_tracking_file)
+
+
+def test_get_position_timestamps_unreadable_tracking_raises(
+    unreadable_tracking_file,
+):
+    with pytest.raises(PermissionError, match=unreadable_tracking_file.name):
+        get_position_timestamps(
+            data_path / SAMPLE_HW_SYNC, unreadable_tracking_file, ptp_enabled=True
+        )
+
+
+def test_get_position_timestamps_truncated_tracking_raises(truncated_tracking_file):
+    with pytest.raises(ValueError, match=truncated_tracking_file.name):
+        get_position_timestamps(
+            data_path / SAMPLE_HW_SYNC, truncated_tracking_file, ptp_enabled=True
+        )
+
+
+def test_get_position_timestamps_without_tracking_file():
+    position_df = get_position_timestamps(
+        data_path / SAMPLE_HW_SYNC, position_tracking_filepath=None, ptp_enabled=True
+    )
+    assert "video_frame_ind" in position_df.columns
+    assert not {"xloc", "yloc"} & set(position_df.columns)
+
+    with_tracking = get_position_timestamps(
+        data_path / SAMPLE_HW_SYNC, data_path / SAMPLE_TRACKING, ptp_enabled=True
+    )
+    assert {"xloc", "yloc"} <= set(with_tracking.columns)
 
 
 def test_find_large_frame_jumps():
@@ -203,24 +303,29 @@ def test_correct_timestamps_for_camera_to_mcu_lag():
     np.allclose(corrected_camera_systime, expected_corrected_camera_systime)
 
 
-def test_add_position(prior_position=False):
-    probe_metadata = [data_path / "tetrode_12.5.yml"]
-
-    # make session_df
+def _sample_position_inputs():
+    """Return the sample session's NWB file (with cameras), metadata and files."""
     path_df = get_file_info(data_path)
-    session_df = path_df[(path_df.animal == "sample")]
-
-    # get metadata
+    session_df = path_df[path_df.animal == "sample"]
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    probe_metadata = [data_path / "tetrode_12.5.yml"]
-    metadata, probe_metadata = convert_yaml.load_metadata(metadata_path, probe_metadata)
-    rec_file = session_df[
-        (session_df.epoch == 1) & (session_df.file_extension == ".rec")
-    ].full_path.to_list()[0]
-    rec_header = convert_rec_header.read_header(rec_file)
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    rec_file = data_path / "20230622_sample_01_a1.rec"
+    nwbfile = convert_yaml.initialize_nwb(
+        metadata, convert_rec_header.read_header(rec_file)
+    )
+    convert_yaml.add_cameras(nwbfile, metadata)
+    return nwbfile, metadata, session_df
 
-    # make nwb file
-    nwbfile = convert_yaml.initialize_nwb(metadata, rec_header)
+
+def _without_epoch_2(session_df, file_extension):
+    """Drop epoch 2's files with the given extension."""
+    return session_df[
+        ~((session_df.epoch == 2) & (session_df.file_extension == file_extension))
+    ]
+
+
+def test_add_position(prior_position=False):
+    nwbfile, metadata, session_df = _sample_position_inputs()
 
     # Optional test: add position data to nwbfile before running add_position
     if prior_position:
@@ -230,10 +335,7 @@ def test_add_position(prior_position=False):
         position = Position(name="position")
         nwbfile.processing["behavior"].add(position)
 
-    # run add_position and prerequisite functions
-    convert_yaml.add_cameras(nwbfile, metadata)
-
-    add_position(nwbfile, metadata, session_df, rec_header)
+    add_position(nwbfile, metadata, session_df)
 
     # Check that the objects were properly added
     assert "position" in nwbfile.processing["behavior"].data_interfaces
@@ -300,6 +402,41 @@ def test_add_position(prior_position=False):
 
 def test_add_position_preexisting():
     test_add_position(prior_position=True)
+
+
+def test_add_position_skips_epoch_without_tracking(caplog):
+    # epoch 2 lists camera 1 in the metadata but has no position tracking
+    # file, as when video is tracked later with DLC
+    nwbfile, metadata, session_df = _sample_position_inputs()
+    session_df = _without_epoch_2(session_df, ".videoPositionTracking")
+    with caplog.at_level("INFO", logger="convert"):
+        add_position(nwbfile, metadata, session_df)
+    assert "No .videoPositionTracking file for epoch 2" in caplog.text
+    assert set(nwbfile.processing["position_frame_index"].data_interfaces) == {
+        "series_1"
+    }
+
+
+def test_add_position_raises_when_tracking_has_no_hw_sync():
+    nwbfile, metadata, session_df = _sample_position_inputs()
+    session_df = _without_epoch_2(session_df, ".cameraHWSync")
+    with pytest.raises(FileNotFoundError, match="No .cameraHWSync file matches"):
+        add_position(nwbfile, metadata, session_df)
+
+
+def test_add_position_ignores_metadata_row_epoch(caplog):
+    # a session whose first epoch is 2: the metadata .yml row still gets
+    # epoch 1 from the file scanner, but epoch 1 has no recorded files
+    nwbfile, metadata, session_df = _sample_position_inputs()
+    session_df = session_df[
+        (session_df.epoch == 2) | (session_df.file_extension == ".yml")
+    ]
+    with caplog.at_level("INFO"):
+        add_position(nwbfile, metadata, session_df)
+    assert not [r for r in caplog.records if "epoch 1" in r.getMessage()]
+    assert set(nwbfile.processing["position_frame_index"].data_interfaces) == {
+        "series_2"
+    }
 
 
 def test_add_position_non_ptp():
