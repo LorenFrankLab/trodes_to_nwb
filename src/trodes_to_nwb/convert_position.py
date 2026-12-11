@@ -3277,6 +3277,14 @@ DIO_RESTART_GAP_S = DEFAULT_MIN_PTP_PAUSE_S
 # 0.27 s more after a delivery stall; a run anchored after the wrong gap is
 # off by at least that gap.
 MAX_ANCHOR_LATENCY_S = 1.0
+# A run is anchored on its first frame whose arrival time minus camera clock
+# is within this long (seconds) of the median over the run's first DIO_FIT_S
+# of camera clock. On 200 lab camera files (15.9M frames), arrival time minus
+# camera clock stays within -2.9 to +8.6 ms of its running median (p0.1 to
+# p99.9, median file), and within 12 ms at 298 of 301 run starts after a
+# restart; a stale arrival at a restart is 0.4-0.6 s off (RS64 20260627
+# drinking, frame 7: 0.63 s before its camera clock says).
+MAX_ARRIVAL_DEVIATION_S = 0.1
 # Frames are matched to pulses DIO_BLOCK_S (seconds of camera clock) at a
 # time, on the line through the pulse times of the last DIO_FIT_S of matched
 # frames against their camera clock (see `_match_frames_to_dio_pulses`).
@@ -3667,10 +3675,14 @@ def _match_frames_to_dio_pulses(
     2. **Anchor.** Each run after the pause is anchored once: frame count
        ``c`` goes with pulse ``g + c - 1``, where ``g`` is the first pulse
        after the last gap of at least ``DIO_RESTART_GAP_S`` in the pulse
-       train before the run's first frame with a known arrival time (for a
+       train before the run's first frame with a known arrival time that
+       agrees with the run's: within ``MAX_ARRIVAL_DEVIATION_S`` of the
+       median arrival time minus camera clock of the run's first
+       ``DIO_FIT_S`` (a stale arrival time, as at a restart on lab data, is
+       not used; such a frame is matched like the others). For a
        camera whose counter never restarts, the start of the pulse train
        counts as such a gap if the .rec file recorded for at least
-       ``DIO_RESTART_GAP_S`` before it). Only the frames up
+       ``DIO_RESTART_GAP_S`` before it. Only the frames up
        to the first missing pulse after ``g`` (a .rec pause drops the
        pulses during it; the camera keeps exposing), and in the run's first
        ``DIO_FIT_S`` of camera clock, are anchored this way. Arrival times
@@ -3679,7 +3691,8 @@ def _match_frames_to_dio_pulses(
        cameras. A later camera clock segment is anchored the same way from
        the last matched frame before it: frame count ``c`` goes with that
        frame's pulse plus ``c`` minus its count. A run whose pulses cannot
-       be counted from a gap (none before it, a pulse missing, the anchor
+       be counted from a gap (none before it, no frame whose arrival agrees,
+       a pulse missing, the anchor
        frame's latency outside 0 to ``MAX_ANCHOR_LATENCY_S``, or the gap the
        run before it was anchored after) is anchored on the camera clock line
        of the last ``DIO_FIT_S`` of matched frames before it, carried across
@@ -3828,7 +3841,22 @@ def _match_frames_to_dio_pulses(
         if not len(known):
             cannot_count[r] = "none of them has a known arrival time on the .rec clock"
             continue
-        first = int(known[0])
+        # anchor on the first frame whose arrival agrees with the run's: a
+        # stale arrival time is not used to find the gap the run started at
+        is_early = hw[known] <= hw[known[0]] + DIO_FIT_S
+        arrival_minus_clock = arrival_time[known] - hw[known]
+        is_agreeing = (
+            np.abs(arrival_minus_clock - np.median(arrival_minus_clock[is_early]))
+            <= MAX_ARRIVAL_DEVIATION_S
+        )
+        if not is_agreeing.any():
+            cannot_count[r] = (
+                "none of them arrives within "
+                f"{MAX_ARRIVAL_DEVIATION_S} s of the median arrival time minus "
+                f"camera clock of their first {DIO_FIT_S:.0f} s"
+            )
+            continue
+        first = int(known[np.argmax(is_agreeing)])
         before = train_start[pulses[train_start] <= arrival_time[first]]
         if not len(before):
             cannot_count[r] = (

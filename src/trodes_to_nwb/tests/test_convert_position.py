@@ -3299,6 +3299,66 @@ def test_match_frames_no_restart_cannot_anchor_raises(
         )
 
 
+def _restart_camera(n_before=7, n_after=3000, gap_s=0.57):
+    """A 30 Hz camera exposing `n_before` frames (frame counts 768 on) from
+    0 s, restarting acquisition (no exposures for `gap_s` s), then `n_after`
+    frames with frame counts from 1; every exposure has a pulse and every
+    frame arrives 50 ms after exposure (RS64 20260627 drinking). Returns
+    hw_timestamps, frame_count, arrival_time and pulses."""
+    exposure = np.concatenate(
+        (
+            np.arange(n_before) * DIO_FRAME_PERIOD,
+            (n_before - 1) * DIO_FRAME_PERIOD
+            + gap_s
+            + np.arange(n_after) * DIO_FRAME_PERIOD,
+        )
+    )
+    frame_count = np.concatenate((768 + np.arange(n_before), 1 + np.arange(n_after)))
+    return exposure + 100.0, frame_count, exposure + CAMERA_LAG_S, exposure.copy()
+
+
+def _match_restart_camera(hw, frame_count, arrival, pulses):
+    return _match_frames_to_dio_pulses(
+        hw,
+        frame_count,
+        arrival,
+        pulses,
+        camera_filepath="a.cameraHWSync",
+        recording_start=-1.0,
+    )
+
+
+def test_match_frames_stale_arrival_at_restart_is_not_the_anchor():
+    """RS64 20260627 drinking: the first frame after the camera restarts has
+    a stale arrival time, 0.63 s before its camera clock says, before the gap
+    in the pulse train. It is not used to find the gap: the run is anchored
+    on the next frame, counting from the gap, as without the stale frame."""
+    hw, frame_count, arrival, pulses = _restart_camera()
+    expected = _match_restart_camera(hw, frame_count, arrival, pulses)
+    np.testing.assert_array_equal(expected.pulse_ind[7:], np.arange(7, len(hw)))
+    stale = arrival.copy()
+    stale[7] = arrival[6] + DIO_FRAME_PERIOD  # as if the run had not paused
+    assert arrival[7] - stale[7] > 0.5
+    match = _match_restart_camera(hw, frame_count, stale, pulses)
+    np.testing.assert_array_equal(match.pulse_ind, expected.pulse_ind)
+    np.testing.assert_array_equal(match.frame_timestamps, expected.frame_timestamps)
+
+
+def test_match_frames_no_agreeing_arrival_raises():
+    """A run none of whose frames arrives within MAX_ARRIVAL_DEVIATION_S of
+    its median arrival time minus camera clock cannot be anchored: raise
+    naming the file and why."""
+    hw, frame_count, arrival, pulses = _restart_camera(n_after=2)
+    arrival[7:] += [-0.3, 0.3]  # their median is between them
+    with pytest.raises(
+        ValueError,
+        match=r"a\.cameraHWSync: frames 7 to 8 cannot be anchored to the "
+        r"camera DIO pulses: none of them arrives within 0\.1 s of the median "
+        r"arrival time minus camera clock of their first 60 s",
+    ):
+        _match_restart_camera(hw, frame_count, arrival, pulses)
+
+
 @pytest.mark.parametrize(
     "n_periods, match",
     [
