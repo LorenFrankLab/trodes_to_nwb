@@ -263,8 +263,9 @@ def create_nwbs(
         segment's line plus the camera's latency (the median difference of
         the file's frames on PTP time), accurate to under 1 ms plus the
         latency's error. A camera file
-        with too few frames on PTP time to estimate its latency is timed by the
-        line alone, 40-100 ms late. These frames
+        with too few frames on PTP time to estimate its latency is untimed:
+        by the line alone its frames would be 40-100 ms late, so its position
+        and video are not written. These frames
         are listed in ``nwbfile.intervals["camera_timing_fallback"]`` and noted
         in the descriptions of the camera's position and video series. On
         2,733 lab camera files with a steady offset, 2,615 form one band from

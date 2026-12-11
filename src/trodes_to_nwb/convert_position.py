@@ -33,7 +33,9 @@ DEFAULT_MAX_PTP_PAUSE_S = (
 DEFAULT_PTP_OFFSET_WINDOW_S = (-0.250, 0.100)
 # Fewest frames on PTP time to estimate a camera's latency from, for timing
 # its other frames from the .rec clock: about 1 s of a 30 Hz camera. The
-# latency is their median offset, whose spread within a file is a few ms.
+# latency is their median offset, whose spread within a file is a few ms. A
+# camera file with fewer has no times: by arrival time alone its frames would
+# be 40-100 ms late.
 MIN_PTP_GOOD_FRAMES = 30
 # A frame with no .rec packet of its own is compared with the .rec clock only
 # if the packets before and after it are at most this far apart (seconds) on
@@ -52,8 +54,9 @@ FALLBACK_REASONS = ("clock_1970", "clock_offset")
 # intervals apart have a gap between them (the camera made no frames): a
 # fallback row ends at it, and it is not counted as fallback time.
 FRAME_GAP_INTERVALS = 1.5
-# How it is timed
-FALLBACK_METHODS = ("rec_time_plus_latency", "rec_time_at_arrival")
+# How it is timed: "untimed" frames get no time, and the camera file's
+# position and video are not written
+FALLBACK_METHODS = ("rec_time_plus_latency", "untimed")
 # Fewest frames and shortest span (seconds) of a camera clock segment to fit
 # its rate to the arrival times; see `_fit_camera_clock`
 MIN_FIT_FRAMES = 10
@@ -799,13 +802,19 @@ def _get_position_timestamps_ptp(
     KeyError
         If 'HWTimestamp' column is missing from the input DataFrame.
     ValueError
-        If there is no timing pause in the first 100 frames.
+        If the camera file is untimed, or there is no timing pause in the
+        first 100 frames.
     """
     if "HWTimestamp" not in video_timestamps.columns:
         raise KeyError(
             "'HWTimestamp' column missing from input DataFrame for PTP processing."
         )
 
+    if camera_timing.is_untimed:
+        raise ValueError(
+            f"{Path(camera_filepath).name}: the camera's frames have no times "
+            f"(see {_FALLBACK_TABLE_PATH})"
+        )
     frame_ind = video_timestamps["video_frame_ind"].to_numpy()
     video_timestamps = video_timestamps.drop(
         columns=["HWframeCount", "HWTimestamp"]
@@ -1139,6 +1148,23 @@ class RecClock:
                 / NANOSECONDS_PER_SECOND
             )
         return host_time
+
+    def nwb_time(self, packet_ind: np.ndarray) -> np.ndarray:
+        """NWB time of packets, the time base of the ephys.
+
+        Parameters
+        ----------
+        packet_ind : np.ndarray of int, shape (n,)
+            Session index of each packet.
+
+        Returns
+        -------
+        np.ndarray, shape (n,)
+            The converter's timestamps (seconds) of the packets: SysClock
+            regressed on the Trodes counter, or without SysClock the counter
+            at the header sampling rate.
+        """
+        return self._timestamps[np.asarray(packet_ind)]
 
 
 def _unwrapped_ticks(ticks: np.ndarray, is_after_wrap: np.ndarray) -> np.ndarray:
@@ -1676,7 +1702,8 @@ class CameraTiming(NamedTuple):
     Attributes
     ----------
     frame_timestamps : np.ndarray, shape (n_frames,)
-        Time of each frame in seconds.
+        Time of each frame in seconds; NaN for every frame if the file is
+        ``"untimed"``.
     fallback_runs : pd.DataFrame, shape (n_runs, 7)
         One row per run of consecutive frames timed from the .rec clock with
         one reason, method and camera clock segment (one fitted line):
@@ -1687,13 +1714,15 @@ class CameraTiming(NamedTuple):
         so rows do not overlap), ``reason`` (one of
         ``FALLBACK_REASONS``), ``method`` (one of ``FALLBACK_METHODS``) and
         ``latency`` (seconds added to the fitted arrival time; NaN without a
-        latency term).
+        latency term). An ``"untimed"`` file has one row for all its frames,
+        from the NWB time of its epoch's first .rec packet to that of the
+        last.
     action : str
         ``"none"`` (every frame on PTP time), ``"partial_fallback"`` (frames
         not on PTP time get their fitted arrival time plus the latency),
-        ``"whole_file_fallback"`` (too few frames on PTP time to estimate the
-        latency; every frame gets its fitted arrival time) or
-        ``"not_checked"`` (the
+        ``"untimed"`` (too few frames on PTP time to estimate the latency;
+        no frame gets a time, and the file's position and video are not
+        written) or ``"not_checked"`` (the
         .rec counter restarts within the epoch; the camera clock is used
         unchecked).
     latency : float
@@ -1730,7 +1759,12 @@ class CameraTiming(NamedTuple):
     @property
     def has_fallback(self) -> bool:
         """Whether any frame is timed from the .rec clock."""
-        return self.action in ("partial_fallback", "whole_file_fallback")
+        return self.action == "partial_fallback"
+
+    @property
+    def is_untimed(self) -> bool:
+        """Whether the frames have no times (position and video not written)."""
+        return self.action == "untimed"
 
 
 _FALLBACK_RUN_COLUMNS = [
@@ -1754,6 +1788,63 @@ def _unchecked_camera_timing(
         action=action,
         latency=np.nan,
         n_bad=0,
+        fallback_fraction=0.0,
+        fallback_seconds=0.0,
+        n_stretches=0,
+        first_frame_after_pause=first_frame_after_pause,
+    )
+
+
+def _untimed_camera_timing(
+    n_frames: int,
+    *,
+    reason: str,
+    epoch_span: tuple[float, float],
+    n_bad: int,
+    latency: float,
+    first_frame_after_pause: int | None,
+) -> CameraTiming:
+    """Camera timing of a file whose frames get no times.
+
+    Parameters
+    ----------
+    n_frames : int
+        Number of frames of the camera file.
+    reason : str
+        The row's reason, one of ``FALLBACK_REASONS``.
+    epoch_span : tuple[float, float]
+        NWB time (seconds) of the first and last .rec packet of the camera's
+        epoch, the row's start and stop time.
+    n_bad : int
+        Number of frames whose camera clock is not on PTP time.
+    latency : float
+        Median de-jittered offset of the comparable frames on PTP time.
+    first_frame_after_pause : int or None
+        First frame after the acquisition timing pause.
+
+    Returns
+    -------
+    CameraTiming
+        NaN frame times, action ``"untimed"`` and one ``"untimed"`` row for
+        all frames.
+    """
+    return CameraTiming(
+        frame_timestamps=np.full(n_frames, np.nan),
+        fallback_runs=pd.DataFrame(
+            {
+                "start_frame": [0],
+                "stop_frame": [n_frames - 1],
+                "start_time": [epoch_span[0]],
+                "stop_time": [epoch_span[1]],
+                "reason": [reason],
+                "method": ["untimed"],
+                "latency": [np.nan],
+            },
+            columns=_FALLBACK_RUN_COLUMNS,
+        ),
+        action="untimed",
+        latency=latency,
+        n_bad=n_bad,
         fallback_fraction=0.0,
         fallback_seconds=0.0,
         n_stretches=0,
@@ -1917,6 +2008,8 @@ def _get_ptp_frame_timestamps(
     camera_filepath: Path,
     summary: PTPOffsetSummary,
     hw_timestamps: np.ndarray,
+    *,
+    epoch_span: tuple[float, float],
 ) -> CameraTiming:
     """Frame times for a PTP camera, falling back to the .rec clock where needed.
 
@@ -1936,11 +2029,11 @@ def _get_ptp_frame_timestamps(
       spacing; the arrival times only the line's offset and rate, so one late
       frame does not move its time.
     - If fewer than ``MIN_PTP_GOOD_FRAMES`` comparable frames are on PTP time,
-      ``L`` cannot be estimated and the whole file falls back: every checked
-      frame gets its segment's line, with no latency added, so the times are late
-      by the camera's frame latency (method ``"rec_time_at_arrival"``).
-      Another camera's latency is not used: cameras in a session differ by
-      20-250 ms. All rows get the reason of most frames off PTP time.
+      ``L`` cannot be estimated. The line alone would put the frames 40-100
+      ms late (the camera's frame latency), and another camera's latency is
+      not used (cameras in a session differ by 20-250 ms), so no frame of the
+      file gets a time (action and method ``"untimed"``): one row for the
+      whole file with the reason of most frames off PTP time.
 
     Each run of consecutive fallback frames within one camera clock segment
     is one row of ``fallback_runs``. A camera file with any fallback is
@@ -1954,6 +2047,9 @@ def _get_ptp_frame_timestamps(
         Output of :func:`compute_ptp_offsets` for these frames.
     hw_timestamps : np.ndarray, shape (n_frames,)
         Camera ``HWTimestamp`` of each frame, in seconds.
+    epoch_span : tuple[float, float]
+        NWB time (seconds) of the first and last .rec packet of the camera's
+        epoch, the span of an ``"untimed"`` row.
 
     Returns
     -------
@@ -1972,27 +2068,26 @@ def _get_ptp_frame_timestamps(
     is_good = summary.is_comparable & ~summary.is_bad
     n_bad, n_good = int(summary.is_bad.sum()), int(is_good.sum())
     latency = float(np.median(summary.offset_s[is_good])) if n_good else np.nan
-    is_whole_file = n_bad > 0 and n_good < MIN_PTP_GOOD_FRAMES
-
-    # method (one of FALLBACK_METHODS) and reason (one of FALLBACK_REASONS,
-    # used at the fallback frames) of each frame
     is_1970 = hw_timestamps < YEAR_2000_S
-    if is_whole_file:
-        is_fallback = ~np.isnan(summary.offset_s)
-        method, added_latency = "rec_time_at_arrival", 0.0
+
+    if n_bad and n_good < MIN_PTP_GOOD_FRAMES:
         n_bad_1970 = int((summary.is_bad & is_1970).sum())
-        reason = np.full(
-            n_frames, "clock_1970" if 2 * n_bad_1970 >= n_bad else "clock_offset"
+        camera_timing = _untimed_camera_timing(
+            n_frames,
+            reason="clock_1970" if 2 * n_bad_1970 >= n_bad else "clock_offset",
+            epoch_span=epoch_span,
+            n_bad=n_bad,
+            latency=latency,
+            first_frame_after_pause=summary.first_frame_after_pause,
         )
-    else:
-        is_fallback = summary.is_bad
-        method, added_latency = "rec_time_plus_latency", latency
-        reason = np.where(is_1970, "clock_1970", "clock_offset")
+        logger.warning(camera_timing_message(camera_filepath, camera_timing))
+        return camera_timing
+
+    is_fallback = summary.is_bad
     # the segment's line at the frame's camera clock time, plus the latency
     frame_timestamps = np.where(
-        is_fallback, hw_timestamps - summary.offset_s + added_latency, hw_timestamps
+        is_fallback, hw_timestamps - summary.offset_s + latency, hw_timestamps
     )
-
     is_backwards = (np.diff(frame_timestamps) <= 0) & (
         is_fallback[:-1] | is_fallback[1:]
     )
@@ -2012,20 +2107,14 @@ def _get_ptp_frame_timestamps(
         hw_timestamps,
         is_fallback,
         summary.segment,
-        reason=reason,
-        method=method,
-        latency=np.nan if is_whole_file else latency,
+        reason=np.where(is_1970, "clock_1970", "clock_offset"),
+        method="rec_time_plus_latency",
+        latency=latency,
     )
-    if is_whole_file:
-        action = "whole_file_fallback"
-    elif n_bad:
-        action = "partial_fallback"
-    else:
-        action = "none"
     camera_timing = CameraTiming(
         frame_timestamps=frame_timestamps,
         fallback_runs=fallback_runs,
-        action=action,
+        action="partial_fallback" if n_bad else "none",
         latency=latency,
         n_bad=n_bad,
         fallback_fraction=float(is_fallback.mean()),
@@ -2033,7 +2122,7 @@ def _get_ptp_frame_timestamps(
         n_stretches=n_stretches,
         first_frame_after_pause=summary.first_frame_after_pause,
     )
-    if action == "none":
+    if camera_timing.action == "none":
         n_segments = int(summary.segment[-1]) + 1
         logger.info(
             f"\t{name}: camera clock on PTP time; de-jittered camera minus .rec "
@@ -2080,11 +2169,14 @@ def camera_timing_message(
             "counter restarts within the epoch (an epoch split across .rec "
             "files); the camera clock times are used unchecked."
         )
-    if camera_timing.action == "whole_file_fallback":
+    if camera_timing.is_untimed:
         return (
-            f"{name}: camera clock not on PTP time for the whole file; all frames "
-            "are timed by their arrival time at the recording computer (expected "
-            f"40-100 ms late). {see}"
+            f"{name}: camera clock not on PTP time for {camera_timing.n_bad} "
+            f"frames, and fewer than {MIN_PTP_GOOD_FRAMES} frames on PTP time to "
+            "measure the camera's latency, so its frames cannot be timed to "
+            "within 1 ms (by arrival at the recording computer they would be "
+            "40-100 ms late): its position and video are not written. "
+            f"{see}"
         )
     latency_ms = camera_timing.latency * 1e3
     sign = "minus" if latency_ms <= 0 else "plus"
@@ -2104,7 +2196,7 @@ def _camera_timing_note(camera_timing: CameraTiming) -> str:
     ----------
     camera_timing : CameraTiming
         Output of :func:`_get_ptp_frame_timestamps`; its action is
-        ``"partial_fallback"`` or ``"whole_file_fallback"``.
+        ``"partial_fallback"``.
 
     Returns
     -------
@@ -2112,12 +2204,6 @@ def _camera_timing_note(camera_timing: CameraTiming) -> str:
         The sentence.
     """
     see = f"see {_FALLBACK_TABLE_PATH}."
-    if camera_timing.action == "whole_file_fallback":
-        return (
-            "Timestamps for all of this camera's frames come from the .rec clock "
-            "(arrival time at the recording computer) because the camera clock "
-            f"was not on PTP time; {see}"
-        )
     return (
         f"Timestamps for {camera_timing.fallback_seconds:.1f} s of this camera's "
         f"frames ({_stretches(camera_timing.n_stretches)}) come from the .rec "
@@ -2187,13 +2273,15 @@ def add_camera_timing_fallback_intervals(
             f"{FRAME_GAP_INTERVALS:g} frame intervals, "
             "from the first frame's time to one frame interval after the last "
             "frame's, or to the next frame's time if that is earlier, so rows "
-            "do not overlap. Expected accuracy: the fit's error, typically under 1 ms, "
-            "plus, for 'rec_time_plus_latency' rows, any error in the latency "
-            "(the latency varies by a median of 3 ms within a camera file on lab "
-            "data); 'rec_time_at_arrival' rows are late by the camera's frame "
-            "latency, typically 40-100 ms. 'rec_time_at_arrival' rows cover the "
-            "whole camera file, so they can include a few frames whose camera "
-            "clock was within the window; their reason is that of most of the "
+            "do not overlap. Expected accuracy: the fit's error, typically under "
+            "1 ms, plus any error in the latency (the latency varies by a median "
+            "of 3 ms within a camera file on lab data). A camera file with too "
+            "few frames on PTP time to measure its latency is 'untimed': its "
+            "frames would be late by the camera's frame latency, typically "
+            "40-100 ms, so they get no times, and its position and video are not "
+            "in this file. Its one row spans its epoch's .rec file(s), from the "
+            "first packet to the last, can include a few frames whose camera "
+            "clock was within the window, and has the reason of most of the "
             "file's frames that were not."
         ),
     )
@@ -2214,9 +2302,9 @@ def add_camera_timing_fallback_intervals(
         description=(
             "how the frames are timed: 'rec_time_plus_latency' = the line "
             "through their arrival times (see the table description) plus this "
-            "camera file's latency (column latency); 'rec_time_at_arrival' = "
-            "the line alone, for a camera with too few frames on PTP time to "
-            "estimate its latency"
+            "camera file's latency (column latency); 'untimed' = not at all, "
+            "for a camera with too few frames on PTP time to estimate its "
+            "latency: its position and video are not written"
         ),
     )
     table.add_column(
@@ -2303,7 +2391,14 @@ def _get_camera_timing(
             camera_timing_message(camera_filepath, camera_timing)
         )
         return camera_timing
-    return _get_ptp_frame_timestamps(camera_filepath, summary, hw_timestamps)
+    return _get_ptp_frame_timestamps(
+        camera_filepath,
+        summary,
+        hw_timestamps,
+        epoch_span=tuple(
+            rec_clock.nwb_time(np.array([epoch_slice.start, epoch_slice.stop - 1]))
+        ),
+    )
 
 
 def raise_on_ptp_mismatch(camera_timing: dict[str, CameraTiming]) -> None:
@@ -2317,12 +2412,13 @@ def raise_on_ptp_mismatch(camera_timing: dict[str, CameraTiming]) -> None:
     Raises
     ------
     ValueError
-        Listing every such camera file with its summary line.
+        Listing every such camera file with its summary line, whether its
+        frames would be timed from the .rec clock or untimed.
     """
     lines = [
         camera_timing_message(path, timing)
         for path, timing in camera_timing.items()
-        if timing.has_fallback
+        if timing.has_fallback or timing.is_untimed
     ]
     if lines:
         listing = "\n".join(f"  {line}" for line in lines)
@@ -2930,6 +3026,11 @@ def add_position(
     ValueError
         With PTP, if ``camera_timing`` has no timing for a position camera
         file or there is no timing pause (see :func:`get_position_timestamps`).
+
+    Notes
+    -----
+    An epoch whose camera file is untimed (``CameraTiming.is_untimed``) gets
+    no position series; ``camera_timing_fallback`` lists it.
     """
     logger = logging.getLogger("convert")
 
@@ -2965,11 +3066,8 @@ def add_position(
             name="behavior", description="Contains all behavior-related data"
         )
 
-    if "position" not in nwb_file.processing["behavior"].data_interfaces:
-        position = Position(name="position")
-        nwb_file.processing["behavior"].add(position)
-    else:
-        position = nwb_file.processing["behavior"]["position"]
+    # created with its first series: an empty Position is not valid NWB
+    position = nwb_file.processing["behavior"].data_interfaces.get("position")
 
     # get epoch data to seperate dio timestamps into epochs
     if (not ptp_enabled) and (not len(nwb_file.epochs)):
@@ -2997,6 +3095,17 @@ def add_position(
             )
         else:
             epoch_interval, dio_camera_timestamps_epoch = None, None
+        timing = (
+            _get_file_camera_timing(camera_timing, position_timestamps_filepath)
+            if ptp_enabled
+            else None
+        )
+        if timing is not None and timing.is_untimed:
+            logger.info(
+                f"\tNo position for epoch {epoch}: its camera's frames have no "
+                f"times (see {_FALLBACK_TABLE_PATH})"
+            )
+            continue
 
         position_df = get_position_timestamps(
             position_timestamps_filepath,
@@ -3007,11 +3116,6 @@ def add_position(
             sample_count=sample_count,
             epoch_interval=epoch_interval,
             camera_timing=camera_timing,
-        )
-        timing = (
-            _get_file_camera_timing(camera_timing, position_timestamps_filepath)
-            if ptp_enabled
-            else None
         )
 
         # TODO: Doesn't handle multiple cameras currently
@@ -3024,6 +3128,9 @@ def add_position(
                     key for key in position_df.columns.tolist() if key in valid_keys
                 ]
                 if len(key_set) > 0:
+                    if position is None:
+                        position = Position(name="position")
+                        nwb_file.processing["behavior"].add(position)
                     position.create_spatial_series(
                         name=f"led_{led_number}_series_{epoch}",
                         description=_describe(", ".join(["xloc", "yloc"]), timing),
@@ -3177,8 +3284,9 @@ def add_associated_video_files(
     frames aligned as the non-PTP position timestamps are. Non-PTP sessions
     therefore need the epochs and camera DIO channels added first. With PTP,
     they are the same per-frame times as the position, from ``camera_timing``
-    (:func:`get_camera_timing`). All timing is found before any video is
-    copied or converted.
+    (:func:`get_camera_timing`); a video whose camera file is untimed
+    (``CameraTiming.is_untimed``) is neither added nor copied. All timing is
+    found before any video is copied or converted.
 
     Parameters
     ----------
@@ -3239,8 +3347,17 @@ def add_associated_video_files(
             )
         else:
             timing = _get_file_camera_timing(camera_timing, video_timestamps_filepath)
+            if timing.is_untimed:
+                logging.getLogger("convert").info(
+                    f"Video {video_metadata['name']} not added: its camera's "
+                    f"frames have no times (see {_FALLBACK_TABLE_PATH})"
+                )
+                continue
             video_timestamps = timing.frame_timestamps
         videos.append((video_metadata, video_path, video_timestamps, timing))
+    if not videos:
+        # an empty BehavioralEvents is not valid NWB
+        return
 
     # make processing module for video files
     nwb_file.create_processing_module(
