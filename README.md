@@ -110,3 +110,24 @@ Developers should install from source.
     + `query_expression`: A query expression to select which files to convert. For example, if you have several animals in your folder, you could write `"animal == 'sample'"` to select only the sample animal. Defaults to `None` which converts all files in the directory.
 
     For complete example code of the conversion, see the [tutorial notebook](notebooks/conversion_tutorial.ipynb)
+
+## StateScript events
+
+Each epoch's `.stateScriptLog` is parsed into one table, `nwbfile.processing["behavior"]["statescript_events"]` (a `DynamicTable`, one row per logged event, all epochs together). An epoch with a `.stateScriptLog` must also have a `.rec` file.
+
+| Column | Contents |
+| --- | --- |
+| `epoch` | epoch number of the log |
+| `line_num` | 1-based line number in the log |
+| `trodes_timestamp` | time written in the log: the Trodes hardware counter / 30, whatever the sampling rate (true milliseconds only at 30 kHz) |
+| `trodes_timestamp_sec` | `trodes_timestamp / 1000` (true seconds only at 30 kHz; at 20 kHz they run 1.5x slow). Use `timestamp_sync` for event times |
+| `timestamp_sync` | event time in the NWB timebase (seconds, same as the ephys and DIO timestamps) |
+| `type` | line format: `ts_int_int` (`<ms> <int> <int>`, DIO input/output state bitmasks), `ts_str_int` (`<ms> <word> <int>`, e.g. `UP 2`), `ts_str_equals_int` (`<ms> <name> = <int>`), `ts_str` (`<ms> <text...>`) |
+| `text`, `value` | label and integer value of `ts_str_int` / `ts_str_equals_int` lines (`text` only for `ts_str`) |
+| `active_DIO_inputs_bitmask`, `active_DIO_outputs_bitmask` | the two integers of a `ts_int_int` line (NaN otherwise) |
+| `active_DIO_inputs`, `active_DIO_outputs` | 1-based numbers of the DIO pins set in those bitmasks |
+| `raw_line` | the log line as written |
+
+Time base: StateScript logs milliseconds on the same clock that stamps the `.rec` samples, so `timestamp_sync` is the log time converted to a Trodes timestamp (`ms * 30`; the factor is 30 at every sampling rate, including 20 kHz recordings) and mapped to NWB time exactly as the epoch's `.rec` samples are (SysClock regression, or the header start time without a SysClock). For an epoch split across several `.rec` files, each time is mapped with the file that recorded it; events logged before or after the recording (StateScript often runs for minutes before record is pressed) use the nearest file's linear mapping at any distance. A log with no event inside its epoch's recorded range stops the conversion, since it does not belong to that recording.
+
+Lines starting with `#` (Trodes writes the StateScript program there), blank lines and the untimestamped controller messages (`~~~`, `Executing trigger function <n>`, `Error: ...`, `Variable not found`, `Syntax error: ...`, `terminate called after throwing an instance of '...'`, and the lines that continue them: `Line text: ...`, `Variable not found: ...`, `what(): ...`, and the `Available slots left in memory` report) are not events and are skipped. Lines that are not UTF-8, and lines with control characters that match no format (a final line of NUL bytes, or the bytes of a file Trodes embedded after a `#<file name>` comment), are dropped with one warning per log naming the lines; a log with more than half of its lines dropped this way is unreadable and stops the conversion. If the first line after the script echo is only integers (e.g. ` 0 8`), it is a record whose timestamp was cut off when logging began, and it is dropped with a warning. Any other line that does not start with an integer millisecond timestamp stops the conversion with an error naming the file and line. A file that does not end with a line terminator was cut off mid-write; its incomplete final line is dropped with a warning naming the file and the dropped text. Times may step back by a few ms between lines; a single line whose time is more than 1 s away from both neighbours while the neighbours agree with each other (e.g. `3288466688 0 128` between `267400 ...` and `267458 0 0`) is garbage and is dropped with a warning. Any other drop of more than 1 s (such as the Trodes counter wrapping, #169) stops the conversion.

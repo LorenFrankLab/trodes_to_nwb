@@ -43,7 +43,7 @@ def _get_digital_channel_input_map(recfile: str) -> dict[str, str | None]:
     return channel_input_map
 
 
-def _get_channel_name_map(metadata: dict) -> dict[str, dict]:
+def _get_channel_name_map(metadata: dict) -> dict[str, dict[str, str]]:
     """Parses behavioral events metadata from the yaml file.
 
     Parameters
@@ -55,6 +55,7 @@ def _get_channel_name_map(metadata: dict) -> dict[str, dict]:
     -------
     channel_name_map : dict
         Parsed behavioral events metadata mapping hardware event name to human-readable name.
+        {"hardware_event_name": {"name": "human_readable_name", "comments": "comments"}}
     """
     dio_metadata = metadata["behavioral_events"]
     channel_name_map = {}
