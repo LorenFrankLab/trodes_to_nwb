@@ -257,8 +257,9 @@ def create_nwbs(
         arrivals. Frames delivered late to the computer, or whose arrival
         time is unknown because the .rec file was paused (every frame of a
         run sharing one PosTimestamp, the first included), therefore do not
-        count as off PTP time. A segment with no known arrival time before
-        the acquisition timing pause keeps its camera clock times unchecked. Frames that are not on PTP time (camera clock
+        count as off PTP time. Frames with no known arrival time (outside
+        the .rec recording) keep their camera clock times unchecked, or, in
+        1970, get no times. Frames that are not on PTP time (camera clock
         in 1970 or outside this window) are timed from the .rec clock: their
         segment's line plus the camera's latency (the median difference of
         the file's frames on PTP time), accurate to under 1 ms plus the
