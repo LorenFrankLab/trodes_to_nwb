@@ -25,6 +25,7 @@ from trodes_to_nwb.convert_position import (
     add_associated_video_files,
     add_position,
     find_camera_hw_sync,
+    read_trodes_settings,
 )
 from trodes_to_nwb.convert_rec_header import (
     add_header_device,
@@ -194,13 +195,81 @@ def _folder(path: str) -> str:
     return str(Path(path).parent)
 
 
+def find_unreadable_camera_files(
+    session_df: pd.DataFrame,
+) -> list[tuple[pd.DataFrame, str]]:
+    """Find camera files whose settings header cannot be read, and what they time.
+
+    A ``.videoPositionTracking`` or ``.cameraHWSync`` file whose settings
+    header is unsupported, malformed or cut short (e.g. a truncated copy) has
+    no usable data, so it is not converted. A ``.cameraHWSync`` file holds the
+    frame times of its camera in its epoch (same epoch, tag and camera), so
+    that camera's video and position tracking files are not converted either.
+    A file that cannot be opened still raises, as do the later checks that a
+    file belongs to its camera.
+
+    Parameters
+    ----------
+    session_df : pd.DataFrame
+        The session's rows of the `get_file_info` table.
+
+    Returns
+    -------
+    list[tuple[pd.DataFrame, str]]
+        (rows of ``session_df`` not to convert, why) for each unreadable file,
+        then for the files each unreadable ``.cameraHWSync`` file times.
+
+    Raises
+    ------
+    OSError
+        If a camera file cannot be opened or read.
+    """
+    camera_files = session_df[
+        session_df.file_extension.isin([".videoPositionTracking", ".cameraHWSync"])
+    ]
+    unreadable = []
+    for row in camera_files.itertuples():
+        try:
+            read_trodes_settings(row.full_path)
+        except ValueError as err:  # includes UnicodeDecodeError
+            unreadable.append(
+                (
+                    session_df[session_df.full_path == row.full_path],
+                    "unreadable settings header: "
+                    + str(err).replace(row.full_path, Path(row.full_path).name),
+                )
+            )
+    unreadable_paths = {path for rows, _ in unreadable for path in rows.full_path}
+    untimed = []
+    for rows, _ in unreadable:
+        hw_sync = rows.iloc[0]
+        if hw_sync.file_extension != ".cameraHWSync":
+            continue
+        timed = session_df[
+            (session_df.epoch == hw_sync.epoch)
+            & (session_df.tag == hw_sync.tag)
+            & (session_df.tag_index == hw_sync.tag_index)
+            & session_df.file_extension.isin(EPOCH_VIDEO_EXTENSIONS)
+            & ~session_df.full_path.isin(unreadable_paths)
+        ]
+        if not timed.empty:
+            untimed.append(
+                (
+                    timed,
+                    f"no frame times: its {Path(hw_sync.full_path).name} is "
+                    "unreadable",
+                )
+            )
+    return unreadable + untimed
+
+
 def add_skipped_files(
     nwb_file: NWBFile, skipped_files: pd.DataFrame, reason: str
 ) -> None:
     """Record session files that were not converted, and warn.
 
     Writes ``processing/skipped_inputs/skipped_files``, a table with one row
-    per file (``file_name``, ``epoch``, ``reason``).
+    per file (``file_name``, ``epoch``, ``reason``). Later calls add rows.
 
     Parameters
     ----------
@@ -213,20 +282,23 @@ def add_skipped_files(
     """
     if skipped_files.empty:
         return
-    table = DynamicTable(
-        name="skipped_files",
-        description="Session files that were not converted, and why.",
-    )
-    table.add_column(name="file_name", description="Name of the file.")
-    table.add_column(name="epoch", description="Epoch number in the file name.")
-    table.add_column(name="reason", description="Why the file was not converted.")
+    if "skipped_inputs" in nwb_file.processing:
+        table = nwb_file.processing["skipped_inputs"]["skipped_files"]
+    else:
+        table = DynamicTable(
+            name="skipped_files",
+            description="Session files that were not converted, and why.",
+        )
+        table.add_column(name="file_name", description="Name of the file.")
+        table.add_column(name="epoch", description="Epoch number in the file name.")
+        table.add_column(name="reason", description="Why the file was not converted.")
+        nwb_file.create_processing_module(
+            name="skipped_inputs", description="Session files that were not converted"
+        ).add(table)
     for row in skipped_files.itertuples():
         table.add_row(
             file_name=Path(row.full_path).name, epoch=int(row.epoch), reason=reason
         )
-    nwb_file.create_processing_module(
-        name="skipped_inputs", description="Session files that were not converted"
-    ).add(table)
     logging.getLogger("convert").warning(
         f"Not converting these files ({reason}); they are listed in "
         "processing/skipped_inputs/skipped_files:\n"
@@ -501,6 +573,9 @@ def _create_nwb(
     # first, so a session with bad inputs fails before any .rec file is read
     skipped_files = find_video_only_epochs(session, session_df, all_files)
     session_df = session_df[~session_df.full_path.isin(skipped_files.full_path)]
+    unreadable_files = find_unreadable_camera_files(session_df)
+    not_converted = pd.concat([skipped_files, *(rows for rows, _ in unreadable_files)])
+    session_df = session_df[~session_df.full_path.isin(not_converted.full_path)]
     check_session_inputs(session, session_df)
 
     # create loggers
@@ -535,8 +610,8 @@ def _create_nwb(
     metadata, device_metadata = load_metadata(
         metadata_filepath, device_metadata_paths=device_metadata_paths
     )
-    if not skipped_files.empty:
-        skipped_names = {Path(path).name for path in skipped_files.full_path}
+    if not not_converted.empty:
+        skipped_names = {Path(path).name for path in not_converted.full_path}
         metadata["associated_video_files"] = [
             video
             for video in metadata["associated_video_files"]
@@ -564,6 +639,8 @@ def _create_nwb(
     add_tasks(nwb_file, metadata)
     add_associated_files(nwb_file, metadata)
     add_skipped_files(nwb_file, skipped_files, "epoch has no .rec file")
+    for rows, reason in unreadable_files:
+        add_skipped_files(nwb_file, rows, reason)
     add_header_device(nwb_file, rec_header)
     # empty when every listed video is in a skipped epoch
     if metadata["associated_video_files"]:

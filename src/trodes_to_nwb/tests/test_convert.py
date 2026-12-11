@@ -15,6 +15,7 @@ from trodes_to_nwb.convert import (
     check_file_timing,
     check_session_inputs,
     create_nwbs,
+    find_unreadable_camera_files,
     find_video_only_epochs,
     get_included_device_metadata_paths,
     setup_logger,
@@ -559,6 +560,110 @@ def test_create_nwbs_converts_session_whose_only_video_is_skipped(tmp_path):
         assert "video_files" not in nwbfile.processing
         skipped = nwbfile.processing["skipped_inputs"]["skipped_files"]
         assert set(skipped.file_name[:]) == EPOCH_2_CAMERA_FILES
+
+
+@pytest.fixture(scope="module")
+def full_sample_nwb(tmp_path_factory):
+    """The sample session converted with all of its files."""
+    tmp_path = tmp_path_factory.mktemp("full_sample")
+    (tmp_path / "out").mkdir()
+    _create_sample_nwbs(sample_session_dir(tmp_path), tmp_path / "out")
+    return tmp_path / "out" / "sample20230622.nwb"
+
+
+def _truncate_settings_header(path: Path) -> None:
+    """Replace a linked camera file by a copy cut off inside its settings
+    header, before ``<End settings>``, as a file cut short while copying."""
+    content = path.read_bytes()
+    path.unlink()
+    path.write_bytes(content[: content.index(b"<End settings>") - 10])
+
+
+@pytest.mark.parametrize(
+    ("truncated", "not_converted", "has_video_2"),
+    [
+        # tracking unreadable: no epoch-2 position; its video is still timed
+        (
+            "20230622_sample_02_a1.1.videoPositionTracking",
+            {"20230622_sample_02_a1.1.videoPositionTracking"},
+            True,
+        ),
+        # camera timestamps unreadable: epoch-2 video and position cannot be
+        # timed, so neither is converted
+        (
+            "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync",
+            EPOCH_2_CAMERA_FILES,
+            False,
+        ),
+    ],
+)
+def test_create_nwbs_skips_and_records_unreadable_camera_file(
+    tmp_path, full_sample_nwb, caplog, truncated, not_converted, has_video_2
+):
+    data_dir = sample_session_dir(tmp_path)
+    _truncate_settings_header(data_dir / truncated)
+    with caplog.at_level("WARNING", logger="convert"):
+        _create_sample_nwbs(data_dir, tmp_path)
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any(truncated in m and "truncated" in m for m in warnings)
+
+    with (
+        NWBHDF5IO(full_sample_nwb, "r") as full_io,
+        NWBHDF5IO(tmp_path / "sample20230622.nwb", "r") as io,
+    ):
+        full, nwbfile = full_io.read(), io.read()
+        skipped = nwbfile.processing["skipped_inputs"]["skipped_files"].to_dataframe()
+        assert set(skipped.file_name) == not_converted
+        assert set(skipped.epoch) == {2}
+        reasons = dict(zip(skipped.file_name, skipped.reason))
+        assert "truncated" in reasons[truncated]
+        for name in not_converted - {truncated}:
+            assert truncated in reasons[name]
+
+        # epoch-2 position is gone; everything else is as in the full session
+        full_position = full.processing["behavior"]["position"].spatial_series
+        position = nwbfile.processing["behavior"]["position"].spatial_series
+        assert set(position) == {n for n in full_position if n.endswith("series_1")}
+        assert len(position) > 0
+        for name, series in position.items():
+            np.testing.assert_array_equal(
+                series.timestamps[:], full_position[name].timestamps[:]
+            )
+            np.testing.assert_array_equal(series.data[:], full_position[name].data[:])
+        full_videos = full.processing["video_files"]["video"].time_series
+        videos = nwbfile.processing["video_files"]["video"].time_series
+        expected_videos = {"20230622_sample_01_a1.1.h264"} | (
+            {"20230622_sample_02_a1.1.h264"} if has_video_2 else set()
+        )
+        assert set(videos) == expected_videos
+        for name in expected_videos:
+            np.testing.assert_array_equal(
+                videos[name].timestamps[:], full_videos[name].timestamps[:]
+            )
+        # ephys and epochs are untouched
+        assert nwbfile.epochs.to_dataframe().tags.tolist() == [["01_a1"], ["02_a1"]]
+        assert (
+            nwbfile.acquisition["e-series"].data.shape
+            == full.acquisition["e-series"].data.shape
+        )
+
+
+def test_find_unreadable_camera_files_raises_for_file_that_cannot_be_opened(
+    tmp_path,
+):
+    """A permissions problem is for the user to fix, so it still raises."""
+    data_dir = sample_session_dir(tmp_path)
+    hw_sync = data_dir / "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync"
+    content = hw_sync.read_bytes()
+    hw_sync.unlink()
+    hw_sync.write_bytes(content)
+    hw_sync.chmod(0)
+    try:
+        with pytest.raises(PermissionError, match=hw_sync.name):
+            find_unreadable_camera_files(get_file_info(data_dir))
+    finally:
+        hw_sync.chmod(0o644)
 
 
 @pytest.mark.parametrize("layout", ["other_folder", "same_folder_with_camera"])
