@@ -115,11 +115,9 @@ EPOCH_VIDEO_EXTENSIONS = [".videoPositionTracking", ".cameraHWSync", ".h264", ".
 def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> None:
     """Raise if a session lacks an input that its files or metadata require.
 
-    Checks that every epoch with position or video files has a ``.rec`` file:
-    the epoch's interval, ephys, DIO and sample counts all come from its
-    ``.rec`` files, so without one its position and video would be written
-    with no epoch to belong to. This usually means the ``.rec`` file's name
-    has a different date or animal and was grouped into another session.
+    Checks that every epoch with position or video files has a ``.rec`` file,
+    which its interval and timing come from. A missing one usually has a
+    different date or animal in its name and was grouped into another session.
 
     If the session has exactly one metadata file, also checks that the files
     in its ``associated_files`` exist.
@@ -138,11 +136,10 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
     FileNotFoundError
         If an associated file is missing.
     """
-    data_df = session_df[session_df.file_extension != ".yml"]
-    rec_epochs = data_df.epoch[data_df.file_extension == ".rec"]
-    orphans = data_df[
-        data_df.file_extension.isin(EPOCH_VIDEO_EXTENSIONS)
-        & ~data_df.epoch.isin(rec_epochs)
+    rec_epochs = session_df.epoch[session_df.file_extension == ".rec"]
+    orphans = session_df[
+        session_df.file_extension.isin(EPOCH_VIDEO_EXTENSIONS)
+        & ~session_df.epoch.isin(rec_epochs)
     ]
     if len(orphans):
         raise ValueError(

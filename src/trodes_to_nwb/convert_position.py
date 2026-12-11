@@ -1016,12 +1016,10 @@ def add_position(
 
     # the metadata .yml row carries a placeholder epoch, not a recorded one
     for epoch in session_df.loc[session_df.file_extension != ".yml"].epoch.unique():
-        tracking_paths = session_df.loc[
-            np.logical_and(
-                session_df.epoch == epoch,
-                session_df.file_extension == ".videoPositionTracking",
-            )
-        ].full_path.to_list()
+        epoch_files = session_df[session_df.epoch == epoch]
+        tracking_paths = epoch_files.full_path[
+            epoch_files.file_extension == ".videoPositionTracking"
+        ].to_list()
         if not tracking_paths:
             # e.g. sleep epochs, or video tracked later with DLC
             logger.info(f"No .videoPositionTracking file for epoch {epoch}")
@@ -1029,25 +1027,18 @@ def add_position(
         position_tracking_filepath = tracking_paths[0]
         # find the matching hw timestamps filepath
         video_index = position_tracking_filepath.split(".")[-2]
-        video_hw_df = session_df.loc[
-            np.logical_and(
-                session_df.epoch == epoch,
-                session_df.file_extension == ".cameraHWSync",
-            )
-        ]
         hw_paths = [
             full_path
-            for full_path in video_hw_df.full_path
+            for full_path in epoch_files.full_path[
+                epoch_files.file_extension == ".cameraHWSync"
+            ]
             if full_path.split(".")[-3] == video_index
         ]
         if not hw_paths:
             raise FileNotFoundError(
                 f"No .cameraHWSync file matches {position_tracking_filepath}, so "
                 f"its position has no timestamps. Files for epoch {epoch}:\n"
-                + "\n".join(
-                    f"  {path}"
-                    for path in session_df.loc[session_df.epoch == epoch].full_path
-                )
+                + "\n".join(f"  {path}" for path in epoch_files.full_path)
             )
         position_timestamps_filepath = hw_paths[0]
 
@@ -1079,22 +1070,17 @@ def add_position(
         camera_id = epoch_to_camera_ids.loc[epoch].camera_id[0]
         meters_per_pixel = camera_id_to_meters_per_pixel[camera_id]
 
-        if position_tracking_filepath is not None:
-            for led_number, valid_keys in enumerate(LED_POS_NAMES):
-                key_set = [
-                    key for key in position_df.columns.tolist() if key in valid_keys
-                ]
-                if len(key_set) > 0:
-                    position.create_spatial_series(
-                        name=f"led_{led_number}_series_{epoch}",
-                        description=", ".join(["xloc", "yloc"]),
-                        data=np.asarray(position_df[key_set]),
-                        conversion=meters_per_pixel,
-                        reference_frame="Upper left corner of video frame",
-                        timestamps=np.asarray(position_df.index),
-                    )
-        else:
-            logger.warning(f"No position tracking data found for epoch {epoch}")
+        for led_number, valid_keys in enumerate(LED_POS_NAMES):
+            key_set = [key for key in position_df.columns.tolist() if key in valid_keys]
+            if len(key_set) > 0:
+                position.create_spatial_series(
+                    name=f"led_{led_number}_series_{epoch}",
+                    description=", ".join(["xloc", "yloc"]),
+                    data=np.asarray(position_df[key_set]),
+                    conversion=meters_per_pixel,
+                    reference_frame="Upper left corner of video frame",
+                    timestamps=np.asarray(position_df.index),
+                )
 
         # add the video frame index as a new processing module
         if "position_frame_index" not in nwb_file.processing:

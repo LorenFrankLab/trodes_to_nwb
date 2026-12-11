@@ -11,7 +11,7 @@ from trodes_to_nwb import convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import add_associated_video_files
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, sample_session_dir
 
 
 def test_initial_nwb_creation():
@@ -349,16 +349,13 @@ def test_add_associated_files():
 
 
 def test_associated_file_paths_are_relative_to_metadata(tmp_path, monkeypatch):
-    metadata_dir = tmp_path / "session"
-    metadata_dir.mkdir()
-    metadata_path = metadata_dir / "20230622_sample_metadata.yml"
-    shutil.copy(data_path / "20230622_sample_metadata.yml", metadata_path)
-    for name in ["associated1.txt", "associated2.txt"]:
-        shutil.copy(data_path / name, metadata_dir / name)
+    metadata_dir = sample_session_dir(tmp_path)
     # the working directory has no associated files
     monkeypatch.chdir(tmp_path)
 
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(
+        metadata_dir / "20230622_sample_metadata.yml", []
+    )
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     convert_yaml.add_associated_files(nwbfile, metadata)
     assert (

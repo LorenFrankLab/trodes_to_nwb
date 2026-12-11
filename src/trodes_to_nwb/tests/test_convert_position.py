@@ -203,24 +203,29 @@ def test_correct_timestamps_for_camera_to_mcu_lag():
     np.allclose(corrected_camera_systime, expected_corrected_camera_systime)
 
 
-def test_add_position(prior_position=False):
-    probe_metadata = [data_path / "tetrode_12.5.yml"]
-
-    # make session_df
+def _sample_position_inputs():
+    """Return the sample session's NWB file (with cameras), metadata and files."""
     path_df = get_file_info(data_path)
-    session_df = path_df[(path_df.animal == "sample")]
-
-    # get metadata
+    session_df = path_df[path_df.animal == "sample"]
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    probe_metadata = [data_path / "tetrode_12.5.yml"]
-    metadata, probe_metadata = convert_yaml.load_metadata(metadata_path, probe_metadata)
-    rec_file = session_df[
-        (session_df.epoch == 1) & (session_df.file_extension == ".rec")
-    ].full_path.to_list()[0]
-    rec_header = convert_rec_header.read_header(rec_file)
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    rec_file = data_path / "20230622_sample_01_a1.rec"
+    nwbfile = convert_yaml.initialize_nwb(
+        metadata, convert_rec_header.read_header(rec_file)
+    )
+    convert_yaml.add_cameras(nwbfile, metadata)
+    return nwbfile, metadata, session_df
 
-    # make nwb file
-    nwbfile = convert_yaml.initialize_nwb(metadata, rec_header)
+
+def _without_epoch_2(session_df, file_extension):
+    """Drop epoch 2's files with the given extension."""
+    return session_df[
+        ~((session_df.epoch == 2) & (session_df.file_extension == file_extension))
+    ]
+
+
+def test_add_position(prior_position=False):
+    nwbfile, metadata, session_df = _sample_position_inputs()
 
     # Optional test: add position data to nwbfile before running add_position
     if prior_position:
@@ -230,10 +235,7 @@ def test_add_position(prior_position=False):
         position = Position(name="position")
         nwbfile.processing["behavior"].add(position)
 
-    # run add_position and prerequisite functions
-    convert_yaml.add_cameras(nwbfile, metadata)
-
-    add_position(nwbfile, metadata, session_df, rec_header)
+    add_position(nwbfile, metadata, session_df)
 
     # Check that the objects were properly added
     assert "position" in nwbfile.processing["behavior"].data_interfaces
@@ -302,26 +304,11 @@ def test_add_position_preexisting():
     test_add_position(prior_position=True)
 
 
-def _sample_position_inputs():
-    metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
-    rec_file = data_path / "20230622_sample_01_a1.rec"
-    nwbfile = convert_yaml.initialize_nwb(
-        metadata, convert_rec_header.read_header(rec_file)
-    )
-    convert_yaml.add_cameras(nwbfile, metadata)
-    return nwbfile, metadata
-
-
 def test_add_position_skips_epoch_without_tracking(caplog):
     # epoch 2 lists camera 1 in the metadata but has no position tracking
     # file, as when video is tracked later with DLC
-    path_df = get_file_info(data_path)
-    session_df = path_df[
-        (path_df.animal == "sample")
-        & ~((path_df.epoch == 2) & (path_df.file_extension == ".videoPositionTracking"))
-    ]
-    nwbfile, metadata = _sample_position_inputs()
+    nwbfile, metadata, session_df = _sample_position_inputs()
+    session_df = _without_epoch_2(session_df, ".videoPositionTracking")
     with caplog.at_level("INFO", logger="convert"):
         add_position(nwbfile, metadata, session_df)
     assert "No .videoPositionTracking file for epoch 2" in caplog.text
@@ -331,12 +318,8 @@ def test_add_position_skips_epoch_without_tracking(caplog):
 
 
 def test_add_position_raises_when_tracking_has_no_hw_sync():
-    path_df = get_file_info(data_path)
-    session_df = path_df[
-        (path_df.animal == "sample")
-        & ~((path_df.epoch == 2) & (path_df.file_extension == ".cameraHWSync"))
-    ]
-    nwbfile, metadata = _sample_position_inputs()
+    nwbfile, metadata, session_df = _sample_position_inputs()
+    session_df = _without_epoch_2(session_df, ".cameraHWSync")
     with pytest.raises(FileNotFoundError, match="No .cameraHWSync file matches"):
         add_position(nwbfile, metadata, session_df)
 
@@ -344,12 +327,10 @@ def test_add_position_raises_when_tracking_has_no_hw_sync():
 def test_add_position_ignores_metadata_row_epoch(caplog):
     # a session whose first epoch is 2: the metadata .yml row still gets
     # epoch 1 from the file scanner, but epoch 1 has no recorded files
-    path_df = get_file_info(data_path)
-    session_df = path_df[
-        (path_df.animal == "sample")
-        & ((path_df.epoch == 2) | (path_df.file_extension == ".yml"))
+    nwbfile, metadata, session_df = _sample_position_inputs()
+    session_df = session_df[
+        (session_df.epoch == 2) | (session_df.file_extension == ".yml")
     ]
-    nwbfile, metadata = _sample_position_inputs()
     with caplog.at_level("INFO"):
         add_position(nwbfile, metadata, session_df)
     assert not [r for r in caplog.records if "epoch 1" in r.getMessage()]
