@@ -32,19 +32,28 @@ def two_sessions(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("n_workers", [1, 2])
-def test_create_nwbs_refuses_existing_output_before_converting(
-    tmp_path, two_sessions, n_workers
-):
+def test_create_nwbs_existing_output_fails_only_that_session(tmp_path, monkeypatch):
     existing = tmp_path / "rat20230101.nwb"
     existing.write_text("")
+    file_info = session_file_info([20230101, 20230102])
+    monkeypatch.setattr(convert, "get_file_info", lambda path: file_info)
 
-    with pytest.raises(FileExistsError, match="overwrite=True") as excinfo:
-        create_nwbs(path=tmp_path, output_dir=str(tmp_path), n_workers=n_workers)
+    def conversion_started(*args, **kwargs):
+        raise RuntimeError("conversion started")
+
+    monkeypatch.setattr(convert, "check_file_timing", conversion_started)
+
+    with pytest.raises(RuntimeError, match="2 of 2 session") as excinfo:
+        create_nwbs(path=tmp_path, output_dir=str(tmp_path))
 
     message = str(excinfo.value)
-    assert str(existing) in message
-    assert "rat20230102.nwb" not in message  # only existing files are listed
+    # the session with an output is refused before any conversion work ...
+    assert (
+        f"(20230101, 'rat'): FileExistsError: Output file already exists: {existing}"
+        in message
+    )
+    # ... and does not stop the next session from converting
+    assert "(20230102, 'rat'): RuntimeError: conversion started" in message
     assert existing.read_text() == ""  # untouched
 
 
@@ -163,7 +172,7 @@ def test_failed_write_leaves_no_output_and_rerun_succeeds(tmp_path, mocker):
 
 @pytest.mark.parametrize("overwrite", [False, True])
 def test_output_created_by_another_job_mid_conversion(tmp_path, mocker, overwrite):
-    # The up-front existence check passes, then another job writes the same output
+    # The session's existence check passes, then another job writes the same output
     # while this one is still converting.
     output_path = tmp_path / _SAMPLE_OUTPUT
     real_add_position = convert.add_position
@@ -200,8 +209,7 @@ def test_create_nwbs_checks_output_dir_before_scanning_input(tmp_path, monkeypat
 
 
 def test_create_nwb_refuses_existing_output_before_converting(tmp_path, monkeypatch):
-    # In a serial batch a session starts long after create_nwbs' up-front check;
-    # an output that appeared meanwhile is refused before any conversion work.
+    # An existing output is refused before any of the session's conversion work.
     (tmp_path / "rat20230101.nwb").write_text("")
     monkeypatch.setattr(
         convert, "check_file_timing", lambda *a, **k: pytest.fail("conversion started")

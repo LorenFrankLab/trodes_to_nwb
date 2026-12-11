@@ -244,17 +244,15 @@ def create_nwbs(
     PermissionError
         If ``output_dir`` cannot be created or written to. Checked before any
         session is converted.
-    FileExistsError
-        If any session's output ``.nwb`` file already exists and ``overwrite``
-        is False. Checked before any session is converted; lists every
-        existing file.
     RuntimeError
         If any session fails to convert. Successful sessions are still written;
         the error summarizes every failed session (it does not abort on the
-        first failure). A failed session leaves no ``.nwb`` file behind. If a
-        session's output file is created by someone else while it converts and
-        ``overwrite`` is False, that session fails with a chained
-        ``FileExistsError`` instead of replacing the file.
+        first failure). A failed session leaves no ``.nwb`` file behind. If
+        ``overwrite`` is False, a session whose output ``.nwb`` file already
+        exists fails with ``FileExistsError`` before any of its conversion
+        work, and so does one whose output is created by someone else while it
+        converts; the existing file is kept and the other sessions still
+        convert.
 
     Notes
     -----
@@ -299,17 +297,6 @@ def create_nwbs(
 
     sessions = list(file_info.groupby(["date", "animal"]))
 
-    if not overwrite:
-        existing = [
-            output_path
-            for session, _ in sessions
-            if (output_path := _output_path(output_dir, session)).exists()
-        ]
-        if existing:
-            raise FileExistsError(
-                "Output file(s) already exist; pass overwrite=True to create_nwbs "
-                "to replace them:\n" + "\n".join(f"  - {p}" for p in existing)
-            )
     session_kwargs = dict(
         header_reconfig_path=header_reconfig_path,
         device_metadata_paths=device_metadata_paths,
@@ -433,8 +420,8 @@ def _create_nwb(
     # create loggers
     logger = setup_logger("convert", f"{_session_stem(session)}_convert.log")
 
-    # In a serial batch this session may start hours after create_nwbs checked
-    # its output; check again before converting, not only after writing.
+    # Before any conversion work; _write_nwb checks again in case another job
+    # creates the file while this session converts.
     output_path = _output_path(output_dir, session)
     if not overwrite and output_path.exists():
         raise FileExistsError(
