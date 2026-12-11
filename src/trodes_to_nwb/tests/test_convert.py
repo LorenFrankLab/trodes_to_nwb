@@ -582,14 +582,18 @@ def test_find_video_only_epochs_ignores_recordings_of_other_sessions(tmp_path, l
 
 
 def test_create_nwbs_raises_for_session_without_rec(tmp_path):
-    # a session of camera files only has nothing to convert
+    # a session of camera files only has nothing to convert. The date prints as
+    # np.int64(20230623) with some pandas versions (CI) until #191 lands.
     data_dir = sample_session_dir(tmp_path)
     (data_dir / "20230623_sample_01_a1.1.h264").symlink_to(
         (data_dir / "20230622_sample_01_a1.1.h264").resolve()
     )
     with (
         _no_rec_reads(),
-        pytest.raises(ValueError, match=r"Session \(20230623, 'sample'\) has no \.rec"),
+        pytest.raises(
+            ValueError,
+            match=r"Session \((np\.int64\()?20230623\)?, 'sample'\) has no \.rec",
+        ),
     ):
         _create_sample_nwbs(data_dir, tmp_path, query_expression="date == 20230623")
 
