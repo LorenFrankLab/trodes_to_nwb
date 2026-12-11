@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import yaml
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
@@ -14,6 +15,7 @@ from trodes_to_nwb.convert import (
     check_file_timing,
     check_session_inputs,
     create_nwbs,
+    find_video_only_epochs,
     get_included_device_metadata_paths,
     setup_logger,
 )
@@ -459,9 +461,137 @@ def test_create_nwbs_raises_for_misdated_rec(tmp_path):
         tmp_path,
         rename={"20230622_sample_02_a1.rec": "20230623_sample_02_a1.rec"},
     )
-    with pytest.raises(ValueError, match=r"epoch\(s\) \[2\] have position or video"):
+    with (
+        _no_rec_reads(),
+        pytest.raises(
+            ValueError,
+            match=r"(?s)epoch\(s\) \[2\] have position or video.*"
+            r"20230623_sample_02_a1\.rec",
+        ),
+    ):
         _create_sample_nwbs(data_dir, tmp_path)
     assert not list(tmp_path.glob("*.nwb"))
+
+
+def _video_only_epoch_2_dir(tmp_path):
+    """The sample session without its epoch-2 .rec: epoch 2 keeps only its
+    camera files, as when a camera runs without the .rec. Epoch 2's
+    optogenetics entry is removed from the metadata."""
+    data_dir = sample_session_dir(tmp_path)
+    (data_dir / "20230622_sample_02_a1.rec").unlink()
+    metadata_path = data_dir / "20230622_sample_metadata.yml"
+    metadata = yaml.safe_load(metadata_path.read_text())
+    metadata["fs_gui_yamls"] = [
+        entry for entry in metadata["fs_gui_yamls"] if 2 not in entry["epochs"]
+    ]
+    metadata_path.write_text(yaml.safe_dump(metadata))
+    return data_dir
+
+
+EPOCH_2_CAMERA_FILES = {
+    "20230622_sample_02_a1.1.h264",
+    "20230622_sample_02_a1.1.videoPositionTracking",
+    "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync",
+}
+
+
+def test_create_nwbs_skips_video_only_epoch(tmp_path, caplog):
+    full_out, skip_out = tmp_path / "full_out", tmp_path / "skip_out"
+    for folder in ["full", "skip", "full_out", "skip_out"]:
+        (tmp_path / folder).mkdir()
+    _create_sample_nwbs(sample_session_dir(tmp_path / "full"), full_out)
+    with caplog.at_level("WARNING", logger="convert"):
+        _create_sample_nwbs(_video_only_epoch_2_dir(tmp_path / "skip"), skip_out)
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    skip_warnings = [m for m in warnings if "no .rec file" in m]
+    assert len(skip_warnings) == 1
+    assert all(name in skip_warnings[0] for name in EPOCH_2_CAMERA_FILES)
+
+    with (
+        NWBHDF5IO(full_out / "sample20230622.nwb", "r") as full_io,
+        NWBHDF5IO(skip_out / "sample20230622.nwb", "r") as skip_io,
+    ):
+        full, skip = full_io.read(), skip_io.read()
+        skipped = skip.processing["skipped_inputs"]["skipped_files"].to_dataframe()
+        assert set(skipped.file_name) == EPOCH_2_CAMERA_FILES
+        assert set(skipped.epoch) == {2}
+        assert set(skipped.reason) == {"epoch has no .rec file"}
+        assert "skipped_inputs" not in full.processing
+
+        assert skip.epochs.to_dataframe().tags.tolist() == [["01_a1"]]
+
+        # epoch 1 is converted exactly as in the full session
+        full_videos = full.processing["video_files"]["video"].time_series
+        skip_videos = skip.processing["video_files"]["video"].time_series
+        assert set(skip_videos) == {"20230622_sample_01_a1.1.h264"}
+        np.testing.assert_array_equal(
+            skip_videos["20230622_sample_01_a1.1.h264"].timestamps[:],
+            full_videos["20230622_sample_01_a1.1.h264"].timestamps[:],
+        )
+        full_position = full.processing["behavior"]["position"].spatial_series
+        skip_position = skip.processing["behavior"]["position"].spatial_series
+        assert set(skip_position) == {
+            name for name in full_position if name.endswith("series_1")
+        }
+        assert len(skip_position) > 0
+        for name, series in skip_position.items():
+            np.testing.assert_array_equal(
+                series.timestamps[:], full_position[name].timestamps[:]
+            )
+            np.testing.assert_array_equal(series.data[:], full_position[name].data[:])
+
+
+def test_create_nwbs_converts_session_whose_only_video_is_skipped(tmp_path):
+    # the metadata lists only the video of the video-only epoch
+    data_dir = _video_only_epoch_2_dir(tmp_path)
+    metadata_path = data_dir / "20230622_sample_metadata.yml"
+    metadata = yaml.safe_load(metadata_path.read_text())
+    metadata["associated_video_files"] = [
+        video
+        for video in metadata["associated_video_files"]
+        if video["name"] == "20230622_sample_02_a1.1.h264"
+    ]
+    metadata_path.write_text(yaml.safe_dump(metadata))
+    _create_sample_nwbs(data_dir, tmp_path)
+    with NWBHDF5IO(tmp_path / "sample20230622.nwb", "r") as io:
+        nwbfile = io.read()
+        assert "video_files" not in nwbfile.processing
+        skipped = nwbfile.processing["skipped_inputs"]["skipped_files"]
+        assert set(skipped.file_name[:]) == EPOCH_2_CAMERA_FILES
+
+
+@pytest.mark.parametrize("layout", ["other_folder", "same_folder_with_camera"])
+def test_find_video_only_epochs_ignores_recordings_of_other_sessions(tmp_path, layout):
+    # another day's recording with the same epoch and tag is not a misdated
+    # .rec: it is in another folder, or has its own camera files
+    data_dir = _video_only_epoch_2_dir(tmp_path)
+    other_dir = data_dir / "other_day" if layout == "other_folder" else data_dir
+    other_dir.mkdir(exist_ok=True)
+    (other_dir / "20230623_sample_02_a1.rec").symlink_to(
+        (data_dir / "20230622_sample_01_a1.rec").resolve()
+    )
+    if layout == "same_folder_with_camera":
+        (other_dir / "20230623_sample_02_a1.1.h264").symlink_to(
+            (data_dir / "20230622_sample_01_a1.1.h264").resolve()
+        )
+    all_files = get_file_info(data_dir)
+    session_df = all_files[all_files.date == 20230622]
+    skipped = find_video_only_epochs((20230622, "sample"), session_df, all_files)
+    assert {Path(path).name for path in skipped.full_path} == EPOCH_2_CAMERA_FILES
+
+
+def test_create_nwbs_raises_for_session_without_rec(tmp_path):
+    # a session of camera files only has nothing to convert
+    data_dir = sample_session_dir(tmp_path)
+    (data_dir / "20230623_sample_01_a1.1.h264").symlink_to(
+        (data_dir / "20230622_sample_01_a1.1.h264").resolve()
+    )
+    with (
+        _no_rec_reads(),
+        pytest.raises(ValueError, match=r"Session \(20230623, 'sample'\) has no \.rec"),
+    ):
+        _create_sample_nwbs(data_dir, tmp_path, query_expression="date == 20230623")
 
 
 def test_create_nwbs_raises_for_missing_associated_file(tmp_path):
