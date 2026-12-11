@@ -68,12 +68,17 @@ Log Line Formats:
         with one warning per log; if more than half of a log's lines are
         dropped, the log is unreadable and `StateScriptLogProcessor` raises.
 
+    ``dropped_fragment`` : The first line after the comments and controller
+        messages at the top of the log, if it is only integers separated by
+        spaces and matches no format: a record whose timestamp was cut off when
+        logging began (e.g. `` 0 8``). Dropped with a warning.
+
     ``unknown`` : Any other line, e.g. one whose first field is not a
         non-negative integer timestamp (``12.5 UP 2``, ``garbage``), a timestamp
         alone, or a timestamp followed by an integer that is not exactly two
         integers (``200 1 2 3``). `StateScriptLogProcessor` raises a ValueError
         naming the file and line for these, except where they are dropped as
-        ``dropped_invalid``.
+        ``dropped_invalid`` or ``dropped_fragment``.
 
 Component Definitions:
     - ``<timestamp_int>``: non-negative integer (ASCII digits only); milliseconds on the
@@ -144,6 +149,9 @@ _CONTROLLER_MESSAGE_RE = re.compile(
 )
 # Control characters other than tab: never part of a line StateScript writes.
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+# A record whose timestamp was cut off: only integers separated by spaces
+# (` 0 8`, `0`), as the first line of a log that started logging mid-record.
+_CUT_OFF_RECORD_RE = re.compile(r"[0-9]+( +[0-9]+)*")
 # Line terminators. Only these split lines (str.splitlines would also split at
 # form feeds and other control characters inside garbage).
 _LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
@@ -449,7 +457,7 @@ class StateScriptLogProcessor:
         ValueError
             If more than half of the lines are not valid UTF-8 or contain
             control characters, or if a line matches none of the known formats
-            (see the module docstring), naming
+            (see the module docstring; except a cut-off first record), naming
             the source and the line number, or if the log time decreases by
             more than `_MAX_TIME_STEP_MS` (see `_check_time_sequence`).
 
@@ -457,7 +465,10 @@ class StateScriptLogProcessor:
         -----
         Lines that are not valid UTF-8, and lines that contain control
         characters and match no format, are typed 'dropped_invalid' and named
-        in one warning.
+        in one warning. If the first line after the comments and controller
+        messages at the top matches no format and is only integers separated
+        by spaces, it is a record whose timestamp was cut off when logging
+        began: it is typed 'dropped_fragment' and named in a warning.
         """
         lines = _LINE_BREAK_RE.split(self.log_content)
         if lines and not lines[-1]:
@@ -489,6 +500,27 @@ class StateScriptLogProcessor:
                 f"lines {[event['line_num'] for event in invalid[:20]]}"
                 f"{' ...' if len(invalid) > 20 else ''}."
             )
+        first_record = next(
+            (
+                event
+                for event in raw_events
+                if event["type"]
+                not in ("comment_or_empty", "controller_message", "dropped_invalid")
+            ),
+            None,
+        )
+        if (
+            first_record is not None
+            and first_record["type"] == "unknown"
+            and _CUT_OFF_RECORD_RE.fullmatch(first_record["raw_line"])
+        ):
+            logger.warning(
+                f"StateScript log ({self.source_description}), line "
+                f"{first_record['line_num']}: dropping the first record "
+                f"{first_record['raw_line']!r}, whose start was cut off when "
+                "logging began."
+            )
+            first_record["type"] = "dropped_fragment"
         for event in raw_events:
             if event["type"] == "unknown":
                 raise ValueError(
@@ -572,8 +604,8 @@ class StateScriptLogProcessor:
         ----------
         exclude_non_events : bool, optional
             If True (default), lines that are not events ('comment_or_empty',
-            'controller_message', 'dropped_outlier', 'dropped_invalid') are
-            excluded from the
+            'controller_message', 'dropped_outlier', 'dropped_invalid',
+            'dropped_fragment') are excluded from the
             DataFrame. If False, all entries from `raw_events` are included
             (useful for debugging parsing).
         max_DIOs : int, optional
@@ -611,6 +643,7 @@ class StateScriptLogProcessor:
                 "controller_message",
                 "dropped_outlier",
                 "dropped_invalid",
+                "dropped_fragment",
             )
             if exclude_non_events
             else ()

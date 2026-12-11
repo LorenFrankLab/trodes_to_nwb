@@ -530,11 +530,42 @@ def test_from_file_drops_incomplete_final_line(tmp_path, caplog, cut_line):
     assert repr(cut_line) in caplog.text
 
 
-def test_from_file_complete_line_without_timestamp_raises(tmp_path):
-    """A complete (terminated) line without a timestamp is not a truncation."""
+@pytest.mark.parametrize("fragment", [" 0 8", "0", " 8"])
+def test_cut_off_first_record_is_dropped(tmp_path, caplog, fragment):
+    """The first record after the script echo, cut off when logging began (no
+    timestamp), is dropped with a warning naming the file, line and text."""
+    import logging
+
     log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
-    log.write_bytes(b"# script\n 0 8\n100 1 0\n")
+    log.write_bytes(
+        b"#callback portin[8] down\r\n#end;\r\n#\r\n"
+        + fragment.encode()
+        + b"\r\n2639217 0 0\r\n2639220 0 8\r\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        df = StateScriptLogProcessor.from_file(log).get_events_dataframe()
+    assert df["trodes_timestamp"].tolist() == [2639217, 2639220]
+    assert str(log) in caplog.text
+    assert "line 4" in caplog.text
+    assert repr(fragment.strip()) in caplog.text
+
+
+@pytest.mark.parametrize("bad_line", ["garbage line here", "12.5 UP 2"])
+def test_malformed_first_record_raises(tmp_path, bad_line):
+    """Only a first record of bare integers is taken as cut off; any other
+    malformed first line raises."""
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_text(f"# script\n{bad_line}\n100 1 0\n")
     with pytest.raises(ValueError, match="line 2"):
+        StateScriptLogProcessor.from_file(log).get_events_dataframe()
+
+
+def test_line_without_timestamp_after_first_record_raises(tmp_path):
+    """A complete line without a timestamp after the first record is neither a
+    truncation nor a cut-off start: it raises."""
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_bytes(b"# script\n100 1 0\n 0 8\n200 1 0\n")
+    with pytest.raises(ValueError, match="line 3"):
         StateScriptLogProcessor.from_file(log).get_events_dataframe()
 
 
