@@ -82,11 +82,18 @@ def _rec_clock(rec_filepaths: list[str]) -> RecClock:
     sample_count = np.concatenate(
         [io.get_analogsignal_timestamps(0, None) for io in neo_io]
     )
-    if all(io.sysClock_byte for io in neo_io):
-        return RecClock(neo_io, sample_count)
-    # without SysClock, the converter's timestamps (RecFileDataChunkIterator)
+    # the converter's timestamps (RecFileDataChunkIterator): SysClock regressed
+    # on the Trodes counter per file, or without SysClock the counter at the
+    # header sampling rate; this reads SysClock of every packet too
     rec_timestamps = np.concatenate(
-        [io.get_systime_from_trodes_timestamps(0, None) for io in neo_io]
+        [
+            (
+                io.get_regressed_systime(0, None)
+                if io.sysClock_byte
+                else io.get_systime_from_trodes_timestamps(0, None)
+            )
+            for io in neo_io
+        ]
     )
     return RecClock(neo_io, sample_count, rec_timestamps)
 
