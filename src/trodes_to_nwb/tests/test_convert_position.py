@@ -19,6 +19,7 @@ from trodes_to_nwb.convert_position import (
     CameraTiming,
     RecClock,
     _get_camera_timing,
+    _untimed_runs,
     add_camera_timing_fallback_intervals,
     add_associated_video_files,
     add_position,
@@ -1562,6 +1563,34 @@ def test_ptp_camera_restart_after_rec_stops(caplog):
     assert "300 frames keep their camera clock times unchecked" in warnings[0]
 
 
+def test_ptp_camera_restart_after_rec_stops_clock_behind_raises():
+    """As above, but the restarted camera's clock comes back 120 s behind: its
+    unchecked frames would go backwards from the checked ones. This raises,
+    naming the frames, instead of writing times that go backwards."""
+    packet_ticks = np.arange(0, 60 * FS, PACKET_TICKS)
+    sample_count = (packet_ticks + 1000).astype(np.uint32)
+    rec_clock = _fake_rec_clock({"a.rec": (sample_count, T0 + packet_ticks / FS)})
+    frame_s = FRAME_TICKS / FS
+    truth = T0 + np.concatenate(
+        (1 + np.arange(1470) * frame_s, 70 + np.arange(300) * frame_s)
+    )
+    arrival_ticks = np.ceil((truth - T0 + CAMERA_LAG_S) * FS / PACKET_TICKS)
+    pos = np.minimum(arrival_ticks * PACKET_TICKS, packet_ticks[-1]) + 1000
+    frame_count = np.concatenate((np.arange(1, 1471), np.arange(1, 301)))
+    hw_s = truth.copy()
+    hw_s[1470:] -= 120
+    with pytest.raises(
+        ValueError,
+        match=r"a.cameraHWSync: the camera clock goes backwards where it cannot "
+        r"be checked .* at 1 frame\(s\), first from frame 1469 to 1470 ",
+    ):
+        _check_camera(
+            _camera_frames(hw_s, pos.astype(np.uint32), frame_count),
+            rec_clock,
+            slice(0, len(sample_count)),
+        )
+
+
 def test_ptp_no_timing_pause_raises(ptp_session, tmp_path):
     session_df, metadata, _ = ptp_session
     nwbfile, rec_clock = _ptp_nwbfile(ptp_session)
@@ -1893,6 +1922,46 @@ def test_ptp_split_epoch_counter_restart_ambiguous_raises():
             offset_window=WINDOW,
             camera_data=_camera_frames(hw_s, pos),
         )
+
+
+@pytest.mark.parametrize(
+    "camera_name",
+    ["a.1.videoTimeStamps.cameraHWSync", "z.1.videoTimeStamps.cameraHWSync"],
+)
+def test_ptp_split_epoch_counter_wrap_at_file_boundary(camera_name):
+    """An epoch in two .rec files whose counter wraps exactly at the boundary
+    (a.rec ends at 2**32 - 1, b.rec goes on from 0): one run, not a restart,
+    so a camera across both files is checked and found on PTP time, whatever
+    it is named after."""
+    n = 100 * FS
+    start = 2**32 - n
+    rec_clock = _fake_rec_clock(
+        {
+            "a.rec": (
+                (np.arange(n, dtype=np.int64) + start).astype(np.uint32),
+                T0 + np.arange(n) / FS,
+            ),
+            "b.rec": (np.arange(n, dtype=np.uint32), T0 + 100 + np.arange(n) / FS),
+        }
+    )
+    epoch_slice = rec_clock.epoch_slice(["a.rec", "b.rec"])
+    assert [files for _, files in rec_clock.counter_runs(epoch_slice)] == [
+        ["a.rec", "b.rec"]
+    ]
+    host_ticks = np.arange(1000, 2 * n - 1000, 1000)
+    hw_s = T0 + host_ticks / FS - 0.05
+    timing = _get_camera_timing(
+        camera_name,
+        rec_clock=rec_clock,
+        epoch_slice=epoch_slice,
+        offset_window=WINDOW,
+        camera_data=_camera_frames(
+            hw_s, ((host_ticks + start) % 2**32).astype(np.uint32)
+        ),
+    )
+    assert timing.action == "none"
+    assert timing.fallback_runs.empty
+    np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
 
 
 def test_ptp_counter_restart_within_rec_file(caplog):
@@ -2629,3 +2698,29 @@ def test_report_camera_timing(caplog):
     assert whole_line in str(error.value)
     assert "on_ptp_mismatch='fallback'" in str(error.value)
     assert "disable_ptp=True" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "epoch_span, expected",
+    [
+        # timed frames inside the epoch: runs at the ends reach its packets
+        ((4.0, 7.0), [(4.0, 5.0), (5.0, 6.0), (6.0, 7.0)]),
+        # camera running before and after the .rec: the end runs stop at the
+        # timed frames, never before they start
+        ((5.5, 5.8), [(5.0, 5.0), (5.0, 6.0), (6.0, 6.0)]),
+        # no .rec file
+        ((np.nan, np.nan), [(np.nan, 5.0), (5.0, 6.0), (6.0, np.nan)]),
+    ],
+)
+def test_untimed_runs_rows(epoch_span, expected):
+    frame_timestamps = np.array([np.nan, np.nan, 5.0, np.nan, 6.0, np.nan])
+    runs = _untimed_runs(
+        frame_timestamps,
+        np.isnan(frame_timestamps),
+        reason="clock_1970",
+        epoch_span=epoch_span,
+    )
+    assert list(zip(runs.start_frame, runs.stop_frame)) == [(0, 1), (3, 3), (5, 5)]
+    np.testing.assert_array_equal(
+        np.column_stack((runs.start_time, runs.stop_time)), expected
+    )

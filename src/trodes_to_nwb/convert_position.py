@@ -1133,7 +1133,8 @@ class RecClock:
 
         The counter restarts where it decreases between the last packet of
         one .rec file and the first of the next (the recording was stopped
-        and started again).
+        and started again), by less than half the counter period (more is a
+        wrap).
 
         Parameters
         ----------
@@ -1152,8 +1153,10 @@ class RecClock:
         runs = []
         for i in io_ind:
             start, stop = int(self._io_start[i]), int(self._io_start[i + 1])
-            is_restart = start > epoch_slice.start and (
-                self.sample_count[start] < self.sample_count[start - 1]
+            # a decrease by more than half the counter period is a wrap
+            step = int(self.sample_count[start]) - int(self.sample_count[start - 1])
+            is_restart = (
+                start > epoch_slice.start and -TRODES_COUNTER_PERIOD // 2 < step < 0
             )
             if not runs or is_restart:
                 runs.append([start, stop, []])
@@ -1940,8 +1943,9 @@ def _untimed_runs(
 
     Frames are in time order, so a run of untimed frames lies between the
     timed frames around it: its row spans from the time of the timed frame
-    before it (or the epoch's first .rec packet) to that of the timed frame
-    after it (or the epoch's last .rec packet).
+    before it (or the epoch's first .rec packet, if earlier than the timed
+    frame after it) to that of the timed frame after it (or the epoch's last
+    .rec packet, if later than the timed frame before it).
 
     Parameters
     ----------
@@ -1963,14 +1967,18 @@ def _untimed_runs(
     run_first = np.flatnonzero(edges == 1)
     run_last = np.flatnonzero(edges == -1) - 1
     padded = np.concatenate(([epoch_span[0]], frame_timestamps, [epoch_span[1]]))
+    # the frame before the run (padded index run_first) and after it
+    # (padded index run_last + 2)
+    before, after = padded[run_first], padded[run_last + 2]
+    # a camera running before or after the .rec can have timed frames outside
+    # the epoch's packets: a run at the file's start or end then ends at them
+    is_first, is_last = run_first == 0, run_last == len(is_untimed) - 1
     return pd.DataFrame(
         {
             "start_frame": run_first,
             "stop_frame": run_last,
-            # the frame before the run (padded index run_first)
-            "start_time": padded[run_first],
-            # the frame after it (padded index run_last + 2)
-            "stop_time": padded[run_last + 2],
+            "start_time": np.where(is_first, np.minimum(before, after), before),
+            "stop_time": np.where(is_last, np.maximum(before, after), after),
             "reason": reason,
             "method": "untimed",
             "latency": np.nan,
@@ -2197,7 +2205,8 @@ def _get_ptp_frame_timestamps(
     ------
     ValueError
         If the frame times would not increase where frames timed from the
-        .rec clock meet other frames.
+        .rec clock, or frames whose camera clock is kept unchecked, meet
+        other frames.
     """
     logger = logging.getLogger("convert")
     name = Path(camera_filepath).name
@@ -2227,16 +2236,23 @@ def _get_ptp_frame_timestamps(
     frame_timestamps[is_untimed] = np.nan
 
     timed = np.flatnonzero(~is_untimed)
+    is_not_checked = (is_fallback | is_kept_unchecked)[timed]
     is_backwards = (np.diff(frame_timestamps[timed]) <= 0) & (
-        is_fallback[timed][:-1] | is_fallback[timed][1:]
+        is_not_checked[:-1] | is_not_checked[1:]
     )
     if is_backwards.any():
         i, j = timed[np.flatnonzero(is_backwards)[0] + np.array([0, 1])]
+        cause = (
+            "timing the frames whose camera clock is not on PTP time from the "
+            ".rec clock makes the frame times go backwards"
+            if is_fallback[[i, j]].any()
+            else "the camera clock goes backwards where it cannot be checked "
+            "against the .rec (no arrival time, e.g. the camera restarted "
+            "outside the .rec with a wrong clock)"
+        )
         raise ValueError(
-            f"{name}: timing the frames whose camera clock is not on PTP time "
-            f"from the .rec clock makes the frame times go backwards at "
-            f"{int(is_backwards.sum())} frame(s), first from frame "
-            f"{i} to {j} "
+            f"{name}: {cause} at {int(is_backwards.sum())} frame(s), first from "
+            f"frame {i} to {j} "
             f"({frame_timestamps[i]:.3f} s then {frame_timestamps[j]:.3f} s). "
             f"{UNEXPECTED_CAMERA_TIMING}"
         )
