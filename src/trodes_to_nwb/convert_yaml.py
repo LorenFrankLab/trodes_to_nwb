@@ -248,8 +248,7 @@ def add_electrode_groups(
     from the ``ntrode_electrode_group_channel_map`` entry whose ``map``
     contains that probe electrode; ``bad_channels`` are keys of that ``map``.
     ``ref_elect_id`` is the electrodes-table id of that ntrode's reference
-    electrode as configured in Trodes (the .rec data itself is unreferenced),
-    or -1 if referencing was off or no reference is set.
+    electrode, or -1 (see ``make_ref_electrode_map``).
 
     Parameters
     ----------
@@ -262,9 +261,8 @@ def add_electrode_groups(
     hw_channel_map: dict
         A dictionary of dictionaries mapping {nwb_group_id->{nwb_electrode_id->hwChan}}
     ref_electrode_map : dict
-        {ntrode_id (str) -> (ref nwb_group_id, ref probe electrode id)}, with
-        (-1, -1) if referencing was off or no reference is set; see
-        ``make_ref_electrode_map``
+        {ntrode_id (str) -> (ref nwb_group_id, ref probe electrode id) or
+        (-1, -1)}, from ``make_ref_electrode_map``
     metadata_path : str or Path, optional
         path of the metadata file, named in error messages
 
@@ -278,7 +276,6 @@ def add_electrode_groups(
 
     electrode_rows = []  # non-default electrode data, added to the table at the end
     electrode_keys = []  # (electrode group id, probe electrode id) of each row
-    electrode_ntrode_ids = []  # ntrode id of each row
     # loop through the electrode groups
     for egroup_metadata in metadata["electrode_groups"]:
         electrode_to_ntrode = _map_electrodes_to_ntrodes(
@@ -359,7 +356,6 @@ def add_electrode_groups(
                     )
                 ntrode_id, is_bad_channel = electrode_to_ntrode[electrode_key]
                 electrode_keys.append((str(egroup_metadata["id"]), electrode_key))
-                electrode_ntrode_ids.append(ntrode_id)
                 electrode_rows.append(
                     {
                         "hwChan": hw_channel_map[egroup_metadata["id"]][electrode_key],
@@ -381,8 +377,8 @@ def add_electrode_groups(
     # id of the reference of the electrode's own ntrode (-1: no reference)
     # (done separately because the reference may be a later row)
     table_id = dict(zip(electrode_keys, nwbfile.electrodes.id[:], strict=True))
-    ref_electrode_id = []
-    for ntrode_id in electrode_ntrode_ids:
+    ntrode_ref_id = {}  # {ntrode_id -> electrodes-table id of its reference}
+    for ntrode_id in dict.fromkeys(row["ntrode_id"] for row in electrode_rows):
         if str(ntrode_id) not in ref_electrode_map:
             raise ValueError(
                 f"Metadata file {metadata_path}: ntrode {ntrode_id} has no "
@@ -390,8 +386,7 @@ def add_electrode_groups(
             )
         ref_group, ref_electrode = ref_electrode_map[str(ntrode_id)]
         if ref_group == -1:
-            # handle case where no reference electrode is defined
-            ref_electrode_id.append(-1)
+            ntrode_ref_id[ntrode_id] = -1
             continue
         ref_key = (str(ref_group), str(ref_electrode))
         if ref_key not in table_id:
@@ -400,13 +395,12 @@ def add_electrode_groups(
                 f"{ntrode_id} is probe electrode {ref_electrode} of electrode "
                 f"group {ref_group}, which is not in the electrodes table."
             )
-        ref_electrode_id.append(table_id[ref_key])
-    # add the ref electrode id list to the electrodes table
+        ntrode_ref_id[ntrode_id] = table_id[ref_key]
     nwbfile.electrodes.add_column(
         name="ref_elect_id",
         description="Experimenter selected reference electrode id",
-        data=ref_electrode_id,
-    ),
+        data=[ntrode_ref_id[row["ntrode_id"]] for row in electrode_rows],
+    )
 
 
 def extend_electrode_table(nwbfile, electrode_df):
