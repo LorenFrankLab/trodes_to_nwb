@@ -257,16 +257,19 @@ def create_nwbs(
         arrivals. Frames delivered late to the computer, or whose arrival
         time is unknown because the .rec file was paused (every frame of a
         run sharing one PosTimestamp, the first included), therefore do not
-        count as off PTP time. A segment with no known arrival time before
-        the acquisition timing pause keeps its camera clock times unchecked. Frames that are not on PTP time (camera clock
+        count as off PTP time. Frames with no known arrival time (outside
+        the .rec recording) keep their camera clock times unchecked, or, in
+        1970, get no times. Frames that are not on PTP time (camera clock
         in 1970 or outside this window) are timed from the .rec clock: their
         segment's line plus the camera's latency (the median difference of
-        the file's frames on PTP time), accurate to under 1 ms plus the
-        latency's error. A camera file
-        with too few frames on PTP time to estimate its latency is timed by the
-        line alone, 40-100 ms late. These frames
-        are listed in ``nwbfile.intervals["camera_timing_fallback"]`` and noted
-        in the descriptions of the camera's position and video series. On
+        the file's frames on PTP time), typically within 1 ms and up to about
+        5 ms where the camera's latency drifts. A camera file with too few
+        frames on PTP time to estimate its latency is untimed: by the line
+        alone its frames would be 40-100 ms late, so its position is not
+        written and its video file is copied (or converted) but not added to
+        the NWB file. These frames are listed in
+        ``nwbfile.intervals["camera_timing_fallback"]`` and noted in the
+        descriptions of the camera's position and video series. On
         2,733 lab camera files with a steady offset, 2,615 form one band from
         0 to -200 ms (frame-arrival lag; peak -40 to -60 ms, median spread
         within a file 3 ms); no file falls between -200 and -300 ms, and the
