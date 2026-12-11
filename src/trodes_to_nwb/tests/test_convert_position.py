@@ -3346,7 +3346,8 @@ def test_non_ptp_camera_dio_counter_step_without_rec_pause(
         f"near packet {jump} of {DIO_STEM}.rec; issue #279), so the camera DIO "
         "pulses after it are shifted against the camera clock. Frames were "
         "counted across the step by SysClock: each frame keeps its own pulse "
-        "time, on the ephys time base, which steps with them."
+        "time, on the ephys time base, which steps with them. Frames without a "
+        "pulse in a .rec pause at a step can be off by up to the step's size."
     ]
 
 

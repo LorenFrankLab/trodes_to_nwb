@@ -2123,7 +2123,10 @@ def add_camera_timing_fallback_intervals(
             "the line through the pulse times of the matched frames within "
             f"{DIO_FIT_S:g} s of camera clock before and after them "
             "('dio_pulse_line'), accurate "
-            "to the fit, typically well under 1 ms."
+            "to the fit, typically well under 1 ms, except frames exposed during "
+            "a .rec pause where the .rec time base steps against SysClock (issue "
+            "#279): the time base is not defined in the pause, so they can be off "
+            "by up to the step's size, given in the camera file's warning."
         ),
     )
     table.add_column(
@@ -4415,7 +4418,9 @@ def _get_camera_dio_timing(
             f"SysClock and the camera clock ({where}; issue #279), so the "
             "camera DIO pulses after it are shifted against the camera clock. "
             "Frames were counted across the step by SysClock: each frame keeps "
-            "its own pulse time, on the ephys time base, which steps with them."
+            "its own pulse time, on the ephys time base, which steps with them. "
+            "Frames without a pulse in a .rec pause at a step can be off by up "
+            "to the step's size."
         )
     if n_stretches:
         logger.warning(camera_timing_message(camera_filepath, camera_timing))
