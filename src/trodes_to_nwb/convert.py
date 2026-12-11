@@ -27,6 +27,7 @@ from trodes_to_nwb.convert_position import (
     add_camera_timing_fallback_intervals,
     add_position,
     get_camera_timing,
+    has_camera_dio,
     raise_on_ptp_mismatch,
     report_camera_timing,
 )
@@ -237,6 +238,15 @@ def create_nwbs(
         See https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.query.html.
     disable_ptp : bool, optional
         Blocks use of ptp timestamps regardless of rec header, by default False.
+        Without PTP, camera frames are aligned with the camera DIO channel
+        (a ``behavioral_events`` entry whose name contains "camera ticks"). A
+        session without one cannot time its cameras to within 1 ms (by their
+        arrival at the recording computer they would be 40-100 ms late), so
+        their position is not written and their video files are copied (or
+        converted) but not added to the NWB file. Each such camera file is
+        logged as one warning and listed in
+        ``nwbfile.intervals["camera_timing_fallback"]`` with reason
+        ``"no_camera_dio"`` and method ``"untimed"``.
     behavior_only : bool, optional
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
@@ -472,17 +482,19 @@ def _create_nwb(
         nwb_file.processing["sample_count"].data_interfaces["sample_count"].data
     )
     camera_timing = None
-    if ptp_enabled:
-        # position and video use these frame times of each camera file
+    if ptp_enabled or not has_camera_dio(nwb_file):
+        # position and video use these frame times of each camera file; without
+        # PTP or camera DIO, no frame has a time
         camera_timing = get_camera_timing(
             metadata,
             session_df,
             RecClock(rec_dci.neo_io, sample_count, rec_dci_timestamps),
             ptp_offset_window,
+            ptp=ptp_enabled,
         )
         # strict mode raises here, before any position or video is added or
         # any video is copied
-        if on_ptp_mismatch == "raise":
+        if ptp_enabled and on_ptp_mismatch == "raise":
             raise_on_ptp_mismatch(camera_timing)
     add_position(
         nwb_file,
@@ -493,7 +505,8 @@ def _create_nwb(
         sample_count=sample_count,
         camera_timing=camera_timing,
     )
-    # without PTP, video timestamps are aligned with the epochs and DIO above
+    # without PTP, video timestamps are aligned with the epochs and camera DIO
+    # above, if any
     add_associated_video_files(
         nwb_file,
         metadata,
@@ -505,8 +518,9 @@ def _create_nwb(
         sample_count=sample_count,
         camera_timing=camera_timing,
     )
-    if ptp_enabled:
+    if camera_timing is not None:
         add_camera_timing_fallback_intervals(nwb_file, camera_timing, ptp_offset_window)
+    if ptp_enabled:
         report_camera_timing(camera_timing, logger)
 
     # write file
