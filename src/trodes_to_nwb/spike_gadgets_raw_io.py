@@ -9,6 +9,8 @@ Intended as a temporary solution until official support is available in Neo.
 # see https://github.com/NeuralEnsemble/python-neo/pull/1303
 
 import functools
+from fractions import Fraction
+from warnings import warn
 from xml.etree import ElementTree
 
 import numpy as np
@@ -19,14 +21,263 @@ from neo.rawio.baserawio import (  # TODO the import location was updated for th
     _signal_stream_dtype,
     _spike_channel_dtype,
 )
-from scipy.stats import linregress
 
 INT_16_CONVERSION = 256
 BITS_PER_BYTE = 8
 TIMESTAMP_SIZE_BYTES = 4  # uint32
 SYSCLOCK_SIZE_BYTES = 8  # int64
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
-EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
+# A single dropped packet leaves a one-sample gap in the uint32 sample counter,
+# i.e. a diff of 2. (Confirmed against Trodes acquisition: it reports
+# `dropped = currentTimeStamp - lastTimeStamp - 1`, so one drop == diff 2.)
+# NOTE: only single drops are interpolated. Multi-packet drops (diff > 2, which
+# Trodes tracks as `largestPacketDrop`) are left as gaps -- timestamps stay
+# correct (the regression maps the actual counter to time), but the ephys data
+# is not padded across the gap.
+EXPECTED_TIMESTAMP_DIFF_DROP = 2
+# The Trodes per-packet timestamp is a uint32 hardware sample counter
+# (abstractTrodesSource.h: "hardware timestamps (sample number)") that wraps here
+# (~39.77 h at 30 kHz). A wrap is a large backward jump in the .rec; _unwrap_uint32
+# only unwraps jumps < -2**31, distinguishing a clean wrap (~-2**32) from minor
+# corruption (which Trodes discards at acquisition).
+UINT32_WRAP = 2**32
+
+
+def _unwrap_uint32(values: np.ndarray) -> np.ndarray:
+    """Unwrap a monotonically increasing uint32 counter that may have wrapped.
+
+    The Trodes per-packet timestamp is a uint32 sample counter that rolls over
+    after ``2**32`` samples (~39.77 h at 30 kHz). A rollover appears as a large
+    negative jump once the values are viewed as signed integers. This adds
+    ``2**32`` at and after each detected wrap and returns ``int64`` values that
+    are globally monotonic relative to ``values[0]``.
+
+    Parameters
+    ----------
+    values : np.ndarray
+        1D array of uint32 timestamp counter values.
+
+    Returns
+    -------
+    np.ndarray
+        ``int64`` array of the same shape, unwrapped.
+    """
+    unwrapped = np.asarray(values, dtype=np.int64)
+    if unwrapped.size < 2:
+        return unwrapped
+    wraps = np.diff(unwrapped) < -(UINT32_WRAP // 2)
+    offsets = np.zeros(unwrapped.size, dtype=np.int64)
+    offsets[1:] = np.cumsum(wraps) * UINT32_WRAP
+    return unwrapped + offsets
+
+
+def _find_single_dropped_packet_indices(
+    raw_memmap: np.ndarray,
+    timestamp_byte: int,
+    start_index: int = 0,
+    stop_index: int | None = None,
+    source: str | None = None,
+    chunk_size: int = 1 << 20,
+) -> np.ndarray:
+    """Return pre-interpolation indices whose next packet skips one sample.
+
+    A single dropped packet leaves a counter diff of 2, which the caller
+    interpolates. If ``source`` is given, also warn about **multi-packet** gaps
+    in ``[start_index, stop_index)`` -- a forward counter jump > 2 (the
+    ``< UINT32_WRAP // 2`` bound excludes the wrap, which is a large *backward*
+    jump, and a clean wrap is a diff of 1). Multi-packet gaps are NOT
+    interpolated: the timestamps stay correct (the regression maps the actual
+    counter to time) but the ephys data is discontinuous there.
+
+    The counter is scanned ``chunk_size`` packets at a time (each chunk reads
+    one extra packet for the diff across its end), so memory stays bounded
+    however long the recording is (#47).
+    """
+    if stop_index is None:
+        stop_index = raw_memmap.shape[0]
+    single_drops = []
+    n_multi = 0
+    largest_multi = 0
+    for chunk_start in range(start_index, stop_index - 1, chunk_size):
+        chunk_stop = min(chunk_start + chunk_size + 1, stop_index)
+        raw_uint8 = raw_memmap[
+            chunk_start:chunk_stop,
+            timestamp_byte : timestamp_byte + TIMESTAMP_SIZE_BYTES,
+        ]
+        raw_uint32 = raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
+        diffs = np.diff(raw_uint32)
+        if source is not None:
+            multi = diffs[
+                (diffs > EXPECTED_TIMESTAMP_DIFF_DROP) & (diffs < UINT32_WRAP // 2)
+            ]
+            if multi.size:
+                n_multi += multi.size
+                largest_multi = max(largest_multi, int(multi.max()))
+        single_drops.append(
+            np.flatnonzero(diffs == EXPECTED_TIMESTAMP_DIFF_DROP) + chunk_start
+        )
+    if n_multi:
+        warn(
+            f"{n_multi} multi-packet gap(s) in the timestamp counter of "
+            f"{source} (largest {largest_multi - 1} samples) are not "
+            "interpolated; the ephys data is discontinuous at those times.",
+            stacklevel=2,
+        )
+    if not single_drops:
+        return np.empty(0, dtype=np.int64)
+    return np.concatenate(single_drops).astype(np.int64)
+
+
+# Exact integer accumulation for the streaming regression fit. Each int64 value
+# is split into signed base-2**21 limbs, so a limb product is < 2**42 in
+# magnitude and a chunk of up to 2**20 such products sums to < 2**62 -- the
+# per-chunk int64 dot products cannot overflow, and the chunk totals are
+# combined in Python ints.
+_LIMB_BITS = 21
+_LIMB_MASK = (1 << _LIMB_BITS) - 1
+_MAX_EXACT_CHUNK = 1 << 20
+
+
+def _int64_limbs(values: np.ndarray) -> list[np.ndarray]:
+    """Split int64 ``values`` into the fewest signed base-``2**21`` limbs.
+
+    ``values == sum(limb_k << (21 * k))``; every limb but the last is in
+    ``[0, 2**21)`` and the last in ``[-2**21, 2**21)`` (at most 3 limbs for int64).
+    """
+    limbs = []
+    rest = values
+    while rest.size and (
+        rest.max() >= (1 << _LIMB_BITS) or rest.min() < -(1 << _LIMB_BITS)
+    ):
+        limbs.append(rest & _LIMB_MASK)
+        rest = rest >> _LIMB_BITS  # arithmetic shift: floor division by 2**21
+    limbs.append(rest)
+    return limbs
+
+
+def _exact_sum(limbs: list[np.ndarray]) -> int:
+    """Exact ``sum(values)`` of the values split into ``limbs``."""
+    return sum(int(limb.sum()) << (_LIMB_BITS * k) for k, limb in enumerate(limbs))
+
+
+def _exact_dot(a_limbs: list[np.ndarray], b_limbs: list[np.ndarray]) -> int:
+    """Exact ``sum(a * b)`` of the values split into ``a_limbs`` / ``b_limbs``."""
+    return sum(
+        int(np.dot(a, b)) << (_LIMB_BITS * (i + j))
+        for i, a in enumerate(a_limbs)
+        for j, b in enumerate(b_limbs)
+    )
+
+
+def _fit_systime_regression_streaming(
+    read_counter,
+    read_sysclock,
+    n_total: int,
+    chunk_size: int = 1 << 18,
+) -> tuple[float, float]:
+    """Fit the Trodes-counter -> system-clock regression in one streaming pass.
+
+    Ordinary least squares of the int64 system clock (ns) on the unwrapped
+    counter (#169), as ``linregress(_unwrap_uint32(counter), sysclock)`` would
+    compute it, but reading the data in ``chunk_size`` pieces via the
+    ``read_counter(i_start, i_stop)`` / ``read_sysclock(i_start, i_stop)``
+    callbacks instead of materialising the full arrays (#47).
+
+    The sufficient statistics (n, sum x, sum y, sum x**2, sum x*y) are
+    accumulated **exactly** in integers, with both axes shifted by their first
+    sample. The returned slope is the exact OLS slope rounded once to float64,
+    and the intercept the exact ``mean(y) - slope * mean(x)`` (using that
+    rounded slope) rounded once. The result is therefore independent of
+    ``chunk_size``, of the platform and of BLAS. It is not bit-identical to
+    ``scipy.stats.linregress``, whose float64 means and BLAS ``np.dot`` carry
+    their own rounding error (which also differs between BLAS builds); on a
+    recording the resulting timestamps differ from ``linregress``'s by that
+    error, measured at a few microseconds at most (well below one 33 us
+    sample).
+
+    The uint32 unwrap state -- the cumulative number of wraps and the counter
+    value carried across each chunk boundary -- is threaded between chunks so
+    the unwrapped axis matches the whole-array computation exactly.
+
+    Parameters
+    ----------
+    read_counter, read_sysclock : callable
+        ``f(i_start, i_stop) -> np.ndarray`` returning the raw uint32 counter and
+        the int64 system clock for ``[i_start, i_stop)``.
+    n_total : int
+        Total number of samples to fit over.
+    chunk_size : int, optional
+        Number of samples read per step, at most ``2**20``. By default ``2**18``.
+
+    Returns
+    -------
+    tuple[float, float]
+        ``(slope, intercept)``, in ns per counter tick and ns.
+
+    Raises
+    ------
+    ValueError
+        If there are fewer than 2 samples, if every unwrapped counter value is
+        the same, or if ``chunk_size`` is out of range.
+    """
+    if n_total < 2:
+        raise ValueError("need at least 2 samples to fit the systime regression")
+    if not 1 <= chunk_size <= _MAX_EXACT_CHUNK:
+        raise ValueError(f"chunk_size must be in [1, {_MAX_EXACT_CHUNK}]")
+
+    n = sum_x = sum_y = sum_xx = sum_xy = 0
+    wrap_offset = 0  # cumulative number of 2**32 wraps seen so far
+    previous_last_counter = None  # final raw counter of the previous chunk
+    counter_reference = sysclock_reference = None  # x0, y0 (shift origin, exact)
+
+    for start in range(0, n_total, chunk_size):
+        stop = min(start + chunk_size, n_total)
+        counter = np.asarray(read_counter(start, stop)).astype(np.int64)
+        sysclock = np.asarray(read_sysclock(start, stop)).astype(np.int64)
+
+        # An element is "after a wrap" when it drops by more than half the uint32
+        # range relative to its predecessor -- within the chunk, or across the
+        # boundary from the previous chunk's last sample.
+        is_after_wrap = np.zeros(counter.shape[0], dtype=np.int64)
+        if counter.shape[0] >= 2:
+            is_after_wrap[1:] = (np.diff(counter) < -(UINT32_WRAP // 2)).astype(
+                np.int64
+            )
+        if previous_last_counter is not None and (
+            counter[0] - previous_last_counter
+        ) < -(UINT32_WRAP // 2):
+            is_after_wrap[0] = 1
+
+        cumulative_wraps = np.cumsum(is_after_wrap)
+        counter_index = counter + (wrap_offset + cumulative_wraps) * UINT32_WRAP
+        wrap_offset += int(cumulative_wraps[-1]) if cumulative_wraps.size else 0
+        previous_last_counter = int(counter[-1])
+
+        if counter_reference is None:
+            counter_reference = int(counter_index[0])
+            sysclock_reference = int(sysclock[0])
+        x_limbs = _int64_limbs(counter_index - counter_reference)
+        y_limbs = _int64_limbs(sysclock - sysclock_reference)
+        n += counter.shape[0]
+        sum_x += _exact_sum(x_limbs)
+        sum_y += _exact_sum(y_limbs)
+        sum_xx += _exact_dot(x_limbs, x_limbs)
+        sum_xy += _exact_dot(x_limbs, y_limbs)
+
+    denominator = n * sum_xx - sum_x * sum_x
+    if denominator == 0:
+        raise ValueError(
+            "cannot fit the systime regression: every Trodes counter value is "
+            "the same"
+        )
+    slope = float(Fraction(n * sum_xy - sum_x * sum_y, denominator))
+    # Undo the shift: the real means are the shifted means plus the references.
+    intercept = float(
+        Fraction(sum_y, n)
+        + sysclock_reference
+        - Fraction(slope) * (Fraction(sum_x, n) + counter_reference)
+    )
+    return slope, intercept
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -494,6 +745,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
         # initialize systime parameters as empty dict so can check if they have been set in a get_regressed_systime call
         self.regressed_systime_parameters = {}
+        # offset of this object's first sample within the full recording; 0 for a
+        # full file, set to start_index for partial iterators. Used to anchor the
+        # uint32 timestamp unwrap to a single global axis (see get_regressed_systime).
+        self._global_sample_offset = 0
 
         self._generate_minimal_annotations()
         # info from GlobalConfiguration in xml are copied to block and seg annotations
@@ -654,18 +909,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
         if self.interpolate_dropped_packets and self.interpolate_index is None:
             # first call in a interpolation iterator, needs to find the dropped packets
-            # has to run through the entire file to find missing packets
-            raw_uint8 = self._raw_memmap[
-                :, self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES
-            ]
-            raw_uint32 = (
-                raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
+            # has to run through the entire file to find missing packets. Pass
+            # ``source`` so multi-packet gaps (not interpolated) are warned once
+            # per file here, rather than per partial.
+            self.interpolate_index = _find_single_dropped_packet_indices(
+                self._raw_memmap, self._timestamp_byte, source=self.filename
             )
-            self.interpolate_index = np.where(
-                np.diff(raw_uint32) == EXPECTED_TIMESTAMP_DIFF_DROP
-            )[
-                0
-            ]  # find locations of single dropped packets
             self._interpolate_raw_memmap()  # interpolates in the memmap
 
         # subsequent calls in a interpolation iterator don't remake the interpolated memmap, start here
@@ -682,6 +931,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
             (inserted_locations >= 0) & (inserted_locations < i_stop - i_start)
         ]
         if len(inserted_locations) != 0:
+            # A slice that starts just after an inserted sample does not contain
+            # it, so InsertedMemmap returns a read-only view of the memmap; copy
+            # before the in-place fix (#217).
+            raw_uint32 = np.array(raw_uint32)
             raw_uint32[inserted_locations] += 1
         return raw_uint32
 
@@ -975,6 +1228,42 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
         return dio_change_times, change_dir_trim
 
+    def fit_regressed_systime(self) -> None:
+        """Fit the counter -> system-clock regression, if not already fitted.
+
+        Fits over the whole recording in one streaming pass and stores
+        ``slope``, ``intercept`` and the unwrap ``anchor`` in
+        ``regressed_systime_parameters``. Computes no timestamps, so it is the
+        call to use when only the parameters are needed (e.g. before creating
+        partial iterators, which inherit them).
+        """
+        # Streaming over the whole recording, the fit never materialises the
+        # full counter/sysclock arrays (#47). Partial (split) iterators inherit
+        # these parameters and so skip the fit (see SpikeGadgetsRawIOPartial).
+        if self.regressed_systime_parameters:
+            return
+        # Resolve dropped-packet interpolation first so n_total reflects the
+        # final (post-interpolation) length. Otherwise the first counter read
+        # inside the fit expands _raw_memmap mid-fit and the streaming loop
+        # stops short of the inserted tail (a wrap there would be missed). On
+        # the non-split path the iterator already resolves this; this guards
+        # the split path, which fits here before that happens (#47).
+        if self.interpolate_dropped_packets and self.interpolate_index is None:
+            self.get_analogsignal_timestamps(0, 1)
+        slope, intercept = _fit_systime_regression_streaming(
+            self.get_analogsignal_timestamps,
+            self.get_sys_clock,
+            n_total=self._raw_memmap.shape[0],
+        )
+        first_counter = int(self.get_analogsignal_timestamps(0, 1)[0])
+        self.regressed_systime_parameters = {
+            "slope": slope,
+            "intercept": intercept,
+            # unwrapped counter minus row index at the start of the fit:
+            # the counter at any later row is about anchor + row
+            "anchor": first_counter - self._global_sample_offset,
+        }
+
     @functools.lru_cache(maxsize=1)
     def get_regressed_systime(
         self, i_start: int, i_stop: int | None = None
@@ -998,24 +1287,35 @@ class SpikeGadgetsRawIO(BaseRawIO):
             A NumPy array containing the adjusted system timestamps.
         """
         NANOSECONDS_PER_SECOND = 1e9
-        # get trodes timestamp values
-        trodestime = self.get_analogsignal_timestamps(i_start, i_stop)
-        # Convert
-        trodestime_index = np.asarray(trodestime, dtype=np.float64)
-        if not self.regressed_systime_parameters:
-            # get raw systime values
-            systime_seconds = self.get_sys_clock(i_start, i_stop)
-            # regress
-            slope, intercept, _, _, _ = linregress(trodestime_index, systime_seconds)
-            self.regressed_systime_parameters = {
-                "slope": slope,
-                "intercept": intercept,
-            }
-        else:
-            slope = self.regressed_systime_parameters["slope"]
-            intercept = self.regressed_systime_parameters["intercept"]
+        self.fit_regressed_systime()
+        slope = self.regressed_systime_parameters["slope"]
+        intercept = self.regressed_systime_parameters["intercept"]
+
+        # Get the raw uint32 Trodes timestamps for this slice. The counter wraps
+        # every 2**32 samples (~39.77 h at 30 kHz); unwrap it so the fit and
+        # every split (partial) iterator -- which inherits the fitted
+        # slope/intercept and may read a post-wrap sub-range -- share one
+        # monotonic counter axis (see #169).
+        trodestime = np.asarray(self.get_analogsignal_timestamps(i_start, i_stop))
+        unwrapped = _unwrap_uint32(trodestime)
+        # row of this slice's first sample in the full recording; a partial's
+        # offset is a raw (non-interpolated) memmap row of the full file
+        global_start = self._global_sample_offset + i_start
+        # Count prior wraps from the counter value, not a row index: the full
+        # file's rows can include interpolated (inserted) packets, while a
+        # partial's offset is a raw row. The true unwrapped counter at this
+        # slice's first row is anchor + global_start + d, where d is the net
+        # number of counter ticks without a row (dropped packets and gaps, minus
+        # interpolated rows) before it. Rounding to the nearest multiple of 2**32
+        # gives the exact number of prior wraps whenever |d| < 2**31 samples
+        # (~19.9 h at 30 kHz).
+        expected_first = self.regressed_systime_parameters["anchor"] + global_start
+        prior_wraps = (
+            expected_first - int(unwrapped[0]) + UINT32_WRAP // 2
+        ) // UINT32_WRAP
+        trodestime_index = (unwrapped + prior_wraps * UINT32_WRAP).astype(np.float64)
         adjusted_timestamps = intercept + slope * trodestime_index
-        return (adjusted_timestamps) / NANOSECONDS_PER_SECOND
+        return adjusted_timestamps / NANOSECONDS_PER_SECOND
 
     @functools.lru_cache(maxsize=1)
     def get_systime_from_trodes_timestamps(
@@ -1081,14 +1381,31 @@ class InsertedMemmap:
             The indices where interpolation has occurred. Defaults to an empty array if not provided.
         """
         if inserted_index is None:
-            inserted_index = np.array([])
+            inserted_index = np.array([], dtype=np.int64)
+        inserted_index = np.asarray(inserted_index, dtype=np.int64)
         self._raw_memmap = _raw_memmap
-        self.mapped_index = np.arange(self._raw_memmap.shape[0])
-        self.mapped_index = np.insert(
-            self.mapped_index, inserted_index, self.mapped_index[inserted_index]
-        )
         self.inserted_locations = inserted_index + np.arange(len(inserted_index))
-        self.shape = (self.mapped_index.size, self._raw_memmap.shape[1])
+        self.shape = (
+            self._raw_memmap.shape[0] + len(inserted_index),
+            self._raw_memmap.shape[1],
+        )
+
+    def source_rows(self, rows: int | np.ndarray) -> int | np.ndarray:
+        """Underlying memmap row of each interpolated row in ``rows``.
+
+        Equal to indexing ``np.insert(np.arange(n), inserted_index,
+        inserted_index)``, but computed on demand so no array the length of the
+        recording is held (#47): an interpolated row maps to itself minus the
+        number of inserted rows before it, so an inserted row reads the packet
+        it duplicates. Negative rows count from the end, as in numpy.
+        """
+        rows = np.asarray(rows)
+        rows = np.flatnonzero(rows) if rows.dtype == bool else rows.astype(np.int64)
+        rows = np.where(rows < 0, rows + self.shape[0], rows)
+        if np.any((rows < 0) | (rows >= self.shape[0])):
+            raise IndexError(f"row out of bounds for length {self.shape[0]}")
+        mapped = rows - np.searchsorted(self.inserted_locations, rows, side="left")
+        return int(mapped) if mapped.ndim == 0 else mapped
 
     def __getitem__(self, index: int | slice | tuple) -> np.ndarray:
         """
@@ -1125,50 +1442,31 @@ class InsertedMemmap:
         np.ndarray
             A NumPy array of coordinates for the selected index or slice.
         """
-        if isinstance(index, int):
-            return self.mapped_index[index]
+        if isinstance(index, (int, np.integer)):
+            return self.source_rows(index)
         # if slice object
         elif isinstance(index, slice):
+            start, stop, step = index.indices(self.shape[0])
+            if step != 1:
+                return self.source_rows(np.arange(start, stop, step))
             # see if slice contains inserted values
-            if (
-                (
-                    (index.start is not None)
-                    and (index.stop is not None)
-                    and np.any(
-                        (self.inserted_locations >= index.start)
-                        & (self.inserted_locations < index.stop)
-                    )
-                )
-                | (
-                    (index.start is None)
-                    and (index.stop is not None)
-                    and np.any(self.inserted_locations < index.stop)
-                )
-                | (
-                    index.stop is None
-                    and (index.start is not None)
-                    and np.any(self.inserted_locations > index.start)
-                )
-                | (
-                    index.start is None
-                    and index.stop is None
-                    and len(self.inserted_locations) > 0
-                )
+            if np.any(
+                (self.inserted_locations >= start) & (self.inserted_locations < stop)
             ):
                 # if so, need to use advanced indexing. return list of indeces
-                return self.mapped_index[index]
+                return self.source_rows(np.arange(start, stop))
             # if not, return slice object with coordinates adjusted
             else:
+                # ``stop`` is exclusive, so an insertion exactly at ``stop`` is
+                # not part of the requested slice and must not shorten it.
                 return slice(
-                    index.start
-                    - np.searchsorted(self.inserted_locations, index.start, "right"),
-                    index.stop
-                    - np.searchsorted(self.inserted_locations, index.stop, "right"),
-                    index.step,
+                    start - np.searchsorted(self.inserted_locations, start, "left"),
+                    stop - np.searchsorted(self.inserted_locations, stop, "left"),
+                    step,
                 )
         # if list of indeces
         else:
-            return self.mapped_index[index]
+            return self.source_rows(index)
 
 
 class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
@@ -1224,6 +1522,9 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self.selected_streams = full_io.selected_streams
         self._generate_minimal_annotations()
         self.regressed_systime_parameters = full_io.regressed_systime_parameters
+        # this partial starts at start_index within the full recording; anchor
+        # the timestamp unwrap to the same global axis as the full-file fit.
+        self._global_sample_offset = start_index
 
         # crop key information to range of interest
         header_size = None
@@ -1240,23 +1541,32 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
                 )
         # Inherit the original memmap object from the full_io object to conserve virtual memory
         if isinstance(full_io._raw_memmap, InsertedMemmap):
-            self._raw_memmap = full_io._raw_memmap._raw_memmap
+            full_raw_memmap = full_io._raw_memmap._raw_memmap
         else:
-            self._raw_memmap = full_io._raw_memmap
-        self._raw_memmap = self._raw_memmap[start_index:stop_index]
+            full_raw_memmap = full_io._raw_memmap
+        self._raw_memmap = full_raw_memmap[start_index:stop_index]
         # ensure interpolation
         if self.interpolate_dropped_packets and self.interpolate_index is None:
-            raw_uint8 = self._raw_memmap[
-                :, self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES
-            ]
-            raw_uint32 = (
-                raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
+            if isinstance(full_io._raw_memmap, InsertedMemmap) and (
+                full_io.interpolate_index is not None
+            ):
+                inserted_index = np.asarray(full_io.interpolate_index, dtype=np.int64)
+            else:
+                # Scan one packet past the partial stop so a dropped packet whose
+                # diff straddles the split is still inserted into this partial.
+                scan_stop = min(stop_index + 1, full_raw_memmap.shape[0])
+                inserted_index = _find_single_dropped_packet_indices(
+                    full_raw_memmap,
+                    self._timestamp_byte,
+                    start_index=start_index,
+                    stop_index=scan_stop,
+                )
+            self.interpolate_index = (
+                inserted_index[
+                    (inserted_index >= start_index) & (inserted_index < stop_index)
+                ]
+                - start_index
             )
-            self.interpolate_index = np.where(
-                np.diff(raw_uint32) == EXPECTED_TIMESTAMP_DIFF_DROP
-            )[
-                0
-            ]  # find locations of single dropped packets
             self._interpolate_raw_memmap()
 
     @functools.lru_cache(maxsize=2)
