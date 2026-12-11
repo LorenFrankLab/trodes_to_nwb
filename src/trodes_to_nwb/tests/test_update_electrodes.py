@@ -249,6 +249,18 @@ def test_update_electrodes_swapped_keeps_reference_electrode(tmp_path):
     assert reference_hwchan(updated_df) == reference_hwchan(original_df)
 
 
+def test_build_electrodes_header_ntrode_missing_from_metadata_raises(tmp_path):
+    """The header is checked against the metadata, as in create_nwbs."""
+    trodesconf_path = tmp_path / "renumbered.trodesconf"
+    text = TRODESCONF_FILE.read_text()
+    assert text.count(' id="4" ') == 1
+    trodesconf_path.write_text(text.replace(' id="4" ', ' id="9" '))
+    with pytest.raises(KeyError, match="ntrode 9"):
+        build_electrodes_from_config(
+            METADATA_PATH, PROBE_METADATA_PATHS, trodesconf_path
+        )
+
+
 def test_update_electrodes_file_not_found():
     """Test that FileNotFoundError is raised for nonexistent NWB file."""
     with pytest.raises(FileNotFoundError):

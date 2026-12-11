@@ -144,6 +144,10 @@ def build_electrodes_from_config(
 
     Raises
     ------
+    KeyError, ValueError, IndexError
+        If the configuration's ntrodes do not match the metadata's
+        ``ntrode_electrode_group_channel_map`` (see
+        ``validate_yaml_header_electrode_map``).
     ValueError
         If the corrected configuration does not assign a unique hwChan to every
         electrode (hwChan must be a unique key for the remap to be well-defined),
@@ -162,6 +166,7 @@ def build_electrodes_from_config(
     rec_header = convert_rec_header.read_header(trodesconf_path)
     spike_config = rec_header.find("SpikeConfiguration")
 
+    convert_rec_header.validate_yaml_header_electrode_map(metadata, spike_config)
     hw_channel_map = convert_rec_header.make_hw_channel_map(metadata, spike_config)
     ref_electrode_map = convert_rec_header.make_ref_electrode_map(
         metadata, spike_config, header_path=trodesconf_path
