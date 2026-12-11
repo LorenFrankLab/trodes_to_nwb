@@ -149,7 +149,14 @@ def test_convert_ptp_offset_window(tmp_path, caplog):
         if record.message.startswith("Camera timing summary")
     ]
     assert len(summary) == 2
-    assert all("position and video are not written" in line for line in summary)
+    assert all(
+        "position is not written, and its video file is copied but not added" in line
+        for line in summary
+    )
+    # the video files are still copied
+    assert sorted(path.name for path in tmp_path.glob("*.h264")) == [
+        f"20230622_sample_0{epoch}_a1.1.h264" for epoch in (1, 2)
+    ]
     # the only message about the table or the missing series (an empty
     # Position or BehavioralEvents would fail PyNWB validation): the table's
     # latency column is all NaN (no row here has a latency)
@@ -173,7 +180,7 @@ def test_convert_non_ptp_without_camera_dio(tmp_path, caplog):
     """The sample's metadata lists no camera DIO channel. Converted without
     PTP, its cameras cannot be timed to within 1 ms (by arrival they would be
     40-100 ms late), so they get no times: the session converts without their
-    position and video (not copied), each camera file is logged as one
+    position and video series (the video files are copied), each camera file is logged as one
     warning and listed as one untimed row spanning its epoch's .rec packets,
     there is no PTP summary, and the NWB Inspector finds nothing new."""
     with caplog.at_level(logging.INFO, logger="convert"):
@@ -185,7 +192,9 @@ def test_convert_non_ptp_without_camera_dio(tmp_path, caplog):
         assert "position" not in nwbfile.processing["behavior"].data_interfaces
         assert "video_files" not in nwbfile.processing
         epochs = nwbfile.epochs.to_dataframe()
-    assert not list(tmp_path.glob("*.h264"))
+    assert sorted(path.name for path in tmp_path.glob("*.h264")) == [
+        f"20230622_sample_0{epoch}_a1.1.h264" for epoch in (1, 2)
+    ]
     assert list(intervals.reason) == ["no_camera_dio"] * 2
     assert list(intervals.method) == ["untimed"] * 2
     assert intervals.latency.isna().all()
@@ -207,8 +216,9 @@ def test_convert_non_ptp_without_camera_dio(tmp_path, caplog):
             f"{camera_file}: no PTP, and no camera DIO channel ('camera ticks' in "
             "the metadata's behavioral_events) to align the camera with, so its "
             "frames cannot be timed to within 1 ms (by arrival at the recording "
-            "computer they would be 40-100 ms late): its position and video are "
-            "not written. See intervals/camera_timing_fallback."
+            "computer they would be 40-100 ms late): its position is not written, "
+            "and its video file is copied but not added to the NWB file. See "
+            "intervals/camera_timing_fallback."
         ]
     assert not any("Camera timing summary" in message for message in caplog.messages)
     # the only message about the table or the missing series: the table's
