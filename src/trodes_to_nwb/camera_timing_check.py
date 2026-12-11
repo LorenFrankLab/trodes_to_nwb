@@ -178,8 +178,9 @@ def check_camera_timing(
     are both read.
 
     Only the .rec files of epochs with a .cameraHWSync file are read, but each
-    of those is read in full (the Trodes timestamp of every packet), which
-    takes about as long as copying it once. For large sessions, or slow
+    of those is read in full (the Trodes timestamp and SysClock of every
+    packet, in two passes), which takes about as long as copying it once, or
+    twice that if the file does not fit in free memory. For large sessions, or slow
     network storage, select epochs with ``query_expression``, e.g.
     ``"animal == 'beans' and date == 20230622 and epoch in [2, 4]"``.
 
