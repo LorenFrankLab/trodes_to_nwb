@@ -111,6 +111,6 @@ Developers should install from source.
     + `n_workers`: Number of workers to use for parallel processing. Defaults to 1.
     + `query_expression`: A query expression to select which files to convert. For example, if you have several animals in your folder, you could write `"animal == 'sample'"` to select only the sample animal. Defaults to `None` which converts all files in the directory.
 
-    Before converting, `create_nwbs` raises an error if `path` does not exist or no files match `query_expression`, if an epoch has position or video files but no `.rec` file (e.g. a `.rec` whose file name has a different date), if a `.videoPositionTracking` file has no matching `.cameraHWSync` file, if a session does not have exactly one metadata yaml file, or if an associated file is missing.
+    `create_nwbs` raises an error if `path` does not exist or no files match `query_expression`. Each session's inputs are checked when that session is converted, before its `.rec` files are read: the conversion raises an error if an epoch has position or video files but no `.rec` file (e.g. a `.rec` whose file name has a different date), if a `.videoPositionTracking` file has no matching `.cameraHWSync` file, if the session does not have exactly one metadata yaml file, or if an associated file is missing. Sessions converted before the failing one keep their NWB files.
 
     For complete example code of the conversion, see the [tutorial notebook](notebooks/conversion_tutorial.ipynb)

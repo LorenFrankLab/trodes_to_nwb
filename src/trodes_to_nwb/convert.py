@@ -323,11 +323,6 @@ def create_nwbs(
                 f"{n_files} session files found in {path}"
             )
 
-    # before the serial/parallel split so it raises in the calling process,
-    # not only in a worker whose errors are printed
-    for session, session_df in file_info.groupby(["date", "animal"]):
-        check_session_inputs(session, session_df)
-
     if n_workers > 1:
 
         def pass_func(args):
@@ -389,6 +384,9 @@ def _create_nwb(
     disable_ptp: bool = False,
     behavior_only: bool = False,
 ):
+    # first, so a session with bad inputs fails before any .rec file is read
+    check_session_inputs(session, session_df)
+
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
 

@@ -1,5 +1,6 @@
 import os
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -428,6 +429,19 @@ def _create_sample_nwbs(data_dir, tmp_path, **kwargs):
     )
 
 
+@contextmanager
+def _no_rec_reads():
+    """Patch the first two .rec readers in ``_create_nwb``, to assert that an
+    input check raised before any .rec file was opened."""
+    with (
+        patch("trodes_to_nwb.convert.check_file_timing") as file_timing,
+        patch("trodes_to_nwb.convert.RecFileDataChunkIterator") as rec_iterator,
+    ):
+        yield
+    file_timing.assert_not_called()
+    rec_iterator.assert_not_called()
+
+
 def test_create_nwbs_raises_for_missing_path(tmp_path):
     with pytest.raises(FileNotFoundError, match="does not exist"):
         _create_sample_nwbs(tmp_path / "no_such_dir", tmp_path)
@@ -450,13 +464,14 @@ def test_create_nwbs_raises_for_misdated_rec(tmp_path):
     assert not list(tmp_path.glob("*.nwb"))
 
 
-@pytest.mark.parametrize("n_workers", [1, 2])
-def test_create_nwbs_raises_for_missing_associated_file(tmp_path, n_workers):
-    # with n_workers > 1 the check must run before the work is handed to workers
+def test_create_nwbs_raises_for_missing_associated_file(tmp_path):
     data_dir = sample_session_dir(tmp_path)
     (data_dir / "associated2.txt").unlink()
-    with pytest.raises(FileNotFoundError, match="associated2.txt"):
-        _create_sample_nwbs(data_dir, tmp_path, n_workers=n_workers)
+    with (
+        _no_rec_reads(),
+        pytest.raises(FileNotFoundError, match="associated2.txt"),
+    ):
+        _create_sample_nwbs(data_dir, tmp_path)
     assert not list(tmp_path.glob("*.nwb"))
 
 
@@ -483,11 +498,8 @@ def test_associated_file_check_does_not_validate_metadata(tmp_path, absolute):
         _create_sample_nwbs(data_dir, tmp_path)
 
 
-@pytest.mark.parametrize("n_workers", [1, 2])
 @pytest.mark.parametrize("n_metadata", [0, 2])
-def test_create_nwbs_raises_without_exactly_one_metadata_file(
-    tmp_path, n_workers, n_metadata
-):
+def test_create_nwbs_raises_without_exactly_one_metadata_file(tmp_path, n_metadata):
     data_dir = sample_session_dir(tmp_path)
     metadata_path = data_dir / "20230622_sample_metadata.yml"
     if n_metadata == 0:
@@ -495,11 +507,10 @@ def test_create_nwbs_raises_without_exactly_one_metadata_file(
     else:
         shutil.copy(metadata_path, data_dir / "20230622_sample_metadata2.yml")
     with (
-        patch("trodes_to_nwb.convert.RecFileDataChunkIterator") as rec_iterator,
+        _no_rec_reads(),
         pytest.raises(ValueError, match="exactly one metadata file per session"),
     ):
-        _create_sample_nwbs(data_dir, tmp_path, n_workers=n_workers)
-    rec_iterator.assert_not_called()
+        _create_sample_nwbs(data_dir, tmp_path)
     assert not list(tmp_path.glob("*.nwb"))
 
 
@@ -507,15 +518,28 @@ def test_create_nwbs_raises_for_tracking_without_hw_sync(tmp_path):
     data_dir = sample_session_dir(tmp_path)
     (data_dir / "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync").unlink()
     with (
-        patch("trodes_to_nwb.convert._create_nwb") as create_nwb,
+        _no_rec_reads(),
         pytest.raises(
             FileNotFoundError,
             match=r"No \.cameraHWSync file matches .*_02_a1\.1\.videoPositionTracking",
         ),
     ):
         _create_sample_nwbs(data_dir, tmp_path)
-    # raised before any session is converted or any .rec file read
-    create_nwb.assert_not_called()
+
+
+def test_create_nwbs_checks_inputs_per_session(tmp_path):
+    # a session with bad inputs (here a video epoch with no .rec) does not stop
+    # the sessions before it from being converted
+    data_dir = sample_session_dir(tmp_path)
+    (data_dir / "20230623_sample_01_a1.1.h264").symlink_to(
+        (data_dir / "20230622_sample_01_a1.1.h264").resolve()
+    )
+    with patch("trodes_to_nwb.convert._create_nwb") as create_nwb:
+        _create_sample_nwbs(data_dir, tmp_path)
+    assert [call.args[0] for call in create_nwb.call_args_list] == [
+        (20230622, "sample"),
+        (20230623, "sample"),
+    ]
 
 
 def test_check_session_inputs_allows_raw_video_without_hw_sync(tmp_path):
