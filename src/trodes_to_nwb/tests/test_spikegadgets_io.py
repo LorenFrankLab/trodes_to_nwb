@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 
@@ -473,3 +476,62 @@ def test_produce_ephys_channel_ids():
     with pytest.raises(ValueError) as excinfo:
         SpikeGadgetsRawIO._produce_ephys_channel_ids(64, 63, 16, ["1", "2", "3"])
     assert "hw_channels_recorded must be provided" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"<Configuration>\n<GlobalConfiguration/>\n"],
+    ids=["empty", "truncated_header"],
+)
+def test_parse_header_without_configuration_end_raises(tmp_path, content):
+    rec_path = tmp_path / "20250618_rat_01_r1.rec"
+    rec_path.write_bytes(content)
+    # run in a subprocess so a regression (reading past EOF forever) fails the
+    # test instead of hanging the test run
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from trodes_to_nwb.spike_gadgets_raw_io import "
+            "SpikeGadgetsRawIO; SpikeGadgetsRawIO(filename=sys.argv[1]).parse_header()",
+            str(rec_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0
+    assert "does not contain '</Configuration>'" in result.stderr
+    assert "out of the data folder" in result.stderr
+    assert str(rec_path) in result.stderr
+
+
+@pytest.fixture(scope="module")
+def sample_rec_header_bytes():
+    """Raw bytes of a real .rec header, up to and including '</Configuration>'."""
+    rec_file = data_path / "20230622_sample_01_a1.rec"
+    if not rec_file.exists():
+        pytest.skip(f"Test data file not found: {rec_file}")
+    header = b""
+    with open(rec_file, mode="rb") as f:
+        for line in f:
+            header += line
+            if b"</Configuration>" in line:
+                return header
+    raise AssertionError(f"{rec_file} has no '</Configuration>' line")
+
+
+@pytest.mark.parametrize(
+    "data", [b"", b"\x55" + bytes(6)], ids=["header_only", "partial_packet"]
+)
+def test_parse_header_without_complete_packet_raises(
+    tmp_path, sample_rec_header_bytes, data
+):
+    rec_path = tmp_path / "20250618_rat_01_r1.rec"
+    rec_path.write_bytes(sample_rec_header_bytes + data)
+    io = SpikeGadgetsRawIO(filename=str(rec_path))
+    with pytest.raises(
+        ValueError, match="(?s)no complete data packet.*holds no data. Move it"
+    ) as excinfo:
+        io.parse_header()
+    assert str(rec_path) in str(excinfo.value)
