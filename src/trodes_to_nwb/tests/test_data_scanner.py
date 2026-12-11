@@ -2,7 +2,6 @@ from pathlib import Path
 
 import pytest
 
-import trodes_to_nwb.convert
 from trodes_to_nwb.convert import create_nwbs
 from trodes_to_nwb.data_scanner import (
     check_for_duplicate_files,
@@ -90,16 +89,8 @@ def test_metadata_yml_files_are_not_checked(tmp_path):
     check_for_duplicate_files(get_file_info(tmp_path))
 
 
-@pytest.mark.parametrize("n_workers", [1, 2])
-def test_create_nwbs_raises_on_duplicate_files(tmp_path, monkeypatch, n_workers):
+def test_create_nwbs_raises_on_duplicate_files(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # conversion writes its log to the cwd
-    # with n_workers > 1, errors inside a session are only printed, so the
-    # check must run before any worker starts
-    monkeypatch.setattr(
-        trodes_to_nwb.convert,
-        "Client",
-        lambda **_: pytest.fail("workers started before the duplicate check"),
-    )
     # no .rec: an empty one would make header parsing hang if the check
     # were bypassed, instead of failing the test
     files = [name for name in SESSION_FILES if not name.endswith(".rec")]
@@ -107,7 +98,7 @@ def test_create_nwbs_raises_on_duplicate_files(tmp_path, monkeypatch, n_workers)
     _touch(tmp_path / "aborted_attempt", ["20250618_rat_01_r1.1.h264"])
 
     with pytest.raises(ValueError, match="aborted_attempt"):
-        create_nwbs(tmp_path, output_dir=str(tmp_path / "out"), n_workers=n_workers)
+        create_nwbs(tmp_path, output_dir=str(tmp_path / "out"))
 
 
 def test_links_to_the_same_file_are_not_duplicates(tmp_path):

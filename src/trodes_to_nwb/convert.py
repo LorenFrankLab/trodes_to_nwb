@@ -247,9 +247,6 @@ def create_nwbs(
         file_info = file_info.query(query_expression)
 
     file_info = drop_same_file_duplicates(file_info)
-    # before the serial/parallel split so it raises in the calling process,
-    # not only in a worker whose errors are printed
-    check_for_duplicate_files(file_info)
 
     if n_workers > 1:
 
@@ -312,6 +309,8 @@ def _create_nwb(
     disable_ptp: bool = False,
     behavior_only: bool = False,
 ):
+    # before any .rec is read; fails only this session
+    check_for_duplicate_files(session_df)
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
 
