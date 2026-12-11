@@ -19,7 +19,6 @@ from trodes_to_nwb.convert_position import (
     DEFAULT_PTP_OFFSET_WINDOW_S,
     CameraTiming,
     RecClock,
-    _describe_time_base_step,
     _dio_arrival_times,
     _fallback_runs,
     _frame_count_runs,
@@ -27,6 +26,7 @@ from trodes_to_nwb.convert_position import (
     _match_frames_to_dio_pulses,
     _check_carried_anchor,
     _select_camera_dio_channel,
+    _time_base_step,
     _unwrap_frame_count,
     add_camera_timing_fallback_intervals,
     add_associated_video_files,
@@ -3308,32 +3308,92 @@ def test_non_ptp_camera_dio_camera_clock_step_in_rec_pause_raises(tmp_path):
         _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
 
 
-def test_non_ptp_camera_dio_counter_step_without_rec_pause_raises(tmp_path):
-    """Like SC127 20250923 04_r2: 200 s after the timing pause the Trodes
-    counter, and so the NWB time base and the pulses on it, jumps 22 ms
-    forward while SysClock and the camera clock run on, with no packet
-    missing. The pulses after the jump are off the camera clock line, and the
-    error says the .rec time base stepped, not the camera clock."""
-    step_s = 0.022
+@pytest.mark.parametrize(
+    "frame_period, step_s",
+    [
+        # SC127 20250923 04_r2: +21.9 ms before frame 29114, 32.9 ms frames
+        (DIO_FRAME_PERIOD, 0.022),
+        # SC127 20250922 07_s4: +28.1 ms before frame 2495, 90.4 ms frames
+        (0.0904, 0.0281),
+    ],
+)
+def test_non_ptp_camera_dio_counter_step_without_rec_pause(
+    tmp_path, caplog, frame_period, step_s
+):
+    """Issue #279: 200 s after the timing pause the Trodes counter, and so
+    the NWB time base and the pulses on it, jumps forward while SysClock and
+    the camera clock run on, with no packet missing. The pulses after the
+    jump are off the camera clock line, but SysClock advances as the camera
+    clock does, so no pulse is missing: the pulses are counted across the
+    jump by frame count, and every frame gets its own pulse, on the NWB
+    time base, which jumps with them; the frames of a 2 s .rec pause after
+    the jump get the line, jumped too, within 0.2 ms of their exposure. One
+    warning names the step, and one the frames without a pulse."""
     session = _camera_dio_session(
-        tmp_path, rec_pauses=[(200.0, 200.0)], time_base_steps=[step_s]
+        tmp_path,
+        frame_rate=1 / frame_period,
+        rec_pauses=[(200.0, 200.0), (300.0, 302.0)],
+        time_base_steps=[step_s, 0.0],
+    )
+    nwbfile, _, session_df, kwargs, pulse, exposure, _ = session
+    counter_step = np.diff(kwargs["rec_clock"].sample_count.astype(int))
+    jump = int(np.flatnonzero(counter_step > PACKET_TICKS)[0]) + 1
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        camera_timing, times, frame_ind = _time_camera_dio_session(tmp_path, session)
+    _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind)
+    timing = camera_timing[session_df.full_path.iloc[1]]
+    assert list(timing.fallback_runs.reason) == ["no_dio_pulse"]
+    assert len(caplog.messages) == 2
+    assert "have no usable camera DIO pulse" in caplog.messages[1]
+    assert caplog.messages[:1] == [
+        f"{DIO_STEM}.1{HW_SYNC_SUFFIX}: the .rec time base (the Trodes counter) "
+        f"steps against SysClock and the camera clock (+{step_s * 1e3:.1f} ms "
+        f"near packet {jump} of {DIO_STEM}.rec; issue #279), so the camera DIO "
+        "pulses after it are shifted against the camera clock. They were "
+        "counted across the step by frame count: each frame keeps its own pulse "
+        "time, on the ephys time base, which steps with them."
+    ]
+
+
+def test_non_ptp_camera_dio_counter_step_without_sys_clock_raises(tmp_path):
+    """As above (+22 ms), but the .rec file has no SysClock, so nothing says
+    whether a pulse is missing at the jump: raise naming the file."""
+    session = _camera_dio_session(
+        tmp_path, rec_pauses=[(200.0, 200.0)], time_base_steps=[0.022]
     )
     nwbfile, metadata, session_df, kwargs, *_ = session
-    jump = int(np.argmax(np.diff(kwargs["rec_clock"].sample_count.astype(int)))) + 1
+    kwargs["rec_clock"].has_sys_clock = False
+    with pytest.raises(
+        ValueError,
+        match=rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: frame \d+'s camera DIO pulse is "
+        r"-11\.\d ms from the time its camera clock predicts.*the camera clock "
+        "and the pulses disagree",
+    ):
+        _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+
+
+def test_non_ptp_camera_dio_counter_step_in_rec_pause_raises(tmp_path):
+    """As above (+22 ms, with SysClock), but at a 0.5 s .rec pause, so the
+    pulses of the frames exposed during it are missing and SysClock jumps
+    with the counter: counting by frame count across it would land on the
+    wrong pulse. Raise, giving the step against SysClock."""
+    session = _camera_dio_session(
+        tmp_path, rec_pauses=[(200.0, 200.5)], time_base_steps=[0.022]
+    )
+    nwbfile, metadata, session_df, kwargs, *_ = session
     with pytest.raises(ValueError) as error:
         _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
     message = str(error.value)
-    period_ms = DIO_FRAME_PERIOD * 1e3
     counter_ms = float(re.search(r"advances (\d+\.\d) ms but", message)[1])
     sys_clock_ms = float(re.search(r"but SysClock (\d+\.\d) ms", message)[1])
-    assert counter_ms == pytest.approx(period_ms + step_s * 1e3, abs=0.1)
-    assert sys_clock_ms == pytest.approx(period_ms, abs=0.1)
-    assert f"a step of +22.0 ms near packet {jump} of {DIO_STEM}.rec" in message
+    assert sys_clock_ms - counter_ms == pytest.approx(-22.0, abs=0.1)
+    assert sys_clock_ms > 500.0  # the .rec pause
+    assert "a step of +22.0 ms near packet" in message
     assert "the Trodes counter steps against SysClock (issue #260)" in message
-    assert "the camera clock and the pulses disagree" not in message
+    assert "SysClock does not advance as the camera clock does" in message
 
 
-def test_describe_time_base_step_none_when_clocks_agree():
+def test_time_base_step_none_when_clocks_agree():
     """A .rec pause, where SysClock and the counter jump together, is no time
     base step; one where the counter jumps a quarter of a frame period more
     than SysClock is, and it is placed where the counter steps, not at a
@@ -3345,18 +3405,20 @@ def test_describe_time_base_step_none_when_clocks_agree():
     count = np.round((sys_clock - T0) * FS).astype(np.uint32)
     pulse_times = (float(sys_clock[990]), float(sys_clock[1010]))
     rec_clock = _fake_rec_clock({"a.rec": (count, sys_clock)})
-    assert _describe_time_base_step(rec_clock, pulse_times, period) is None
+    assert _time_base_step(rec_clock, pulse_times, period) is None
     stepped = sys_clock.copy()
     stepped[1000:] += 0.3 * period
     sys_clock[1005:] += 0.08  # a .rec pause SysClock shows first
     stepped[1006:] += 0.08
     rec_clock = _fake_rec_clock({"a.rec": (count, sys_clock)}, regression=stepped)
     pulse_times = (float(stepped[990]), float(stepped[1010]))
-    step = _describe_time_base_step(rec_clock, pulse_times, period)
+    step = _time_base_step(rec_clock, pulse_times, period)
     assert step is not None
-    assert f"a step of +{0.3 * period * 1e3:.1f} ms near packet" in step
+    assert step.size == pytest.approx(0.3 * period)
+    assert f"a step of +{0.3 * period * 1e3:.1f} ms near packet" in step.description
     # the pause's one packet moves the running median's crossing by at most one
-    assert re.search(r"near packet 100[01] of a\.rec", step)
+    assert step.filename == "a.rec"
+    assert step.packet in (1000, 1001)
 
 
 @pytest.mark.parametrize(
