@@ -8,7 +8,7 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
-- Match associated video files by exact file name instead of a substring of the path, and raise when a video, position tracking or cameraHWSync lookup matches more than one file #206
+- Match associated video files by exact file name instead of a substring of the path, and raise when a video, position tracking or cameraHWSync lookup matches more than one file. A `.cameraHWSync` is matched to the video or position tracking file with the same epoch, tag and camera, and a missing one raises instead of skipping the epoch's position #206
 - Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
 
 ### Optogenetics
