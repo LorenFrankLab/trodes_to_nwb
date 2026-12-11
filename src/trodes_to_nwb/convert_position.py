@@ -1761,6 +1761,94 @@ def _unchecked_camera_timing(
     )
 
 
+def _fallback_runs(
+    frame_timestamps: np.ndarray,
+    hw_timestamps: np.ndarray,
+    is_fallback: np.ndarray,
+    segment: np.ndarray,
+    *,
+    reason: np.ndarray,
+    method: str,
+    latency: float,
+) -> tuple[pd.DataFrame, float, int]:
+    """Rows of the fallback table for one camera file.
+
+    Parameters
+    ----------
+    frame_timestamps : np.ndarray, shape (n_frames,)
+        Time (seconds) of each frame of the camera file.
+    hw_timestamps : np.ndarray, shape (n_frames,)
+        Camera ``HWTimestamp`` of each frame, in seconds, for the frame
+        interval.
+    is_fallback : np.ndarray of bool, shape (n_frames,)
+        Frames listed in the table.
+    segment : np.ndarray of int, shape (n_frames,)
+        Segment of each frame; a row never spans two segments.
+    reason : np.ndarray of str, shape (n_frames,)
+        Each frame's reason, one of ``FALLBACK_REASONS`` at the fallback
+        frames.
+    method : str
+        The frames' method, one of ``FALLBACK_METHODS``.
+    latency : float
+        Value of the rows' ``latency`` column (seconds; NaN for none).
+
+    Returns
+    -------
+    fallback_runs : pd.DataFrame, shape (n_runs, 7)
+        One row per run of consecutive fallback frames within one segment
+        with one reason, split where the camera has no frames; see
+        ``CameraTiming.fallback_runs``.
+    fallback_seconds : float
+        Total time (seconds) of the fallback frames, each counted until the
+        next frame, but at most one frame interval.
+    n_stretches : int
+        Number of stretches of consecutive fallback frames, whatever their
+        segment.
+    """
+    n_frames = len(hw_timestamps)
+    # runs of consecutive fallback frames within one segment with one reason,
+    # split where the camera has no frames (the frame times are more than
+    # FRAME_GAP_INTERVALS frame intervals apart), so a row does not cover a gap
+    frame_interval = float(np.median(np.diff(hw_timestamps))) if n_frames > 1 else 0.0
+    frame_step = np.diff(frame_timestamps)
+    is_gap_before = np.concatenate(
+        ([False], frame_step > FRAME_GAP_INTERVALS * frame_interval)
+    )
+    is_new_segment = np.diff(segment, prepend=-1) != 0
+    is_new_reason = np.concatenate(([True], reason[1:] != reason[:-1]))
+    is_first = is_fallback & (
+        is_new_segment
+        | is_new_reason
+        | is_gap_before
+        | ~np.concatenate(([False], is_fallback[:-1]))
+    )
+    is_last = is_fallback & np.concatenate((is_first[1:] | ~is_fallback[1:], [True]))
+    run_first, run_last = np.flatnonzero(is_first), np.flatnonzero(is_last)
+    # a run ends one frame interval after its last frame, but never after the
+    # next frame's time, so the rows of contiguous runs do not overlap
+    next_frame_time = np.append(frame_timestamps[1:], np.inf)[run_last]
+    run_stop_time = np.minimum(
+        frame_timestamps[run_last] + frame_interval, next_frame_time
+    )
+    fallback_runs = pd.DataFrame(
+        {
+            "start_frame": run_first,
+            "stop_frame": run_last,
+            "start_time": frame_timestamps[run_first],
+            "stop_time": run_stop_time,
+            "reason": reason[run_first],
+            "method": method,
+            "latency": latency,
+        },
+        columns=_FALLBACK_RUN_COLUMNS,
+    )
+    # each frame counts until the next frame, but at most one frame interval,
+    # so a gap without frames does not count
+    frame_seconds = np.minimum(np.append(frame_step, np.inf), frame_interval)
+    fallback_seconds = float(np.sum(frame_seconds[is_fallback]))
+    return fallback_runs, fallback_seconds, label(is_fallback)[1]
+
+
 def _fit_camera_clock(
     hw_timestamps: np.ndarray, arrival_time: np.ndarray
 ) -> tuple[float, float]:
@@ -1919,44 +2007,15 @@ def _get_ptp_frame_timestamps(
             f"{UNEXPECTED_CAMERA_TIMING}"
         )
 
-    # runs of consecutive fallback frames within one camera clock segment,
-    # split where the camera has no frames (the frame times are more than
-    # FRAME_GAP_INTERVALS frame intervals apart), so a row does not cover a gap
-    frame_interval = float(np.median(np.diff(hw_timestamps))) if n_frames > 1 else 0.0
-    frame_step = np.diff(frame_timestamps)
-    is_gap_before = np.concatenate(
-        ([False], frame_step > FRAME_GAP_INTERVALS * frame_interval)
+    fallback_runs, fallback_seconds, n_stretches = _fallback_runs(
+        frame_timestamps,
+        hw_timestamps,
+        is_fallback,
+        summary.segment,
+        reason=reason,
+        method=method,
+        latency=np.nan if is_whole_file else latency,
     )
-    is_new_segment = np.diff(summary.segment, prepend=-1) != 0
-    is_first = is_fallback & (
-        is_new_segment | is_gap_before | ~np.concatenate(([False], is_fallback[:-1]))
-    )
-    is_last = is_fallback & np.concatenate((is_first[1:] | ~is_fallback[1:], [True]))
-    run_first, run_last = np.flatnonzero(is_first), np.flatnonzero(is_last)
-    # a run ends one frame interval after its last frame, but never after the
-    # next frame's time, so the rows of contiguous runs do not overlap
-    next_frame_time = np.append(frame_timestamps[1:], np.inf)[run_last]
-    run_stop_time = np.minimum(
-        frame_timestamps[run_last] + frame_interval, next_frame_time
-    )
-    fallback_runs = pd.DataFrame(
-        {
-            "start_frame": run_first,
-            "stop_frame": run_last,
-            "start_time": frame_timestamps[run_first],
-            "stop_time": run_stop_time,
-            "reason": reason[run_first],
-            "method": method,
-            "latency": np.nan if is_whole_file else latency,
-        },
-        columns=_FALLBACK_RUN_COLUMNS,
-    )
-
-    # stretches of consecutive frames timed from the .rec clock, whatever
-    # their camera clock segment; each frame counts until the next frame, but
-    # at most one frame interval, so a gap without frames does not count
-    frame_seconds = np.minimum(np.append(frame_step, np.inf), frame_interval)
-    fallback_seconds = float(np.sum(frame_seconds[is_fallback]))
     if is_whole_file:
         action = "whole_file_fallback"
     elif n_bad:
@@ -1971,7 +2030,7 @@ def _get_ptp_frame_timestamps(
         n_bad=n_bad,
         fallback_fraction=float(is_fallback.mean()),
         fallback_seconds=fallback_seconds,
-        n_stretches=label(is_fallback)[1],
+        n_stretches=n_stretches,
         first_frame_after_pause=summary.first_frame_after_pause,
     )
     if action == "none":
