@@ -1018,7 +1018,7 @@ class PTPOffsetSummary(NamedTuple):
 
 
 class CounterRestartError(ValueError):
-    """The .rec Trodes counter decreases within an epoch other than by one wrap."""
+    """The .rec Trodes counter decreases within a .rec file other than by one wrap."""
 
 
 # packets compared per step when looking for counter decreases, to bound memory
@@ -1026,12 +1026,12 @@ _COUNTER_CHUNK_SIZE = 2**24
 
 
 def _find_counter_wrap(sample_count: np.ndarray) -> int | None:
-    """Find where an epoch's Trodes counter wraps.
+    """Find where a run of the Trodes counter wraps.
 
     Parameters
     ----------
     sample_count : np.ndarray, shape (n_packets,)
-        Trodes timestamp of each packet of the epoch.
+        Trodes timestamp of each packet of the run (:meth:`RecClock.counter_runs`).
 
     Returns
     -------
@@ -1043,8 +1043,7 @@ def _find_counter_wrap(sample_count: np.ndarray) -> int | None:
     ------
     CounterRestartError
         If the counter decreases more than once, or once without wrapping
-        (the parts before and after overlap in value), e.g. when it restarts
-        in the second .rec file of an epoch.
+        (the parts before and after overlap in value).
     """
     decrease = []
     for start in range(0, max(len(sample_count) - 1, 0), _COUNTER_CHUNK_SIZE):
@@ -1055,7 +1054,7 @@ def _find_counter_wrap(sample_count: np.ndarray) -> int | None:
     if len(decrease) == 1 and sample_count[-1] < sample_count[0]:
         return int(decrease[0]) + 1
     raise CounterRestartError(
-        f"the Trodes counter decreases at {len(decrease)} packet(s) of the epoch "
+        f"the Trodes counter decreases at {len(decrease)} packet(s) of the run "
         f"(first at packet {decrease[0] + 1})"
     )
 
@@ -1129,6 +1128,39 @@ class RecClock:
             int(self._io_start[io_ind[0]]), int(self._io_start[io_ind[-1] + 1])
         )
 
+    def counter_runs(self, epoch_slice: slice) -> list[tuple[slice, list[str]]]:
+        """An epoch's packets, split where the Trodes counter restarts.
+
+        The counter restarts where it decreases between the last packet of
+        one .rec file and the first of the next (the recording was stopped
+        and started again).
+
+        Parameters
+        ----------
+        epoch_slice : slice
+            The epoch's packets (:meth:`epoch_slice`).
+
+        Returns
+        -------
+        list[tuple[slice, list[str]]]
+            Each run's packets and its .rec files, in order.
+        """
+        io_ind = np.flatnonzero(
+            (self._io_start[:-1] >= epoch_slice.start)
+            & (self._io_start[:-1] < epoch_slice.stop)
+        )
+        runs = []
+        for i in io_ind:
+            start, stop = int(self._io_start[i]), int(self._io_start[i + 1])
+            is_restart = start > epoch_slice.start and (
+                self.sample_count[start] < self.sample_count[start - 1]
+            )
+            if not runs or is_restart:
+                runs.append([start, stop, []])
+            runs[-1][1] = stop
+            runs[-1][2].append(self._neo_io[i].filename)
+        return [(slice(start, stop), files) for start, stop, files in runs]
+
     def host_time(self, packet_ind: np.ndarray) -> np.ndarray:
         """Host clock time of packets.
 
@@ -1196,11 +1228,24 @@ def _unwrapped_ticks(ticks: np.ndarray, is_after_wrap: np.ndarray) -> np.ndarray
 
 
 def _arrival_times(
-    pos_timestamps: np.ndarray, *, rec_clock: RecClock, epoch_slice: slice
+    pos_timestamps: np.ndarray,
+    *,
+    rec_clock: RecClock,
+    epoch_slice: slice,
+    camera_filepath: Path | str,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Host clock time of each frame's arrival, from its ``PosTimestamp``.
 
     See :func:`compute_ptp_offsets` for how a frame's arrival time is found.
+    In an epoch split across .rec files whose Trodes counter restarts
+    between them (:meth:`RecClock.counter_runs`), a ``PosTimestamp`` could
+    be a packet of either run. Frames are in time order, and their
+    ``PosTimestamp`` drops where the counter restarted (a drop of more than
+    half the 32-bit counter is a wrap), so the frames are split at those
+    drops and each part is looked up in one run's packets
+    (:func:`_run_arrival_times`): in order, if there are as many parts as
+    runs; else from the run of the .rec file named like the camera file
+    (Trodes names a camera file after its recording), if exactly one is.
 
     Parameters
     ----------
@@ -1210,6 +1255,9 @@ def _arrival_times(
         The session's packets.
     epoch_slice : slice
         The camera's epoch's packets (:meth:`RecClock.epoch_slice`).
+    camera_filepath : Path or str
+        The .cameraHWSync file, matched to a .rec file by name and named in
+        errors.
 
     Returns
     -------
@@ -1222,28 +1270,101 @@ def _arrival_times(
     Raises
     ------
     CounterRestartError
-        If the Trodes counter restarts within the epoch.
+        If the Trodes counter decreases within a .rec file other than by one
+        wrap.
+    ValueError
+        If the counter restarts between the epoch's .rec files and the frames
+        cannot be assigned to the runs unambiguously.
     """
-    epoch_sample_count = rec_clock.sample_count[epoch_slice]
-    n_packets = len(epoch_sample_count)
-    # match the counter's dtype so searchsorted does not copy the counter
-    pos_timestamps = np.asarray(pos_timestamps).astype(epoch_sample_count.dtype)
+    runs = rec_clock.counter_runs(epoch_slice)
+    if len(runs) == 1:
+        return _run_arrival_times(
+            pos_timestamps, rec_clock=rec_clock, run_slice=epoch_slice
+        )
+    pos_timestamps = np.asarray(pos_timestamps).astype(np.int64)
+    step = np.diff(pos_timestamps)
+    drops = np.flatnonzero((step < 0) & (step > -TRODES_COUNTER_PERIOD // 2)) + 1
+    parts = np.split(np.arange(len(pos_timestamps)), drops)
+    stem = Path(camera_filepath).name.split(".")[0]
+    named = [
+        i
+        for i, (_, files) in enumerate(runs)
+        if stem in {Path(file).name.split(".")[0] for file in files}
+    ]
+    if len(parts) == len(runs):
+        first_run = 0
+    elif len(named) == 1 and named[0] + len(parts) <= len(runs):
+        first_run = named[0]
+    else:
+        raise ValueError(
+            f"{Path(camera_filepath).name}: the .rec counter restarts "
+            f"{len(runs) - 1} time(s) between the epoch's .rec files "
+            f"({', '.join(Path(file).name for _, files in runs for file in files)}), "
+            f"and the camera's PosTimestamp drops {len(drops)} time(s), so its "
+            "frames cannot be matched to the .rec files unambiguously. Name the "
+            "camera file after the .rec file it was recorded with, or give the "
+            ".rec files separate epochs."
+        )
+    rec_time = np.empty(len(pos_timestamps))
+    is_in_rec_gap = np.empty(len(pos_timestamps), dtype=bool)
+    for frames, (run_slice, _) in zip(parts, runs[first_run:]):
+        rec_time[frames], is_in_rec_gap[frames] = _run_arrival_times(
+            pos_timestamps[frames], rec_clock=rec_clock, run_slice=run_slice
+        )
+    return rec_time, is_in_rec_gap
 
-    # Like `wrapped_digitize`, a counter that wraps once within the epoch is
+
+def _run_arrival_times(
+    pos_timestamps: np.ndarray, *, rec_clock: RecClock, run_slice: slice
+) -> tuple[np.ndarray, np.ndarray]:
+    """Host clock time of frames' arrival in one run of the Trodes counter.
+
+    See :func:`compute_ptp_offsets` for how a frame's arrival time is found.
+
+    Parameters
+    ----------
+    pos_timestamps : np.ndarray, shape (n_frames,)
+        Trodes timestamp (``PosTimestamp``) of each frame.
+    rec_clock : RecClock
+        The session's packets.
+    run_slice : slice
+        Packets of the run (:meth:`RecClock.counter_runs`), in which the
+        counter does not restart.
+
+    Returns
+    -------
+    rec_time : np.ndarray, shape (n_frames,)
+        Arrival time (seconds) of each frame on the host clock.
+    is_in_rec_gap : np.ndarray of bool, shape (n_frames,)
+        Frames with no packet of their own whose packets before and after are
+        more than ``MAX_INTERPOLATION_GAP_S`` apart.
+
+    Raises
+    ------
+    CounterRestartError
+        If the Trodes counter decreases within the run other than by one
+        wrap.
+    """
+    run_sample_count = rec_clock.sample_count[run_slice]
+    n_packets = len(run_sample_count)
+    # match the counter's dtype so searchsorted does not copy the counter
+    pos_timestamps = np.asarray(pos_timestamps).astype(run_sample_count.dtype)
+
+    # Like `wrapped_digitize`, a counter that wraps once within the run is
     # searched in its two sorted parts.
-    wrap_point = _find_counter_wrap(epoch_sample_count)
+    wrap_point = _find_counter_wrap(run_sample_count)
     if wrap_point is None:
         parts = [(0, n_packets)]
         frame_part = np.zeros(len(pos_timestamps), dtype=int)
     else:
         parts = [(0, wrap_point), (wrap_point, n_packets)]
-        frame_part = (pos_timestamps < epoch_sample_count[0]).astype(int)
+        frame_part = (pos_timestamps < run_sample_count[0]).astype(int)
     # packets at or after (after) and before (before) each frame's timestamp
     after = np.zeros(len(pos_timestamps), dtype=np.int64)
     before = np.zeros(len(pos_timestamps), dtype=np.int64)
     for part, (start, stop) in enumerate(parts):
         is_part = frame_part == part
-        ind = np.searchsorted(epoch_sample_count[start:stop], pos_timestamps[is_part])
+        ind = np.searchsorted(run_sample_count[start:stop], pos_timestamps[is_part])
         after[is_part] = start + np.minimum(ind, stop - start - 1)
         before[is_part] = start + np.maximum(ind - 1, 0)
     if wrap_point is not None:
@@ -1254,8 +1375,8 @@ def _arrival_times(
     pos_ticks = _unwrapped_ticks(pos_timestamps, frame_part)
     # first packet after the wrap (n_packets: none)
     after_wrap = n_packets if wrap_point is None else wrap_point
-    before_ticks = _unwrapped_ticks(epoch_sample_count[before], before >= after_wrap)
-    after_ticks = _unwrapped_ticks(epoch_sample_count[after], after >= after_wrap)
+    before_ticks = _unwrapped_ticks(run_sample_count[before], before >= after_wrap)
+    after_ticks = _unwrapped_ticks(run_sample_count[after], after >= after_wrap)
 
     longest_start, longest_stop = max(parts, key=lambda part: part[1] - part[0])
     longest_ends = [longest_start, longest_stop - 1]
@@ -1264,12 +1385,11 @@ def _arrival_times(
         np.concatenate((before, after, longest_ends)), return_inverse=True
     )
     before_time, after_time, ends_time = np.split(
-        rec_clock.host_time(epoch_slice.start + read_ind)[read_inverse],
+        rec_clock.host_time(run_slice.start + read_ind)[read_inverse],
         [len(before), len(before) + len(after)],
     )
     seconds_per_tick = (ends_time[1] - ends_time[0]) / (
-        int(epoch_sample_count[longest_ends[1]])
-        - int(epoch_sample_count[longest_ends[0]])
+        int(run_sample_count[longest_ends[1]]) - int(run_sample_count[longest_ends[0]])
     )
     # dropped packet: interpolate between the packets before and after
     is_between = (before_ticks < pos_ticks) & (pos_ticks < after_ticks)
@@ -1355,15 +1475,20 @@ def compute_ptp_offsets(
     Raises
     ------
     CounterRestartError
-        If the Trodes counter restarts within the epoch, so frames cannot be
-        matched to packets.
+        If the Trodes counter decreases within a .rec file other than by one
+        wrap, so frames cannot be matched to packets.
     ValueError
-        If a segment's arrival times do not increase with its camera clock.
+        If a segment's arrival times do not increase with its camera clock, or
+        if the counter restarts between the epoch's .rec files and the frames
+        cannot be assigned to them (:func:`_arrival_times`).
     """
     hw_timestamps = np.asarray(hw_timestamps)
     pos_timestamps = np.asarray(pos_timestamps)
     rec_time, is_in_rec_gap = _arrival_times(
-        pos_timestamps, rec_clock=rec_clock, epoch_slice=epoch_slice
+        pos_timestamps,
+        rec_clock=rec_clock,
+        epoch_slice=epoch_slice,
+        camera_filepath=camera_filepath,
     )
 
     # every frame of a run sharing one PosTimestamp, the first included: the
@@ -1773,7 +1898,8 @@ def _unchecked_camera_timing(
         Trodes timestamp (``PosTimestamp``) of each frame.
     reason : str
         Why the frames cannot be checked: ``"outside_rec"`` (the epoch has no
-        .rec file) or ``"counter_restart"``.
+        .rec file) or ``"counter_restart"`` (the counter restarts within a
+        .rec file).
     epoch_span : tuple[float, float]
         NWB time of the epoch's first and last .rec packet (NaN without a
         .rec file).
@@ -2235,7 +2361,7 @@ def camera_timing_message(
     if n_unchecked:
         runs = camera_timing.fallback_runs
         why = (
-            "the .rec counter restarts within the epoch"
+            "the .rec counter restarts within a .rec file"
             if set(runs[runs.method == "ptp_unchecked"].reason) == {"counter_restart"}
             else "they arrived outside the .rec recording"
         )
@@ -2448,8 +2574,8 @@ def _get_camera_timing(
         Per-frame times (:func:`_get_ptp_frame_timestamps`) and the first
         frame after the timing pause, found on the arrival times
         (:func:`compute_ptp_offsets`). If the epoch has no .rec file
-        (reason ``"outside_rec"``) or the .rec counter restarts within it
-        (``"counter_restart"``), no frame can be checked: action
+        (reason ``"outside_rec"``) or the .rec counter restarts within one of
+        its .rec files (``"counter_restart"``), no frame can be checked: action
         ``"not_checked"`` (see :func:`_unchecked_camera_timing`), logged as a
         warning, with the pause found on the camera clock.
     """

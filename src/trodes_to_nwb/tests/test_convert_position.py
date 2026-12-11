@@ -1782,25 +1782,134 @@ def test_fallback_stretches_split_at_camera_frame_gap():
     )
 
 
-def test_ptp_counter_restart_in_split_epoch(caplog):
-    """An epoch in two .rec files whose counter restarts in the second: the
-    check cannot match frames to packets, so the camera clock is kept (as on
-    main), listed as unchecked, with one warning."""
-    count_1 = np.arange(100 * FS, dtype=np.uint32) + 1_000
-    count_2 = np.arange(100 * FS, dtype=np.uint32) + 2_000
-    rec_clock = _fake_rec_clock(
+def _split_epoch_rec_clock(n_files=2):
+    """RecClock of an epoch split across .rec files a.rec, b.rec, ...: 100 s
+    each, 200 s apart, each restarting the Trodes counter at 1,000."""
+    return _fake_rec_clock(
         {
-            "a.rec": (count_1, T0 + np.arange(100 * FS) / FS),
-            "b.rec": (count_2, T0 + 200 + np.arange(100 * FS) / FS),
+            f"{name}.rec": (
+                np.arange(100 * FS, dtype=np.uint32) + 1_000,
+                T0 + 200 * i + np.arange(100 * FS) / FS,
+            )
+            for i, name in enumerate("abc"[:n_files])
         }
     )
-    hw_s = T0 + 200 + np.arange(1000, 100 * FS, 1000) / FS - 0.05
-    pos = count_2[1000::1000]
+
+
+def test_ptp_split_epoch_counter_restart_camera_in_second_file(caplog):
+    """An epoch in two .rec files whose counter restarts in the second, with a
+    camera named after the second: its frames are matched to that file's
+    packets, so the check runs and finds the camera on PTP time (-50 ms)."""
+    rec_clock = _split_epoch_rec_clock()
+    frame_ticks = np.arange(1000, 100 * FS, 1000)
+    hw_s = T0 + 200 + frame_ticks / FS - 0.05
+    camera_data = _camera_frames(hw_s, frame_ticks + 1_000)
+    epoch_slice = rec_clock.epoch_slice(["a.rec", "b.rec"])
+    summary = compute_ptp_offsets(
+        hw_s,
+        camera_data["PosTimestamp"][:, 0],
+        camera_data["HWframeCount"][:, 0],
+        camera_filepath="b.1.videoTimeStamps.cameraHWSync",
+        rec_clock=rec_clock,
+        epoch_slice=epoch_slice,
+        offset_window=WINDOW,
+    )
+    np.testing.assert_allclose(summary.rec_time, hw_s + 0.05, atol=1e-6)
+    np.testing.assert_allclose(summary.offset_s, -0.05, atol=1e-3)
     with caplog.at_level(logging.WARNING, logger="convert"):
         timing = _get_camera_timing(
             "b.1.videoTimeStamps.cameraHWSync",
             rec_clock=rec_clock,
-            epoch_slice=rec_clock.epoch_slice(["a.rec", "b.rec"]),
+            epoch_slice=epoch_slice,
+            offset_window=WINDOW,
+            camera_data=camera_data,
+        )
+    assert timing.action == "none"
+    assert timing.fallback_runs.empty
+    np.testing.assert_array_equal(
+        timing.frame_timestamps, np.round(hw_s * 1e9).astype(np.uint64) / 1e9
+    )
+    assert caplog.messages == []
+
+
+def test_ptp_split_epoch_counter_restart_camera_across_files():
+    """A camera across both .rec files of a split epoch whose counter
+    restarts: PosTimestamp freezes while the .rec is stopped and drops when it
+    restarts, so the frames after the drop are matched to the second file's
+    packets. The camera clock is on PTP time (-50 ms) in the first file and in
+    1970 from 50 s into the second, and those 1970 frames are timed from the
+    .rec clock plus the latency, within 1 ms of the PTP time."""
+    rec_clock = _split_epoch_rec_clock()
+    # frames every 1,000 ticks over 300 s of host time; the .rec is stopped
+    # from 100 s to 200 s
+    host_ticks = np.arange(1000, 300 * FS - 1000, 1000)
+    in_a = host_ticks < 100 * FS
+    in_b = host_ticks >= 200 * FS
+    pos = np.where(
+        in_a, host_ticks + 1_000, np.where(in_b, host_ticks - 200 * FS + 1_000, 0)
+    )
+    pos[~in_a & ~in_b] = pos[in_a][-1]  # frozen at the last packet of a.rec
+    ptp_s = T0 + host_ticks / FS - 0.05
+    hw_s = ptp_s.copy()
+    is_1970 = host_ticks >= 250 * FS
+    hw_s[is_1970] -= T0 - 3600  # 1970 from 50 s into b.rec
+    timing = _get_camera_timing(
+        "c.1.videoTimeStamps.cameraHWSync",
+        rec_clock=rec_clock,
+        epoch_slice=rec_clock.epoch_slice(["a.rec", "b.rec"]),
+        offset_window=WINDOW,
+        camera_data=_camera_frames(hw_s, pos),
+    )
+    assert timing.action == "partial_fallback"
+    assert timing.latency == pytest.approx(-0.05, abs=1e-3)
+    runs = timing.fallback_runs
+    assert list(zip(runs.reason, runs.method)) == [
+        ("clock_1970", "rec_time_plus_latency")
+    ]
+    np.testing.assert_allclose(timing.frame_timestamps, ptp_s, atol=1e-3)
+    np.testing.assert_array_equal(
+        timing.frame_timestamps[~is_1970],
+        np.round(hw_s[~is_1970] * 1e9).astype(np.uint64) / 1e9,
+    )
+
+
+def test_ptp_split_epoch_counter_restart_ambiguous_raises():
+    """An epoch in three .rec files whose counter restarts in each, and a
+    camera whose PosTimestamp drops once, named after none of them: which two
+    files its frames came from is ambiguous, so the conversion raises."""
+    rec_clock = _split_epoch_rec_clock(n_files=3)
+    ticks = np.arange(1000, 100 * FS, 1000)
+    pos = np.concatenate((ticks, ticks)) + 1_000
+    hw_s = T0 + np.concatenate((ticks, 200 * FS + ticks)) / FS - 0.05
+    with pytest.raises(
+        ValueError,
+        match=r"z\.1\.videoTimeStamps\.cameraHWSync: the \.rec counter restarts 2 "
+        r"time\(s\).*PosTimestamp drops 1 time\(s\).*Name the camera file after",
+    ):
+        _get_camera_timing(
+            "z.1.videoTimeStamps.cameraHWSync",
+            rec_clock=rec_clock,
+            epoch_slice=rec_clock.epoch_slice(["a.rec", "b.rec", "c.rec"]),
+            offset_window=WINDOW,
+            camera_data=_camera_frames(hw_s, pos),
+        )
+
+
+def test_ptp_counter_restart_within_rec_file(caplog):
+    """A .rec file whose counter restarts within it: no frame can be matched
+    to a packet, so the camera clock is kept (as on main), listed as
+    unchecked, with one warning."""
+    count = np.tile(np.arange(100 * FS, dtype=np.uint32), 2)
+    rec_clock = _fake_rec_clock(
+        {"a.rec": (count + 1_000, T0 + np.arange(200 * FS) / FS)}
+    )
+    hw_s = T0 + 100 + np.arange(1000, 100 * FS, 1000) / FS - 0.05
+    pos = np.arange(1000, 100 * FS, 1000) + 1_000
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        timing = _get_camera_timing(
+            "a.1.videoTimeStamps.cameraHWSync",
+            rec_clock=rec_clock,
+            epoch_slice=rec_clock.epoch_slice(["a.rec"]),
             offset_window=WINDOW,
             camera_data=_camera_frames(hw_s, pos),
         )
@@ -1813,9 +1922,9 @@ def test_ptp_counter_restart_in_split_epoch(caplog):
     runs = timing.fallback_runs
     assert list(zip(runs.reason, runs.method)) == [("counter_restart", "ptp_unchecked")]
     assert caplog.messages == [
-        f"b.1.videoTimeStamps.cameraHWSync: {len(hw_s)} frames keep their camera "
+        f"a.1.videoTimeStamps.cameraHWSync: {len(hw_s)} frames keep their camera "
         "clock times unchecked: they have no .rec arrival time to check them "
-        "against (the .rec counter restarts within the epoch). See "
+        "against (the .rec counter restarts within a .rec file). See "
         "intervals/camera_timing_fallback."
     ]
 

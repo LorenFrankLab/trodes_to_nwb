@@ -146,4 +146,4 @@ The conversion raises, naming the camera file and frames, if timing frames from 
 
 Known limitations:
 
-- If the `.rec` counter restarts within an epoch (an epoch split across `.rec` files whose counter starts over), frames cannot be matched to packets: the check does not run for that epoch's cameras, their camera clock times are used as before, and they are listed with reason `counter_restart`.
+- An epoch can be split across `.rec` files whose counter starts over in each. A camera's `PosTimestamp` then drops where the counter restarted, so its frames are split at those drops and each part is matched to one file's packets: in order if there are as many parts as files, otherwise starting from the `.rec` file named like the camera file. If neither applies, the conversion raises, naming the camera file: name it after the `.rec` file it was recorded with, or give the `.rec` files separate epochs. If the counter restarts within a `.rec` file, frames cannot be matched to packets: the check does not run for that file's epoch's cameras, their camera clock times are used as before, and they are listed with reason `counter_restart`.
