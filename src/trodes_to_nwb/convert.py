@@ -240,14 +240,12 @@ def create_nwbs(
         Blocks use of ptp timestamps regardless of rec header, by default False.
         Without PTP, camera frames are aligned with the camera DIO channel
         (a ``behavioral_events`` entry whose name contains "camera ticks"). A
-        session without one has each camera's frames timed by a straight line
-        through their arrival times at the recording computer (on the ephys
-        time base) against the camera clock, robust to late arrivals, per
-        camera clock segment, with no latency term: 40-100 ms late, by the
-        camera's frame latency. Each such camera file is logged as one
-        warning and listed in ``nwbfile.intervals["camera_timing_fallback"]``
-        with reason ``"no_camera_dio"``. It raises if the arrival times do
-        not follow the camera clock (more than 0.1 s off the line over 10 s).
+        session without one cannot time its cameras to within 1 ms (by their
+        arrival at the recording computer they would be 40-100 ms late), so
+        their position and video are not written. Each such camera file is
+        logged as one warning and listed in
+        ``nwbfile.intervals["camera_timing_fallback"]`` with reason
+        ``"no_camera_dio"`` and method ``"untimed"``.
     behavior_only : bool, optional
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
@@ -268,14 +266,16 @@ def create_nwbs(
         arrivals. Frames delivered late to the computer, or whose arrival
         time is unknown because the .rec file was paused (every frame of a
         run sharing one PosTimestamp, the first included), therefore do not
-        count as off PTP time. A segment with no known arrival time before
-        the acquisition timing pause keeps its camera clock times unchecked. Frames that are not on PTP time (camera clock
+        count as off PTP time. Frames with no known arrival time (outside
+        the .rec recording) keep their camera clock times unchecked, or, in
+        1970, get no times. Frames that are not on PTP time (camera clock
         in 1970 or outside this window) are timed from the .rec clock: their
         segment's line plus the camera's latency (the median difference of
         the file's frames on PTP time), accurate to under 1 ms plus the
         latency's error. A camera file
-        with too few frames on PTP time to estimate its latency is timed by the
-        line alone, 40-100 ms late. These frames
+        with too few frames on PTP time to estimate its latency is untimed:
+        by the line alone its frames would be 40-100 ms late, so its position
+        and video are not written. These frames
         are listed in ``nwbfile.intervals["camera_timing_fallback"]`` and noted
         in the descriptions of the camera's position and video series. On
         2,733 lab camera files with a steady offset, 2,615 form one band from
@@ -482,7 +482,7 @@ def _create_nwb(
     camera_timing = None
     if ptp_enabled or not has_camera_dio(nwb_file):
         # position and video use these frame times of each camera file; without
-        # PTP or camera DIO, all frames are timed from the .rec clock
+        # PTP or camera DIO, no frame has a time
         camera_timing = get_camera_timing(
             metadata,
             session_df,
