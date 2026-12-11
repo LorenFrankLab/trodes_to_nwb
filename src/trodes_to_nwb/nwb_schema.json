@@ -1780,7 +1780,7 @@
                         "default": [],
                         "examples": [],
                         "uniqueItems": true,
-                        "description": "Comma separated list of bad channels",
+                        "description": "Bad channels of this ntrode, as keys of its map (ntrode-local channel numbers, not probe electrode ids)",
                         "items": {
                             "$id": "#root/ntrode_electrode_group_channel_map/items/bad_channels/items",
                             "title": "Items",
