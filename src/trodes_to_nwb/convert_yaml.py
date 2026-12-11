@@ -4,6 +4,7 @@ initial NWB file setup, subject info, device entries, electrode tables, etc.
 """
 
 import logging
+import re
 import uuid
 from copy import deepcopy
 from datetime import datetime
@@ -124,7 +125,56 @@ def add_subject(nwbfile: NWBFile, metadata: dict) -> None:
     nwbfile.subject = Subject(**subject_metadata)
 
 
-def add_cameras(nwbfile: NWBFile, metadata: dict) -> None:
+def parse_trodes_camera_name(camera_name: str) -> tuple[str | None, str | None]:
+    """Split a Trodes ``Camera_name`` setting into camera model and serial number.
+
+    The Trodes camera module writes one of these formats, depending on the
+    camera driver it used:
+
+    - Vimba: ``"Allied Vision <model> <serial number>"``, e.g.
+      ``"Allied Vision Manta G-158C (E0022756) 50-0503429241"``. The serial
+      number is empty if the driver could not read it. The model's trailing
+      order code (``"(E0022756)"``) is dropped, so the model is the same as
+      PvAPI's name for the same camera.
+    - PvAPI: ``"<camera name> (<UniqueId>)"``, e.g. ``"Manta G-158C (5099802)"``.
+      The camera name is user-settable but is usually the model (part) name,
+      so it is returned as the model. The UniqueId is the driver's camera id,
+      not necessarily the serial number on the camera, so no serial number is
+      returned.
+    - Webcam: ``"<description> (<device id>)"``. Not parsed unless the device
+      id is all digits, in which case it reads like PvAPI.
+
+    Parameters
+    ----------
+    camera_name : str
+        ``Camera_name`` setting from a .videoTimeStamps or .cameraHWSync file.
+
+    Returns
+    -------
+    model : str or None
+        Camera model, or None if the format is not recognized.
+    serial_number : str or None
+        Serial number, or None if the format does not include it.
+    """
+    vimba = camera_name.removeprefix("Allied Vision ")
+    if vimba != camera_name:
+        model, _, serial_number = vimba.rpartition(" ")
+        # without a serial number the last word is the model's "(...)" suffix
+        if not model or serial_number.startswith("("):
+            model, serial_number = vimba, None
+        # drop the order code: "Manta G-158C (E0022756)" -> PvAPI's "Manta G-158C"
+        return re.sub(r" \([^()]*\)$", "", model), serial_number
+    pvapi = re.fullmatch(r"(.+) \((\d+)\)", camera_name)
+    if pvapi is not None:
+        return pvapi.group(1), None
+    return None, None
+
+
+def add_cameras(
+    nwbfile: NWBFile,
+    metadata: dict,
+    trodes_camera_names: dict[int, tuple[str, str]] | None = None,
+) -> None:
     """Add information about each camera device to the nwb file
 
     Parameters
@@ -133,23 +183,49 @@ def add_cameras(nwbfile: NWBFile, metadata: dict) -> None:
         nwb file being assembled
     metadata : dict
         metadata from the yaml generator
+    trodes_camera_names : dict[int, tuple[str, str]], optional
+        Camera id to the ``Camera_name`` setting recorded by Trodes and the
+        file it was read from (see
+        ``convert_position.get_trodes_camera_names``). When given for a
+        camera, the model parsed from it replaces the metadata ``model``, its
+        serial number (if any) is stored, and the full string is kept in the
+        device description.
     """
+    logger = logging.getLogger("convert")
+    trodes_camera_names = trodes_camera_names or {}
     # add each camera device to the nwb
     for camera_metadata in metadata["cameras"]:
-        model_obj = nwbfile.device_models.get(camera_metadata["model"], None)
+        camera_id = camera_metadata["id"]
+        trodes_name, trodes_path = trodes_camera_names.get(camera_id, (None, None))
+        model, serial_number = (
+            parse_trodes_camera_name(trodes_name) if trodes_name else (None, None)
+        )
+        if model is None:
+            model = camera_metadata["model"]
+        elif model != camera_metadata["model"]:
+            logger.warning(
+                f"camera {camera_id}: using model {model!r} from the Trodes "
+                f"camera name {trodes_name!r} in {trodes_path} instead of the "
+                f"metadata model {camera_metadata['model']!r}"
+            )
+        model_obj = nwbfile.device_models.get(model, None)
         if model_obj is None:
             model_obj = DeviceModel(
-                name=camera_metadata["model"],
+                name=model,
                 manufacturer=camera_metadata["manufacturer"],
             )
             nwbfile.add_device_model(model_obj)
         nwbfile.add_device(
             CameraDevice(
-                name="camera_device " + str(camera_metadata["id"]),
+                name="camera_device " + str(camera_id),
                 meters_per_pixel=camera_metadata["meters_per_pixel"],
                 model=model_obj,
                 lens=camera_metadata["lens"],
                 camera_name=camera_metadata["camera_name"],
+                serial_number=serial_number,
+                description=(
+                    f"Trodes camera name: {trodes_name}" if trodes_name else None
+                ),
             )
         )
 

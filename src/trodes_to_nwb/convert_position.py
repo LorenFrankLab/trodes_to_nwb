@@ -8,7 +8,7 @@ import logging
 import re
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 import pandas as pd
@@ -140,6 +140,112 @@ def parse_dtype(fieldstr: str) -> np.dtype:
     return np.dtype(typearr)
 
 
+def read_trodes_settings(file: BinaryIO) -> dict[str, str]:
+    """Read the ``<Start settings>`` block at the start of a Trodes data file.
+
+    Leaves ``file`` positioned at the first byte after ``<End settings>``.
+
+    Parameters
+    ----------
+    file : BinaryIO
+        Trodes data file opened in binary mode, positioned at its start.
+
+    Returns
+    -------
+    dict[str, str]
+        Settings keyed by lower-cased name, e.g. ``{"clock rate": "30000"}``.
+
+    Raises
+    ------
+    Exception
+        If the file does not start with a settings block.
+    """
+    if file.readline().decode().strip() != "<Start settings>":
+        raise Exception("Settings format not supported")
+    settings = {}
+    for line in file:
+        line = line.decode().strip()
+        if line == "<End settings>":
+            break
+        settings_name, setting = line.split(":", 1)
+        settings[settings_name.lower()] = setting.strip()
+    return settings
+
+
+def get_trodes_camera_names(
+    metadata: dict, session_df: pd.DataFrame
+) -> dict[int, tuple[str, str]]:
+    """Return the camera name Trodes recorded for each metadata camera id.
+
+    The Trodes camera module writes a ``Camera_name`` setting (camera model
+    plus an identifier) into the ``.videoTimeStamps`` and ``.cameraHWSync``
+    files of each video. Each video in ``metadata["associated_video_files"]``
+    links those files to a camera id. The name is read from the
+    ``.cameraHWSync`` file that times the video (see `find_video_files`) and
+    from the ``.videoTimeStamps`` file of the same name, if there is one.
+    Older Trodes versions do not write the setting; camera ids with no such
+    setting are left out. A setting that is not printable text (some
+    recordings hold uninitialized memory there) is ignored with a warning.
+
+    Parameters
+    ----------
+    metadata : dict
+        Metadata from the YAML file.
+    session_df : pd.DataFrame
+        The session's rows of the `get_file_info` table.
+
+    Returns
+    -------
+    dict[int, tuple[str, str]]
+        Camera id to ``(camera_name, path)``: the ``Camera_name`` string
+        written by Trodes and the first file that has it.
+
+    Raises
+    ------
+    ValueError
+        If a camera file's settings block cannot be read, or if the files of
+        one camera id name different cameras. Also raised, as are
+        FileNotFoundError and IndexError, by `find_video_files` when a
+        video or its ``.cameraHWSync`` file is missing.
+    """
+    logger = logging.getLogger("convert")
+    session_paths = set(session_df.full_path)
+    names = {}  # camera_id -> {camera_name: first file reporting it}
+    for video in metadata["associated_video_files"]:
+        _, hw_sync_path = find_video_files(video, session_df)
+        timestamps_path = hw_sync_path.removesuffix(".cameraHWSync")
+        for path in (timestamps_path, hw_sync_path):
+            if path not in session_paths:
+                continue
+            try:
+                with open(path, "rb") as file:
+                    camera_name = read_trodes_settings(file).get("camera_name")
+            except Exception as e:  # bare Exception from read_trodes_settings
+                raise ValueError(
+                    f"{path}: could not read the Trodes settings block: {e}"
+                ) from e
+            if not camera_name:
+                continue
+            if not camera_name.isprintable():
+                # some Trodes recordings wrote uninitialized memory here
+                logger.warning(
+                    f"{path}: ignoring Camera_name setting that is not text: "
+                    f"{camera_name!r}"
+                )
+                continue
+            names.setdefault(video["camera_id"], {}).setdefault(camera_name, path)
+
+    for camera_id, found in names.items():
+        if len(found) > 1:
+            listing = "; ".join(f"{name!r} in {path}" for name, path in found.items())
+            raise ValueError(
+                f"Videos assigned to camera_id {camera_id} in the metadata YAML "
+                f"were recorded by different cameras: {listing}. Check the "
+                "camera_id of each entry in associated_video_files."
+            )
+    return {camera_id: next(iter(found.items())) for camera_id, found in names.items()}
+
+
 def read_trodes_datafile(filename: Path) -> dict[str, Any] | None:
     """
     Read trodes binary.
@@ -164,20 +270,7 @@ def read_trodes_datafile(filename: Path) -> dict[str, Any] | None:
     logger = logging.getLogger("convert")
     try:
         with open(filename, "rb") as file:
-            # Check if first line is start of settings block
-            if file.readline().decode().strip() != "<Start settings>":
-                raise Exception("Settings format not supported")
-            fields_text = {}
-            for line in file:
-                # Read through block of settings
-                line = line.decode().strip()
-                # filling in fields dict
-                if line != "<End settings>":
-                    settings_name, setting = line.split(": ")
-                    fields_text[settings_name.lower()] = setting
-                # End of settings block, signal end of fields
-                else:
-                    break
+            fields_text = read_trodes_settings(file)
             # Reads rest of file at once, using dtype format generated by parse_dtype()
             try:
                 fields_text["data"] = np.fromfile(
@@ -935,6 +1028,49 @@ def find_camera_dio_channel_per_epoch(
     raise ValueError("No camera dio has sufficient ticks for this epoch")
 
 
+def find_camera_hw_sync(session_df: pd.DataFrame, epoch: int, video_path: str) -> str:
+    """Find the ``.cameraHWSync`` file that times a video.
+
+    The match is by epoch and video index: ``{name}.{index}.h264`` is timed
+    by a ``*.{index}.videoTimeStamps.cameraHWSync`` file of the same epoch.
+
+    Parameters
+    ----------
+    session_df : pd.DataFrame
+        The session's rows of the `get_file_info` table.
+    epoch : int
+        Epoch to search.
+    video_path : str
+        Path of the ``.h264`` or ``.mp4`` file.
+
+    Returns
+    -------
+    str
+        Path of the matching ``.cameraHWSync`` file.
+
+    Raises
+    ------
+    ValueError
+        If the epoch has no ``.cameraHWSync`` file.
+    IndexError
+        If none of the epoch's ``.cameraHWSync`` files has the video's index.
+    """
+    video_index = video_path.split(".")[-2]
+    video_hw_df = session_df.loc[
+        np.logical_and(
+            session_df.epoch == epoch,
+            session_df.file_extension == ".cameraHWSync",
+        )
+    ]
+    if not len(video_hw_df):
+        raise ValueError(
+            f"No cameraHWSync found for epoch {epoch}, video {video_index} in session_df"
+        )
+    return video_hw_df[
+        [full_path.split(".")[-3] == video_index for full_path in video_hw_df.full_path]
+    ].full_path.to_list()[0]
+
+
 def add_position(
     nwb_file: NWBFile,
     metadata: dict,
@@ -1201,6 +1337,53 @@ def copy_video_to_directory(file: str, video_directory: str) -> str:
         raise e
 
 
+def find_video_files(
+    video_metadata: dict[str, Any], session_df: pd.DataFrame
+) -> tuple[str, str]:
+    """Find the video file of an ``associated_video_files`` entry and its timestamps.
+
+    Parameters
+    ----------
+    video_metadata : dict
+        One entry of ``metadata["associated_video_files"]``, with ``name`` and
+        ``task_epochs``.
+    session_df : pd.DataFrame
+        The session's rows of the `get_file_info` table.
+
+    Returns
+    -------
+    video_path : str
+        The first ``.h264`` or ``.mp4`` file whose path contains the entry's
+        name without its extension.
+    hw_sync_path : str
+        The ``.cameraHWSync`` file that times it (see `find_camera_hw_sync`),
+        in the entry's first task epoch.
+
+    Raises
+    ------
+    FileNotFoundError
+        If no video file matches the entry's name.
+    ValueError, IndexError
+        From `find_camera_hw_sync`.
+    """
+    video_path = None
+    for file in session_df[
+        np.logical_or(
+            session_df.file_extension == ".h264",
+            session_df.file_extension == ".mp4",
+        )
+    ].full_path:
+        if video_metadata["name"].rsplit(".", 1)[0] in file:
+            video_path = file
+            break
+    if video_path is None:
+        raise FileNotFoundError(
+            f"Could not find video file {video_metadata['name']} in session_df"
+        )
+    epoch = video_metadata["task_epochs"][0]
+    return video_path, find_camera_hw_sync(session_df, epoch, video_path)
+
+
 def add_associated_video_files(
     nwb_file: NWBFile,
     metadata: dict[str, Any],
@@ -1242,42 +1425,10 @@ def add_associated_video_files(
     video = BehavioralEvents(name="video")
     # add the video file data
     for video_metadata in metadata["associated_video_files"]:
-        epoch = video_metadata["task_epochs"][0]
-        # get the video file path
-        video_path = None
-        for file in session_df[
-            np.logical_or(
-                session_df.file_extension == ".h264",
-                session_df.file_extension == ".mp4",
-            )
-        ].full_path:
-            if video_metadata["name"].rsplit(".", 1)[0] in file:
-                video_path = file
-                break
-        if video_path is None:
-            raise FileNotFoundError(
-                f"Could not find video file {video_metadata['name']} in session_df"
-            )
-
-        # get timestamps for this video
-        # find the matching hw timestamps filepath
-        video_index = video_path.split(".")[-2]
-        video_hw_df = session_df.loc[
-            np.logical_and(
-                session_df.epoch == epoch,
-                session_df.file_extension == ".cameraHWSync",
-            )
-        ]
-        if not len(video_hw_df):
-            raise ValueError(
-                f"No cameraHWSync found for epoch {epoch}, video {video_index} in session_df"
-            )
-        video_timestamps_filepath = video_hw_df[
-            [
-                full_path.split(".")[-3] == video_index
-                for full_path in video_hw_df.full_path
-            ]
-        ].full_path.to_list()[0]
+        epoch = video_metadata["task_epochs"][0]  # for the KeyError below
+        video_path, video_timestamps_filepath = find_video_files(
+            video_metadata, session_df
+        )
         # get the timestamps
         video_timestamps = np.squeeze(get_video_timestamps(video_timestamps_filepath))
 

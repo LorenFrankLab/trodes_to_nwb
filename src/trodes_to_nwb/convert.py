@@ -19,7 +19,11 @@ from trodes_to_nwb.convert_dios import add_dios
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
 from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_optogenetics import add_optogenetic_epochs, add_optogenetics
-from trodes_to_nwb.convert_position import add_associated_video_files, add_position
+from trodes_to_nwb.convert_position import (
+    add_associated_video_files,
+    add_position,
+    get_trodes_camera_names,
+)
 from trodes_to_nwb.convert_rec_header import (
     add_header_device,
     detect_ptp_from_header,
@@ -359,7 +363,7 @@ def _create_nwb(
     # make the nwbfile with the basic entries
     nwb_file = initialize_nwb(metadata, first_epoch_config=rec_header)
     add_subject(nwb_file, metadata)
-    add_cameras(nwb_file, metadata)
+    add_cameras(nwb_file, metadata, get_trodes_camera_names(metadata, session_df))
     add_acquisition_devices(nwb_file, metadata)
     add_tasks(nwb_file, metadata)
     add_associated_files(nwb_file, metadata)
