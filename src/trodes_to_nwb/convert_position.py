@@ -2985,6 +2985,9 @@ class DioMatch(NamedTuple):
     is_untrusted : np.ndarray of bool, shape (n_frames,)
         Frames of a short stretch beside a .rec pause whose pulses disagree
         with the camera clock line; they are not matched.
+    notes : tuple[str, ...]
+        How runs that could not be anchored by counting pulses from a gap
+        were anchored, one sentence each.
     """
 
     frame_timestamps: np.ndarray
@@ -2994,6 +2997,7 @@ class DioMatch(NamedTuple):
     frame_period: float
     latency: float
     is_untrusted: np.ndarray
+    notes: tuple[str, ...]
 
 
 # HWframeCount is a 16-bit counter in a 32-bit field: it wraps from 65535 to 1.
@@ -3014,6 +3018,16 @@ MAX_ANCHOR_LATENCY_S = 1.0
 # frames against their camera clock (see `_match_frames_to_dio_pulses`).
 DIO_FIT_S = 60.0
 DIO_BLOCK_S = 10.0
+# A run that cannot be anchored by counting pulses from a gap is anchored on
+# the camera clock line of the matched frames before it, carried across the
+# restart (the camera clock does not step there) for at most this long
+# (seconds of camera clock). A line through less than MIN_FIT_SECONDS of
+# frames keeps slope 1, so it drifts off at the camera clock's rate against
+# the .rec clock: carried 10 s on SC104 20250628 01_s1 it lands 0.2-0.4 ms
+# from the pulses (20-40 ppm), which over 60 s is 1.2-2.4 ms, under a quarter
+# of the 15.2 ms frame period of the fastest non-PTP camera on lab data. The
+# anchored frames' pulses must be within that quarter period of the line.
+MAX_LINE_CARRY_S = 60.0
 # The frame period is fitted over camera clock steps of at most this many
 # frame counts (see `_frame_count_runs`).
 MAX_PERIOD_FIT_COUNT_STEP = 10
@@ -3173,20 +3187,27 @@ def _match_clock_segment(
     pulses: np.ndarray,
     is_gap_after: np.ndarray,
     *,
-    base_pulse: int,
-    base_count: int,
     pulse_range: slice,
     frame_period: float,
-) -> tuple[np.ndarray, np.ndarray, int]:
+    base: tuple[int, int] | None = None,
+    carried: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Match one camera clock segment's frames to the camera DIO pulses.
 
-    The segment's first frames are paired with pulses by count: frame count
-    ``c`` goes with pulse ``base_pulse + c - base_count``, up to the first
-    missing pulse after ``base_pulse`` and for ``DIO_FIT_S`` of camera clock.
-    The later frames are matched ``DIO_BLOCK_S`` of camera clock at a time to
-    the nearest pulse within half a frame period of the line through the
-    pulse times of the last ``DIO_FIT_S`` of matched frames (those within a
-    quarter of a frame period of their own line) against their camera clock.
+    The segment is anchored in one of two ways. With ``base``, its first
+    frames are paired with pulses by count: frame count ``c`` goes with
+    pulse ``base_pulse + c - base_count``, up to the first missing pulse
+    after ``base_pulse`` and for ``DIO_FIT_S`` of camera clock. With
+    ``carried``, the line through the pulse times of matched frames before
+    the segment against their camera clock is carried onto it, for at most
+    ``MAX_LINE_CARRY_S`` of camera clock after the last of them: from the
+    first frame with a pulse within half a frame period of it, the frames
+    within ``MIN_FIT_SECONDS`` of camera clock get the nearest such pulse.
+    The later frames are matched
+    ``DIO_BLOCK_S`` of camera clock at a time to the nearest pulse within
+    half a frame period of the line through the pulse times of the last
+    ``DIO_FIT_S`` of matched frames (those within a quarter of a frame period
+    of their own line) against their camera clock.
 
     Parameters
     ----------
@@ -3198,12 +3219,16 @@ def _match_clock_segment(
         Rising edge times (seconds) of the camera DIO channel.
     is_gap_after : np.ndarray of bool, shape (n_pulses,)
         True for a pulse followed by a missing pulse (or the last pulse).
-    base_pulse, base_count : int
-        A pulse and the frame count it goes with.
     pulse_range : slice
         The pulses the segment's frames can be matched to (their run's).
     frame_period : float
         Camera clock time (seconds) per frame count.
+    base : tuple[int, int], optional
+        A pulse and the frame count it goes with.
+    carried : tuple[np.ndarray, np.ndarray], optional
+        Camera clock times (seconds), increasing, and pulse times of matched
+        frames before the segment, each shape (n_carried,). Exactly one of
+        ``base`` and ``carried`` is given.
 
     Returns
     -------
@@ -3211,30 +3236,60 @@ def _match_clock_segment(
         Index into ``pulses`` of each frame's pulse; -1 if none.
     residual : np.ndarray, shape (n_frames,)
         Pulse time minus the line's time for the frame; NaN if no pulse.
-    n_anchored : int
-        Number of leading frames paired by count; 0 if the first frame's
-        pulse is past a missing pulse.
+    is_anchored : np.ndarray of bool, shape (n_frames,)
+        The frames anchored as above; none if the first frame's pulse is
+        past a missing pulse (``base``), or no pulse is near the carried
+        line (``carried``), and then no frame is matched.
     """
     pulse_ind = np.full(len(hw), -1)
     residual = np.full(len(hw), np.nan)
-    anchored_pulse = base_pulse + count - base_count
-    last_anchored = base_pulse + int(np.argmax(is_gap_after[base_pulse:]))
-    n_anchored = int(
-        np.argmin(
-            np.append(
-                (anchored_pulse <= last_anchored) & (hw <= hw[0] + DIO_FIT_S), False
+    is_anchored = np.zeros(len(hw), dtype=bool)
+    first = 0
+    if base is not None:
+        base_pulse, base_count = base
+        anchored_pulse = base_pulse + count - base_count
+        last_anchored = base_pulse + int(np.argmax(is_gap_after[base_pulse:]))
+        first = int(
+            np.argmin(
+                np.append(
+                    (anchored_pulse <= last_anchored) & (hw <= hw[0] + DIO_FIT_S),
+                    False,
+                )
             )
         )
-    )
-    if not n_anchored:
-        return pulse_ind, residual, 0
-    pulse_ind[:n_anchored] = anchored_pulse[:n_anchored]
-    hw0, intercept, slope = _pulse_line(hw[:n_anchored], pulses[pulse_ind[:n_anchored]])
-    residual[:n_anchored] = pulses[pulse_ind[:n_anchored]] - (
-        intercept + slope * (hw[:n_anchored] - hw0)
-    )
+        if not first:
+            return pulse_ind, residual, is_anchored
+        is_anchored[:first] = True
+        pulse_ind[:first] = anchored_pulse[:first]
+        hw0, intercept, slope = _pulse_line(hw[:first], pulses[pulse_ind[:first]])
+        residual[:first] = pulses[pulse_ind[:first]] - (
+            intercept + slope * (hw[:first] - hw0)
+        )
     segment_pulses = pulses[pulse_range]
-    first = n_anchored
+    if not len(segment_pulses):
+        return pulse_ind, residual, is_anchored
+    if carried is not None:
+        carry_stop = int(
+            np.searchsorted(hw, carried[0][-1] + MAX_LINE_CARRY_S, side="right")
+        )
+        hw0, intercept, slope = _pulse_line(*carried)
+        predicted = intercept + slope * (hw[:carry_stop] - hw0)
+        nearest = _nearest(segment_pulses, predicted)
+        difference = segment_pulses[nearest] - predicted
+        is_match = np.abs(difference) <= frame_period / 2
+        if not is_match.any():
+            return pulse_ind, residual, is_anchored
+        first = min(
+            int(
+                np.searchsorted(
+                    hw, hw[np.argmax(is_match)] + MIN_FIT_SECONDS, side="right"
+                )
+            ),
+            carry_stop,
+        )
+        is_anchored[:first] = is_match[:first]
+        pulse_ind[is_anchored] = pulse_range.start + nearest[is_anchored[:carry_stop]]
+        residual[is_anchored] = difference[is_anchored[:carry_stop]]
     while first < len(hw):
         block_stop = max(int(np.searchsorted(hw, hw[first] + DIO_BLOCK_S)), first + 1)
         # frames off their line (in a stretch that will be left unmatched,
@@ -3254,7 +3309,72 @@ def _match_clock_segment(
         pulse_ind[first:block_stop][is_match] = pulse_range.start + nearest[is_match]
         residual[first:block_stop][is_match] = difference[is_match]
         first = block_stop
-    return pulse_ind, residual, n_anchored
+    return pulse_ind, residual, is_anchored
+
+
+def _check_carried_anchor(
+    pulse_ind: np.ndarray,
+    residual: np.ndarray,
+    count: np.ndarray,
+    pulse_step: np.ndarray,
+    is_gap_after: np.ndarray,
+    *,
+    frame_period: float,
+    frames: np.ndarray,
+    cannot: str,
+) -> None:
+    """Check the frames anchored on a camera clock line carried onto their run.
+
+    Each frame's pulse must be within a quarter of a frame period of the
+    line, and between consecutive anchored frames whose pulses lie in one
+    regular stretch of the pulse train (no missing pulse, and no extra edge
+    less than half a frame period after another), the pulse index must step
+    by as much as the frame count.
+
+    Parameters
+    ----------
+    pulse_ind : np.ndarray of int, shape (n_anchored,)
+        Index of each anchored frame's pulse, increasing.
+    residual : np.ndarray, shape (n_anchored,)
+        Their pulse times minus the carried line's (seconds).
+    count : np.ndarray of int, shape (n_anchored,)
+        Their unwrapped frame counts.
+    pulse_step : np.ndarray, shape (n_pulses - 1,)
+        Time (seconds) from each pulse to the next.
+    is_gap_after : np.ndarray of bool, shape (n_pulses,)
+        True for a pulse followed by a missing pulse (or the last pulse).
+    frame_period : float
+        Camera clock time (seconds) per frame count.
+    frames : np.ndarray of int, shape (n_anchored,)
+        The anchored frames' indices in the camera file, for errors.
+    cannot : str
+        What cannot be anchored, starting the error message.
+
+    Raises
+    ------
+    ValueError
+        If a check fails.
+    """
+    is_off = np.abs(residual) >= frame_period / 4
+    if is_off.any():
+        i = int(np.argmax(is_off))
+        raise ValueError(
+            f"{cannot}: frame {frames[i]}'s pulse is {residual[i] * 1e3:+.1f} ms "
+            f"off it, not within a quarter of the {frame_period * 1e3:.1f} ms "
+            f"frame period. {UNEXPECTED_CAMERA_TIMING}"
+        )
+    is_irregular_after = is_gap_after | np.append(pulse_step < frame_period / 2, False)
+    n_irregular = np.concatenate(([0], np.cumsum(is_irregular_after)))
+    is_regular = n_irregular[pulse_ind[1:]] == n_irregular[pulse_ind[:-1]]
+    is_miscounted = is_regular & (np.diff(pulse_ind) != np.diff(count))
+    if is_miscounted.any():
+        i = int(np.argmax(is_miscounted))
+        raise ValueError(
+            f"{cannot}: frames {frames[i]} and {frames[i + 1]} are "
+            f"{count[i + 1] - count[i]} frame count(s) apart, but their pulses "
+            f"{pulse_ind[i + 1] - pulse_ind[i]} pulse(s) of a regular stretch of "
+            f"the pulse train. {UNEXPECTED_CAMERA_TIMING}"
+        )
 
 
 def _match_frames_to_dio_pulses(
@@ -3287,7 +3407,21 @@ def _match_frames_to_dio_pulses(
        50-119 ms on lab data, more than a frame period, and differs between
        cameras. A later camera clock segment is anchored the same way from
        the last matched frame before it: frame count ``c`` goes with that
-       frame's pulse plus ``c`` minus its count.
+       frame's pulse plus ``c`` minus its count. A run whose pulses cannot
+       be counted from a gap (none before it, a pulse missing, the anchor
+       frame's latency outside 0 to ``MAX_ANCHOR_LATENCY_S``, or the gap the
+       run before it was anchored after) is anchored on the camera clock line
+       of the last ``DIO_FIT_S`` of matched frames before it, carried across
+       the restart (the camera clock does not step there) for at most
+       ``MAX_LINE_CARRY_S``: the frames in ``MIN_FIT_SECONDS`` from the first
+       one with a pulse within half a frame period of it get the nearest
+       such pulse, which must be within a quarter of a frame period, and
+       between those frames the pulse index must step as the frame count
+       does over a regular stretch of the pulse train
+       (:func:`_check_carried_anchor`). Run 0 is never matched, so a line
+       is never carried from it: the last frames exposed before the timing
+       pause can be missing from the camera file (two on each camera of the
+       ginny sample), so its pulses cannot be counted back from the pause.
     3. **Camera clock line.** Pulses are never counted after that. The
        later frames are matched ``DIO_BLOCK_S`` of camera clock at a time:
        the line through the pulse times of the last ``DIO_FIT_S`` of
@@ -3342,10 +3476,10 @@ def _match_frames_to_dio_pulses(
     ------
     ValueError
         If the frame counter never restarts (no acquisition timing pause); a
-        run cannot be anchored (no gap in the pulse train before its first
-        frame with a known arrival time, a pulse missing between the gap and
-        that frame, or that frame arriving before or more than
-        ``MAX_ANCHOR_LATENCY_S`` after its pulse); the camera clock steps
+        run cannot be anchored by counting pulses from a gap (as above), nor
+        on a carried camera clock line (no matched frame before it, no pulse
+        near the line within ``MAX_LINE_CARRY_S``, or a check fails); the
+        camera clock steps
         before the timing pause, or within a run with a pulse missing between
         the step and the last matched frame before it; a matched pulse is
         more than a quarter of a frame period from the time predicted for its
@@ -3389,91 +3523,118 @@ def _match_frames_to_dio_pulses(
     is_gap_after = np.append(pulse_step > 1.5 * frame_period, True)
     train_start = np.flatnonzero(pulse_step > DIO_RESTART_GAP_S) + 1
 
-    # 2. anchor each run after the timing pause
-    anchor = []
-    for start, stop in zip(run_start[1:], run_stop[1:], strict=True):
-        known = start + np.flatnonzero(~np.isnan(arrival_time[start:stop]))
-        frames = f"frames {start} to {stop - 1}"
-        if not len(known):
+    # 2. anchor each run after the timing pause by counting pulses from the
+    # gap where it started, if that checks out
+    anchor = {}  # run: the first pulse after its gap
+    cannot_count = {}  # run: why its pulses cannot be counted from a gap
+    for r in range(1, len(run_start)):
+        start, stop = run_start[r], run_stop[r]
+        if count[start] < 1:
             raise ValueError(
-                f"{name}: no frame of the camera's acquisition run {frames} has "
-                "a known arrival time on the .rec clock, so the run cannot be "
-                f"anchored to the camera DIO pulses. {UNEXPECTED_CAMERA_TIMING}"
+                f"{name}: frames {start} to {stop - 1} cannot be anchored to the "
+                f"camera DIO pulses: their frame count starts at {count[start]}, "
+                f"not at 1 or more. {UNEXPECTED_CAMERA_TIMING}"
             )
+        known = start + np.flatnonzero(~np.isnan(arrival_time[start:stop]))
+        if not len(known):
+            cannot_count[r] = "none of them has a known arrival time on the .rec clock"
+            continue
         first = int(known[0])
         before = train_start[pulses[train_start] <= arrival_time[first]]
         if not len(before):
-            raise ValueError(
-                f"{name}: the camera restarts acquisition at frame {start} (its "
-                "frame counter restarts), but the camera DIO pulses have no gap "
-                f"of at least {DIO_RESTART_GAP_S} s before frame {first} arrived, "
-                f"so {frames} cannot be anchored to the pulses. "
-                f"{UNEXPECTED_CAMERA_TIMING}"
+            cannot_count[r] = (
+                f"the camera restarts acquisition at frame {start} (its frame "
+                "counter restarts), but the pulses have no gap of at least "
+                f"{DIO_RESTART_GAP_S} s before frame {first} arrived"
             )
+            continue
         train = int(before[-1])
-        cannot = f"{name}: {frames} cannot be anchored to the camera DIO pulses"
-        if count[start] < 1:
-            raise ValueError(
-                f"{cannot}: their frame count starts at {count[start]}, not at 1 "
-                f"or more. {UNEXPECTED_CAMERA_TIMING}"
-            )
         # frame `first` goes with the pulse count[first] - 1 after the gap
         pulse = train + int(count[first]) - 1
         if pulse >= len(pulses) or is_gap_after[train:pulse].any():
-            raise ValueError(
-                f"{cannot}: a pulse is missing (or the pulses end) between the "
-                f"gap in the pulse train at {pulses[train]:.3f} s and frame "
-                f"{first} (frame count {count[first]}), so its pulse cannot be "
-                f"counted from the gap. {UNEXPECTED_CAMERA_TIMING}"
+            cannot_count[r] = (
+                "a pulse is missing (or the pulses end) between the gap in the "
+                f"pulse train at {pulses[train]:.3f} s and frame {first} (frame "
+                f"count {count[first]}), so its pulse cannot be counted from the "
+                "gap"
             )
+            continue
         lag = arrival_time[first] - pulses[pulse]
         if not 0 <= lag <= MAX_ANCHOR_LATENCY_S:
-            raise ValueError(
-                f"{cannot}: frame {first} (frame count {count[first]}) arrived "
-                f"{lag:+.3f} s after the pulse it would go with, "
-                f"{count[first] - 1} pulses after the last gap in the pulse train "
-                f"before it (at {pulses[train]:.3f} s), not within 0 to "
-                f"{MAX_ANCHOR_LATENCY_S} s: the pulse train has no gap where "
-                f"the camera restarted. {UNEXPECTED_CAMERA_TIMING}"
+            cannot_count[r] = (
+                f"frame {first} (frame count {count[first]}) arrived {lag:+.3f} s "
+                f"after the pulse it would go with, {count[first] - 1} pulses "
+                "after the last gap in the pulse train before it (at "
+                f"{pulses[train]:.3f} s), not within 0 to {MAX_ANCHOR_LATENCY_S} "
+                "s: the pulse train has no gap where the camera restarted"
             )
-        if anchor and train <= anchor[-1]:
-            raise ValueError(
-                f"{name}: {frames} would be anchored after the same gap in the "
-                "camera DIO pulse train as the run before them. "
-                f"{UNEXPECTED_CAMERA_TIMING}"
+            continue
+        if anchor and train <= max(anchor.values()):
+            cannot_count[r] = (
+                "they would be anchored after the same gap in the pulse train as "
+                "the run before them"
             )
-        anchor.append(train)
+            continue
+        anchor[r] = train
 
-    # 3. match each camera clock segment (a run, split where the camera
-    # clock steps) on its camera clock line, within its run's pulses
     pulse_ind = np.full(n_frames, -1)
     residual = np.full(n_frames, np.nan)
     is_anchored = np.zeros(n_frames, dtype=bool)
+
+    # 3. match each camera clock segment (a run, split where the camera
+    # clock steps) on its camera clock line, within its run's pulses
     is_segment_start = (np.diff(run, prepend=-1) != 0) | is_clock_step
-    pulse_stop = anchor[1:] + [len(pulses)]
-    for start, stop, train, train_stop in zip(
-        run_start[1:], run_stop[1:], anchor, pulse_stop, strict=True
-    ):
+    carried_from = {}  # run: the frames whose line it was anchored on
+    notes = []
+    for r in range(1, len(run_start)):
+        start, stop = run_start[r], run_stop[r]
+        later = [train for q, train in anchor.items() if q > r]
+        pulse_stop = min(later) if later else len(pulses)
         segment_start = start + np.flatnonzero(is_segment_start[start:stop])
         segment_stop = np.append(segment_start[1:], stop)
-        base_pulse, base_count = train, 1
+        cannot = (
+            f"{name}: frames {start} to {stop - 1} cannot be anchored to the "
+            "camera DIO pulses"
+        )
         for first, last in zip(segment_start, segment_stop, strict=True):
             if first > start:
                 # after a camera clock step, count on from the last matched
                 # frame: the frame count still says which pulse is whose
                 base = start + int(np.flatnonzero(pulse_ind[start:first] >= 0)[-1])
-                base_pulse, base_count = int(pulse_ind[base]), int(count[base])
-            ind, res, n_anchored = _match_clock_segment(
+                kwargs = {"base": (int(pulse_ind[base]), int(count[base]))}
+            elif r in anchor:
+                pulse_range = slice(anchor[r], pulse_stop)
+                kwargs = {"base": (anchor[r], 1)}
+            else:
+                # carry the camera clock line of the last DIO_FIT_S of matched
+                # frames before the run across the restart
+                good = np.flatnonzero(
+                    (pulse_ind[:start] >= 0)
+                    & (np.abs(np.nan_to_num(residual[:start])) <= frame_period / 4)
+                )
+                if not len(good):
+                    raise ValueError(
+                        f"{cannot}: {cannot_count[r]}, and no frame before them "
+                        "is matched to a pulse to carry the camera clock line "
+                        "from (the frames before the acquisition timing pause "
+                        "are not matched: the last frames exposed before it can "
+                        "be missing from the camera file, so their pulses cannot "
+                        f"be counted back from it). {UNEXPECTED_CAMERA_TIMING}"
+                    )
+                fit = good[hw[good] >= hw[good[-1]] - DIO_FIT_S]
+                carried_from[r] = fit
+                pulse_range = slice(int(pulse_ind[fit[-1]]) + 1, pulse_stop)
+                kwargs = {"carried": (hw[fit], pulses[pulse_ind[fit]])}
+            ind, res, anchored = _match_clock_segment(
                 hw[first:last],
                 count[first:last],
                 pulses,
                 is_gap_after,
-                base_pulse=base_pulse,
-                base_count=base_count,
-                pulse_range=slice(train, train_stop),
+                pulse_range=pulse_range,
                 frame_period=frame_period,
+                **kwargs,
             )
-            if not n_anchored:
+            if not anchored.any() and first > start:
                 step = (
                     hw[first]
                     - hw[first - 1]
@@ -3488,9 +3649,39 @@ def _match_frames_to_dio_pulses(
                     "neither by counting pulses nor on the camera clock line. "
                     f"{UNEXPECTED_CAMERA_TIMING}"
                 )
+            if "carried" in kwargs:
+                fit = carried_from[r]
+                line = (
+                    f"{cannot}: {cannot_count[r]}, nor on the camera clock line of "
+                    f"frames {fit[0]} to {fit[-1]}"
+                )
+                if not anchored.any():
+                    raise ValueError(
+                        f"{line}: no pulse is within half the "
+                        f"{frame_period * 1e3:.1f} ms frame period of it in the "
+                        f"{MAX_LINE_CARRY_S:.0f} s of camera clock after frame "
+                        f"{fit[-1]}. {UNEXPECTED_CAMERA_TIMING}"
+                    )
+                _check_carried_anchor(
+                    ind[anchored],
+                    res[anchored],
+                    count[first:last][anchored],
+                    pulse_step,
+                    is_gap_after,
+                    frame_period=frame_period,
+                    frames=first + np.flatnonzero(anchored),
+                    cannot=line,
+                )
+                notes.append(
+                    f"{name}: frames {start} to {stop - 1} are anchored to the "
+                    f"camera DIO pulses on the camera clock line of frames "
+                    f"{fit[0]} to {fit[-1]}, carried "
+                    f"{hw[first + int(np.argmax(anchored))] - hw[fit[-1]]:.1f} s "
+                    f"across the camera's restart, because {cannot_count[r]}"
+                )
             pulse_ind[first:last] = ind
             residual[first:last] = res
-            is_anchored[first : first + n_anchored] = True
+            is_anchored[first:last] = anchored
 
     # A pulse more than a quarter of a frame period off the line: the camera
     # clock and the pulses disagree. In a short stretch of the pulse train
@@ -3562,12 +3753,15 @@ def _match_frames_to_dio_pulses(
     # of a short stretch is too noisy to tell (+-3 ms over 11-14 frames on
     # lab data, against half a period of 7.6 ms at 65.6 Hz, the fastest
     # non-PTP camera), so only stretches of at least
-    # MIN_TRUSTED_STRETCH_FRAMES frames are compared.
+    # MIN_TRUSTED_STRETCH_FRAMES frames are compared, with the anchor's
+    # stretch, or for a run anchored on a carried line, with the frames the
+    # line was carried from.
     is_matched = pulse_ind >= 0
     latency_s = np.where(
         is_matched, arrival_time - pulses[np.maximum(pulse_ind, 0)], np.nan
     )
-    for start, stop, train in zip(run_start[1:], run_stop[1:], anchor, strict=True):
+    for r in range(1, len(run_start)):
+        start, stop = run_start[r], run_stop[r]
         frames = pd.DataFrame(
             {
                 "stretch": stretch[pulse_ind[start:stop]],
@@ -3580,7 +3774,10 @@ def _match_frames_to_dio_pulses(
             latency=("latency", "median"),
             first=("frame", "min"),
         )
-        reference = medians.latency.loc[stretch[train]]
+        if r in anchor:
+            reference = medians.latency.loc[stretch[anchor[r]]]
+        else:
+            reference = np.nanmedian(latency_s[carried_from[r]])
         shift = medians.latency - reference
         is_shifted = (medians.n >= MIN_TRUSTED_STRETCH_FRAMES) & (
             shift.abs() > frame_period / 2
@@ -3601,10 +3798,12 @@ def _match_frames_to_dio_pulses(
 
     # times: the pulse, or the line through the matched frames around
     frame_timestamps = np.where(is_matched, pulses[np.maximum(pulse_ind, 0)], np.nan)
-    # per camera clock segment; run 0 continues run 1's first segment
-    segment_start = np.flatnonzero(is_segment_start)
-    group_start = np.delete(segment_start, 1)
-    group_stop = np.delete(np.append(segment_start[1:], n_frames), 0)
+    # per camera clock segment; run 0 continues run 1's first segment, and a
+    # run anchored on a carried line the segment it was carried from
+    is_group_start = is_segment_start.copy()
+    is_group_start[[run_start[1], *(run_start[r] for r in carried_from)]] = False
+    group_start = np.flatnonzero(is_group_start)
+    group_stop = np.append(group_start[1:], n_frames)
     for start, stop in zip(group_start, group_stop, strict=True):
         h = hw[start:stop]
         is_group_matched = is_matched[start:stop]
@@ -3645,6 +3844,7 @@ def _match_frames_to_dio_pulses(
         frame_period=frame_period,
         latency=float(np.nanmedian(latency_s)),
         is_untrusted=is_untrusted,
+        notes=tuple(notes),
     )
 
 
@@ -3983,6 +4183,8 @@ def _get_camera_dio_timing(
         f"clock line up to {np.nanmax(np.abs(match.residual)) * 1e6:.0f} us; "
         f"frames arrive a median {match.latency * 1e3:.1f} ms after their pulse"
     )
+    for note in match.notes:
+        logger.info(f"\t{note}")
     if n_stretches:
         logger.warning(camera_timing_message(camera_filepath, camera_timing))
     return camera_timing

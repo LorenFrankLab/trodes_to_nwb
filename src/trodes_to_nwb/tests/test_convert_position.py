@@ -24,6 +24,7 @@ from trodes_to_nwb.convert_position import (
     _fallback_runs,
     _frame_count_runs,
     _get_camera_timing,
+    _check_carried_anchor,
     _select_camera_dio_channel,
     _unwrap_frame_count,
     add_camera_timing_fallback_intervals,
@@ -2619,17 +2620,22 @@ def _camera_dio_session(
     hw_resolution_s=None,
     late_fraction=0.1,
     spurious_edges=(),
+    missing_pulses=(),
+    n_pre_pause=N_PRE_PAUSE,
 ):
     """A non-PTP session whose camera DIO channel records the camera's pulses.
 
-    A `frame_rate` camera exposes N_PRE_PAUSE frames, stops for
+    A `frame_rate` camera exposes `n_pre_pause` frames, stops for
     TIMING_PAUSE_GAP_S (the acquisition timing pause; its frame counter
     restarts at 1), then runs for `minutes`. At each of `restarts` (seconds
     after the pause) it restarts acquisition: it stops for `restart_gap_s`
     and its counter restarts at 1. Each exposure sends a pulse, rising on the
     DIO channel at the Trodes counter (30 kHz) of its true time, unless the
     .rec file has no packets then: `rec_pauses` are (start, stop) seconds
-    after the pause. The Trodes counter, and so the NWB time base, steps
+    after the pause, or the DIO channel records no pulse then while the .rec
+    file records on: `missing_pulses`, likewise. With `n_pre_pause` 0 the
+    camera starts at the end of the pause (its counter starts at 1 and never
+    restarts). The Trodes counter, and so the NWB time base, steps
     `time_base_steps[i]` seconds forward at the start of pause i. If
     `split_rec_after_pause` is i, the packets after pause i are in a second
     .rec file of the epoch, whose Trodes counter starts over if
@@ -2664,8 +2670,8 @@ def _camera_dio_session(
         first = int(np.searchsorted(post, pause_end + restart))
         post[first:] += restart_gap_s - period
         count[first:] = np.arange(1, n_post - first + 1)
-    truth = np.concatenate((T0 + 1 + np.arange(N_PRE_PAUSE) * period, post))
-    frame_count = np.concatenate((np.arange(1, N_PRE_PAUSE + 1), count))
+    truth = np.concatenate((T0 + 1 + np.arange(n_pre_pause) * period, post))
+    frame_count = np.concatenate((np.arange(1, n_pre_pause + 1), count))
     pauses = [(pause_end + start, pause_end + stop) for start, stop in rec_pauses]
     steps = time_base_steps or [0.0] * len(pauses)
     split = None if split_rec_after_pause is None else pauses[split_rec_after_pause][1]
@@ -2687,7 +2693,10 @@ def _camera_dio_session(
         return is_kept
 
     exposure = T0 + counter(truth) / FS  # the true time on the NWB time base
-    pulse = np.where(has_packets(truth), exposure, np.nan)
+    has_pulse = has_packets(truth)
+    for start, stop in missing_pulses:
+        has_pulse &= (truth < pause_end + start) | (truth >= pause_end + stop)
+    pulse = np.where(has_pulse, exposure, np.nan)
     hw_s = (
         truth
         - 14.0
@@ -2725,9 +2734,9 @@ def _camera_dio_session(
     )
 
     keep = np.ones(len(truth), dtype=bool)
-    keep[N_PRE_PAUSE:] = rng.random(n_post) >= drop_fraction
+    keep[n_pre_pause:] = rng.random(n_post) >= drop_fraction
     if drop_fraction:
-        run_start = N_PRE_PAUSE + np.flatnonzero(count == 1)
+        run_start = n_pre_pause + np.flatnonzero(count == 1)
         keep[np.concatenate((run_start, run_start + 1))] = False
     if drop_window is not None:
         keep &= (truth < pause_end + drop_window[0]) | (
@@ -2959,17 +2968,151 @@ def test_non_ptp_camera_dio_dropped_frames(tmp_path):
     _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind)
 
 
-def test_non_ptp_camera_dio_no_gap_before_restart_raises(tmp_path):
-    """The camera restarts acquisition (its frame counter restarts) but its
-    pulse train pauses only 0.1 s there, shorter than any gap the camera
-    leaves when it restarts: the run cannot be anchored by counting pulses
-    from a gap, so raise naming the file."""
+def test_non_ptp_camera_dio_no_gap_before_restart(tmp_path, caplog):
+    """Like RS64 20260627 drinking: the camera restarts acquisition (its
+    frame counter restarts) but its pulse train pauses only 0.1 s there,
+    shorter than any gap the camera leaves when it restarts, so the run
+    cannot be anchored by counting pulses from a gap. The camera clock does
+    not step at a restart, so the run is anchored on the camera clock line of
+    the matched frames before it, carried across the restart: every frame
+    gets its own pulse, and the carry is logged."""
     session = _camera_dio_session(tmp_path, restarts=(210.0,), restart_gap_s=0.1)
+    _, _, _, _, pulse, exposure, _ = session
+    with caplog.at_level(logging.INFO, logger="convert"):
+        _, times, frame_ind = _time_camera_dio_session(tmp_path, session)
+    _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind)
+    assert any(
+        re.search(
+            r"frames \d+ to \d+ are anchored to the camera DIO pulses on the "
+            r"camera clock line of frames \d+ to \d+, carried 0\.1 s across "
+            r"the camera's restart, because frame \d+ \(frame count 1\) arrived",
+            message,
+        )
+        for message in caplog.messages
+    )
+
+
+def test_check_carried_anchor():
+    """Frames anchored on a carried line: a pulse a quarter of a frame period
+    off it raises; so do two frames whose pulses in a regular stretch of the
+    pulse train are fewer pulses apart than their frame counts; an extra
+    edge or a missing pulse between them is not a regular stretch."""
+    period = 0.03
+    # exposures 0-6, an extra edge 8 ms after exposure 6's pulse, exposures
+    # 7-8 without a pulse, exposures 9-13 (pulses 8-12)
+    pulses = np.concatenate(
+        (np.arange(7) * period, [6 * period + 0.008], np.arange(9, 14) * period)
+    )
+    step = np.diff(pulses)
+    is_gap_after = np.append(step > 1.5 * period, True)
+    frames = np.arange(5)
+
+    def check(pulse_ind, count, residual=np.zeros(5)):
+        _check_carried_anchor(
+            np.asarray(pulse_ind),
+            residual,
+            np.asarray(count),
+            step,
+            is_gap_after,
+            frame_period=period,
+            frames=frames,
+            cannot="x",
+        )
+
+    check([1, 2, 3, 8, 9], [1, 2, 3, 9, 10])
+    check([5, 6, 8, 9, 10], [5, 6, 9, 10, 11])
+    with pytest.raises(ValueError, match=r"x: frame 2's pulse is \+8\.0 ms off"):
+        check([1, 2, 3, 4, 5], [1, 2, 3, 4, 5], np.array([0, 0, 0.008, 0, 0]))
+    with pytest.raises(
+        ValueError, match=r"x: frames 1 and 2 are 2 frame count\(s\) apart"
+    ):
+        check([1, 2, 3, 4, 5], [1, 2, 4, 5, 6])
+
+
+def _pulses_resume_late_session(tmp_path, silent_s, restart=None):
+    """Like SC104 20250628 01_s1: after the camera restarts acquisition (at
+    `restart` seconds after the timing pause, or at the pause if None), the
+    camera DIO channel records no pulse for `silent_s` while the .rec file
+    records on; then an extra edge 8 ms after the first pulse, and the third
+    and fourth pulses after it are missing. Returns the `_camera_dio_session`
+    and the extra edge's time."""
+    period = DIO_FRAME_PERIOD
+    restart_gap_s = 0.6
+    # the run's first frame, seconds after the timing pause
+    run_start = 0.0
+    if restart is not None:
+        run_start = np.ceil(restart / period) * period + restart_gap_s - period
+    first = int(np.ceil(silent_s / period))  # the run's first frame with a pulse
+    session = _camera_dio_session(
+        tmp_path,
+        restarts=() if restart is None else (restart,),
+        restart_gap_s=restart_gap_s,
+        missing_pulses=(
+            (run_start - period / 2, run_start + silent_s),
+            (run_start + (first + 2.5) * period, run_start + (first + 4.5) * period),
+        ),
+        spurious_edges=(run_start + first * period + 0.008,),
+    )
+    nwbfile, *_, pulse, _, _ = session
+    rising = np.asarray(
+        nwbfile.processing["behavior"]["behavioral_events"]["camera ticks"].timestamps
+    )[::2]
+    spurious = np.setdiff1d(rising, pulse)
+    assert len(spurious) == 1
+    return session, spurious[0]
+
+
+def test_non_ptp_camera_dio_pulses_resume_late_after_restart(tmp_path):
+    """Like SC104 20250628 01_s1, but at a restart 3.5 min after the timing
+    pause: the pulses resume 10.2 s after the restart, so the run after it
+    cannot be anchored by counting pulses from the gap. It is anchored on the
+    camera clock line of the run before it, carried across the restart:
+    every frame with a pulse gets it, the extra edge goes to no frame, and
+    the frames without a pulse are no_dio_pulse rows, within 0.2 ms of their
+    exposure."""
+    session, spurious = _pulses_resume_late_session(tmp_path, 10.2, restart=210.0)
+    _, _, session_df, _, pulse, exposure, _ = session
+    camera_timing, times, frame_ind = _time_camera_dio_session(tmp_path, session)
+    _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind)
+    assert spurious not in times
+    no_pulse = np.flatnonzero(np.isnan(pulse[N_PRE_PAUSE:])) + N_PRE_PAUSE
+    silent_stop = no_pulse[np.flatnonzero(np.diff(no_pulse) > 1)[0]]
+    timing = camera_timing[session_df.full_path.iloc[1]]
+    assert list(timing.fallback_runs.start_frame) == [no_pulse[0], no_pulse[-2]]
+    assert list(timing.fallback_runs.stop_frame) == [silent_stop, no_pulse[-1]]
+    assert (timing.fallback_runs.reason == "no_dio_pulse").all()
+
+
+def test_non_ptp_camera_dio_pulses_resume_too_late_after_restart_raises(tmp_path):
+    """As above, but the pulses resume 70 s after the restart: the camera
+    clock line is not carried that far (it could drift off the pulses), so
+    raise naming the file and frames."""
+    session, _ = _pulses_resume_late_session(tmp_path, 70.0, restart=210.0)
     nwbfile, metadata, session_df, kwargs, *_ = session
     with pytest.raises(
         ValueError,
         match=rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: frames \d+ to \d+ cannot be "
-        r"anchored to the camera DIO pulses: .* please report it",
+        r"anchored to the camera DIO pulses: .*, nor on the camera clock line of "
+        r"frames \d+ to \d+: no pulse is within half the 33\.4 ms frame period "
+        r"of it in the 60 s",
+    ):
+        _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+
+
+def test_non_ptp_camera_dio_pulses_resume_late_after_timing_pause_raises(tmp_path):
+    """SC104 20250628 01_s1: the pulses resume 10.2 s after the timing pause.
+    The frames before the pause are not matched to pulses (the last frames
+    exposed before the pause can be missing from the camera file: two on
+    each camera of the ginny sample, so counting back from the pause is
+    off), so there is no line to carry: raise naming the file and why."""
+    session, _ = _pulses_resume_late_session(tmp_path, 10.2)
+    nwbfile, metadata, session_df, kwargs, *_ = session
+    with pytest.raises(
+        ValueError,
+        match=rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: frames {N_PRE_PAUSE} to \d+ cannot "
+        r"be anchored to the camera DIO pulses: the camera restarts acquisition "
+        rf"at frame {N_PRE_PAUSE} .*, and no frame before them is matched to a "
+        r"pulse to carry the camera clock line from",
     ):
         _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
 
