@@ -371,7 +371,12 @@ def _create_nwb(
 
     if not behavior_only:
         add_electrode_groups(
-            nwb_file, metadata, device_metadata, hw_channel_map, ref_electrode_map
+            nwb_file,
+            metadata,
+            device_metadata,
+            hw_channel_map,
+            ref_electrode_map,
+            metadata_path=metadata_filepaths,
         )
         logger.info("ADDING EPHYS DATA")
         # add rec file data

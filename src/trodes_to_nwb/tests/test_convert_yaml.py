@@ -3,6 +3,9 @@ import os
 import shutil
 from datetime import datetime
 
+import pandas as pd
+import pytest
+import pynwb
 from hdmf.common.table import DynamicTable, VectorData
 from ndx_franklab_novela import CameraDevice, Probe, Shank, ShanksElectrode
 from pynwb.file import ProcessingModule, Subject
@@ -259,6 +262,175 @@ def test_no_reference_electrode():
     df = nwbfile.electrodes.to_dataframe()
     assert (df[df["group_name"] == "0"].ref_elect_id.unique() == -1).all()
     assert (df[df["group_name"] != "0"].ref_elect_id.unique() == 0).all()
+
+
+def test_electrode_ntrode_ids_reconfigured_match_reference():
+    """Each electrode on a probe split into 4 ntrodes gets its own ntrode's id,
+    and bad channels of a later ntrode are flagged on the probe electrode they map to.
+    """
+    metadata_path = data_path / "20230622_sample_metadataProbeReconfig.yml"
+    probe_metadata = [data_path / "128c-4s6mm6cm-15um-26um-sl.yml"]
+    metadata, probe_metadata = convert_yaml.load_metadata(metadata_path, probe_metadata)
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    # ntrode 3 maps local channel "5" to probe electrode 69
+    metadata["ntrode_electrode_group_channel_map"][2]["bad_channels"] = [5]
+
+    rec_header = convert_rec_header.read_header(
+        data_path / "reconfig_probeDevice.trodesconf"
+    )
+    hw_channel_map = convert_rec_header.make_hw_channel_map(
+        metadata, rec_header.find("SpikeConfiguration")
+    )
+    ref_electrode_map = convert_rec_header.make_ref_electrode_map(
+        metadata, rec_header.find("SpikeConfiguration")
+    )
+    convert_yaml.add_electrode_groups(
+        nwbfile, metadata, probe_metadata, hw_channel_map, ref_electrode_map
+    )
+    df = nwbfile.electrodes.to_dataframe()
+
+    with pynwb.NWBHDF5IO(
+        data_path / "probe_reconfig_20230622_155936.nwb", "r", load_namespaces=True
+    ) as io:
+        reference_ntrode_id = io.read().electrodes.to_dataframe()["ntrode_id"]
+    assert list(df["ntrode_id"]) == list(reference_ntrode_id)
+    assert list(df.index[df["bad_channel"]]) == [69]
+
+
+def _synthetic_probe_metadata(n_electrodes: int = 4) -> list[dict]:
+    return [
+        {
+            "probe_type": "synthetic-probe",
+            "units": "um",
+            "probe_description": "synthetic single-shank probe",
+            "contact_side_numbering": True,
+            "contact_size": 10.0,
+            "shanks": [
+                {
+                    "shank_id": 0,
+                    "electrodes": [
+                        {"id": i, "rel_x": 0.0, "rel_y": float(i), "rel_z": 0.0}
+                        for i in range(n_electrodes)
+                    ],
+                }
+            ],
+        }
+    ]
+
+
+def _synthetic_metadata(channel_maps: list[dict]) -> dict:
+    return {
+        "electrode_groups": [
+            {
+                "id": 0,
+                "device_type": "synthetic-probe",
+                "description": "synthetic group",
+                "location": "CA1",
+                "targeted_location": "CA1",
+                "targeted_x": 0.0,
+                "targeted_y": 0.0,
+                "targeted_z": 0.0,
+                "units": "mm",
+            }
+        ],
+        "ntrode_electrode_group_channel_map": [
+            {"electrode_group_id": 0, **channel_map} for channel_map in channel_maps
+        ],
+    }
+
+
+def _add_synthetic_electrodes(metadata: dict, **kwargs) -> pd.DataFrame:
+    """Run add_electrode_groups on synthetic metadata; hwChan of electrode i is 100 + i."""
+    nwbfile = convert_yaml.initialize_nwb(
+        {
+            "session_description": "synthetic",
+            "experimenter_name": ["a, b"],
+            "lab": "lab",
+            "institution": "inst",
+            "session_id": "1",
+            "experiment_description": "synthetic",
+        },
+        default_test_xml_tree(),
+    )
+    probe_metadata = _synthetic_probe_metadata()
+    hw_channel_map = {
+        0: {
+            str(electrode["id"]): str(100 + electrode["id"])
+            for electrode in probe_metadata[0]["shanks"][0]["electrodes"]
+        }
+    }
+    convert_yaml.add_electrode_groups(
+        nwbfile,
+        metadata,
+        probe_metadata,
+        hw_channel_map,
+        {"0": (-1, -1)},
+        **kwargs,
+    )
+    return nwbfile.electrodes.to_dataframe()
+
+
+def test_electrode_groups_two_ntrodes_on_one_group():
+    metadata = _synthetic_metadata(
+        [
+            {"ntrode_id": 1, "bad_channels": [], "map": {"0": 0, "1": 1}},
+            {"ntrode_id": 2, "bad_channels": [1], "map": {"0": 2, "1": 3}},
+        ]
+    )
+    df = _add_synthetic_electrodes(metadata)
+    assert list(df["ntrode_id"]) == [1, 1, 2, 2]
+    assert list(df["bad_channel"]) == [False, False, False, True]
+    assert list(df["hwChan"]) == ["100", "101", "102", "103"]
+
+
+def test_electrode_groups_bad_channel_uses_ntrode_map():
+    # ntrode-local channel 0 is probe electrode 2
+    metadata = _synthetic_metadata(
+        [
+            {
+                "ntrode_id": 1,
+                "bad_channels": [0],
+                "map": {"0": 2, "1": 0, "2": 3, "3": 1},
+            }
+        ]
+    )
+    df = _add_synthetic_electrodes(metadata)
+    assert list(df["bad_channel"]) == [False, False, True, False]
+
+
+@pytest.mark.parametrize(
+    "channel_maps, match",
+    [
+        # probe electrode 1 is in two ntrodes
+        (
+            [
+                {"ntrode_id": 1, "bad_channels": [], "map": {"0": 0, "1": 1}},
+                {"ntrode_id": 2, "bad_channels": [], "map": {"0": 1, "1": 2, "2": 3}},
+            ],
+            "electrode 1",
+        ),
+        # probe electrode 3 is in no ntrode
+        (
+            [{"ntrode_id": 1, "bad_channels": [], "map": {"0": 0, "1": 1, "2": 2}}],
+            "electrode 3",
+        ),
+        # bad channel 4 is not a key of the ntrode's map
+        (
+            [
+                {
+                    "ntrode_id": 1,
+                    "bad_channels": [4],
+                    "map": {"0": 0, "1": 1, "2": 2, "3": 3},
+                }
+            ],
+            r"bad channel\(s\) \['4'\]",
+        ),
+    ],
+)
+def test_electrode_groups_inconsistent_channel_map_raises(channel_maps, match):
+    metadata = _synthetic_metadata(channel_maps)
+    with pytest.raises(ValueError, match=rf"(?s)synthetic_metadata\.yml.*{match}"):
+        _add_synthetic_electrodes(metadata, metadata_path="synthetic_metadata.yml")
 
 
 def test_add_tasks():

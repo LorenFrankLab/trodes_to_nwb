@@ -7,6 +7,7 @@ import logging
 import uuid
 from copy import deepcopy
 from datetime import datetime
+from pathlib import Path
 from xml.etree import ElementTree
 
 import pandas as pd
@@ -177,14 +178,75 @@ def add_acquisition_devices(nwbfile: NWBFile, metadata: dict) -> None:
         )
 
 
+def _map_electrodes_to_ntrodes(
+    metadata: dict, electrode_group_id: int, metadata_path: str | Path | None
+) -> dict[str, tuple[int, bool]]:
+    """Map each probe electrode id of an electrode group to its ntrode.
+
+    Each ``ntrode_electrode_group_channel_map`` entry maps ntrode-local channel
+    keys to probe electrode ids, and its ``bad_channels`` are ntrode-local keys.
+
+    Parameters
+    ----------
+    metadata : dict
+        metadata from the yaml generator
+    electrode_group_id : int
+        id of the electrode group
+    metadata_path : str or Path or None
+        path of the metadata file, used in error messages
+
+    Returns
+    -------
+    dict[str, tuple[int, bool]]
+        {probe electrode id (as str) -> (ntrode_id, is bad channel)}
+
+    Raises
+    ------
+    ValueError
+        If a probe electrode is mapped more than once, or a bad channel is not a
+        key of its ntrode's map.
+    """
+    electrode_to_ntrode = {}
+    for channel_map in metadata["ntrode_electrode_group_channel_map"]:
+        if channel_map["electrode_group_id"] != electrode_group_id:
+            continue
+        ntrode_id = channel_map["ntrode_id"]
+        bad_channels = {str(channel) for channel in channel_map["bad_channels"]}
+        if not_keys := bad_channels - channel_map["map"].keys():
+            raise ValueError(
+                f"Metadata file {metadata_path}: ntrode {ntrode_id} lists bad "
+                f"channel(s) {sorted(not_keys)}, which are not keys of its 'map' "
+                f"(bad_channels are ntrode-local channel keys)."
+            )
+        for channel, electrode_id in channel_map["map"].items():
+            electrode_key = str(electrode_id)
+            if electrode_key in electrode_to_ntrode:
+                raise ValueError(
+                    f"Metadata file {metadata_path}: probe electrode {electrode_key} "
+                    f"of electrode group {electrode_group_id} is mapped more than "
+                    f"once in 'ntrode_electrode_group_channel_map' (ntrodes "
+                    f"{electrode_to_ntrode[electrode_key][0]} and {ntrode_id})."
+                )
+            electrode_to_ntrode[electrode_key] = (
+                ntrode_id,
+                str(channel) in bad_channels,
+            )
+    return electrode_to_ntrode
+
+
 def add_electrode_groups(
     nwbfile: NWBFile,
     metadata: dict,
     probe_metadata: list[dict],
     hw_channel_map: dict,
     ref_electrode_map: dict,
+    metadata_path: str | Path | None = None,
 ) -> None:
     """Adds electrode groups, probes, shanks, and electrodes to nwb file
+
+    Each electrode's ``ntrode_id`` and ``bad_channel`` come from the
+    ``ntrode_electrode_group_channel_map`` entry whose ``map`` contains that
+    probe electrode; ``bad_channels`` are keys of that ``map``.
 
     Parameters
     ----------
@@ -196,19 +258,24 @@ def add_electrode_groups(
         list of metadata about each probe type in the experiment
     hw_channel_map: dict
         A dictionary of dictionaries mapping {nwb_group_id->{nwb_electrode_id->hwChan}}
+    ref_electrode_map : dict
+        {nwb_group_id -> (ref nwb_group_id, ref electrode id)}
+    metadata_path : str or Path, optional
+        path of the metadata file, named in error messages
+
+    Raises
+    ------
+    ValueError
+        If a probe electrode is in no ntrode map or in more than one, or a bad
+        channel is not a key of its ntrode's map.
     """
 
-    electrode_df_list = (
-        []
-    )  # dataframe to track non-default electrode data. add to electrodes table at end
+    electrode_rows = []  # non-default electrode data, added to the table at the end
     # loop through the electrode groups
     for egroup_metadata in metadata["electrode_groups"]:
-        # find correct channel map info
-        channel_map = None
-        for test_meta in metadata["ntrode_electrode_group_channel_map"]:
-            if test_meta["electrode_group_id"] == egroup_metadata["id"]:
-                channel_map = test_meta
-                break
+        electrode_to_ntrode = _map_electrodes_to_ntrodes(
+            metadata, egroup_metadata["id"], metadata_path
+        )
         # find the probe corresponding to the device type
         probe_meta = None
         for test_meta in probe_metadata:
@@ -274,24 +341,24 @@ def add_electrode_groups(
                     filtering="None",
                 )
                 # track additional electrode data
-                electrode_df_list.append(
-                    pd.DataFrame.from_dict(
-                        (
-                            {
-                                "hwChan": hw_channel_map[egroup_metadata["id"]][
-                                    str(electrode_meta["id"])
-                                ],
-                                "ntrode_id": channel_map["ntrode_id"],
-                                "channel_id": electrode_counter_probe,
-                                "bad_channel": bool(
-                                    electrode_counter_probe
-                                    in channel_map["bad_channels"]
-                                ),
-                                "probe_shank": shank_counter,
-                                "probe_electrode": electrode_counter_probe,
-                            },
-                        )
+                electrode_key = str(electrode_meta["id"])
+                if electrode_key not in electrode_to_ntrode:
+                    raise ValueError(
+                        f"Metadata file {metadata_path}: probe "
+                        f"electrode {electrode_key} of electrode group "
+                        f"{egroup_metadata['id']} is not in the 'map' of any "
+                        f"'ntrode_electrode_group_channel_map' entry."
                     )
+                ntrode_id, is_bad_channel = electrode_to_ntrode[electrode_key]
+                electrode_rows.append(
+                    {
+                        "hwChan": hw_channel_map[egroup_metadata["id"]][electrode_key],
+                        "ntrode_id": ntrode_id,
+                        "channel_id": electrode_counter_probe,
+                        "bad_channel": is_bad_channel,
+                        "probe_shank": shank_counter,
+                        "probe_electrode": electrode_counter_probe,
+                    }
                 )
                 electrode_counter_probe += 1
             # add the shank to the probe
@@ -299,7 +366,7 @@ def add_electrode_groups(
         # add the completed probe to the nwb as a device
         nwbfile.add_device(probe)
     # add the electrode table information
-    extend_electrode_table(nwbfile, pd.concat(electrode_df_list))
+    extend_electrode_table(nwbfile, pd.DataFrame(electrode_rows))
     # define the ref electrode for each row in the table
     # (done seperately because depends on indexing group id and channel)
     ref_electrode_id = []
