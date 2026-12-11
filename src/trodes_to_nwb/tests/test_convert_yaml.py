@@ -398,36 +398,38 @@ def test_electrode_groups_bad_channel_uses_ntrode_map():
     assert list(df["bad_channel"]) == [False, False, True, False]
 
 
-def test_electrode_groups_electrode_in_two_ntrodes_raises():
-    metadata = _synthetic_metadata(
-        [
-            {"ntrode_id": 1, "bad_channels": [], "map": {"0": 0, "1": 1}},
-            {"ntrode_id": 2, "bad_channels": [], "map": {"0": 1, "1": 2, "2": 3}},
-        ]
-    )
-    with pytest.raises(ValueError, match=r"(?s)synthetic_metadata\.yml.*electrode 1"):
-        _add_synthetic_electrodes(metadata, metadata_path="synthetic_metadata.yml")
-
-
-def test_electrode_groups_unmapped_electrode_raises():
-    metadata = _synthetic_metadata(
-        [{"ntrode_id": 1, "bad_channels": [], "map": {"0": 0, "1": 1, "2": 2}}]
-    )
-    with pytest.raises(ValueError, match=r"(?s)synthetic_metadata\.yml.*electrode 3"):
-        _add_synthetic_electrodes(metadata, metadata_path="synthetic_metadata.yml")
-
-
-def test_electrode_groups_bad_channel_not_in_map_raises():
-    metadata = _synthetic_metadata(
-        [
-            {
-                "ntrode_id": 1,
-                "bad_channels": [4],
-                "map": {"0": 0, "1": 1, "2": 2, "3": 3},
-            }
-        ]
-    )
-    with pytest.raises(ValueError, match=r"(?s)synthetic_metadata\.yml.*bad channel 4"):
+@pytest.mark.parametrize(
+    "channel_maps, match",
+    [
+        # probe electrode 1 is in two ntrodes
+        (
+            [
+                {"ntrode_id": 1, "bad_channels": [], "map": {"0": 0, "1": 1}},
+                {"ntrode_id": 2, "bad_channels": [], "map": {"0": 1, "1": 2, "2": 3}},
+            ],
+            "electrode 1",
+        ),
+        # probe electrode 3 is in no ntrode
+        (
+            [{"ntrode_id": 1, "bad_channels": [], "map": {"0": 0, "1": 1, "2": 2}}],
+            "electrode 3",
+        ),
+        # bad channel 4 is not a key of the ntrode's map
+        (
+            [
+                {
+                    "ntrode_id": 1,
+                    "bad_channels": [4],
+                    "map": {"0": 0, "1": 1, "2": 2, "3": 3},
+                }
+            ],
+            r"bad channel\(s\) \['4'\]",
+        ),
+    ],
+)
+def test_electrode_groups_inconsistent_channel_map_raises(channel_maps, match):
+    metadata = _synthetic_metadata(channel_maps)
+    with pytest.raises(ValueError, match=rf"(?s)synthetic_metadata\.yml.*{match}"):
         _add_synthetic_electrodes(metadata, metadata_path="synthetic_metadata.yml")
 
 

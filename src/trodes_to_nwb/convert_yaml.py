@@ -211,14 +211,13 @@ def _map_electrodes_to_ntrodes(
         if channel_map["electrode_group_id"] != electrode_group_id:
             continue
         ntrode_id = channel_map["ntrode_id"]
-        for bad_channel in channel_map["bad_channels"]:
-            if str(bad_channel) not in channel_map["map"]:
-                raise ValueError(
-                    f"Metadata file {metadata_path}: ntrode {ntrode_id} lists "
-                    f"bad channel {bad_channel}, which is not a key of its 'map' "
-                    f"(bad_channels are ntrode-local channel keys)."
-                )
         bad_channels = {str(channel) for channel in channel_map["bad_channels"]}
+        if not_keys := bad_channels - channel_map["map"].keys():
+            raise ValueError(
+                f"Metadata file {metadata_path}: ntrode {ntrode_id} lists bad "
+                f"channel(s) {sorted(not_keys)}, which are not keys of its 'map' "
+                f"(bad_channels are ntrode-local channel keys)."
+            )
         for channel, electrode_id in channel_map["map"].items():
             electrode_key = str(electrode_id)
             if electrode_key in electrode_to_ntrode:
@@ -271,9 +270,7 @@ def add_electrode_groups(
         channel is not a key of its ntrode's map.
     """
 
-    electrode_df_list = (
-        []
-    )  # dataframe to track non-default electrode data. add to electrodes table at end
+    electrode_rows = []  # non-default electrode data, added to the table at the end
     # loop through the electrode groups
     for egroup_metadata in metadata["electrode_groups"]:
         electrode_to_ntrode = _map_electrodes_to_ntrodes(
@@ -353,21 +350,15 @@ def add_electrode_groups(
                         f"'ntrode_electrode_group_channel_map' entry."
                     )
                 ntrode_id, is_bad_channel = electrode_to_ntrode[electrode_key]
-                electrode_df_list.append(
-                    pd.DataFrame.from_dict(
-                        (
-                            {
-                                "hwChan": hw_channel_map[egroup_metadata["id"]][
-                                    str(electrode_meta["id"])
-                                ],
-                                "ntrode_id": ntrode_id,
-                                "channel_id": electrode_counter_probe,
-                                "bad_channel": is_bad_channel,
-                                "probe_shank": shank_counter,
-                                "probe_electrode": electrode_counter_probe,
-                            },
-                        )
-                    )
+                electrode_rows.append(
+                    {
+                        "hwChan": hw_channel_map[egroup_metadata["id"]][electrode_key],
+                        "ntrode_id": ntrode_id,
+                        "channel_id": electrode_counter_probe,
+                        "bad_channel": is_bad_channel,
+                        "probe_shank": shank_counter,
+                        "probe_electrode": electrode_counter_probe,
+                    }
                 )
                 electrode_counter_probe += 1
             # add the shank to the probe
@@ -375,7 +366,7 @@ def add_electrode_groups(
         # add the completed probe to the nwb as a device
         nwbfile.add_device(probe)
     # add the electrode table information
-    extend_electrode_table(nwbfile, pd.concat(electrode_df_list))
+    extend_electrode_table(nwbfile, pd.DataFrame(electrode_rows))
     # define the ref electrode for each row in the table
     # (done seperately because depends on indexing group id and channel)
     ref_electrode_id = []
