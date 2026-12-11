@@ -1,9 +1,12 @@
+import logging
 import os
 import shutil
 from pathlib import Path
 from unittest.mock import patch
 
+import nwbinspector
 import numpy as np
+import pytest
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
@@ -94,6 +97,109 @@ def test_convert_full():
 def test_convert_full_partial_iterators():
     with patch("trodes_to_nwb.convert_ephys.MAXIMUM_ITERATOR_SIZE", new=5000):
         test_convert_full()
+
+
+def _convert_sample(output_dir, **kwargs):
+    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
+    create_nwbs(
+        path=data_path,
+        device_metadata_paths=get_included_device_metadata_paths(),
+        output_dir=str(output_dir),
+        video_directory=str(output_dir),
+        n_workers=1,
+        query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
+        fs_gui_dir=data_path,
+        **kwargs,
+    )
+
+
+def test_convert_ptp_offset_window(tmp_path, caplog):
+    """create_nwbs passes ptp_offset_window down to the PTP camera check: the
+    sample's offsets (about -50 ms) are outside a window that excludes them, so
+    neither camera has a frame on PTP time to measure its latency, and their
+    arrival times are 40-100 ms late: both are untimed. The session still
+    converts, without their position and video, with one row each and a
+    summary line each, and the NWB Inspector finds nothing new."""
+    with caplog.at_level(logging.INFO, logger="convert"):
+        _convert_sample(tmp_path, ptp_offset_window=(-0.03, 0.1))
+    with NWBHDF5IO(tmp_path / "sample20230622.nwb", "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        intervals = nwbfile.intervals["camera_timing_fallback"].to_dataframe()
+        # no empty containers, which would not be valid NWB
+        assert "position" not in nwbfile.processing["behavior"].data_interfaces
+        assert "video_files" not in nwbfile.processing
+        epochs = nwbfile.epochs.to_dataframe()
+    assert list(intervals.method) == ["untimed"] * 2
+    assert sorted(intervals.camera_file) == [
+        f"20230622_sample_0{epoch}_a1.1.videoTimeStamps.cameraHWSync"
+        for epoch in (1, 2)
+    ]
+    # each row spans its epoch's .rec packets, within the epoch (which starts
+    # when the .rec file was created, seconds before its first packet)
+    for row, (_, epoch) in zip(
+        intervals.sort_values("camera_file").itertuples(),
+        epochs.iterrows(),
+        strict=True,
+    ):
+        assert epoch.start_time < row.start_time < row.stop_time
+        assert row.stop_time == pytest.approx(epoch.stop_time, abs=0.1)
+    summary = [
+        record.message
+        for record in caplog.records
+        if record.message.startswith("Camera timing summary")
+    ]
+    assert len(summary) == 2
+    assert all(
+        "position is not written, and its video file is copied but not added" in line
+        for line in summary
+    )
+    # the video files are still copied
+    assert sorted(path.name for path in tmp_path.glob("*.h264")) == [
+        f"20230622_sample_0{epoch}_a1.1.h264" for epoch in (1, 2)
+    ]
+    # the only message about the table or the missing series (an empty
+    # Position or BehavioralEvents would fail PyNWB validation): the table's
+    # latency column is all NaN (no row here has a latency)
+    messages = [
+        message
+        for message in nwbinspector.inspect_nwbfile(
+            nwbfile_path=tmp_path / "sample20230622.nwb",
+            config=nwbinspector.load_config("dandi"),
+        )
+        if any(
+            name in f"{message.object_name} {message.location}"
+            for name in ("camera_timing_fallback", "position", "video")
+        )
+    ]
+    assert [message.check_function_name for message in messages] == [
+        "check_col_not_nan"
+    ]
+
+
+def test_convert_ptp_all_on_ptp_summary(tmp_path, caplog):
+    with caplog.at_level(logging.INFO, logger="convert"):
+        _convert_sample(tmp_path)
+    assert "Camera timing summary: All camera clocks on PTP time" in caplog.messages
+
+
+def test_convert_on_ptp_mismatch_raise(tmp_path):
+    """Strict mode lists every affected camera file in one error and writes no
+    NWB file."""
+    with pytest.raises(ValueError, match="in 2 camera file") as error:
+        _convert_sample(
+            tmp_path, ptp_offset_window=(-0.03, 0.1), on_ptp_mismatch="raise"
+        )
+    for epoch in (1, 2):
+        assert f"20230622_sample_0{epoch}_a1.1.videoTimeStamps.cameraHWSync" in str(
+            error.value
+        )
+    # no NWB file and no copied video
+    assert not list(tmp_path.iterdir())
+
+
+def test_convert_on_ptp_mismatch_invalid(tmp_path):
+    with pytest.raises(ValueError, match="on_ptp_mismatch must be"):
+        create_nwbs(path=data_path, output_dir=str(tmp_path), on_ptp_mismatch="warn")
 
 
 def test_convert_full_with_inspector_error(mocker):
