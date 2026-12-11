@@ -102,15 +102,19 @@ def test_camera_creation_with_trodes_camera_names(trodes_name, serial_number, ca
     metadata_path = data_path / "20230622_sample_metadata.yml"
     metadata, _ = convert_yaml.load_metadata(metadata_path, [])
     nwb_file = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    trodes_path = "/data/20250101_rat_01_s1.1.videoTimeStamps"
     with caplog.at_level(logging.WARNING, logger="convert"):
-        convert_yaml.add_cameras(nwb_file, metadata, {0: trodes_name})
+        convert_yaml.add_cameras(nwb_file, metadata, {0: (trodes_name, trodes_path)})
 
     camera = nwb_file.devices["camera_device 0"]
     assert camera.model.name == "Manta G-158C"
     assert camera.model.manufacturer == "Allied Vision"
     assert camera.serial_number == serial_number
     assert trodes_name in camera.description
-    assert "model1" in caplog.text  # YAML model was overridden
+    # YAML model was overridden; the warning names the file
+    assert len(caplog.records) == 1
+    assert "'model1'" in caplog.records[0].getMessage()
+    assert trodes_path in caplog.records[0].getMessage()
 
     # camera 1 has no Trodes camera name: YAML values only
     camera = nwb_file.devices["camera_device 1"]

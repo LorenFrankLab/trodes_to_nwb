@@ -172,7 +172,9 @@ def read_trodes_settings(file: BinaryIO) -> dict[str, str]:
     return settings
 
 
-def get_trodes_camera_names(metadata: dict, session_df: pd.DataFrame) -> dict[int, str]:
+def get_trodes_camera_names(
+    metadata: dict, session_df: pd.DataFrame
+) -> dict[int, tuple[str, str]]:
     """Return the camera name Trodes recorded for each metadata camera id.
 
     The Trodes camera module writes a ``Camera_name`` setting (camera model
@@ -194,8 +196,9 @@ def get_trodes_camera_names(metadata: dict, session_df: pd.DataFrame) -> dict[in
 
     Returns
     -------
-    dict[int, str]
-        Camera id to the ``Camera_name`` string written by Trodes.
+    dict[int, tuple[str, str]]
+        Camera id to ``(camera_name, path)``: the ``Camera_name`` string
+        written by Trodes and the first file that has it.
 
     Raises
     ------
@@ -240,7 +243,7 @@ def get_trodes_camera_names(metadata: dict, session_df: pd.DataFrame) -> dict[in
                 f"were recorded by different cameras: {listing}. Check the "
                 "camera_id of each entry in associated_video_files."
             )
-    return {camera_id: next(iter(found)) for camera_id, found in names.items()}
+    return {camera_id: next(iter(found.items())) for camera_id, found in names.items()}
 
 
 def read_trodes_datafile(filename: Path) -> dict[str, Any] | None:

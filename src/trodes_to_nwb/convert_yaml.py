@@ -173,7 +173,7 @@ def parse_trodes_camera_name(camera_name: str) -> tuple[str | None, str | None]:
 def add_cameras(
     nwbfile: NWBFile,
     metadata: dict,
-    trodes_camera_names: dict[int, str] | None = None,
+    trodes_camera_names: dict[int, tuple[str, str]] | None = None,
 ) -> None:
     """Add information about each camera device to the nwb file
 
@@ -183,8 +183,9 @@ def add_cameras(
         nwb file being assembled
     metadata : dict
         metadata from the yaml generator
-    trodes_camera_names : dict[int, str], optional
-        Camera id to the ``Camera_name`` setting recorded by Trodes (see
+    trodes_camera_names : dict[int, tuple[str, str]], optional
+        Camera id to the ``Camera_name`` setting recorded by Trodes and the
+        file it was read from (see
         ``convert_position.get_trodes_camera_names``). When given for a
         camera, the model parsed from it replaces the metadata ``model``, its
         serial number (if any) is stored, and the full string is kept in the
@@ -195,7 +196,7 @@ def add_cameras(
     # add each camera device to the nwb
     for camera_metadata in metadata["cameras"]:
         camera_id = camera_metadata["id"]
-        trodes_name = trodes_camera_names.get(camera_id)
+        trodes_name, trodes_path = trodes_camera_names.get(camera_id, (None, None))
         model, serial_number = (
             parse_trodes_camera_name(trodes_name) if trodes_name else (None, None)
         )
@@ -204,8 +205,8 @@ def add_cameras(
         elif model != camera_metadata["model"]:
             logger.warning(
                 f"camera {camera_id}: using model {model!r} from the Trodes "
-                f"camera name {trodes_name!r} instead of the metadata model "
-                f"{camera_metadata['model']!r}"
+                f"camera name {trodes_name!r} in {trodes_path} instead of the "
+                f"metadata model {camera_metadata['model']!r}"
             )
         model_obj = nwbfile.device_models.get(model, None)
         if model_obj is None:

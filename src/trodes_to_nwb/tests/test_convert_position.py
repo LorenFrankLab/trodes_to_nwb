@@ -401,7 +401,7 @@ def test_get_trodes_camera_names(tmp_path):
         ("20250101_rat_01_s1.1", 0),
         ("20250101_rat_02_r1.1", 0),
         ("20250101_rat_03_s2.1", 1),
-    ) == {0: "Cam A (1)"}
+    ) == {0: ("Cam A (1)", str(tmp_path / "20250101_rat_01_s1.1.videoTimeStamps"))}
 
 
 def test_get_trodes_camera_names_reads_file_that_times_video(tmp_path):
@@ -416,7 +416,7 @@ def test_get_trodes_camera_names_reads_file_that_times_video(tmp_path):
 
     _, hw_sync_path = find_video_files(_video_entry(stem, 0), get_file_info(tmp_path))
     assert hw_sync_path == str(hw_sync)
-    assert _camera_names(tmp_path, (stem, 0)) == {0: "Cam B (2)"}
+    assert _camera_names(tmp_path, (stem, 0)) == {0: ("Cam B (2)", str(hw_sync))}
 
 
 def test_get_trodes_camera_names_conflict_raises(tmp_path):
