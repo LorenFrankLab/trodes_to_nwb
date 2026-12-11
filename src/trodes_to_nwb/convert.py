@@ -285,7 +285,7 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
     with open(metadata_paths[0]) as stream:
         metadata = yaml.safe_load(stream)
     prepare_associated_files(metadata, metadata_paths[0])
-    check_associated_files(metadata)
+    check_associated_files(metadata, metadata_paths[0])
 
 
 def check_file_timing(filepaths: list[str], logger: logging.Logger):

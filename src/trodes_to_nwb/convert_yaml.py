@@ -434,25 +434,29 @@ def prepare_associated_files(metadata: dict, metadata_path: str | Path) -> None:
         file["path"] = str(Path(metadata_path).parent / file["path"])
 
 
-def check_associated_files(metadata: dict) -> None:
+def check_associated_files(metadata: dict, metadata_path: str | Path) -> None:
     """Raise if a file listed in the metadata's ``associated_files`` is missing.
 
     Parameters
     ----------
     metadata : dict
-        Session metadata, as returned by `load_metadata`.
+        Session metadata, with paths resolved by `prepare_associated_files`.
+    metadata_path : str or Path
+        Path of the metadata YAML file, named in the error.
 
     Raises
     ------
     FileNotFoundError
-        If a listed path is not an existing file. The message names the entry,
-        its epochs and the path.
+        If a listed path is not an existing file. The message names the
+        metadata file, the entry, its epochs and the path.
     """
     for file in metadata.get("associated_files") or []:
         if not Path(file["path"]).is_file():
             raise FileNotFoundError(
-                f"Associated file {file['name']!r} for epoch(s) "
-                f"{file['task_epochs']} not found at {file['path']}"
+                f"{metadata_path}: the `associated_files` entry {file['name']!r} "
+                f"(epochs {file['task_epochs']}) has no file at {file['path']}. "
+                "Correct its `path` in this metadata file (a relative path is "
+                "relative to the metadata file's folder), or add the file."
             )
 
 
@@ -474,7 +478,7 @@ def add_associated_files(nwbfile: NWBFile, metadata: dict) -> None:
     if "associated_files" not in metadata:
         return
 
-    check_associated_files(metadata)
+    # create_nwbs has run check_associated_files, which names the metadata file
     associated_files = []
     for file in metadata["associated_files"]:
         with open(file["path"]) as open_file:

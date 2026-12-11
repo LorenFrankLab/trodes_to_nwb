@@ -599,7 +599,11 @@ def test_create_nwbs_raises_for_missing_associated_file(tmp_path):
     (data_dir / "associated2.txt").unlink()
     with (
         _no_rec_reads(),
-        pytest.raises(FileNotFoundError, match="associated2.txt"),
+        pytest.raises(
+            FileNotFoundError,
+            match=r"(?s)20230622_sample_metadata\.yml.*`associated_files` entry "
+            r"'associated2\.txt'.*Correct its `path`",
+        ),
     ):
         _create_sample_nwbs(data_dir, tmp_path)
     assert not list(tmp_path.glob("*.nwb"))
