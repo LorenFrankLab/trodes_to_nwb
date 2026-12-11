@@ -612,6 +612,29 @@ def test_isolated_out_of_sequence_line_is_dropped(caplog, position):
     assert repr(garbage) in caplog.text
 
 
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # first record (lab logs: line 364 after the script echo)
+        ["3288466688 0 128", "267458 0 0", "280595 0 1024"],
+        # across a pause longer than 1 s
+        ["836517 0 0", "2348942592 1 32", "838407 0 32", "838601 0 0"],
+    ],
+)
+def test_impossible_time_is_dropped(caplog, lines):
+    """A time past 2**32 / 30 ms cannot be written by the controller: the line
+    is dropped with a warning wherever it is."""
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        df = StateScriptLogProcessor("\r\n".join(lines) + "\r\n").get_events_dataframe()
+    kept = [
+        int(line.split()[0]) for line in lines if int(line.split()[0]) < 2**32 // 30
+    ]
+    assert df["trodes_timestamp"].tolist() == kept
+    assert "past the largest possible log time" in caplog.text
+
+
 def test_time_drop_that_stays_low_raises():
     """A drop of ~2**32/30 ms that stays low (a counter wrap) is not an isolated
     outlier and raises, naming both lines and times."""

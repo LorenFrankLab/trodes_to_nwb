@@ -119,6 +119,9 @@ _MAX_TIME_STEP_MS = 1000
 # 2**32 / 30 = 143,165,576.5. So log ms = counter / 30, presumably because the
 # controller assumes a 30 kHz counter.
 _TRODES_TICKS_PER_LOG_MS = 30
+# Largest possible log time: the uint32 counter / 30. A larger time cannot
+# be written by the controller (real garbage lines: 3288466688, 2348942592).
+_MAX_LOG_MS = (2**32 - 1) // _TRODES_TICKS_PER_LOG_MS
 
 MILLISECONDS_PER_SECOND = 1e3
 
@@ -537,6 +540,11 @@ class StateScriptLogProcessor:
     def _check_time_sequence(self, raw_events: List[Dict[str, Any]]) -> None:
         """Drop isolated garbage timestamps and reject large time decreases.
 
+        A line whose time is past the largest possible log time (the uint32
+        Trodes counter / 30) is garbage wherever it is, e.g. as the first record
+        or across a pause: its type is set to 'dropped_outlier' and a warning
+        names the file, line number and text.
+
         Consecutive timestamped lines may step back by a few ms (common in real
         logs) or forward by any amount (pauses). A line whose time differs from
         the previous timestamped line by more than `_MAX_TIME_STEP_MS`, while
@@ -560,6 +568,15 @@ class StateScriptLogProcessor:
             line is not an isolated outlier, naming the source, both line
             numbers and both times.
         """
+        for event in raw_events:
+            if event["timestamp"] is not None and event["timestamp"] > _MAX_LOG_MS:
+                logger.warning(
+                    f"StateScript log ({self.source_description}), line "
+                    f"{event['line_num']}: dropping line {event['raw_line']!r}: "
+                    f"its time {event['timestamp']} ms is past the largest "
+                    f"possible log time ({_MAX_LOG_MS} ms = 2**32 / 30)."
+                )
+                event.update(type="dropped_outlier", timestamp=None)
         timed = [event for event in raw_events if event["timestamp"] is not None]
         previous = None
         for i, event in enumerate(timed):
