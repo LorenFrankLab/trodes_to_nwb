@@ -114,3 +114,83 @@ def get_file_info(path: Path) -> pd.DataFrame:
         .dropna(how="all")
         .astype({"date": int, "epoch": int, "tag_index": int})
     )
+
+
+# columns that identify a session file; two files with the same values are
+# indistinguishable to the converters
+SESSION_FILE_KEY = ["date", "animal", "epoch", "tag", "tag_index", "file_extension"]
+
+
+def drop_same_file_duplicates(file_info: pd.DataFrame) -> pd.DataFrame:
+    """Drop rows that are links to a file already listed.
+
+    A symlink to a session file (e.g. in a DeepLabCut project's video folder)
+    is found by the recursive scan under the same name as its target, but it
+    is the same data, not a conflicting copy. The non-link path is kept.
+
+    Parameters
+    ----------
+    file_info : pd.DataFrame
+        Output of `get_file_info`.
+
+    Returns
+    -------
+    pd.DataFrame
+        `file_info` with one row per distinct file, in the original order.
+    """
+    # only rows sharing a session-file key can be links to each other; checking
+    # just those avoids a filesystem lookup per file (slow on network storage)
+    candidates = file_info.duplicated(SESSION_FILE_KEY, keep=False).to_numpy()
+    paths = [Path(path) for path in file_info.full_path[candidates]]
+    is_link = pd.Series([path.is_symlink() for path in paths], dtype=bool)
+    target = pd.Series([str(path.resolve()) for path in paths], dtype=object)
+    redundant = is_link & (target.isin(target[~is_link]) | target.duplicated())
+    drop = candidates.copy()
+    drop[candidates] = redundant.to_numpy()
+    return file_info[~drop]
+
+
+# extensions whose files the converter never looks up by session key
+_NOT_CHECKED_FOR_DUPLICATES = [".yml", ".trackgeometry"]
+
+
+def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
+    """Raise if more than one file maps to the same session file.
+
+    Because the data directory is scanned recursively, a copy of a file in a
+    subdirectory (e.g. an aborted recording attempt) is indistinguishable from
+    the original by name, as are names that parse to the same values (e.g.
+    epoch ``1`` and ``01``). The converters would then silently mix files from
+    both. Metadata ``.yml`` files are excluded; their names do not encode a
+    unique key, and exactly one per session is required during conversion.
+    ``.trackgeometry`` files are excluded too: the converter never reads them
+    from the session file list (optogenetics opens the geometry file named in
+    the metadata), and Trodes can leave both ``X.trackgeometry`` and
+    ``X.trackgeometry.trackgeometry``, which parse to the same key.
+
+    Parameters
+    ----------
+    file_info : pd.DataFrame
+        Output of `get_file_info`, possibly filtered (e.g. by `query_expression`).
+
+    Raises
+    ------
+    ValueError
+        If two or more files share the same date, animal, epoch, tag,
+        tag index and file extension. The message lists their paths.
+    """
+    data_files = file_info[~file_info.file_extension.isin(_NOT_CHECKED_FOR_DUPLICATES)]
+    duplicates = data_files[data_files.duplicated(SESSION_FILE_KEY, keep=False)]
+    if duplicates.empty:
+        return
+    groups = "\n\n".join(
+        "\n".join(f"  {path}" for path in group.full_path)
+        for _, group in duplicates.groupby(SESSION_FILE_KEY)
+    )
+    raise ValueError(
+        "Found multiple files that map to the same session file (same date, "
+        "animal, epoch, tag, tag index and extension). The data folder is "
+        "scanned recursively, including subfolders. Move or remove the extra "
+        "copies. If a copy is a video from an earlier conversion, set "
+        "`video_directory` to a folder outside the data folder.\n" + groups
+    )
