@@ -60,7 +60,8 @@ FALLBACK_REASONS = ("clock_1970", "clock_offset", "outside_rec", "counter_restar
 # fallback row ends at it, and it is not counted as fallback time.
 FRAME_GAP_INTERVALS = 1.5
 # How it is timed: "untimed" frames get no time (the camera file's video is
-# not written, and its position leaves them out); "ptp_unchecked" frames
+# copied but not added to the NWB file, and its position leaves them out);
+# "ptp_unchecked" frames
 # keep their camera clock unchecked
 FALLBACK_METHODS = ("rec_time_plus_latency", "untimed", "ptp_unchecked")
 # Fewest frames and shortest span (seconds) of a camera clock segment to fit
@@ -1814,7 +1815,8 @@ class CameraTiming(NamedTuple):
         (frames not on PTP time get their fitted arrival time plus the
         latency), ``"untimed"`` (no frame has a time: too few frames on PTP
         time to estimate the latency, or every frame in 1970 without an
-        arrival time; the file's position and video are not written) or
+        arrival time; the file's position is not written, nor its video
+        added) or
         ``"not_checked"`` (no frame has a .rec arrival time: the epoch has no
         .rec file or the .rec counter restarts within it; the camera clock is
         used unchecked). Unchecked frames of a checked file are only in
@@ -1857,12 +1859,12 @@ class CameraTiming(NamedTuple):
 
     @property
     def is_untimed(self) -> bool:
-        """Whether no frame has a time (position and video not written)."""
+        """Whether no frame has a time (position and video series not written)."""
         return self.action == "untimed"
 
     @property
     def has_untimed_frames(self) -> bool:
-        """Whether any frame has no time (the video is not written)."""
+        """Whether any frame has no time (the video series is not written)."""
         return bool(np.isnan(self.frame_timestamps).any())
 
 
@@ -2356,12 +2358,14 @@ def camera_timing_message(
             f"fewer than {MIN_PTP_GOOD_FRAMES} frames on PTP time to measure the "
             "camera's latency, so its frames cannot be timed to within 1 ms (by "
             "arrival at the recording computer they would be 40-100 ms late): "
-            "its position and video are not written."
+            "its position is not written, and its video file is copied but not "
+            "added to the NWB file."
         )
     elif camera_timing.is_untimed:
         sentences.append(
             "camera clock in 1970 (not PTP time), and no .rec arrival time to "
-            "time the frames from: its position and video are not written."
+            "time the frames from: its position is not written, and its video "
+            "file is copied but not added to the NWB file."
         )
     elif camera_timing.has_fallback:
         latency_ms = camera_timing.latency * 1e3
@@ -2389,8 +2393,9 @@ def camera_timing_message(
     if n_untimed and not camera_timing.is_untimed:
         sentences.append(
             f"{n_untimed} frames in 1970 (not PTP time) have no .rec arrival "
-            "time to time them from: they get no times, so the camera's video is "
-            "not written and its position leaves them out."
+            "time to time them from: they get no times, so the camera's video "
+            "file is copied but not added to the NWB file, and its position "
+            "leaves them out."
         )
     return f"{name}: {' '.join(sentences)} See {_FALLBACK_TABLE_PATH}."
 
@@ -3525,8 +3530,8 @@ def add_associated_video_files(
     therefore need the epochs and camera DIO channels added first. With PTP,
     they are the same per-frame times as the position, from ``camera_timing``
     (:func:`get_camera_timing`); a video whose camera file has frames
-    without times (``CameraTiming.has_untimed_frames``) is neither added nor
-    copied. All timing is
+    without times (``CameraTiming.has_untimed_frames``) is copied or
+    converted but not added. All timing is
     found before any video is copied or converted.
 
     Parameters
@@ -3588,32 +3593,26 @@ def add_associated_video_files(
             )
         else:
             timing = _get_file_camera_timing(camera_timing, video_timestamps_filepath)
-            if timing.has_untimed_frames:
-                logging.getLogger("convert").info(
-                    f"Video {video_metadata['name']} not added: frames of its "
-                    f"camera have no times (see {_FALLBACK_TABLE_PATH})"
-                )
-                continue
-            video_timestamps = timing.frame_timestamps
+            # None: no ImageSeries, since some frames have no times
+            video_timestamps = (
+                None if timing.has_untimed_frames else timing.frame_timestamps
+            )
         videos.append((video_metadata, video_path, video_timestamps, timing))
-    if not videos:
-        # an empty BehavioralEvents is not valid NWB
-        return
 
-    # make processing module for video files
-    nwb_file.create_processing_module(
-        name="video_files", description="Contains all associated video files data"
-    )
-    # make a behavioral Event object to hold videos
-    video = BehavioralEvents(name="video")
-    # add the video file data
+    image_series = []
     for video_metadata, video_path, video_timestamps, timing in videos:
         if convert_video:
             video_file_name = convert_h264_to_mp4(video_path, video_directory)
         else:
             video_file_name = copy_video_to_directory(video_path, video_directory)
-
-        video.add_timeseries(
+        if video_timestamps is None:
+            logging.getLogger("convert").info(
+                f"Video {video_metadata['name']} copied to {video_directory} but "
+                "not added to the NWB file: frames of its camera have no times "
+                f"(see {_FALLBACK_TABLE_PATH})"
+            )
+            continue
+        image_series.append(
             ImageSeries(
                 device=nwb_file.devices[
                     "camera_device " + str(video_metadata["camera_id"])
@@ -3626,7 +3625,13 @@ def add_associated_video_files(
                 description=_describe("video of animal behavior from epoch", timing),
             )
         )
-    if video_metadata is None:
-        raise KeyError(f"Missing video metadata for epoch {epoch}")
-
+    if not image_series:
+        # an empty BehavioralEvents is not valid NWB
+        return
+    nwb_file.create_processing_module(
+        name="video_files", description="Contains all associated video files data"
+    )
+    video = BehavioralEvents(name="video")
+    for series in image_series:
+        video.add_timeseries(series)
     nwb_file.processing["video_files"].add(video)

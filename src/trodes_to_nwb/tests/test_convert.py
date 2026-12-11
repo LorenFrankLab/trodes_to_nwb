@@ -149,7 +149,14 @@ def test_convert_ptp_offset_window(tmp_path, caplog):
         if record.message.startswith("Camera timing summary")
     ]
     assert len(summary) == 2
-    assert all("position and video are not written" in line for line in summary)
+    assert all(
+        "position is not written, and its video file is copied but not added" in line
+        for line in summary
+    )
+    # the video files are still copied
+    assert sorted(path.name for path in tmp_path.glob("*.h264")) == [
+        f"20230622_sample_0{epoch}_a1.1.h264" for epoch in (1, 2)
+    ]
     # the only message about the table or the missing series (an empty
     # Position or BehavioralEvents would fail PyNWB validation): the table's
     # latency column is all NaN (no row here has a latency)
