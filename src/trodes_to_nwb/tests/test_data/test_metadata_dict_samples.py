@@ -92,7 +92,7 @@ basic_data_with_optional_arrays = {
     "associated_video_files": [
         {
             "name": "Michael Jackson",
-            "camera_id": 1,
+            "camera_id": 10,
             "task_epochs": 1,
         }
     ],

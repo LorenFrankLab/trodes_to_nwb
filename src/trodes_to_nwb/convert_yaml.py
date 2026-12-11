@@ -33,6 +33,7 @@ from trodes_to_nwb import __version__
 def load_metadata(
     metadata_path: str,
     device_metadata_paths: list[str],
+    behavior_only: bool = False,
 ) -> tuple[dict, list[dict]]:
     """Loads metadata files as dictionaries.
 
@@ -43,6 +44,9 @@ def load_metadata(
     device_metadata_paths : list[str]
         List of paths to yaml files with information on standard devices (e.g. probes,
         optical fibers, viruses).
+    behavior_only : bool, optional
+        If True, the session has no ephys, so electrode groups need no ntrode map
+        entries. By default False.
 
     Returns
     -------
@@ -59,6 +63,15 @@ def load_metadata(
     if not is_metadata_valid:
         logger = logging.getLogger("convert")
         logger.exception("".join(metadata_errors))
+    # schema errors are only logged, so check cross-references regardless
+    reference_errors = trodes_to_nwb.metadata_validation.validate_metadata_references(
+        metadata, behavior_only=behavior_only
+    )
+    if reference_errors:
+        raise ValueError(
+            f"Metadata reference error(s) in {metadata_path}:\n  - "
+            + "\n  - ".join(reference_errors)
+        )
     device_metadata = []
     for path in device_metadata_paths:
         with open(path) as stream:
