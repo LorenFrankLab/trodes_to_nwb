@@ -98,12 +98,22 @@ def get_epoch_row(nwbfile: NWBFile, epoch: int, source: str) -> pd.Series:
         epoch_df = nwbfile.epochs.to_dataframe()
     tags = [row_tags[0] for row_tags in epoch_df.tags]
     rows = epoch_df[[int(tag.split("_", 1)[0]) == epoch for tag in tags]]
-    if len(rows) != 1:
-        problem = "has no row in" if len(rows) == 0 else f"matches {len(rows)} rows of"
+    if len(rows) == 0:
         raise ValueError(
-            f"Epoch {epoch} (from {source}) {problem} the epochs table, whose "
-            f"tags are {tags}. add_epochs adds one row per epoch with a .rec "
-            "file, tagged with the epoch number."
+            f"Epoch {epoch} (from {source}) has no row in the epochs table, "
+            f"whose tags are {tags}. add_epochs adds one row per epoch with a "
+            f".rec file, tagged with the epoch number. Add the .rec file for "
+            f"epoch {epoch}, or rename it if its file name has the wrong epoch "
+            f"number. If epoch {epoch} has no recording, remove {epoch} from "
+            "the `epochs` list of the metadata's `fs_gui_yamls` entry, or move "
+            "the position tracking file out of the data folder, whichever "
+            "named it."
+        )
+    if len(rows) > 1:
+        raise ValueError(
+            f"Epoch {epoch} (from {source}) matches {len(rows)} rows of the "
+            f"epochs table, whose tags are {tags}. add_epochs adds one row per "
+            "epoch with a .rec file, tagged with the epoch number."
         )
     return rows.iloc[0]
 

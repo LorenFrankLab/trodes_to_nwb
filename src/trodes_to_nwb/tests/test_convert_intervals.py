@@ -98,7 +98,9 @@ def test_get_epoch_row():
     assert get_epoch_row(nwbfile, 100, "x").tags == ["100_b1"]
     row = get_epoch_row(nwbfile, 0, "x")
     assert (row.start_time, row.stop_time, row.tags) == (5.0, 6.0, ["00_c1"])
-    with pytest.raises(ValueError, match="Epoch 1 .from x. has no row"):
+    with pytest.raises(
+        ValueError, match=r"(?s)Epoch 1 .from x. has no row.*Add the .rec file"
+    ):
         get_epoch_row(nwbfile, 1, "x")
     nwbfile.add_epoch(7.0, 8.0, "03_a2")
     with pytest.raises(ValueError, match="Epoch 3 .from x. matches 2 rows"):
