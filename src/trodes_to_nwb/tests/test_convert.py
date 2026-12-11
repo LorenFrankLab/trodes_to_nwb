@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import yaml
 from distributed import Client
 from pynwb import NWBHDF5IO
 
@@ -20,7 +21,7 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path, session_file_info
+from trodes_to_nwb.tests.utils import convert_sample, data_path, session_file_info
 
 MICROVOLTS_PER_VOLT = 1e6
 
@@ -277,16 +278,7 @@ def test_convert_full():
     if not os.path.exists(video_directory):
         os.makedirs(video_directory)
 
-    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
-    create_nwbs(
-        path=data_path,
-        device_metadata_paths=device_metadata,
-        output_dir=str(data_path),
-        n_workers=1,
-        query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
-        fs_gui_dir=data_path,
-        overwrite=True,
-    )
+    convert_sample(data_path, device_metadata_paths=device_metadata, overwrite=True)
 
     output_file_path = data_path / "sample20230622.nwb"
     assert output_file_path.exists()
@@ -313,45 +305,112 @@ def test_convert_full_partial_iterators():
         test_convert_full()
 
 
-def test_convert_full_with_inspector_error(mocker):
+def test_convert_full_with_inspector_error(mocker, tmp_path):
     def do_nothing(nwbfile, metadata_dict):
         pass
 
     mocker.patch("trodes_to_nwb.convert.add_subject", do_nothing)
 
-    device_metadata = get_included_device_metadata_paths()
+    # Videos go to their own directory, as in normal use: the NWB file then
+    # references a video that is not next to it, which must not block strict.
+    output_dir = tmp_path / "nwb"
+    video_directory = tmp_path / "video"
+    video_directory.mkdir()
 
-    video_directory = data_path / "temp_video_directory_full_convert"
-    if not os.path.exists(video_directory):
-        os.makedirs(video_directory)
-
-    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
-    create_nwbs(
-        path=data_path,
-        device_metadata_paths=device_metadata,
-        output_dir=str(data_path),
-        fs_gui_dir=data_path,
-        n_workers=1,
-        query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
-        overwrite=True,
+    conversion = dict(
+        device_metadata_paths=get_included_device_metadata_paths(),
+        video_directory=str(video_directory),
     )
 
-    output_file_path = data_path / "sample20230622.nwb"
+    output_file_path = output_dir / "sample20230622.nwb"
+    invalid_file_path = output_dir / "sample20230622.nwb.invalid"
+    output_report_path = output_dir / "sample20230622_nwbinspector_report.txt"
 
-    output_report_path = data_path / "sample20230622_nwbinspector_report.txt"
-    assert os.path.isfile(output_report_path)
+    # Removing the Subject makes NWB Inspector report a CRITICAL issue
+    # (check_subject_exists). With strict=True (the default) this must fail the
+    # conversion rather than silently writing a DANDI-invalid file. Per-session
+    # failures are aggregated into a RuntimeError chained from the session's
+    # own error.
+    with pytest.raises(RuntimeError) as excinfo:
+        convert_sample(output_dir, **conversion)
+    cause = excinfo.value.__cause__
+    assert isinstance(cause, ValueError)
+    assert "CRITICAL check_subject_exists at /" in str(cause)
+    assert "check_image_series_external_file_valid" not in str(cause)
+    assert str(invalid_file_path) in str(cause)
 
-    with open(output_report_path) as f:
-        assert "Importance.CRITICAL: check_subject_exists" in f.read()
+    # No .nwb is created; the inspected file is kept under a non-.nwb name and
+    # the report records the critical issue.
+    assert not output_file_path.exists()
+    assert invalid_file_path.exists()
+    report = output_report_path.read_text()
+    assert "Importance.CRITICAL: check_subject_exists" in report
 
-    # TODO check that the error is printed to stdout
-    # 0.0  Importance.CRITICAL: check_subject_exists - 'NWBFile' object at location '/'
-    #    Message: Subject is missing.
 
-    # cleanup
-    os.remove(output_file_path)
-    os.remove(output_report_path)
-    shutil.rmtree(video_directory)
+def test_convert_without_position_tracking_passes_strict(tmp_path):
+    """A session with no .videoPositionTracking file (e.g. sleep only, or
+    tracked later with DLC) converts with strict=True: no empty Position, which
+    fails NWB validation (missing SpatialSeries), is written."""
+    output_dir = tmp_path / "nwb"
+    video_directory = tmp_path / "video"
+    video_directory.mkdir()
+    exclude_reconfig_yaml = data_path / "20230622_sample_metadataProbeReconfig.yml"
+    create_nwbs(
+        path=data_path,
+        output_dir=str(output_dir),
+        fs_gui_dir=data_path,
+        n_workers=1,
+        query_expression=(
+            f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
+            " and file_extension != '.videoPositionTracking'"
+        ),
+        device_metadata_paths=get_included_device_metadata_paths(),
+        video_directory=str(video_directory),
+    )
+    with NWBHDF5IO(output_dir / "sample20230622.nwb", "r") as io:
+        nwbfile = io.read()
+        assert "position" not in nwbfile.processing["behavior"].data_interfaces
+        assert len(nwbfile.processing["video_files"]["video"].time_series) == 2
+
+
+def test_convert_without_behavioral_events_passes_strict(tmp_path):
+    """A session whose metadata lists no DIO channels (``behavioral_events:
+    []``, as in SC127's) converts with strict=True: no empty BehavioralEvents,
+    which fails NWB validation (missing TimeSeries), is written."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    metadata_name = "20230622_sample_metadata.yml"
+    for source in data_path.glob("20230622_sample_*"):
+        if source.name != metadata_name and "ProbeReconfig" not in source.name:
+            (data_dir / source.name).symlink_to(source)
+    metadata = yaml.safe_load((data_path / metadata_name).read_text())
+    metadata["behavioral_events"] = []
+    # the sample's optogenetics names a DIO channel (its stimulus signal)
+    for key in (
+        "opto_excitation_source",
+        "virus_injection",
+        "optical_fiber",
+        "optogenetic_stimulation_software",
+        "fs_gui_yamls",
+    ):
+        metadata.pop(key)
+    (data_dir / metadata_name).write_text(yaml.safe_dump(metadata))
+    output_dir = tmp_path / "nwb"
+    video_directory = tmp_path / "video"
+    video_directory.mkdir()
+    create_nwbs(
+        path=data_dir,
+        output_dir=str(output_dir),
+        fs_gui_dir=data_path,
+        n_workers=1,
+        device_metadata_paths=get_included_device_metadata_paths(),
+        video_directory=str(video_directory),
+    )
+    with NWBHDF5IO(output_dir / "sample20230622.nwb", "r") as io:
+        nwbfile = io.read()
+        behavior = nwbfile.processing["behavior"].data_interfaces
+        assert "behavioral_events" not in behavior
+        assert len(behavior["position"].spatial_series) > 0
 
 
 def check_module_entries(test, reference):
