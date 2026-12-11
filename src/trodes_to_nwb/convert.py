@@ -44,6 +44,8 @@ from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 NANOSECONDS_PER_SECOND = 1e9
 MILLISECONDS_PER_SECOND = 1e3
 
+logger = logging.getLogger("convert")
+
 
 def setup_logger(name_logfile: str, path_logfile: str) -> logging.Logger:
     """Sets up a logger for each function that outputs
@@ -86,7 +88,7 @@ def get_included_device_metadata_paths() -> list[Path]:
     """
     package_dir = Path(__file__).parent.resolve()
     device_folder = package_dir / "device_metadata"
-    return device_folder.rglob("*.yml")
+    return list(device_folder.rglob("*.yml"))
 
 
 def _get_file_paths(df: pd.DataFrame, file_extension: str) -> list[str]:
@@ -228,6 +230,13 @@ def create_nwbs(
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
 
+    Raises
+    ------
+    RuntimeError
+        If any session fails to convert. Successful sessions are still written;
+        the error summarizes every failed session (it does not abort on the
+        first failure).
+
     """
 
     if not isinstance(path, Path):
@@ -236,59 +245,115 @@ def create_nwbs(
     # provide the included probe metadata files if none are provided
     if device_metadata_paths is None:
         device_metadata_paths = get_included_device_metadata_paths()
+    # Materialize to a list: a generator (e.g. from Path.rglob) is exhausted after
+    # the first session, and with n_workers > 1 dask cannot deterministically
+    # tokenize it, so client.map failed with "cannot be deterministically hashed"
+    # before any session converted (issue #141).
+    device_metadata_paths = list(device_metadata_paths)
 
     file_info = get_file_info(path)
 
     if query_expression is not None:
         file_info = file_info.query(query_expression)
 
+    # plain Python keys, so messages say (20230101, 'rat'), not np.int64(...)
+    sessions = [
+        (tuple(key.item() if hasattr(key, "item") else key for key in session), df)
+        for session, df in file_info.groupby(["date", "animal"])
+    ]
+    session_kwargs = dict(
+        header_reconfig_path=header_reconfig_path,
+        device_metadata_paths=device_metadata_paths,
+        output_dir=output_dir,
+        video_directory=video_directory,
+        convert_video=convert_video,
+        fs_gui_dir=fs_gui_dir,
+        disable_ptp=disable_ptp,
+        behavior_only=behavior_only,
+    )
+
     if n_workers > 1:
-
-        def pass_func(args):
-            session, session_df = args
-            try:
-                _create_nwb(
-                    session,
-                    session_df,
-                    header_reconfig_path,
-                    device_metadata_paths,
-                    output_dir,
-                    video_directory,
-                    convert_video,
-                    fs_gui_dir,
-                    disable_ptp,
-                    behavior_only=behavior_only,
-                )
-                return True
-            except Exception as e:
-                print(session, e)
-                return e
-
-        # initialize the workers
-        client = Client(threads_per_worker=20, n_workers=n_workers)
-        # run conversion for each animal and date
-        argument_list = list(file_info.groupby(["date", "animal"]))
-        futures = client.map(pass_func, argument_list)
-        # print out error results
-        for args, future in zip(argument_list, futures, strict=True):
-            result = future.result()
-            if result is not True:
-                print(args, result)
-
+        # Use the Client as a context manager so the implicit LocalCluster is torn
+        # down and a teardown error can't mask a real failure.
+        with Client(threads_per_worker=20, n_workers=n_workers) as client:
+            futures = client.map(_convert_session, sessions, **session_kwargs)
+            # Resolve each future individually. A worker that dies hard (OOM kill,
+            # segfault in the Neo/HDF5 C stack) never returns a tuple and makes
+            # `.result()` raise; catch it so that session becomes an explicit
+            # failure entry instead of a gather-level exception that would discard
+            # every other session's result.
+            results = []
+            for (session, _), future in zip(sessions, futures, strict=True):
+                try:
+                    results.append(future.result())
+                except Exception as e:
+                    # Also reached if the session's exception could not be
+                    # unpickled on the client.
+                    logger.exception(f"Worker died for session {session}")
+                    results.append((session, e))
     else:
-        for session, session_df in file_info.groupby(["date", "animal"]):
-            _create_nwb(
-                session,
-                session_df,
-                header_reconfig_path,
-                device_metadata_paths,
-                output_dir,
-                video_directory,
-                convert_video,
-                fs_gui_dir,
-                disable_ptp,
-                behavior_only=behavior_only,
-            )
+        results = [
+            _convert_session(session_item, **session_kwargs)
+            for session_item in sessions
+        ]
+
+    # Aggregate per-session outcomes. A failed session yields (session, error)
+    # rather than (parallel) being swallowed by a print or (serial) aborting the
+    # whole batch -- surface every failure together and fail loudly.
+    failures = [result for result in results if result is not None]
+    if failures:
+        n_succeeded = len(sessions) - len(failures)
+        summary = "\n".join(
+            f"  - {session}: {type(error).__name__}: {error}"
+            for session, error in failures
+        )
+        message = (
+            f"{len(failures)} of {len(sessions)} session(s) failed to convert "
+            f"({n_succeeded} succeeded and were written to {output_dir}):\n{summary}"
+        )
+        logger.error(message)
+        # Chain the first failure so its type stays reachable via __cause__. Every
+        # failure is listed in the message; tracebacks were logged per session.
+        raise RuntimeError(message) from failures[0][1]
+
+
+def _convert_session(session_item, **kwargs):
+    """Convert a single ``(date, animal)`` session for :func:`create_nwbs`.
+
+    Used by both the serial and parallel paths so per-session failures are
+    handled identically.
+
+    Parameters
+    ----------
+    session_item : tuple
+        A ``(session, session_df)`` pair from ``DataFrame.groupby``.
+    **kwargs
+        Forwarded to :func:`_create_nwb`.
+
+    Returns
+    -------
+    tuple or None
+        ``None`` if the session converted successfully, otherwise
+        ``(session, exception)`` with the exception that stopped it. The
+        exception's traceback (and those of its chained causes) is logged, then
+        removed.
+    """
+    session, session_df = session_item
+    try:
+        _create_nwb(session, session_df, **kwargs)
+        return None
+    except Exception as e:
+        logger.exception(f"Conversion FAILED for session {session}")
+        # Drop the logged tracebacks: they keep every _create_nwb frame (the rec
+        # iterator, full timestamps, the NWBFile) alive until the batch ends.
+        # Chained exceptions hold the same frames, so clear the whole chain.
+        pending = [e]
+        while pending:
+            exc = pending.pop()
+            if exc is not None and exc.__traceback__ is not None:
+                exc.__traceback__ = None
+                pending += [exc.__cause__, exc.__context__]
+        return (session, e)
 
 
 def _create_nwb(
