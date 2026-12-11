@@ -1,4 +1,5 @@
 import os
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -180,6 +181,19 @@ def test_trodes_sample_count_iterator_rejects_empty():
     # message rather than dying later with an opaque ZeroDivisionError from hdmf.
     with pytest.raises(ValueError):
         _TrodesSampleCountIterator([])
+
+
+def test_trodes_sample_count_iterator_all_empty_names_files():
+    # Only the per-file packet count and file name are read at construction.
+    names = ["20250618_rat_01_r1.rec", "20250618_rat_02_r1.rec"]
+    neo_io = [
+        SimpleNamespace(filename=name, _raw_memmap=np.empty((0, 10), np.uint8))
+        for name in names
+    ]
+    with pytest.raises(ValueError, match="out of the data folder") as excinfo:
+        _TrodesSampleCountIterator(neo_io)
+    for name in names:
+        assert name in str(excinfo.value)
 
 
 def test_add_sample_count():

@@ -56,8 +56,10 @@ class _TrodesSampleCountIterator(GenericDataChunkIterator):
         self._total = int(self._file_starts[-1])
         if self._total == 0:
             raise ValueError(
-                "_TrodesSampleCountIterator: all rec files are empty; "
-                "there is no sample-count data to write"
+                "No .rec file of this session holds a complete data packet, so "
+                "there is no sample-count data to write. Move these files, and "
+                "their epochs' other files, out of the data folder:\n"
+                + "\n".join(f"  {io.filename}" for io in self._neo_io)
             )
         super().__init__(**kwargs)
 
