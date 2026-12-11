@@ -53,8 +53,12 @@ Log Line Formats:
     ``controller_message`` : Untimestamped messages from the StateScript
         controller: a line of only ``~`` characters, ``Executing trigger function
         <int>``, ``Error: <text>``, ``Variable not found``, ``Syntax error: <text>``
-        or ``terminate called after throwing an instance of '<text>'``. These are
-        not events and are ignored.
+        or ``terminate called after throwing an instance of '<text>'``, and the
+        lines that continue these messages: ``Line text: <text>`` (the script
+        line an error refers to), ``Variable not found: <text>``,
+        ``what(): <text>``, and the memory report ``Available slots left in
+        memory`` followed by ``<name>: <int>`` lines. These are not events and
+        are ignored.
         Example: ``~~~``
 
     ``unknown`` : Any other line, e.g. one whose first field is not a
@@ -112,14 +116,23 @@ _TIMESTAMP_RE = re.compile(r"[0-9]+")
 # `Error: ...` (e.g. "Error: statement not understood."), exactly
 # `Variable not found`, `Syntax error: ...` and
 # `terminate called after throwing an instance of '...'`.
+# The controller continues some of these onto more lines: an error is followed
+# by `Line text: ...`, the script line it refers to (in a scan of real logs,
+# all 5,598 such lines followed `Error: ...` or `Variable not found`), a C++
+# exception by `  what():  ...`, and `Available slots left in memory` by
+# indented `<name>: <count>` lines (`  Blocks: 27`).
 _MESSAGE_TEXT = r"[^\x00-\x08\x0a-\x1f\x7f]*"  # printable text (tabs allowed)
 _CONTROLLER_MESSAGE_RE = re.compile(
     r"~+"
     r"|Executing trigger function [0-9]+"
     rf"|Error: {_MESSAGE_TEXT}"
-    r"|Variable not found"
+    rf"|Variable not found(: {_MESSAGE_TEXT})?"
     rf"|Syntax error: {_MESSAGE_TEXT}"
     rf"|terminate called after throwing an instance of '{_MESSAGE_TEXT}'"
+    rf"|Line text: {_MESSAGE_TEXT}"
+    rf"|what\(\): {_MESSAGE_TEXT}"
+    r"|Available slots left in memory"
+    r"|[A-Za-z][A-Za-z ]*: [0-9]+"
 )
 
 

@@ -509,6 +509,30 @@ def test_from_file_complete_line_without_timestamp_raises(tmp_path):
         StateScriptLogProcessor.from_file(log).get_events_dataframe()
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Line text: totalPokes = 2 ",
+        "Line text: disp('CUED ARM VISITS 3')",
+        "Line text: ] down",
+        "Variable not found: 3'",
+        "  what():  std::bad_alloc",
+        "Available slots left in memory",
+        "  Blocks: 27",
+        "  Integer operater commands: 254",
+    ],
+)
+def test_controller_message_continuations_are_accepted(message):
+    """Lines that continue a controller message (from real logs) are not events
+    and produce no rows."""
+    processor = StateScriptLogProcessor(
+        f"100 UP 1\r\nVariable not found\r\n{message}\r\n~~~\r\n200 DOWN 1\r\n"
+    )
+    df = processor.get_events_dataframe()
+    assert df.index.tolist() == [1, 5]
+    assert processor.raw_events[2]["type"] == "controller_message"
+
+
 @pytest.mark.parametrize("position", ["middle", "second_to_last"])
 def test_isolated_out_of_sequence_line_is_dropped(caplog, position):
     """A garbage time between two in-sequence neighbours is dropped with a
