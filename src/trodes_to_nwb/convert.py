@@ -256,7 +256,11 @@ def create_nwbs(
     if query_expression is not None:
         file_info = file_info.query(query_expression)
 
-    sessions = list(file_info.groupby(["date", "animal"]))
+    # plain Python keys, so messages say (20230101, 'rat'), not np.int64(...)
+    sessions = [
+        (tuple(key.item() if hasattr(key, "item") else key for key in session), df)
+        for session, df in file_info.groupby(["date", "animal"])
+    ]
     session_kwargs = dict(
         header_reconfig_path=header_reconfig_path,
         device_metadata_paths=device_metadata_paths,
