@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 
 from trodes_to_nwb.convert import (
     check_file_timing,
+    check_session_inputs,
     create_nwbs,
     get_included_device_metadata_paths,
     setup_logger,
@@ -500,3 +501,28 @@ def test_create_nwbs_raises_without_exactly_one_metadata_file(
         _create_sample_nwbs(data_dir, tmp_path, n_workers=n_workers)
     rec_iterator.assert_not_called()
     assert not list(tmp_path.glob("*.nwb"))
+
+
+def test_create_nwbs_raises_for_tracking_without_hw_sync(tmp_path):
+    data_dir = sample_session_dir(tmp_path)
+    (data_dir / "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync").unlink()
+    with (
+        patch("trodes_to_nwb.convert._create_nwb") as create_nwb,
+        pytest.raises(
+            FileNotFoundError,
+            match=r"No \.cameraHWSync file matches .*_02_a1\.1\.videoPositionTracking",
+        ),
+    ):
+        _create_sample_nwbs(data_dir, tmp_path)
+    # raised before any session is converted or any .rec file read
+    create_nwb.assert_not_called()
+
+
+def test_check_session_inputs_allows_raw_video_without_hw_sync(tmp_path):
+    # a second camera's video that the metadata doesn't list is not converted,
+    # so it needs no .cameraHWSync file
+    data_dir = sample_session_dir(tmp_path)
+    (data_dir / "20230622_sample_02_a1.2.h264").symlink_to(
+        (data_dir / "20230622_sample_02_a1.1.h264").resolve()
+    )
+    check_session_inputs((20230622, "sample"), get_file_info(data_dir))

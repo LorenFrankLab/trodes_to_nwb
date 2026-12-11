@@ -402,3 +402,25 @@ def test_add_associated_video_files():
 
     # cleanup
     shutil.rmtree(video_directory)
+
+
+def test_add_associated_video_files_raises_without_matching_hw_sync(tmp_path):
+    metadata, _ = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml", []
+    )
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    convert_yaml.add_cameras(nwbfile, metadata)
+    path_df = get_file_info(data_path)
+    session_df = path_df[path_df.animal == "sample"]
+    # epoch 2's only .cameraHWSync is for another video index
+    session_df = session_df.assign(
+        full_path=session_df.full_path.str.replace(
+            "_02_a1.1.videoTimeStamps", "_02_a1.2.videoTimeStamps", regex=False
+        )
+    )
+    with pytest.raises(
+        FileNotFoundError, match=r"No \.cameraHWSync file matches .*_02_a1\.1\.h264"
+    ):
+        add_associated_video_files(
+            nwbfile, metadata, session_df, video_directory=str(tmp_path)
+        )

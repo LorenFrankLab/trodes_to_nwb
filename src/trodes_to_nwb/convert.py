@@ -20,7 +20,11 @@ from trodes_to_nwb.convert_dios import add_dios
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
 from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_optogenetics import add_optogenetic_epochs, add_optogenetics
-from trodes_to_nwb.convert_position import add_associated_video_files, add_position
+from trodes_to_nwb.convert_position import (
+    add_associated_video_files,
+    add_position,
+    find_camera_hw_sync,
+)
 from trodes_to_nwb.convert_rec_header import (
     add_header_device,
     detect_ptp_from_header,
@@ -121,8 +125,9 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
     which its interval and timing come from. A missing one usually has a
     different date or animal in its name and was grouped into another session.
 
-    Also checks that the session has exactly one metadata file and that the
-    files in its ``associated_files`` exist.
+    Also checks that every ``.videoPositionTracking`` file has a matching
+    ``.cameraHWSync`` file, that the session has exactly one metadata file,
+    and that the files in its ``associated_files`` exist.
 
     Parameters
     ----------
@@ -137,7 +142,8 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
         If an epoch has position or video files but no ``.rec`` file, or the
         session does not have exactly one metadata file.
     FileNotFoundError
-        If an associated file is missing.
+        If a ``.videoPositionTracking`` file has no matching ``.cameraHWSync``
+        file, or an associated file is missing.
     """
     rec_epochs = session_df.epoch[session_df.file_extension == ".rec"]
     orphans = session_df[
@@ -151,6 +157,11 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
             "with a different date or animal, rename it to match. Files:\n"
             + "\n".join(f"  {path}" for path in orphans.full_path)
         )
+
+    # not for raw video: only the videos the metadata lists are converted
+    tracking = session_df[session_df.file_extension == ".videoPositionTracking"]
+    for epoch, tracking_path in zip(tracking.epoch, tracking.full_path, strict=True):
+        find_camera_hw_sync(session_df, epoch, tracking_path)
 
     metadata_paths = _get_file_paths(session_df, ".yml")
     if len(metadata_paths) != 1:
