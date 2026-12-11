@@ -151,7 +151,9 @@ def test_only_leading_and_trailing_unmatched_frames_are_trimmed(tmp_path):
 def test_no_frame_matching_tracking_raises(tmp_path):
     # Tracking times that never coincide with a camera frame: the tracking file
     # does not belong to this video.
-    with pytest.raises(ValueError, match="matches any row") as excinfo:
+    with pytest.raises(
+        ValueError, match="(?s)matches any row.*Replace it.*or remove it"
+    ) as excinfo:
         _get_ptp_position(
             tmp_path, _ptp_seconds(), tracking_offset=SAMPLES_PER_FRAME // 2
         )

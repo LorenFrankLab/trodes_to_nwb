@@ -853,7 +853,9 @@ def _get_position_timestamps_ptp(
             raise ValueError(
                 f"No video frame in {camera_filepath} (after "
                 "acquisition-pause removal) matches any row of its position "
-                "tracking file. Check that the tracking file belongs to this video."
+                "tracking file, so the tracking file probably belongs to another "
+                "video. Replace it with this camera's tracking file, or remove it "
+                "from the data folder to convert without position."
             )
         first_matched, last_matched = np.flatnonzero(is_matched)[[0, -1]]
         n_leading = int(first_matched)
