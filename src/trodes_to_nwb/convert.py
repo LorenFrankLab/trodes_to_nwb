@@ -242,7 +242,8 @@ def create_nwbs(
         (a ``behavioral_events`` entry whose name contains "camera ticks"). A
         session without one cannot time its cameras to within 1 ms (by their
         arrival at the recording computer they would be 40-100 ms late), so
-        their position and video are not written. Each such camera file is
+        their position is not written and their video files are copied (or
+        converted) but not added to the NWB file. Each such camera file is
         logged as one warning and listed in
         ``nwbfile.intervals["camera_timing_fallback"]`` with reason
         ``"no_camera_dio"`` and method ``"untimed"``.
