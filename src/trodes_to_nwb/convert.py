@@ -241,7 +241,8 @@ def create_nwbs(
         (a ``behavioral_events`` entry whose name contains "camera ticks"). A
         session without one cannot time its cameras to within 1 ms (by their
         arrival at the recording computer they would be 40-100 ms late), so
-        their position and video are not written. Each such camera file is
+        their position is not written and their video files are copied (or
+        converted) but not added to the NWB file. Each such camera file is
         logged as one warning and listed in
         ``nwbfile.intervals["camera_timing_fallback"]`` with reason
         ``"no_camera_dio"`` and method ``"untimed"``.
@@ -270,13 +271,14 @@ def create_nwbs(
         1970, get no times. Frames that are not on PTP time (camera clock
         in 1970 or outside this window) are timed from the .rec clock: their
         segment's line plus the camera's latency (the median difference of
-        the file's frames on PTP time), accurate to under 1 ms plus the
-        latency's error. A camera file
-        with too few frames on PTP time to estimate its latency is untimed:
-        by the line alone its frames would be 40-100 ms late, so its position
-        and video are not written. These frames
-        are listed in ``nwbfile.intervals["camera_timing_fallback"]`` and noted
-        in the descriptions of the camera's position and video series. On
+        the file's frames on PTP time), typically within 1 ms and up to about
+        5 ms where the camera's latency drifts. A camera file with too few
+        frames on PTP time to estimate its latency is untimed: by the line
+        alone its frames would be 40-100 ms late, so its position is not
+        written and its video file is copied (or converted) but not added to
+        the NWB file. These frames are listed in
+        ``nwbfile.intervals["camera_timing_fallback"]`` and noted in the
+        descriptions of the camera's position and video series. On
         2,733 lab camera files with a steady offset, 2,615 form one band from
         0 to -200 ms (frame-arrival lag; peak -40 to -60 ms, median spread
         within a file 3 ms); no file falls between -200 and -300 ms, and the
