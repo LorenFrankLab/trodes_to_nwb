@@ -1,10 +1,11 @@
 import os
+from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
 import pytest
-from pynwb import NWBHDF5IO
-from pynwb.behavior import Position
+from pynwb import NWBHDF5IO, NWBFile, TimeSeries
+from pynwb.behavior import BehavioralEvents, Position
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import (
@@ -357,3 +358,105 @@ def test_add_position_non_ptp():
                         validated = True
                         break
             assert validated, f"Could not find matching series for {series}"
+
+
+@pytest.fixture(scope="module")
+def non_ptp_prep():
+    """Camera DIOs, sample count and epochs of the non-PTP ginny session."""
+    with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "r", load_namespaces=True) as io:
+        prep = io.read()
+        dios = {
+            name: (series.data[:], series.timestamps[:])
+            for name, series in prep.processing["behavior"][
+                "behavioral_events"
+            ].time_series.items()
+        }
+        sample_count = prep.processing["sample_count"]["sample_count"]
+        return {
+            "dios": dios,
+            "sample_count": sample_count.data[:],
+            "rec_dci_timestamps": sample_count.timestamps[:] / 1e9,
+            "epochs": prep.epochs.to_dataframe(),
+        }
+
+
+def add_position_non_ptp_renumbered(non_ptp_prep, epoch_map, table_epochs=None):
+    """Run non-PTP add_position on the ginny session with its epochs renumbered
+    by ``epoch_map`` (old -> new; epochs left out are dropped from the session).
+
+    The epochs table holds the epochs ``table_epochs`` (new numbers; default:
+    all of them), tagged as add_epochs tags them.
+    """
+    session_df = get_file_info(data_path)
+    session_df = session_df[
+        (session_df.animal == "ginny") & session_df.epoch.isin(epoch_map)
+    ]
+    session_df = session_df.assign(epoch=session_df.epoch.map(epoch_map))
+    metadata, _ = convert_yaml.load_metadata(data_path / "nonptp_metadata.yml", [])
+    for task in metadata["tasks"]:
+        task["task_epochs"] = [
+            epoch_map[epoch] for epoch in task["task_epochs"] if epoch in epoch_map
+        ]
+    if table_epochs is None:
+        table_epochs = list(epoch_map.values())
+
+    nwbfile = NWBFile("test", "test", datetime(2021, 10, 27, tzinfo=timezone.utc))
+    nwbfile.create_processing_module("behavior", "behavior").add(
+        BehavioralEvents(
+            name="behavioral_events",
+            time_series=[
+                TimeSeries(name=name, data=data, timestamps=timestamps, unit="N/A")
+                for name, (data, timestamps) in non_ptp_prep["dios"].items()
+            ],
+        )
+    )
+    for row in non_ptp_prep["epochs"].itertuples():
+        old_epoch, tag = row.tags[0].split("_")
+        new_epoch = epoch_map.get(int(old_epoch))
+        if new_epoch in table_epochs:
+            nwbfile.add_epoch(row.start_time, row.stop_time, f"{new_epoch:02d}_{tag}")
+
+    add_position(
+        nwbfile,
+        metadata,
+        session_df,
+        ptp_enabled=False,
+        rec_dci_timestamps=non_ptp_prep["rec_dci_timestamps"],
+        sample_count=non_ptp_prep["sample_count"],
+    )
+    return nwbfile.processing["behavior"]["position"]
+
+
+@pytest.fixture(scope="module")
+def non_ptp_position(non_ptp_prep):
+    """Position of the ginny session with its own epoch numbers, 1 and 2."""
+    return add_position_non_ptp_renumbered(non_ptp_prep, {1: 1, 2: 2})
+
+
+@pytest.mark.parametrize(
+    "epoch_map",
+    [{1: 2, 2: 3}, {1: 0, 2: 1}, {2: 2}],
+    ids=["epochs_2_3", "epochs_0_1", "epoch_2_only"],
+)
+def test_add_position_non_ptp_matches_epoch_by_number(
+    non_ptp_prep, non_ptp_position, epoch_map
+):
+    """Each epoch's position is cut from its own epoch's interval, whatever
+    the epochs are numbered."""
+    expected = non_ptp_position
+    position = add_position_non_ptp_renumbered(non_ptp_prep, epoch_map)
+    assert len(position.spatial_series) == 2 * len(epoch_map)
+    for old_epoch, new_epoch in epoch_map.items():
+        for led in range(2):
+            series = position[f"led_{led}_series_{new_epoch}"]
+            expected_series = expected[f"led_{led}_series_{old_epoch}"]
+            np.testing.assert_array_equal(
+                series.timestamps[:], expected_series.timestamps[:]
+            )
+            np.testing.assert_array_equal(series.data[:], expected_series.data[:])
+
+
+def test_add_position_non_ptp_epoch_missing_from_epochs_table_raises(non_ptp_prep):
+    """Position files for an epoch that add_epochs skipped (no .rec file)."""
+    with pytest.raises(ValueError, match=r"Epoch 1 .*20211027_ginny_01_s1"):
+        add_position_non_ptp_renumbered(non_ptp_prep, {1: 1, 2: 2}, table_epochs=[2])

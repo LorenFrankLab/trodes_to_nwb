@@ -29,6 +29,7 @@ from ndx_optogenetics import (
 )
 from pynwb import NWBFile
 
+from trodes_to_nwb.convert_intervals import get_epoch_row
 from trodes_to_nwb.tests.utils import data_path
 
 
@@ -478,11 +479,14 @@ def compile_opto_entries(
         raise ValueError(f"More than one opto metadata found in {fs_gui_path}")
     opto_metadata = opto_metadata[0]
 
-    epoch_df = nwbfile.epochs.to_dataframe()
-
     new_rows = []
     # make a new row entry for each epoch this protocol was run
     for epoch in fs_gui_metadata["epochs"]:
+        epoch_row = get_epoch_row(
+            nwbfile,
+            epoch,
+            f"the metadata's fs_gui_yamls entry for {fs_gui_metadata['name']}",
+        )
         # info about the stimulus and epoch
         epoch_dict = {
             "pulse_length_in_ms": float(
@@ -502,11 +506,9 @@ def compile_opto_entries(
             ),
             "power_in_mW": float(fs_gui_metadata["power_in_mW"]),
             "stimulation_on": True,
-            "start_time": epoch_df.start_time.values[
-                epoch - 1
-            ],  # get from nwbfile for epoch
-            "stop_time": epoch_df.stop_time.values[epoch - 1],
-            "epoch_name": epoch_df.tags.values[epoch - 1][0],
+            "start_time": epoch_row.start_time,
+            "stop_time": epoch_row.stop_time,
+            "epoch_name": epoch_row.tags[0],
             "epoch_number": epoch,
             "convenience_code": opto_metadata["nickname"],
             "epoch_type": "optogenetic",
