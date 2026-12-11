@@ -392,7 +392,7 @@ def test_find_video_file_matches_exact_name(tmp_path):
 )
 def test_find_video_file_does_not_match_substrings(tmp_path, names):
     session_df = _session_df(tmp_path, names)
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(FileNotFoundError, match="associated_video_files"):
         find_video_file(session_df, "20250618_rat_01_r1.1.h264")
 
 

@@ -1012,7 +1012,11 @@ def find_video_file(session_df: pd.DataFrame, name: str) -> str:
         matches = videos[paths.map(lambda path: path.stem) == stem]
     row = _single_row(matches, f"video {name}")
     if row is None:
-        raise FileNotFoundError(f"Could not find video file {name} in session_df")
+        raise FileNotFoundError(
+            f"No session file matches the `associated_video_files` entry {name!r} "
+            "in the metadata. Correct that entry's `name` to the video's file "
+            "name, or add the video file to the data folder."
+        )
     return row.full_path
 
 
