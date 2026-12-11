@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import shutil
 
+import yaml
+
 yaml_path = Path(__file__).resolve().parent / "test_data"
 
 data_path = os.environ.get("DOWNLOAD_DIR", None)
@@ -21,3 +23,20 @@ else:
     data_path = yaml_path
 
 del yaml_path
+
+SAMPLE_METADATA = "20230622_sample_metadata.yml"
+
+
+def load_test_metadata(filename: str = SAMPLE_METADATA) -> dict:
+    """Load a metadata yaml from the test data directory."""
+    with open(data_path / filename) as stream:
+        return yaml.safe_load(stream)
+
+
+def write_sample_metadata(tmp_path: Path, modify) -> Path:
+    """Write the sample metadata, changed in place by ``modify``, to ``tmp_path``."""
+    metadata = load_test_metadata()
+    modify(metadata)
+    metadata_path = tmp_path / SAMPLE_METADATA
+    metadata_path.write_text(yaml.safe_dump(metadata))
+    return metadata_path

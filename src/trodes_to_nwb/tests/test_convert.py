@@ -6,7 +6,6 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 import pytest
-import yaml
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
@@ -19,7 +18,7 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, write_sample_metadata
 
 MICROVOLTS_PER_VOLT = 1e6
 
@@ -427,11 +426,7 @@ def _run_create_nwb_with_metadata(tmp_path, monkeypatch, modify, behavior_only):
     so the test detects whether rec processing starts before the metadata
     checks.
     """
-    with open(data_path / "20230622_sample_metadata.yml") as stream:
-        metadata = yaml.safe_load(stream)
-    modify(metadata)
-    metadata_path = tmp_path / "20230622_sample_metadata.yml"
-    metadata_path.write_text(yaml.safe_dump(metadata))
+    metadata_path = write_sample_metadata(tmp_path, modify)
     session_df = pd.DataFrame(
         {
             "full_path": [

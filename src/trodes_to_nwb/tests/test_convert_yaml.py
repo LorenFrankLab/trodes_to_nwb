@@ -4,7 +4,6 @@ import shutil
 from datetime import datetime
 
 import pytest
-import yaml
 from hdmf.common.table import DynamicTable, VectorData
 from ndx_franklab_novela import CameraDevice, Probe, Shank, ShanksElectrode
 from pynwb.file import ProcessingModule, Subject
@@ -13,7 +12,7 @@ from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import add_associated_video_files
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, write_sample_metadata
 
 
 def test_initial_nwb_creation():
@@ -402,16 +401,6 @@ def test_add_associated_video_files():
     shutil.rmtree(video_directory)
 
 
-def _write_sample_metadata(tmp_path, modify) -> str:
-    """Write a modified copy of the schema-valid sample metadata to ``tmp_path``."""
-    with open(data_path / "20230622_sample_metadata.yml") as stream:
-        metadata = yaml.safe_load(stream)
-    modify(metadata)
-    metadata_path = tmp_path / "20230622_sample_metadata.yml"
-    metadata_path.write_text(yaml.safe_dump(metadata))
-    return str(metadata_path)
-
-
 def test_load_metadata_raises_on_broken_references(tmp_path):
     # load_metadata checks cross-references and raises one error naming the file
     # and every broken reference (#147).
@@ -419,12 +408,12 @@ def test_load_metadata_raises_on_broken_references(tmp_path):
         metadata["tasks"][0]["camera_id"] = [42]
         metadata["associated_video_files"][0]["camera_id"] = 43
 
-    metadata_path = _write_sample_metadata(tmp_path, break_references)
+    metadata_path = write_sample_metadata(tmp_path, break_references)
 
     with pytest.raises(ValueError) as error:
         convert_yaml.load_metadata(metadata_path, [])
     message = str(error.value)
-    assert metadata_path in message
+    assert str(metadata_path) in message
     assert "camera_id 42" in message
     assert "camera_id 43" in message
 
@@ -455,7 +444,7 @@ def test_load_metadata_checks_references_when_schema_invalid(
     tmp_path, modify, expected
 ):
     # schema errors are only logged, so the reference check must still run
-    metadata_path = _write_sample_metadata(tmp_path, modify)
+    metadata_path = write_sample_metadata(tmp_path, modify)
 
     with pytest.raises(ValueError, match=expected):
         convert_yaml.load_metadata(metadata_path, [])
@@ -467,7 +456,7 @@ def test_load_metadata_behavior_only_allows_empty_ntrode_map(tmp_path):
     def empty_ntrode_map(metadata):
         metadata["ntrode_electrode_group_channel_map"] = []
 
-    metadata_path = _write_sample_metadata(tmp_path, empty_ntrode_map)
+    metadata_path = write_sample_metadata(tmp_path, empty_ntrode_map)
 
     with pytest.raises(ValueError, match="have no entry in ntrode_electrode"):
         convert_yaml.load_metadata(metadata_path, [])

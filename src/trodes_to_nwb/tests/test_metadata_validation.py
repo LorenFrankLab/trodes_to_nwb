@@ -3,7 +3,6 @@ import datetime
 from unittest.mock import patch
 
 import pytest
-import yaml
 
 from trodes_to_nwb.metadata_validation import (
     _get_nwb_json_schema_path,
@@ -11,7 +10,7 @@ from trodes_to_nwb.metadata_validation import (
     validate_metadata_references,
 )
 from trodes_to_nwb.tests.test_data import test_metadata_dict_samples
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import load_test_metadata
 
 
 def _reference_metadata() -> dict:
@@ -29,60 +28,125 @@ def _reference_metadata() -> dict:
     }
 
 
-def test_validate_metadata_references_consistent_is_empty():
-    assert validate_metadata_references(_reference_metadata()) == []
-
-
-def test_validate_metadata_references_unmapped_and_dangling_electrode_groups():
-    metadata = _reference_metadata()
-    # point one ntrode entry at a nonexistent group -> dangling ref AND leaves
-    # electrode group 1 with no map entry.
-    metadata["ntrode_electrode_group_channel_map"][1]["electrode_group_id"] = 99
-    errors = validate_metadata_references(metadata)
-    assert any("not defined in electrode_groups" in e and "99" in e for e in errors)
-    assert any("no entry in" in e and "[1]" in e for e in errors)
-
-
-def test_validate_metadata_references_bad_camera_id():
-    metadata = _reference_metadata()
-    metadata["tasks"][0]["camera_id"] = [7]
-    metadata["associated_video_files"][0]["camera_id"] = 8
-    errors = validate_metadata_references(metadata)
-    assert any("camera_id 7" in e for e in errors)
-    assert any("camera_id 8" in e for e in errors)
-
-
-def test_validate_metadata_references_bad_fs_gui_camera_id():
-    # fs_gui_yamls camera_id is resolved as a camera device in
-    # add_optogenetic_epochs; a dangling id otherwise fails only late in
-    # conversion (#147). The schema requires it but cannot check the reference.
-    metadata = _reference_metadata()
-    metadata["fs_gui_yamls"][0]["camera_id"] = 9  # no such camera
-    errors = validate_metadata_references(metadata)
-    assert any("fs_gui_yamls" in e and "camera_id 9" in e for e in errors)
-
-
-def test_validate_metadata_references_duplicate_ids():
-    metadata = _reference_metadata()
-    metadata["electrode_groups"].append({"id": 0})
-    metadata["cameras"].append({"id": 1})
-    metadata["ntrode_electrode_group_channel_map"].append(
-        {"ntrode_id": 1, "electrode_group_id": 0}
-    )
-    errors = validate_metadata_references(metadata)
-    assert any("Duplicate electrode_groups id" in e for e in errors)
-    assert any("Duplicate camera id" in e for e in errors)
-    assert any("Duplicate ntrode_id" in e for e in errors)
-
-
-def test_validate_metadata_references_scalar_camera_id_is_checked():
-    # A scalar camera_id (a common mistake; the schema expects a list) must still
-    # be validated, not silently skipped by a falsy `0 or []`.
-    metadata = _reference_metadata()
-    metadata["tasks"][0]["camera_id"] = 0  # scalar, references existing camera 0
-    assert validate_metadata_references(metadata) == []
-    metadata["tasks"][0]["camera_id"] = 7  # scalar, nonexistent
-    assert any("camera_id 7" in e for e in validate_metadata_references(metadata))
+@pytest.mark.parametrize(
+    "overrides, behavior_only, expected",
+    [
+        pytest.param({}, False, [], id="consistent"),
+        pytest.param(
+            {
+                "ntrode_electrode_group_channel_map": [
+                    {"ntrode_id": 1, "electrode_group_id": 0},
+                    {"ntrode_id": 2, "electrode_group_id": 99},
+                ]
+            },
+            False,
+            # a dangling reference that also leaves electrode group 1 unmapped
+            [
+                "electrode_group_id(s) [99] not defined in electrode_groups",
+                "electrode_groups id(s) [1] have no entry in",
+            ],
+            id="dangling_and_unmapped_group",
+        ),
+        pytest.param(
+            {
+                "tasks": [{"task_name": "run", "camera_id": [7]}],
+                "associated_video_files": [{"name": "v.h264", "camera_id": 8}],
+            },
+            False,
+            ["task 'run' references camera_id 7", "'v.h264' references camera_id 8"],
+            id="bad_task_and_video_camera_id",
+        ),
+        pytest.param(
+            # resolved as a camera device in add_optogenetic_epochs, late in
+            # conversion; the schema requires it but cannot check the reference
+            {"fs_gui_yamls": [{"name": "opto.yaml", "camera_id": 9}]},
+            False,
+            ["fs_gui_yamls entry 'opto.yaml' references camera_id 9"],
+            id="bad_fs_gui_camera_id",
+        ),
+        pytest.param(
+            {
+                "electrode_groups": [{"id": 0}, {"id": 1}, {"id": 0}],
+                "cameras": [{"id": 0}, {"id": 1}, {"id": 1}],
+                "ntrode_electrode_group_channel_map": [
+                    {"ntrode_id": 1, "electrode_group_id": 0},
+                    {"ntrode_id": 2, "electrode_group_id": 1},
+                    {"ntrode_id": 1, "electrode_group_id": 0},
+                ],
+            },
+            False,
+            [
+                "Duplicate electrode_groups id(s): [0]",
+                "Duplicate camera id(s): [1]",
+                "Duplicate ntrode_id(s) in ntrode_electrode_group_channel_map: [1]",
+            ],
+            id="duplicate_ids",
+        ),
+        # a scalar camera_id (the schema expects a list) is still checked, not
+        # silently skipped by a falsy `0 or []`
+        pytest.param(
+            {"tasks": [{"task_name": "run", "camera_id": 0}]},
+            False,
+            [],
+            id="scalar_camera_id_defined",
+        ),
+        pytest.param(
+            {"tasks": [{"task_name": "run", "camera_id": 7}]},
+            False,
+            ["camera_id 7"],
+            id="scalar_camera_id_undefined",
+        ),
+        pytest.param(
+            {
+                "electrode_groups": [{"id": 0}, {"id": 1}, {"id": 10}, {"id": 2}],
+                "ntrode_electrode_group_channel_map": [
+                    {"ntrode_id": 1, "electrode_group_id": 0},
+                    {"ntrode_id": 2, "electrode_group_id": 1},
+                    {"ntrode_id": 3, "electrode_group_id": 100},
+                    {"ntrode_id": 4, "electrode_group_id": 20},
+                ],
+            },
+            False,
+            [
+                "electrode_group_id(s) [20, 100] not defined",
+                "electrode_groups id(s) [2, 10] have no entry",
+            ],
+            id="sorts_ids_numerically",
+        ),
+        pytest.param(
+            # schema-invalid mixed types still produce a message, not a TypeError
+            {
+                "electrode_groups": [
+                    {"id": 0},
+                    {"id": 1},
+                    {"id": "b"},
+                    {"id": 10},
+                    {"id": 2},
+                    {},
+                ]
+            },
+            False,
+            ["[2, 10, 'b', None] have no entry"],
+            id="sorts_mixed_id_types",
+        ),
+        pytest.param(
+            {
+                "ntrode_electrode_group_channel_map": [],
+                "electrode_groups": [{"id": 0}, {"id": 1}, {"id": 0}],
+                "tasks": [{"task_name": "run", "camera_id": [7]}],
+            },
+            True,
+            ["Duplicate electrode_groups id", "camera_id 7"],
+            id="behavior_only_keeps_other_checks",
+        ),
+    ],
+)
+def test_validate_metadata_references(overrides, behavior_only, expected):
+    metadata = _reference_metadata() | overrides
+    errors = validate_metadata_references(metadata, behavior_only=behavior_only)
+    assert len(errors) == len(expected), errors
+    for substring in expected:
+        assert any(substring in error for error in errors), (substring, errors)
 
 
 def test_validate_metadata_references_tolerates_partial_sections():
@@ -139,52 +203,16 @@ def test_validate_metadata_references_tolerates_unhashable_values():
     ]
 
 
-def test_validate_metadata_references_sorts_ids_numerically():
-    metadata = _reference_metadata()
-    metadata["electrode_groups"] += [{"id": 10}, {"id": 2}]
-    metadata["ntrode_electrode_group_channel_map"] += [
-        {"ntrode_id": 3, "electrode_group_id": 100},
-        {"ntrode_id": 4, "electrode_group_id": 20},
-    ]
-    errors = validate_metadata_references(metadata)
-    assert any("electrode_group_id(s) [20, 100] not defined" in e for e in errors)
-    assert any("electrode_groups id(s) [2, 10] have no entry" in e for e in errors)
-
-
-def test_validate_metadata_references_sorts_mixed_id_types():
-    # schema-invalid mixed types must still produce a message, not a TypeError
-    metadata = _reference_metadata()
-    metadata["electrode_groups"] += [{"id": "b"}, {"id": 10}, {"id": 2}, {}]
-    errors = validate_metadata_references(metadata)
-    assert any("[2, 10, 'b', None] have no entry" in e for e in errors)
-
-
-def _sample_metadata() -> dict:
-    with open(data_path / "20230622_sample_metadata.yml") as stream:
-        return yaml.safe_load(stream)
-
-
 def test_validate_metadata_references_behavior_only_allows_unmapped_groups():
     # A behavior-only .rec header has 0 ntrodes, so its ntrode map must be empty,
     # and electrode groups are never added to the file in that mode.
-    metadata = _sample_metadata()
+    metadata = load_test_metadata()
     metadata["ntrode_electrode_group_channel_map"] = []
     assert any(
         "have no entry in ntrode_electrode_group_channel_map" in e
         for e in validate_metadata_references(metadata)
     )
     assert validate_metadata_references(metadata, behavior_only=True) == []
-
-
-def test_validate_metadata_references_behavior_only_keeps_other_checks():
-    metadata = _reference_metadata()
-    metadata["ntrode_electrode_group_channel_map"] = []
-    metadata["electrode_groups"].append({"id": 0})
-    metadata["tasks"][0]["camera_id"] = [7]
-    errors = validate_metadata_references(metadata, behavior_only=True)
-    assert len(errors) == 2
-    assert any("Duplicate electrode_groups id" in e for e in errors)
-    assert any("camera_id 7" in e for e in errors)
 
 
 def test_validate_metadata_references_on_valid_optional_arrays_fixture():
@@ -205,9 +233,7 @@ def test_validate_metadata_references_no_false_positives_on_real_metadata(filena
     # The highest-risk property: a single over-eager check would break every real
     # conversion. The reconfig file legitimately has multiple ntrode entries per
     # electrode group.
-    with open(data_path / filename) as stream:
-        metadata = yaml.safe_load(stream)
-    assert validate_metadata_references(metadata) == []
+    assert validate_metadata_references(load_test_metadata(filename)) == []
 
 
 def test_path_to_json_schema_is_correct():

@@ -63,9 +63,7 @@ def load_metadata(
     if not is_metadata_valid:
         logger = logging.getLogger("convert")
         logger.exception("".join(metadata_errors))
-    # Schema errors are only logged above, so check the cross-references the
-    # schema cannot express regardless (issue #147): a broken reference fails
-    # here, before any conversion work, rather than crashing deep in conversion.
+    # schema errors are only logged, so check cross-references regardless
     reference_errors = trodes_to_nwb.metadata_validation.validate_metadata_references(
         metadata, behavior_only=behavior_only
     )
