@@ -24,6 +24,7 @@ from trodes_to_nwb.convert_position import (
     _fallback_runs,
     _frame_count_runs,
     _get_camera_timing,
+    _match_frames_to_dio_pulses,
     _check_carried_anchor,
     _select_camera_dio_channel,
     _unwrap_frame_count,
@@ -3115,6 +3116,94 @@ def test_non_ptp_camera_dio_pulses_resume_late_after_timing_pause_raises(tmp_pat
         r"pulse to carry the camera clock line from",
     ):
         _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+
+
+@pytest.mark.parametrize("drop_fraction", [0.0, 0.02])
+def test_non_ptp_camera_dio_camera_starts_during_recording(tmp_path, drop_fraction):
+    """Like 8 SC38 camera files: the camera starts 2.2 s into the recording,
+    its frame counter starting at 1, and never restarts (its file has no
+    acquisition timing pause). Its only run is anchored like a run after the
+    pause, counting pulses from the start of the pulse train (the .rec file
+    recorded before it): every frame gets its own pulse, also with 2% of the
+    frames, and the first two, dropped on the way to the computer, and
+    position keeps every frame."""
+    session = _camera_dio_session(tmp_path, n_pre_pause=0, drop_fraction=drop_fraction)
+    _, _, session_df, _, pulse, _, _ = session
+    camera_timing, times, frame_ind = _time_camera_dio_session(tmp_path, session)
+    assert not np.isnan(pulse).any()
+    np.testing.assert_array_equal(times, pulse)
+    np.testing.assert_array_equal(frame_ind, np.arange(len(times)))
+    timing = camera_timing[session_df.full_path.iloc[1]]
+    assert timing.first_frame_after_pause == 0
+    assert timing.fallback_runs.empty
+
+
+def _no_restart_camera(recording_start, first_pulse, file_start):
+    """A 30 Hz camera exposing from 0 s with its frame counter at 1, never
+    restarting, its frames arriving 50 ms after exposure; the .rec file
+    records from `recording_start` (s), its camera DIO channel from
+    `first_pulse` (s), and the camera file from the frame exposed at
+    `file_start` (s). Returns hw_timestamps, frame_count, arrival_time (NaN
+    before the recording) and pulses."""
+    exposure = np.arange(3000) * DIO_FRAME_PERIOD
+    arrival = exposure + CAMERA_LAG_S
+    arrival[arrival < recording_start] = np.nan
+    pulses = exposure[exposure >= max(recording_start, first_pulse)]
+    in_file = exposure >= file_start
+    return (
+        exposure[in_file] - 14.0,
+        np.flatnonzero(in_file) + 1,
+        arrival[in_file],
+        pulses,
+    )
+
+
+@pytest.mark.parametrize(
+    "recording_start, first_pulse, file_start, match",
+    [
+        # the camera started 3.3 s before the recording: its pulse train has
+        # no gap before the first frame that arrived during the recording
+        (
+            3.3,
+            0.0,
+            0.0,
+            r"frames 0 to 2999 .*: the pulses have no gap of at least 0\.4 s "
+            "before frame 98 arrived",
+        ),
+        # the camera DIO channel records nothing for the first 3.3 s, and the
+        # camera file starts then: counting from the start of the pulse train
+        # puts its first frame (frame count 100) 99 pulses late
+        (
+            0.0,
+            3.3,
+            3.3,
+            r"frames 0 to 2900 .*: frame 0 \(frame count 100\) arrived -3\.2\d\d "
+            "s after the pulse it would go with",
+        ),
+    ],
+)
+def test_match_frames_no_restart_cannot_anchor_raises(
+    recording_start, first_pulse, file_start, match
+):
+    """A camera whose frame counter never restarts, whose only run cannot be
+    anchored by counting pulses from the start of the pulse train, and with
+    no matched frames before it to carry a line from: raise naming the file
+    and why."""
+    hw, frame_count, arrival, pulses = _no_restart_camera(
+        recording_start, first_pulse, file_start
+    )
+    with pytest.raises(
+        ValueError,
+        match=rf"a\.cameraHWSync: {match}.*, and no frame before them is matched",
+    ):
+        _match_frames_to_dio_pulses(
+            hw,
+            frame_count,
+            arrival,
+            pulses,
+            camera_filepath="a.cameraHWSync",
+            recording_start=recording_start,
+        )
 
 
 @pytest.mark.parametrize(

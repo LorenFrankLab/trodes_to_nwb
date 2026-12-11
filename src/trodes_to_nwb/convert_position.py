@@ -2973,7 +2973,8 @@ class DioMatch(NamedTuple):
     run : np.ndarray of int, shape (n_frames,)
         Frame counter run of each frame, numbered from 0; a new run starts
         where the camera restarts acquisition (its frame counter restarts).
-        Run 0 is before the acquisition timing pause and is not matched.
+        Run 0 is before the acquisition timing pause and is not matched,
+        unless it is the only run (the camera started after the pause).
     residual : np.ndarray, shape (n_frames,)
         Pulse time minus the time predicted for the frame from its camera
         clock (seconds); NaN if it has no pulse.
@@ -3384,6 +3385,7 @@ def _match_frames_to_dio_pulses(
     pulses: np.ndarray,
     *,
     camera_filepath: Path | str,
+    recording_start: float,
 ) -> DioMatch:
     """Match a non-PTP camera's frames to the camera DIO pulses that triggered them.
 
@@ -3393,13 +3395,18 @@ def _match_frames_to_dio_pulses(
     1. **Counter runs.** The frames are split where the camera restarts
        acquisition: its frame counter restarts at 1 right after a gap in the
        pulse train (:func:`_frame_count_runs`). Run 0, before the
-       acquisition timing pause, is not matched. A run is split further into
-       camera clock segments where its camera clock steps against the frame
-       count.
-    2. **Anchor.** Each later run is anchored once: frame count ``c`` goes
-       with pulse ``g + c - 1``, where ``g`` is the first pulse after the
-       last gap of at least ``DIO_RESTART_GAP_S`` in the pulse train before
-       the run's first frame with a known arrival time. Only the frames up
+       acquisition timing pause, is not matched. If the frame counter never
+       restarts, the camera started during the recording, after the pause
+       (or it never paused): its only run is then matched like the runs
+       after a pause. A run is split further into camera clock segments
+       where its camera clock steps against the frame count.
+    2. **Anchor.** Each run after the pause is anchored once: frame count
+       ``c`` goes with pulse ``g + c - 1``, where ``g`` is the first pulse
+       after the last gap of at least ``DIO_RESTART_GAP_S`` in the pulse
+       train before the run's first frame with a known arrival time (for a
+       camera whose counter never restarts, the start of the pulse train
+       counts as such a gap if the .rec file recorded for at least
+       ``DIO_RESTART_GAP_S`` before it). Only the frames up
        to the first missing pulse after ``g`` (a .rec pause drops the
        pulses during it; the camera keeps exposing), and in the run's first
        ``DIO_FIT_S`` of camera clock, are anchored this way. Arrival times
@@ -3466,6 +3473,9 @@ def _match_frames_to_dio_pulses(
         Rising edge times (seconds) of the camera DIO channel, increasing.
     camera_filepath : Path or str
         The .cameraHWSync file, named in errors.
+    recording_start : float
+        Time (seconds, on the pulses' time base) the .rec file started
+        recording the camera's epoch.
 
     Returns
     -------
@@ -3475,11 +3485,10 @@ def _match_frames_to_dio_pulses(
     Raises
     ------
     ValueError
-        If the frame counter never restarts (no acquisition timing pause); a
-        run cannot be anchored by counting pulses from a gap (as above), nor
-        on a carried camera clock line (no matched frame before it, no pulse
-        near the line within ``MAX_LINE_CARRY_S``, or a check fails); the
-        camera clock steps
+        If a run cannot be anchored by counting pulses from a gap (as
+        above), nor on a carried camera clock line (no matched frame before
+        it, no pulse near the line within ``MAX_LINE_CARRY_S``, or a check
+        fails); the camera clock steps
         before the timing pause, or within a run with a pulse missing between
         the step and the last matched frame before it; a matched pulse is
         more than a quarter of a frame period from the time predicted for its
@@ -3501,13 +3510,10 @@ def _match_frames_to_dio_pulses(
     run, count, frame_period, is_clock_step = _frame_count_runs(frame_count, hw, name)
     run_start = np.flatnonzero(np.diff(run, prepend=-1))
     run_stop = np.append(run_start[1:], n_frames)
-    if len(run_start) < 2:
-        raise ValueError(
-            f"{name}: the camera's frame counter never restarts, so there is no "
-            "acquisition timing pause to anchor its frames to the camera DIO "
-            f"pulses. {UNEXPECTED_CAMERA_TIMING}"
-        )
-    if is_clock_step[: run_start[1]].any():
+    # the first run after the acquisition timing pause: run 0, if the frame
+    # counter never restarts (the camera started after the pause)
+    first_run = min(1, len(run_start) - 1)
+    if first_run and is_clock_step[: run_start[1]].any():
         frame = int(np.flatnonzero(is_clock_step[: run_start[1]])[0])
         raise ValueError(
             f"{name}: before the acquisition timing pause, from frame {frame - 1} "
@@ -3522,12 +3528,14 @@ def _match_frames_to_dio_pulses(
     # a pulse is missing after this one (a .rec pause or camera restart)
     is_gap_after = np.append(pulse_step > 1.5 * frame_period, True)
     train_start = np.flatnonzero(pulse_step > DIO_RESTART_GAP_S) + 1
+    if not first_run and pulses[0] - recording_start >= DIO_RESTART_GAP_S:
+        train_start = np.insert(train_start, 0, 0)
 
     # 2. anchor each run after the timing pause by counting pulses from the
     # gap where it started, if that checks out
     anchor = {}  # run: the first pulse after its gap
     cannot_count = {}  # run: why its pulses cannot be counted from a gap
-    for r in range(1, len(run_start)):
+    for r in range(first_run, len(run_start)):
         start, stop = run_start[r], run_stop[r]
         if count[start] < 1:
             raise ValueError(
@@ -3543,10 +3551,14 @@ def _match_frames_to_dio_pulses(
         before = train_start[pulses[train_start] <= arrival_time[first]]
         if not len(before):
             cannot_count[r] = (
-                f"the camera restarts acquisition at frame {start} (its frame "
-                "counter restarts), but the pulses have no gap of at least "
-                f"{DIO_RESTART_GAP_S} s before frame {first} arrived"
+                f"the pulses have no gap of at least {DIO_RESTART_GAP_S} s "
+                f"before frame {first} arrived"
             )
+            if r:
+                cannot_count[r] = (
+                    f"the camera restarts acquisition at frame {start} (its "
+                    f"frame counter restarts), but {cannot_count[r]}"
+                )
             continue
         train = int(before[-1])
         # frame `first` goes with the pulse count[first] - 1 after the gap
@@ -3586,7 +3598,7 @@ def _match_frames_to_dio_pulses(
     is_segment_start = (np.diff(run, prepend=-1) != 0) | is_clock_step
     carried_from = {}  # run: the frames whose line it was anchored on
     notes = []
-    for r in range(1, len(run_start)):
+    for r in range(first_run, len(run_start)):
         start, stop = run_start[r], run_stop[r]
         later = [train for q, train in anchor.items() if q > r]
         pulse_stop = min(later) if later else len(pulses)
@@ -3613,13 +3625,18 @@ def _match_frames_to_dio_pulses(
                     & (np.abs(np.nan_to_num(residual[:start])) <= frame_period / 4)
                 )
                 if not len(good):
+                    why = (
+                        " (the frames before the acquisition timing pause are "
+                        "not matched: the last frames exposed before it can be "
+                        "missing from the camera file, so their pulses cannot "
+                        "be counted back from it)"
+                        if r == 1
+                        else ""
+                    )
                     raise ValueError(
                         f"{cannot}: {cannot_count[r]}, and no frame before them "
                         "is matched to a pulse to carry the camera clock line "
-                        "from (the frames before the acquisition timing pause "
-                        "are not matched: the last frames exposed before it can "
-                        "be missing from the camera file, so their pulses cannot "
-                        f"be counted back from it). {UNEXPECTED_CAMERA_TIMING}"
+                        f"from{why}. {UNEXPECTED_CAMERA_TIMING}"
                     )
                 fit = good[hw[good] >= hw[good[-1]] - DIO_FIT_S]
                 carried_from[r] = fit
@@ -3760,7 +3777,7 @@ def _match_frames_to_dio_pulses(
     latency_s = np.where(
         is_matched, arrival_time - pulses[np.maximum(pulse_ind, 0)], np.nan
     )
-    for r in range(1, len(run_start)):
+    for r in range(first_run, len(run_start)):
         start, stop = run_start[r], run_stop[r]
         frames = pd.DataFrame(
             {
@@ -3798,10 +3815,12 @@ def _match_frames_to_dio_pulses(
 
     # times: the pulse, or the line through the matched frames around
     frame_timestamps = np.where(is_matched, pulses[np.maximum(pulse_ind, 0)], np.nan)
-    # per camera clock segment; run 0 continues run 1's first segment, and a
-    # run anchored on a carried line the segment it was carried from
+    # per camera clock segment; run 0 before the pause continues run 1's
+    # first segment, and a run anchored on a carried line the segment it was
+    # carried from
+    continuing = list(carried_from) + ([1] if first_run else [])
     is_group_start = is_segment_start.copy()
-    is_group_start[[run_start[1], *(run_start[r] for r in carried_from)]] = False
+    is_group_start[run_start[continuing]] = False
     group_start = np.flatnonzero(is_group_start)
     group_stop = np.append(group_start[1:], n_frames)
     for start, stop in zip(group_start, group_stop, strict=True):
@@ -4062,6 +4081,7 @@ def _match_camera_file_to_dio_pulses(
         arrival_time,
         pulses,
         camera_filepath=camera_filepath,
+        recording_start=epoch_interval[0],
     )
     return hw_timestamps, match
 
@@ -4086,7 +4106,8 @@ def _get_camera_dio_timing(
     line, with reason ``"dio_pulse_off_line"``. A camera file with any is
     logged as one warning. Frames before the pause, which position
     drops, are timed on the line of the frames after it, as before, and not
-    listed.
+    listed. A camera file whose frame counter never restarts started after
+    the pause: all its frames are after it.
 
     Parameters
     ----------
@@ -4111,7 +4132,8 @@ def _get_camera_dio_timing(
     -------
     CameraTiming
         Per-frame times, with action ``"camera_dio"``, and the first frame
-        after the acquisition timing pause (where the frame counter restarts).
+        after the acquisition timing pause (where the frame counter restarts;
+        0 if it never restarts).
 
     Raises
     ------
@@ -4148,7 +4170,12 @@ def _get_camera_dio_timing(
             "the pulses after the step are shifted against the frames, and the "
             "frames cannot be matched to them across the step (issue #279)."
         ) from err
-    is_fallback = (match.pulse_ind < 0) & (match.run > 0)
+    # without a counter restart, the camera started after the timing pause
+    has_pause = match.run[-1] > 0
+    first_frame_after_pause = int(np.argmax(match.run > 0)) if has_pause else 0
+    is_fallback = (match.pulse_ind < 0) & (
+        np.arange(len(hw_timestamps)) >= first_frame_after_pause
+    )
     fallback_runs, fallback_seconds, n_stretches = _fallback_runs(
         match.frame_timestamps,
         hw_timestamps,
@@ -4172,14 +4199,18 @@ def _get_camera_dio_timing(
         fallback_fraction=float(is_fallback.mean()),
         fallback_seconds=fallback_seconds,
         n_stretches=n_stretches,
-        first_frame_after_pause=int(np.argmax(match.run > 0)),
+        first_frame_after_pause=first_frame_after_pause,
+    )
+    runs = (
+        f"{int(match.run[-1])} acquisition run(s) after the timing pause "
+        f"({first_frame_after_pause} frames before it)"
+        if has_pause
+        else "1 acquisition run (the frame counter never restarts: the camera "
+        "started after the timing pause)"
     )
     logger.info(
         f"\t{name}: {int((match.pulse_ind >= 0).sum())} of {len(hw_timestamps)} "
-        "frames matched to camera DIO pulses in "
-        f"{int(match.run[-1])} acquisition run(s) after the timing pause "
-        f"({camera_timing.first_frame_after_pause} frames before it); pulse "
-        "minus camera "
+        f"frames matched to camera DIO pulses in {runs}; pulse minus camera "
         f"clock line up to {np.nanmax(np.abs(match.residual)) * 1e6:.0f} us; "
         f"frames arrive a median {match.latency * 1e3:.1f} ms after their pulse"
     )
