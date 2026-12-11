@@ -10,6 +10,7 @@ from pathlib import Path
 
 import nwbinspector
 import pandas as pd
+import yaml
 from dask.distributed import Client
 from pynwb import NWBHDF5IO
 from datetime import datetime
@@ -38,6 +39,7 @@ from trodes_to_nwb.convert_yaml import (
     check_associated_files,
     initialize_nwb,
     load_metadata,
+    prepare_associated_files,
 )
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
@@ -152,7 +154,11 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
     metadata_paths = _get_file_paths(session_df, ".yml")
     if len(metadata_paths) != 1:
         return  # _create_nwb raises for a missing or ambiguous metadata file
-    metadata, _ = load_metadata(metadata_paths[0], device_metadata_paths=[])
+    # read the file directly: load_metadata's schema validation runs later,
+    # in _create_nwb, with the caller's device metadata
+    with open(metadata_paths[0]) as stream:
+        metadata = yaml.safe_load(stream)
+    prepare_associated_files(metadata, metadata_paths[0])
     check_associated_files(metadata)
 
 

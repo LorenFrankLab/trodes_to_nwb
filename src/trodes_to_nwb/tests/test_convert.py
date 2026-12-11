@@ -457,3 +457,26 @@ def test_create_nwbs_raises_for_missing_associated_file(tmp_path, n_workers):
     with pytest.raises(FileNotFoundError, match="associated2.txt"):
         _create_sample_nwbs(data_dir, tmp_path, n_workers=n_workers)
     assert not list(tmp_path.glob("*.nwb"))
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_associated_file_check_does_not_validate_metadata(tmp_path, absolute):
+    # the pre-check reads only associated_files; schema validation is left to
+    # load_metadata in _create_nwb
+    data_dir = sample_session_dir(tmp_path)
+    (data_dir / "associated2.txt").unlink()
+    if absolute:
+        metadata_path = data_dir / "20230622_sample_metadata.yml"
+        metadata_path.write_text(
+            metadata_path.read_text().replace(
+                "path: associated2.txt", f"path: {data_dir / 'associated2.txt'}"
+            )
+        )
+    with (
+        patch(
+            "trodes_to_nwb.metadata_validation.validate",
+            side_effect=AssertionError("metadata validated in the pre-check"),
+        ),
+        pytest.raises(FileNotFoundError, match="associated2.txt"),
+    ):
+        _create_sample_nwbs(data_dir, tmp_path)

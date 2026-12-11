@@ -66,11 +66,7 @@ def load_metadata(
     for path in device_metadata_paths:
         with open(path) as stream:
             device_metadata.append(yaml.safe_load(stream))
-    if metadata["associated_files"] is not None:
-        for file in metadata["associated_files"]:
-            file["task_epochs"] = [file["task_epochs"]]
-            # relative to the metadata file, not the current working directory
-            file["path"] = str(Path(metadata_path).parent / file["path"])
+    prepare_associated_files(metadata, metadata_path)
     if metadata["associated_video_files"] is not None:
         for file in metadata["associated_video_files"]:
             file["task_epochs"] = [file["task_epochs"]]
@@ -417,6 +413,25 @@ def add_tasks(nwbfile: NWBFile, metadata: dict) -> None:
             ],
         )
         nwbfile.processing["tasks"].add(task)
+
+
+def prepare_associated_files(metadata: dict, metadata_path: str | Path) -> None:
+    """Put the metadata's ``associated_files`` entries in the form used here.
+
+    Modifies ``metadata`` in place: each entry's ``task_epochs`` becomes a
+    list, and a relative ``path`` is resolved against the folder of
+    ``metadata_path``, not the current working directory.
+
+    Parameters
+    ----------
+    metadata : dict
+        Session metadata as read from the YAML file.
+    metadata_path : str or Path
+        Path of the metadata YAML file.
+    """
+    for file in metadata.get("associated_files") or []:
+        file["task_epochs"] = [file["task_epochs"]]
+        file["path"] = str(Path(metadata_path).parent / file["path"])
 
 
 def check_associated_files(metadata: dict) -> None:
