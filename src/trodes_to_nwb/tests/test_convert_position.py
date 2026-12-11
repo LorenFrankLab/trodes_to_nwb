@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -19,8 +20,9 @@ from trodes_to_nwb.convert_position import (
     find_acquisition_timing_pause,
     find_camera_hw_sync,
     find_large_frame_jumps,
-    find_position_tracking_file,
+    find_position_tracking_files,
     find_video_file,
+    get_position_timestamps,
     get_framerate,
     parse_dtype,
     read_trodes_datafile,
@@ -511,19 +513,157 @@ def test_add_position_raises_when_tracking_has_no_camera_hw_sync(tmp_path):
         add_position(mock_NWBFile(), metadata, session_df)
 
 
-def test_find_position_tracking_file_raises_on_other_tag_copy(tmp_path):
+@pytest.mark.parametrize("with_rec", [False, True])
+def test_find_position_tracking_files_raises_on_stray_tag_copy(tmp_path, with_rec):
+    names = [
+        "20250618_rat_01_r1.1.videoPositionTracking",
+        "old/20250618_rat_01_r1b.1.videoPositionTracking",
+    ]
+    if with_rec:
+        names.append("20250618_rat_01_r1.rec")
+    session_df = _session_df(tmp_path, names)
+    with pytest.raises(ValueError, match=r"(?s)stray copies:.*old/20250618_rat_01_r1b"):
+        find_position_tracking_files(session_df, epoch=1)
+
+
+def test_find_position_tracking_files_of_split_epoch(tmp_path):
     session_df = _session_df(
         tmp_path,
         [
-            "20250618_rat_01_r1.1.videoPositionTracking",
+            "20250618_rat_01_r1b.rec",
+            "20250618_rat_01_r1a.rec",
+            "20250618_rat_01_r1b.1.videoPositionTracking",
+            "20250618_rat_01_r1a.1.videoPositionTracking",
+            "20250618_rat_01_r1a.2.videoPositionTracking",
+        ],
+    )
+    assert find_position_tracking_files(session_df, epoch=1) == [
+        str(tmp_path / "20250618_rat_01_r1a.1.videoPositionTracking"),
+        str(tmp_path / "20250618_rat_01_r1b.1.videoPositionTracking"),
+    ]
+
+
+def test_find_position_tracking_files_raises_on_same_tag_copy_of_split_epoch(
+    tmp_path,
+):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1a.rec",
+            "20250618_rat_01_r1b.rec",
+            "20250618_rat_01_r1a.1.videoPositionTracking",
+            "20250618_rat_01_r1b.1.videoPositionTracking",
             "old/20250618_rat_01_r1b.1.videoPositionTracking",
         ],
     )
-    with pytest.raises(ValueError, match="r1b"):
-        find_position_tracking_file(session_df, epoch=1)
+    with pytest.raises(ValueError, match="old/20250618_rat_01_r1b"):
+        find_position_tracking_files(session_df, epoch=1)
 
 
-def test_find_position_tracking_file_uses_first_camera(tmp_path):
+def _copy_with_offset(source, destination, field, offset):
+    """Copy a Trodes binary file, adding `offset` to one field of its data."""
+    content = source.read_bytes()
+    end = content.index(b"<End settings>") + len(b"<End settings>\n")
+    records = read_trodes_datafile(source)["data"].copy()
+    records[field] += np.array(offset, dtype=records.dtype[field].base)
+    destination.write_bytes(content[:end] + records.tobytes())
+
+
+SPLIT_EPOCH_METADATA = {
+    "cameras": [{"id": 0, "meters_per_pixel": 0.001}],
+    "tasks": [{"camera_id": [0], "task_epochs": [1]}],
+}
+
+
+SPLIT_EPOCH_SOURCE = "20230622_sample_01_a1.1"
+HW_SYNC = ".videoTimeStamps.cameraHWSync"
+
+
+def _write_split_epoch(tmp_path, later_tag, shift_ns):
+    """Write epoch 1 as parts r1a and r1b, copies of a sample epoch's files.
+
+    The `later_tag` part has its cameraHWSync times shifted by `shift_ns` and
+    xloc + 1, to check that data stays with its times.
+    """
+    source = data_path / SPLIT_EPOCH_SOURCE
+    for tag in ["r1a", "r1b"]:
+        later = tag == later_tag
+        stem = tmp_path / f"20230622_sample_01_{tag}"
+        stem.with_suffix(".rec").touch()
+        _copy_with_offset(
+            Path(f"{source}.videoPositionTracking"),
+            Path(f"{stem}.1.videoPositionTracking"),
+            "xloc",
+            int(later),
+        )
+        _copy_with_offset(
+            Path(f"{source}{HW_SYNC}"),
+            Path(f"{stem}.1{HW_SYNC}"),
+            "HWTimestamp",
+            shift_ns * later,
+        )
+
+
+@pytest.mark.parametrize("later_tag", ["r1b", "r1a"])
+def test_add_position_concatenates_split_epoch(tmp_path, later_tag):
+    # the parts are concatenated in time order whatever their tags
+    shift_ns = 20 * 10**9
+    _write_split_epoch(tmp_path, later_tag, shift_ns)
+    nwbfile = mock_NWBFile()
+
+    add_position(nwbfile, SPLIT_EPOCH_METADATA, get_file_info(tmp_path))
+
+    source = data_path / SPLIT_EPOCH_SOURCE
+    part = get_position_timestamps(
+        f"{source}{HW_SYNC}", f"{source}.videoPositionTracking"
+    )
+    expected_time = np.concatenate([part.index, part.index + shift_ns / 1e9])
+    series = nwbfile.processing["behavior"]["position"]["led_0_series_1"]
+    assert np.all(np.diff(series.timestamps) > 0)
+    np.testing.assert_allclose(series.timestamps, expected_time, rtol=0, atol=1e-6)
+    xy = np.asarray(part[["xloc", "yloc"]])
+    np.testing.assert_array_equal(series.data, np.concatenate([xy, xy + [1, 0]]))
+    frame_index = nwbfile.processing["position_frame_index"]["series_1"]
+    # frame index within each part's own video
+    np.testing.assert_array_equal(
+        frame_index.data, np.concatenate([part.video_frame_ind] * 2)
+    )
+    labels = nwbfile.processing["non_repeat_timestamp_labels"]["series_1"].data
+    n_labels = part.non_repeat_timestamp_labels.max()
+    np.testing.assert_array_equal(
+        labels,
+        np.concatenate(
+            [
+                part.non_repeat_timestamp_labels,
+                part.non_repeat_timestamp_labels + n_labels,
+            ]
+        ),
+    )
+
+
+def test_add_position_raises_on_overlapping_parts(tmp_path):
+    _write_split_epoch(tmp_path, "r1b", shift_ns=0)
+    with pytest.raises(ValueError, match="overlap"):
+        add_position(mock_NWBFile(), SPLIT_EPOCH_METADATA, get_file_info(tmp_path))
+
+
+def test_add_position_raises_on_split_epoch_without_ptp(tmp_path):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1a.rec",
+            "20250618_rat_01_r1b.rec",
+            "20250618_rat_01_r1a.1.videoPositionTracking",
+            "20250618_rat_01_r1b.1.videoPositionTracking",
+        ],
+    )
+    nwbfile = mock_NWBFile()
+    nwbfile.add_epoch(0.0, 10.0, "01_r1a")
+    with pytest.raises(NotImplementedError, match="r1b.1.videoPositionTracking"):
+        add_position(nwbfile, SPLIT_EPOCH_METADATA, session_df, ptp_enabled=False)
+
+
+def test_find_position_tracking_files_uses_first_camera(tmp_path):
     session_df = _session_df(
         tmp_path,
         [
@@ -533,10 +673,10 @@ def test_find_position_tracking_file_uses_first_camera(tmp_path):
     )
     # reversed so the choice does not depend on get_file_info's sort order
     session_df = session_df.iloc[::-1]
-    assert find_position_tracking_file(session_df, epoch=1) == str(
-        tmp_path / "20250618_rat_01_r1.1.videoPositionTracking"
-    )
-    assert find_position_tracking_file(session_df, epoch=2) is None
+    assert find_position_tracking_files(session_df, epoch=1) == [
+        str(tmp_path / "20250618_rat_01_r1.1.videoPositionTracking")
+    ]
+    assert find_position_tracking_files(session_df, epoch=2) == []
 
 
 def test_find_video_file_ignores_links_to_the_same_file(tmp_path):

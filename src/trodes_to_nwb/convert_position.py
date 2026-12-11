@@ -1060,8 +1060,13 @@ def find_camera_hw_sync(session_df: pd.DataFrame, video_path: str) -> str:
     return row.full_path
 
 
-def find_position_tracking_file(session_df: pd.DataFrame, epoch: int) -> str | None:
-    """Find the videoPositionTracking file of the lowest-numbered camera.
+def find_position_tracking_files(session_df: pd.DataFrame, epoch: int) -> list[str]:
+    """Find the videoPositionTracking files of the lowest-numbered camera.
+
+    An epoch recorded across several .rec files (tags such as r1a and r1b)
+    has one tracking file per part. Several tags are accepted only if each
+    has a .rec file in the epoch; otherwise the extra tags are stray copies,
+    e.g. an aborted recording in a subfolder.
 
     Parameters
     ----------
@@ -1072,25 +1077,77 @@ def find_position_tracking_file(session_df: pd.DataFrame, epoch: int) -> str | N
 
     Returns
     -------
-    str or None
-        Path of the file, or None if the epoch has none.
+    list of str
+        Paths of the files, one per tag, ordered by tag. Empty if the epoch
+        has none.
 
     Raises
     ------
     ValueError
-        If that camera has more than one file, e.g. a copy with a different tag.
+        If a tag has more than one file, or if there are several tags and
+        some of them have no .rec file in the epoch.
     """
-    rows = session_df[
-        (session_df.epoch == epoch)
-        & (session_df.file_extension == ".videoPositionTracking")
-    ]
+    epoch_files = session_df[session_df.epoch == epoch]
+    rows = epoch_files[epoch_files.file_extension == ".videoPositionTracking"]
     if rows.empty:
-        return None
+        return []
     camera_index = rows.tag_index.min()
-    return _single_row(
-        rows[rows.tag_index == camera_index],
-        f"videoPositionTracking (epoch {epoch}, camera {camera_index})",
-    ).full_path
+    rows = rows[rows.tag_index == camera_index]
+    description = f"videoPositionTracking (epoch {epoch}, camera {camera_index})"
+    tags = sorted(rows.tag.unique())
+    if len(tags) > 1:
+        rec_tags = epoch_files.tag[epoch_files.file_extension == ".rec"]
+        stray = rows[~rows.tag.isin(rec_tags)]
+        if len(stray):
+            raise ValueError(
+                f"Found {description} files with tags {tags}, but tags "
+                f"{sorted(stray.tag.unique())} have no .rec file in this epoch. "
+                "Move or remove the stray copies:\n"
+                + "\n".join(f"  {path}" for path in stray.full_path)
+            )
+    return [
+        _single_row(rows[rows.tag == tag], f"{description}, tag {tag}").full_path
+        for tag in tags
+    ]
+
+
+def _concatenate_parts(parts: list[pd.DataFrame], paths: list[str]) -> pd.DataFrame:
+    """Concatenate the position of an epoch's parts in time order.
+
+    Parameters
+    ----------
+    parts : list of pd.DataFrame
+        Output of `get_position_timestamps` for each part, indexed by time.
+    paths : list of str
+        Position tracking file of each part, for the error message.
+
+    Returns
+    -------
+    pd.DataFrame
+        The parts in time order. `non_repeat_timestamp_labels` are offset so
+        that each part's chunks keep distinct labels; `video_frame_ind` stays
+        the frame index within that part's own video.
+
+    Raises
+    ------
+    ValueError
+        If the parts overlap in time.
+    """
+    if len(parts) == 1:
+        return parts[0]
+    order = np.argsort([part.index[0] for part in parts])
+    parts = [parts[i].copy() for i in order]
+    paths = [paths[i] for i in order]
+    for i in range(1, len(parts)):
+        if parts[i].index[0] <= parts[i - 1].index[-1]:
+            raise ValueError(
+                "Position tracking files of one epoch overlap in time:\n"
+                f"  {paths[i - 1]}\n  {paths[i]}"
+            )
+        parts[i]["non_repeat_timestamp_labels"] += parts[i - 1][
+            "non_repeat_timestamp_labels"
+        ].max()
+    return pd.concat(parts)
 
 
 def add_position(
@@ -1102,6 +1159,9 @@ def add_position(
     sample_count: np.ndarray | None = None,
 ) -> None:
     """Add position data to an NWBFile.
+
+    An epoch recorded across several .rec files gets one position series,
+    made of each part's tracking file timed by that part's cameraHWSync.
 
     Parameters
     ----------
@@ -1124,7 +1184,11 @@ def add_position(
         If a position tracking file has no matching cameraHWSync file.
     ValueError
         If more than one file matches a position tracking file or its
-        cameraHWSync.
+        cameraHWSync, if an epoch has tracking files with a tag that has no
+        .rec file in the epoch, or if an epoch's parts overlap in time.
+    NotImplementedError
+        If PTP is not enabled and an epoch has tracking files from several
+        .rec files.
     """
     logger = logging.getLogger("convert")
 
@@ -1175,17 +1239,16 @@ def add_position(
         epoch_df = nwb_file.epochs.to_dataframe()
 
     for epoch in session_df.epoch.unique():
-        position_tracking_filepath = find_position_tracking_file(session_df, epoch)
-        if position_tracking_filepath is None:
+        position_tracking_filepaths = find_position_tracking_files(session_df, epoch)
+        if not position_tracking_filepaths:
             logging.warning(f"No position tracking data found for epoch {epoch}")
             continue
-        position_timestamps_filepath = find_camera_hw_sync(
-            session_df, position_tracking_filepath
-        )
-
-        logger.info(epoch)
-        logger.info(f"\tposition_timestamps_filepath: {position_timestamps_filepath}")
-        logger.info(f"\tposition_tracking_filepath: {position_tracking_filepath}")
+        if len(position_tracking_filepaths) > 1 and not ptp_enabled:
+            raise NotImplementedError(
+                f"Epoch {epoch} has position tracking from several .rec files, "
+                "which is not supported yet without PTP:\n"
+                + "\n".join(f"  {path}" for path in position_tracking_filepaths)
+            )
 
         # restrict dio camera timestamps to the current epoch
         if not ptp_enabled:
@@ -1197,15 +1260,30 @@ def add_position(
         else:
             dio_camera_timestamps_epoch = None
 
-        position_df = get_position_timestamps(
-            position_timestamps_filepath,
-            position_tracking_filepath,
-            ptp_enabled=ptp_enabled,
-            rec_dci_timestamps=rec_dci_timestamps,
-            dio_camera_timestamps=dio_camera_timestamps_epoch,
-            sample_count=sample_count,
-            epoch_interval=[epoch_start, epoch_end] if not ptp_enabled else None,
-        )
+        logger.info(epoch)
+        parts = []
+        for position_tracking_filepath in position_tracking_filepaths:
+            position_timestamps_filepath = find_camera_hw_sync(
+                session_df, position_tracking_filepath
+            )
+            logger.info(
+                f"\tposition_timestamps_filepath: {position_timestamps_filepath}"
+            )
+            logger.info(f"\tposition_tracking_filepath: {position_tracking_filepath}")
+            parts.append(
+                get_position_timestamps(
+                    position_timestamps_filepath,
+                    position_tracking_filepath,
+                    ptp_enabled=ptp_enabled,
+                    rec_dci_timestamps=rec_dci_timestamps,
+                    dio_camera_timestamps=dio_camera_timestamps_epoch,
+                    sample_count=sample_count,
+                    epoch_interval=(
+                        [epoch_start, epoch_end] if not ptp_enabled else None
+                    ),
+                )
+            )
+        position_df = _concatenate_parts(parts, position_tracking_filepaths)
 
         # TODO: Doesn't handle multiple cameras currently
         camera_id = epoch_to_camera_ids.loc[epoch].camera_id[0]
