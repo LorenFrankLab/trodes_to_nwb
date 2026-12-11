@@ -36,6 +36,10 @@ def test_add_epochs():
     assert len(epochs_df) == 2
     assert list(epochs_df.index) == [0, 1]
     assert list(epochs_df.tags) == [["01_a1"], ["02_a1"]]
+    assert list(epochs_df.rec_files) == [
+        ["20230622_sample_01_a1.rec"],
+        ["20230622_sample_02_a1.rec"],
+    ]
     assert list(epochs_df.start_time) == [1687474797.888, 1687474821.109]
     assert list(epochs_df.stop_time) == list(old_epochs_df.stop_time)
 

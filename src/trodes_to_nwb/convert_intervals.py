@@ -3,6 +3,7 @@ sample count information (mapping Trodes timestamps to system time) to the NWB f
 """
 
 import logging
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -22,6 +23,11 @@ def add_epochs(
 ):
     """Add epochs to nwbfile.
 
+    Each epoch spans all of its .rec files. The epochs table's ``rec_files``
+    column lists their file names in recording order, so an epoch that combines
+    several .rec files (a split recording, or a stray one left in the data
+    folder) can be seen in the file.
+
     Parameters
     ----------
     nwbfile : NWBFile
@@ -32,6 +38,12 @@ def add_epochs(
         List of neo_io iterators for each rec file. Contains time information.
     """
     logger = logging.getLogger("convert")
+    nwbfile.add_epoch_column(
+        name="rec_files",
+        description="Names of the .rec files that make up the epoch, in "
+        "recording order",
+        index=True,
+    )
     for epoch in set(session_df.epoch):
         rec_file_list = session_df[
             (session_df.epoch == epoch) & (session_df.file_extension == ".rec")
@@ -63,7 +75,13 @@ def add_epochs(
                     end_time = float(file_end_time)
 
         tag = f"{epoch:02d}_{rec_file_list.tag.iloc[0]}"
-        nwbfile.add_epoch(start_time, end_time, tag)
+        # neo_io is in recording order; a split file appears once per partial
+        rec_files = dict.fromkeys(
+            Path(io.filename).name
+            for io in neo_io
+            if io.filename in list(rec_file_list.full_path)
+        )
+        nwbfile.add_epoch(start_time, end_time, tag, rec_files=list(rec_files))
 
 
 def add_sample_count(

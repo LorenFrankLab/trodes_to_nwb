@@ -118,6 +118,6 @@ Developers should install from source.
     print(report[report.notes != ""].to_string())  # epochs worth a look
     ```
 
-    The conversion also logs a warning for each epoch that has several `.rec` files.
+    The conversion also logs a warning for each epoch that has several `.rec` files, and the NWB file's epochs table lists each epoch's `.rec` file names in its `rec_files` column.
 
     For complete example code of the conversion, see the [tutorial notebook](notebooks/conversion_tutorial.ipynb)

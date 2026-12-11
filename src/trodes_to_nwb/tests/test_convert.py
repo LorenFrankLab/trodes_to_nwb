@@ -178,7 +178,12 @@ def test_convert_epoch_split_across_rec_files(tmp_path, monkeypatch, caplog):
     assert str(data / "20230622_sample_01_a1.rec") in warnings[0]
     assert str(second_rec) in warnings[0]
     with NWBHDF5IO(tmp_path / "sample20230622.nwb") as io:
-        assert list(io.read().epochs.tags[:]) == ["01_a1"]
+        epochs = io.read().epochs
+        assert list(epochs.tags[:]) == ["01_a1"]
+        # the epoch's .rec files, in recording order, are in the file itself
+        assert [list(files) for files in epochs["rec_files"][:]] == [
+            ["20230622_sample_01_a1.rec", "20230622_sample_01_b1.rec"]
+        ]
 
 
 def check_module_entries(test, reference):
