@@ -908,13 +908,17 @@ def find_camera_dio_channel_per_epoch(
     Raises
     ------
     ValueError
-        If no suitable camera DIO channel is found (either missing, multiple with insufficient ticks, or none with "camera ticks").
+        If no suitable camera DIO channel is found (either missing, multiple with insufficient ticks, or none with "camera ticks"), including when the file has no 'behavioral_events' interface.
     KeyError
-        If the 'behavior' processing module or 'behavioral_events' interface is missing.
+        If the 'behavior' processing module is missing.
     """
+    # no behavioral_events if the metadata lists no DIO channel
+    behavioral_events = nwb_file.processing["behavior"].data_interfaces.get(
+        "behavioral_events"
+    )
     dio_camera_list = [
         key
-        for key in nwb_file.processing["behavior"]["behavioral_events"].time_series
+        for key in (behavioral_events.time_series if behavioral_events else {})
         if "camera ticks" in key
     ]
     if not dio_camera_list:

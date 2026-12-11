@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+import yaml
 from distributed import Client
 from pynwb import NWBHDF5IO
 
@@ -370,6 +371,46 @@ def test_convert_without_position_tracking_passes_strict(tmp_path):
         nwbfile = io.read()
         assert "position" not in nwbfile.processing["behavior"].data_interfaces
         assert len(nwbfile.processing["video_files"]["video"].time_series) == 2
+
+
+def test_convert_without_behavioral_events_passes_strict(tmp_path):
+    """A session whose metadata lists no DIO channels (``behavioral_events:
+    []``, as in SC127's) converts with strict=True: no empty BehavioralEvents,
+    which fails NWB validation (missing TimeSeries), is written."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    metadata_name = "20230622_sample_metadata.yml"
+    for source in data_path.glob("20230622_sample_*"):
+        if source.name != metadata_name and "ProbeReconfig" not in source.name:
+            (data_dir / source.name).symlink_to(source)
+    metadata = yaml.safe_load((data_path / metadata_name).read_text())
+    metadata["behavioral_events"] = []
+    # the sample's optogenetics names a DIO channel (its stimulus signal)
+    for key in (
+        "opto_excitation_source",
+        "virus_injection",
+        "optical_fiber",
+        "optogenetic_stimulation_software",
+        "fs_gui_yamls",
+    ):
+        metadata.pop(key)
+    (data_dir / metadata_name).write_text(yaml.safe_dump(metadata))
+    output_dir = tmp_path / "nwb"
+    video_directory = tmp_path / "video"
+    video_directory.mkdir()
+    create_nwbs(
+        path=data_dir,
+        output_dir=str(output_dir),
+        fs_gui_dir=data_path,
+        n_workers=1,
+        device_metadata_paths=get_included_device_metadata_paths(),
+        video_directory=str(video_directory),
+    )
+    with NWBHDF5IO(output_dir / "sample20230622.nwb", "r") as io:
+        nwbfile = io.read()
+        behavior = nwbfile.processing["behavior"].data_interfaces
+        assert "behavioral_events" not in behavior
+        assert len(behavior["position"].spatial_series) > 0
 
 
 def check_module_entries(test, reference):
