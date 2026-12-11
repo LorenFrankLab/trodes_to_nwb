@@ -458,8 +458,7 @@ def test_load_metadata_behavior_only_allows_empty_ntrode_map(tmp_path):
 
     metadata_path = write_sample_metadata(tmp_path, empty_ntrode_map)
 
-    with pytest.raises(ValueError, match="have no entry in ntrode_electrode"):
-        convert_yaml.load_metadata(metadata_path, [])
+    # without the flag this raises; see the validate_metadata_references tests
     metadata, _ = convert_yaml.load_metadata(metadata_path, [], behavior_only=True)
     assert metadata["ntrode_electrode_group_channel_map"] == []
     assert len(metadata["electrode_groups"]) > 0

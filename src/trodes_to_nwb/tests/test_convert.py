@@ -465,15 +465,16 @@ def test_create_nwb_checks_metadata_before_reading_rec_files(tmp_path, monkeypat
 
 
 def test_create_nwb_passes_behavior_only_to_metadata_checks(tmp_path, monkeypatch):
-    def empty_ntrode_map(metadata):
-        metadata["ntrode_electrode_group_channel_map"] = []
-
-    with pytest.raises(ValueError, match="have no entry in ntrode_electrode"):
+    # load_metadata is stubbed to stop the run: it must be reached, with the
+    # flag, before any rec processing (whose stubs raise a different error)
+    with (
+        patch(
+            "trodes_to_nwb.convert.load_metadata",
+            side_effect=RuntimeError("metadata loaded"),
+        ) as load_metadata,
+        pytest.raises(RuntimeError, match="metadata loaded"),
+    ):
         _run_create_nwb_with_metadata(
-            tmp_path, monkeypatch, empty_ntrode_map, behavior_only=False
+            tmp_path, monkeypatch, lambda metadata: None, behavior_only=True
         )
-    # behavior-only: the metadata passes and conversion proceeds to the rec files
-    with pytest.raises(RuntimeError, match="rec processing started"):
-        _run_create_nwb_with_metadata(
-            tmp_path, monkeypatch, empty_ntrode_map, behavior_only=True
-        )
+    assert load_metadata.call_args.kwargs["behavior_only"] is True
