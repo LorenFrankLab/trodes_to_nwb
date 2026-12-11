@@ -61,11 +61,19 @@ Log Line Formats:
         are ignored.
         Example: ``~~~``
 
+    ``dropped_invalid`` : A line that is not valid UTF-8, or a line that
+        contains control characters (other than tab) and matches no other
+        format, e.g. a final line of NUL bytes, or the bytes of a file that
+        Trodes embedded in the log after a ``#<file name>`` comment. Dropped
+        with one warning per log; if more than half of a log's lines are
+        dropped, the log is unreadable and `StateScriptLogProcessor` raises.
+
     ``unknown`` : Any other line, e.g. one whose first field is not a
         non-negative integer timestamp (``12.5 UP 2``, ``garbage``), a timestamp
         alone, or a timestamp followed by an integer that is not exactly two
         integers (``200 1 2 3``). `StateScriptLogProcessor` raises a ValueError
-        naming the file and line for these.
+        naming the file and line for these, except where they are dropped as
+        ``dropped_invalid``.
 
 Component Definitions:
     - ``<timestamp_int>``: non-negative integer (ASCII digits only); milliseconds on the
@@ -134,6 +142,14 @@ _CONTROLLER_MESSAGE_RE = re.compile(
     r"|Available slots left in memory"
     r"|[A-Za-z][A-Za-z ]*: [0-9]+"
 )
+# Control characters other than tab: never part of a line StateScript writes.
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+# Line terminators. Only these split lines (str.splitlines would also split at
+# form feeds and other control characters inside garbage).
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+# More than this fraction of a log's lines dropped as invalid means the log is
+# unreadable (in real logs: whole files of random bytes), not a few bad lines.
+_MAX_DROPPED_FRACTION = 0.5
 
 
 def _parse_int(s: str) -> Optional[int]:
@@ -328,7 +344,12 @@ class StateScriptLogProcessor:
     source_description: str
     raw_events: List[Dict[str, Any]]
 
-    def __init__(self, log_content: str, source_info: str = "from string"):
+    def __init__(
+        self,
+        log_content: str,
+        source_info: str = "from string",
+        undecodable_lines: Tuple[int, ...] = (),
+    ):
         """Initializes the processor with log content and source information.
 
         Parameters
@@ -338,9 +359,14 @@ class StateScriptLogProcessor:
         source_info : str, optional
             A description of the log content's source (e.g., file path, identifier).
             Defaults to "from string".
+        undecodable_lines : Tuple[int, ...], optional
+            1-based numbers of lines that were not valid UTF-8 in the file
+            (their text in `log_content` is escaped); they are dropped as
+            'dropped_invalid'. Set by `from_file`.
         """
         self.log_content = log_content
         self.source_description = source_info
+        self.undecodable_lines = frozenset(undecodable_lines)
 
         # Populated by parse_raw_events
         self.raw_events = []
@@ -368,15 +394,13 @@ class StateScriptLogProcessor:
             If the file specified by `file_path` does not exist.
         OSError
             If an error occurs during file reading (e.g., permissions).
-        ValueError
-            If the file is not valid UTF-8. The message names the file, the
-            line and the byte offset of the first invalid byte.
 
         Notes
         -----
-        Logs are decoded as UTF-8 (which includes plain ASCII, the encoding of
-        the timestamped lines StateScript writes). Undecodable bytes are not
-        replaced or escaped, so that no altered text reaches the NWB file.
+        Logs are decoded as UTF-8 line by line (UTF-8 includes plain ASCII, the
+        encoding of the timestamped lines StateScript writes). A line that is
+        not valid UTF-8 is dropped by `parse_raw_events` with a warning; its
+        text never reaches the NWB file.
 
         A file that does not end with a line terminator was cut off mid-write
         (the recording stopped while a line was being written), so its final
@@ -397,16 +421,18 @@ class StateScriptLogProcessor:
                 f"dropping its incomplete final line "
                 f"{incomplete.decode('utf-8', errors='backslashreplace')!r}."
             )
-        try:
-            content = data.decode("utf-8")
-        except UnicodeDecodeError as err:
-            line_num = data.count(b"\n", 0, err.start) + 1
-            raise ValueError(
-                f"StateScript log {file_path} is not valid UTF-8: byte offset "
-                f"{err.start} (line {line_num}) is "
-                f"{data[err.start : err.start + 1]!r}."
-            ) from err
-        return cls(log_content=content, source_info=f"from file: {file_path}")
+        lines, undecodable = [], []
+        for line_num, line in enumerate(re.split(rb"\r\n|\r|\n", data), start=1):
+            try:
+                lines.append(line.decode("utf-8"))
+            except UnicodeDecodeError:
+                undecodable.append(line_num)
+                lines.append(line.decode("utf-8", errors="backslashreplace"))
+        return cls(
+            log_content="\n".join(lines),
+            source_info=f"from file: {file_path}",
+            undecodable_lines=tuple(undecodable),
+        )
 
     def parse_raw_events(self) -> List[Dict[str, Any]]:
         """Parses the loaded log content line by line.
@@ -421,16 +447,48 @@ class StateScriptLogProcessor:
         Raises
         ------
         ValueError
-            If a line matches none of the known formats (see the module
-            docstring), naming the source and the line number, or if the log
-            time decreases by more than `_MAX_TIME_STEP_MS` (see
-            `_check_time_sequence`).
+            If more than half of the lines are not valid UTF-8 or contain
+            control characters, or if a line matches none of the known formats
+            (see the module docstring), naming
+            the source and the line number, or if the log time decreases by
+            more than `_MAX_TIME_STEP_MS` (see `_check_time_sequence`).
+
+        Notes
+        -----
+        Lines that are not valid UTF-8, and lines that contain control
+        characters and match no format, are typed 'dropped_invalid' and named
+        in one warning.
         """
-        lines = self.log_content.splitlines()
+        lines = _LINE_BREAK_RE.split(self.log_content)
+        if lines and not lines[-1]:
+            lines.pop()  # the empty string after the final line terminator
         raw_events = [
             parse_statescript_line(line, line_num)
             for line_num, line in enumerate(lines, start=1)
         ]
+        invalid = [
+            event
+            for event, line in zip(raw_events, lines)
+            if event["line_num"] in self.undecodable_lines
+            or (event["type"] == "unknown" and _CONTROL_CHAR_RE.search(line))
+        ]
+        for event in invalid:
+            event.update(type="dropped_invalid", timestamp=None)
+        if invalid:
+            if len(invalid) > _MAX_DROPPED_FRACTION * len(raw_events):
+                raise ValueError(
+                    f"StateScript log ({self.source_description}) is unreadable: "
+                    f"{len(invalid)} of its {len(raw_events)} lines are not valid "
+                    "UTF-8 or contain control characters."
+                )
+            logger.warning(
+                f"StateScript log ({self.source_description}): dropping "
+                f"{len(invalid)} line(s) that are not valid UTF-8 or contain "
+                "control characters, e.g. line "
+                f"{invalid[0]['line_num']} {invalid[0]['raw_line'][:80]!r}; "
+                f"lines {[event['line_num'] for event in invalid[:20]]}"
+                f"{' ...' if len(invalid) > 20 else ''}."
+            )
         for event in raw_events:
             if event["type"] == "unknown":
                 raise ValueError(
@@ -514,7 +572,8 @@ class StateScriptLogProcessor:
         ----------
         exclude_non_events : bool, optional
             If True (default), lines that are not events ('comment_or_empty',
-            'controller_message', 'dropped_outlier') are excluded from the
+            'controller_message', 'dropped_outlier', 'dropped_invalid') are
+            excluded from the
             DataFrame. If False, all entries from `raw_events` are included
             (useful for debugging parsing).
         max_DIOs : int, optional
@@ -547,7 +606,12 @@ class StateScriptLogProcessor:
             self.parse_raw_events()
 
         exclude_types = (
-            ("comment_or_empty", "controller_message", "dropped_outlier")
+            (
+                "comment_or_empty",
+                "controller_message",
+                "dropped_outlier",
+                "dropped_invalid",
+            )
             if exclude_non_events
             else ()
         )

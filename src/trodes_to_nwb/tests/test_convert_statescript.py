@@ -432,17 +432,46 @@ def test_comment_only_log(comment_only_processor):
     assert df_included["trodes_timestamp_sec"].isna().all()
 
 
-def test_from_file_non_utf8_raises_naming_file_and_byte(tmp_path):
-    """Bytes that are not UTF-8 raise a ValueError naming the file, line and byte
-    offset rather than being carried into the NWB file."""
+def test_from_file_drops_non_utf8_line_with_warning(tmp_path, caplog):
+    """A line that is not UTF-8 is dropped with a warning naming the file and
+    line; its bytes never reach the table, and the other events are kept."""
+    import logging
+
     log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
-    log.write_bytes(b"# ok\n100 caf\xe9 2\n200 UP 1\n")
-    with pytest.raises(ValueError) as excinfo:
-        StateScriptLogProcessor.from_file(log)
-    message = str(excinfo.value)
-    assert str(log) in message
-    assert "byte offset 12" in message
-    assert "line 2" in message
+    log.write_bytes(b"# ok\n100 UP 1\n150 caf\xe9 2\n200 DOWN 1\n")
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        df = StateScriptLogProcessor.from_file(log).get_events_dataframe()
+    assert df.index.tolist() == [2, 4]
+    assert str(log) in caplog.text
+    assert "[3]" in caplog.text
+
+
+def test_from_file_drops_embedded_file_and_nul_lines(tmp_path, caplog):
+    """Bytes of a file Trodes embedded after a ``#<name>`` comment (not UTF-8,
+    with control characters and bare line breaks), and a final line of NUL
+    bytes, are dropped with one warning; the events are kept."""
+    import logging
+
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_bytes(
+        b"#<Beep.wav>\n#RIFF\xce\xe8\x00\x00WAVE\n#\x00\x0b\x00\x07\r\x0c\x01"
+        b"\x00\n#% script\n100 UP 1\r\n101 0 8\r\n102 0 0\r\n103 UP 2\r\n\x00\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        df = StateScriptLogProcessor.from_file(log).get_events_dataframe()
+    assert df["trodes_timestamp"].tolist() == [100, 101, 102, 103]
+    assert caplog.text.count("dropping") == 1
+    assert "3 line(s)" in caplog.text
+
+
+def test_from_file_mostly_invalid_raises(tmp_path):
+    """A log whose lines are mostly not UTF-8 is unreadable: it raises naming
+    the file instead of keeping the few lines that parse by chance."""
+    log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
+    log.write_bytes(b"\xd5\xe2\n\xb5|:\n100 1 0\n\x93\t\xe5\n")
+    with pytest.raises(ValueError, match="unreadable: 3 of its 4 lines") as excinfo:
+        StateScriptLogProcessor.from_file(log).get_events_dataframe()
+    assert str(log) in str(excinfo.value)
 
 
 def test_text_nan_is_kept_as_text():
