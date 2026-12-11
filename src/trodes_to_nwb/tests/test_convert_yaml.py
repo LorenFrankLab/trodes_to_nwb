@@ -95,7 +95,7 @@ def test_electrode_creation():
     hw_channel_map = convert_rec_header.make_hw_channel_map(
         metadata, rec_header.find("SpikeConfiguration")
     )
-    ref_electrode_map = convert_rec_header.make_ref_electrode_map(
+    ref_electrode_map, _ = convert_rec_header.make_ref_electrode_map(
         metadata, rec_header.find("SpikeConfiguration")
     )
 
@@ -175,7 +175,7 @@ def test_electrode_creation_reconfigured():
     hw_channel_map = convert_rec_header.make_hw_channel_map(
         metadata, rec_header.find("SpikeConfiguration")
     )
-    ref_electrode_map = convert_rec_header.make_ref_electrode_map(
+    ref_electrode_map, _ = convert_rec_header.make_ref_electrode_map(
         metadata, rec_header.find("SpikeConfiguration")
     )
 
@@ -259,7 +259,7 @@ def test_no_reference_electrode():
     rec_header.find("SpikeConfiguration/SpikeNTrode[@id='1']").attrib[
         "refNTrodeID"
     ] = "0"
-    ref_electrode_map = convert_rec_header.make_ref_electrode_map(
+    ref_electrode_map, _ = convert_rec_header.make_ref_electrode_map(
         metadata, rec_header.find("SpikeConfiguration")
     )
     convert_yaml.add_electrode_groups(
@@ -293,7 +293,7 @@ def _electrodes_df(
         metadata,
         probe_metadata,
         convert_rec_header.make_hw_channel_map(metadata, spike_config),
-        convert_rec_header.make_ref_electrode_map(metadata, spike_config),
+        convert_rec_header.make_ref_electrode_map(metadata, spike_config)[0],
     )
     return nwbfile.electrodes.to_dataframe()
 
@@ -389,6 +389,18 @@ def _add_synthetic_electrodes(
 
     By default no ntrode has a reference.
     """
+    return _synthetic_electrodes_nwbfile(
+        metadata, ref_electrode_map, n_electrodes, **kwargs
+    ).electrodes.to_dataframe()
+
+
+def _synthetic_electrodes_nwbfile(
+    metadata: dict,
+    ref_electrode_map: dict | None = None,
+    n_electrodes: int = 4,
+    **kwargs,
+) -> pynwb.NWBFile:
+    """NWB file that ``_add_synthetic_electrodes`` builds."""
     if ref_electrode_map is None:
         ref_electrode_map = {
             str(channel_map["ntrode_id"]): (-1, -1)
@@ -420,7 +432,7 @@ def _add_synthetic_electrodes(
         ref_electrode_map,
         **kwargs,
     )
-    return nwbfile.electrodes.to_dataframe()
+    return nwbfile
 
 
 def _synthetic_spike_config(ntrodes: list[dict]) -> ElementTree.Element:
@@ -458,7 +470,7 @@ def test_reference_per_ntrode_on_one_group():
             {"id": "3", "refNTrodeID": "0", "refChan": "1"},
         ]
     )
-    ref_electrode_map = convert_rec_header.make_ref_electrode_map(
+    ref_electrode_map, _ = convert_rec_header.make_ref_electrode_map(
         metadata, spike_config
     )
     df = _add_synthetic_electrodes(metadata, ref_electrode_map, n_electrodes=6)
@@ -466,24 +478,16 @@ def test_reference_per_ntrode_on_one_group():
     assert list(df["ref_elect_id"]) == [2, 2, 0, 0, -1, -1]
 
 
-@pytest.mark.parametrize(
-    "ref_attributes, match",
-    [
-        ({"refNTrodeID": "2", "refChan": "3"}, "refChan 3"),
-        ({"refNTrodeID": "2", "refChan": "0"}, "refChan 0"),
-        ({"refNTrodeID": "2"}, "no refChan"),
-    ],
-)
-def test_make_ref_electrode_map_bad_reference_raises(ref_attributes, match):
+def test_make_ref_electrode_map_no_ref_chan_raises():
     metadata = _synthetic_metadata(_THREE_NTRODE_MAPS)
     spike_config = _synthetic_spike_config(
         [
-            {"id": "1", **ref_attributes},
+            {"id": "1", "refNTrodeID": "2"},
             {"id": "2", "refNTrodeID": "0"},
             {"id": "3", "refNTrodeID": "0"},
         ]
     )
-    with pytest.raises(ValueError, match=rf"(?s)synthetic\.rec.*{match}"):
+    with pytest.raises(ValueError, match=r"(?s)synthetic\.rec.*no refChan"):
         convert_rec_header.make_ref_electrode_map(
             metadata, spike_config, header_path="synthetic.rec"
         )
@@ -505,25 +509,78 @@ def test_make_ref_electrode_map_duplicate_ntrode_raises():
         )
 
 
-def test_make_ref_electrode_map_unknown_ref_ntrode_warns(caplog):
+# Ntrode 1's reference cannot be resolved; ntrode 2's resolves to electrode 1
+# (ntrode 1, refChan 2 -> local "1"); ntrode 3 has none.
+@pytest.mark.parametrize(
+    "ref_attributes, expected_reason",
+    [
+        # reference ntrode not in the recording (e.g. a workspace subset)
+        (
+            {"refNTrodeID": "9", "refChan": "1"},
+            "refNTrodeID 9, refChan 1: ntrode 9 is not in this recording",
+        ),
+        # refChan past the reference ntrode's 2 channels
+        (
+            {"refNTrodeID": "2", "refChan": "3"},
+            "refNTrodeID 2, refChan 3: ntrode 2 has channels 1 to 2",
+        ),
+        # refChan 0 (Trodes channels are 1-based)
+        (
+            {"refNTrodeID": "2", "refChan": "0"},
+            "refNTrodeID 2, refChan 0: ntrode 2 has channels 1 to 2",
+        ),
+    ],
+)
+def test_unresolved_reference_is_minus_one_recorded_and_warned(
+    ref_attributes, expected_reason, caplog
+):
     metadata = _synthetic_metadata(_THREE_NTRODE_MAPS)
     spike_config = _synthetic_spike_config(
         [
-            {"id": "1", "refNTrodeID": "9", "refChan": "1"},
+            {"id": "1", **ref_attributes},
             {"id": "2", "refNTrodeID": "1", "refChan": "2"},
             {"id": "3", "refNTrodeID": "0"},
         ]
     )
     with caplog.at_level(logging.WARNING, logger="convert"):
-        ref_electrode_map = convert_rec_header.make_ref_electrode_map(
-            metadata, spike_config, header_path="synthetic.rec"
+        ref_electrode_map, unresolved_references = (
+            convert_rec_header.make_ref_electrode_map(
+                metadata, spike_config, header_path="synthetic.rec"
+            )
         )
     assert ref_electrode_map == {"1": (-1, -1), "2": ("0", 1), "3": (-1, -1)}
+    assert unresolved_references == {"1": expected_reason}
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "synthetic.rec" in warnings[0]
-    assert "ntrode 1 " in warnings[0]
-    assert "ntrode 9 (refNTrodeID)" in warnings[0]
+    assert f"ntrode 1 ({expected_reason})" in warnings[0]
+
+    # the NWB file records it: -1 for ntrode 1's electrodes, and the header's
+    # reference in the ref_elect_id description
+    nwbfile = _synthetic_electrodes_nwbfile(
+        metadata,
+        ref_electrode_map,
+        n_electrodes=6,
+        unresolved_references=unresolved_references,
+    )
+    df = nwbfile.electrodes.to_dataframe()
+    assert list(df["ntrode_id"]) == [1, 1, 2, 2, 3, 3]
+    assert list(df["ref_elect_id"]) == [-1, -1, 1, 1, -1, -1]
+    description = nwbfile.electrodes["ref_elect_id"].description
+    assert f"ntrode 1 ({expected_reason})" in description
+    assert "ntrode 2" not in description.replace("ntrode 2 has", "")
+
+
+def test_resolved_references_leave_ref_description_plain():
+    nwbfile = _synthetic_electrodes_nwbfile(
+        _synthetic_metadata(_THREE_NTRODE_MAPS),
+        n_electrodes=6,
+        unresolved_references={},
+    )
+    assert (
+        nwbfile.electrodes["ref_elect_id"].description
+        == "Experimenter selected reference electrode id"
+    )
 
 
 @pytest.mark.parametrize(
@@ -547,7 +604,7 @@ def test_make_ref_electrode_map_ref_off_is_no_reference(ref_attributes, caplog):
         ]
     )
     with caplog.at_level(logging.WARNING, logger="convert"):
-        ref_electrode_map = convert_rec_header.make_ref_electrode_map(
+        ref_electrode_map, _ = convert_rec_header.make_ref_electrode_map(
             metadata, spike_config
         )
     assert ref_electrode_map == {"1": (-1, -1), "2": (-1, -1), "3": (-1, -1)}
@@ -572,7 +629,7 @@ def test_make_ref_electrode_map_ref_on_resolves():
             {"id": "3", "refNTrodeID": "0"},
         ]
     )
-    ref_electrode_map = convert_rec_header.make_ref_electrode_map(
+    ref_electrode_map, _ = convert_rec_header.make_ref_electrode_map(
         metadata, spike_config
     )
     assert ref_electrode_map == {"1": ("0", 2), "2": (-1, -1), "3": (-1, -1)}

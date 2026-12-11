@@ -87,7 +87,7 @@ def _create_test_nwb(nwb_path, with_eseries=False, trodesconf_path=TRODESCONF_FI
     hw_channel_map = convert_rec_header.make_hw_channel_map(
         metadata, rec_header.find("SpikeConfiguration")
     )
-    ref_electrode_map = convert_rec_header.make_ref_electrode_map(
+    ref_electrode_map, _ = convert_rec_header.make_ref_electrode_map(
         metadata, rec_header.find("SpikeConfiguration")
     )
 

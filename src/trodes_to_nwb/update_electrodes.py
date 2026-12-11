@@ -168,7 +168,7 @@ def build_electrodes_from_config(
 
     convert_rec_header.validate_yaml_header_electrode_map(metadata, spike_config)
     hw_channel_map = convert_rec_header.make_hw_channel_map(metadata, spike_config)
-    ref_electrode_map = convert_rec_header.make_ref_electrode_map(
+    ref_electrode_map, _ = convert_rec_header.make_ref_electrode_map(
         metadata, spike_config, header_path=trodesconf_path
     )
 

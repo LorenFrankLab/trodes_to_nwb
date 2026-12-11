@@ -29,6 +29,7 @@ from pynwb.file import ProcessingModule, Subject
 
 import trodes_to_nwb.metadata_validation
 from trodes_to_nwb import __version__
+from trodes_to_nwb.convert_rec_header import format_unresolved_references
 
 
 def load_metadata(
@@ -241,6 +242,7 @@ def add_electrode_groups(
     hw_channel_map: dict,
     ref_electrode_map: dict,
     metadata_path: str | Path | None = None,
+    unresolved_references: dict[str, str] | None = None,
 ) -> None:
     """Adds electrode groups, probes, shanks, and electrodes to nwb file
 
@@ -248,7 +250,9 @@ def add_electrode_groups(
     from the ``ntrode_electrode_group_channel_map`` entry whose ``map``
     contains that probe electrode; ``bad_channels`` are keys of that ``map``.
     ``ref_elect_id`` is the electrodes-table id of that ntrode's reference
-    electrode, or -1 (see ``make_ref_electrode_map``).
+    electrode, or -1 (see ``make_ref_electrode_map``). Ntrodes whose header
+    reference could not be resolved are listed, with that reference, in the
+    ``ref_elect_id`` column description.
 
     Parameters
     ----------
@@ -265,6 +269,9 @@ def add_electrode_groups(
         (-1, -1)}, from ``make_ref_electrode_map``
     metadata_path : str or Path, optional
         path of the metadata file, named in error messages
+    unresolved_references : dict, optional
+        {ntrode_id (str) -> the header's reference and why it was not
+        resolved}, from ``make_ref_electrode_map``
 
     Raises
     ------
@@ -396,9 +403,16 @@ def add_electrode_groups(
                 f"group {ref_group}, which is not in the electrodes table."
             )
         ntrode_ref_id[ntrode_id] = table_id[ref_key]
+    ref_description = "Experimenter selected reference electrode id"
+    if unresolved_references:
+        ref_description += (
+            ". -1 for these ntrodes, whose reference in the rec/reconfig header "
+            "could not be resolved: "
+            + format_unresolved_references(unresolved_references)
+        )
     nwbfile.electrodes.add_column(
         name="ref_elect_id",
-        description="Experimenter selected reference electrode id",
+        description=ref_description,
         data=[ntrode_ref_id[row["ntrode_id"]] for row in electrode_rows],
     )
 

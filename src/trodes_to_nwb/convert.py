@@ -352,7 +352,7 @@ def _create_nwb(
     hw_channel_map = make_hw_channel_map(
         metadata, reconfig_header.find("SpikeConfiguration")
     )
-    ref_electrode_map = make_ref_electrode_map(
+    ref_electrode_map, unresolved_references = make_ref_electrode_map(
         metadata,
         reconfig_header.find("SpikeConfiguration"),
         header_path=header_reconfig_path or rec_filepaths[0],
@@ -379,6 +379,7 @@ def _create_nwb(
             hw_channel_map,
             ref_electrode_map,
             metadata_path=metadata_filepaths,
+            unresolved_references=unresolved_references,
         )
         logger.info("ADDING EPHYS DATA")
         # add rec file data
