@@ -30,13 +30,30 @@ EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
 UINT32_WRAP = 2**32  # Trodes timestamp is a uint32 sample counter; it wraps here
 
 
+def find_uint32_wraps(values: np.ndarray) -> np.ndarray:
+    """Find where a uint32 counter wraps: a backward step of more than 2**31.
+
+    Parameters
+    ----------
+    values : np.ndarray, shape (n_samples,)
+        uint32 timestamp counter values.
+
+    Returns
+    -------
+    np.ndarray, shape (n_wraps,)
+        Index of the first value after each wrap.
+    """
+    values = np.asarray(values, dtype=np.int64)
+    return np.flatnonzero(np.diff(values) < -(UINT32_WRAP // 2)) + 1
+
+
 def _unwrap_uint32(values: np.ndarray) -> np.ndarray:
     """Unwrap a monotonically increasing uint32 counter that may have wrapped.
 
     The Trodes per-packet timestamp is a uint32 sample counter that rolls over
     after ``2**32`` samples (~39.77 h at 30 kHz). A rollover appears as a large
     negative jump once the values are viewed as signed integers. This adds
-    ``2**32`` at and after each detected wrap and returns ``int64`` values that
+    ``2**32`` at and after each wrap found by `find_uint32_wraps` and returns ``int64`` values that
     are globally monotonic relative to ``values[0]``.
 
     Parameters
@@ -50,12 +67,9 @@ def _unwrap_uint32(values: np.ndarray) -> np.ndarray:
         ``int64`` array of the same shape, unwrapped.
     """
     unwrapped = np.asarray(values, dtype=np.int64)
-    if unwrapped.size < 2:
-        return unwrapped
-    wraps = np.diff(unwrapped) < -(UINT32_WRAP // 2)
-    offsets = np.zeros(unwrapped.size, dtype=np.int64)
-    offsets[1:] = np.cumsum(wraps) * UINT32_WRAP
-    return unwrapped + offsets
+    wraps = np.zeros(unwrapped.size, dtype=np.int64)
+    wraps[find_uint32_wraps(unwrapped)] = 1
+    return unwrapped + np.cumsum(wraps) * UINT32_WRAP
 
 
 class SpikeGadgetsRawIO(BaseRawIO):

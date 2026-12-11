@@ -8,10 +8,16 @@ fit across a wrap, and -- the subtle part -- that a post-wrap *partial* iterator
 (which inherits the full-file fit) lands on the same global time axis.
 """
 
+import logging
+import re
+from datetime import datetime, timezone
+
 import numpy as np
 import pytest
+from pynwb import NWBFile
 
 from trodes_to_nwb import convert_ephys
+from trodes_to_nwb.convert_intervals import add_sample_count
 from trodes_to_nwb.spike_gadgets_raw_io import (
     UINT32_WRAP,
     SpikeGadgetsRawIO,
@@ -299,3 +305,48 @@ def test_split_iterator_with_dropped_packets_before_wrap(
     np.testing.assert_allclose(unsplit, expected, rtol=0, atol=1e-5)
     assert np.all(np.diff(split) > 0)
     np.testing.assert_array_equal(split, unsplit)
+
+
+@pytest.mark.skipif(not SAMPLE_REC.exists(), reason="sample .rec not available")
+@pytest.mark.parametrize("split_size", [N_PACKETS, SPLIT_SIZE])
+@pytest.mark.parametrize("wrap_row", [SPLIT_SIZE * 2, 700, None])
+def test_add_sample_count_records_unwrapped_wraps(
+    tmp_path, monkeypatch, caplog, split_size, wrap_row
+):
+    # The sample_count description names the file, the packet after each wrap
+    # and that packet's time, whether or not the file is split into partial
+    # iterators (row 1000 is a partial boundary when split).
+    true_counter = np.arange(N_PACKETS, dtype=np.int64) + 1_000
+    if wrap_row is not None:
+        true_counter += UINT32_WRAP - true_counter[wrap_row]
+    rec = tmp_path / "wrap.rec"
+    _write_synthetic_rec(rec, true_counter)
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", split_size)
+    iterator = convert_ephys.RecFileDataChunkIterator(
+        [str(rec)], interpolate_dropped_packets=False, stream_id="trodes"
+    )
+    nwbfile = NWBFile(
+        session_description="wrap",
+        identifier="wrap",
+        session_start_time=datetime(2023, 6, 22, tzinfo=timezone.utc),
+    )
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        add_sample_count(nwbfile, iterator)
+
+    description = nwbfile.processing["sample_count"]["sample_count"].description
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    if wrap_row is None:
+        assert description == "acquisition system sample count"
+        assert not warnings
+        return
+    match = re.search(
+        r"wrap\.rec: the uint32 Trodes timestamp counter wrapped 1 time\(s\) and "
+        r"was unwrapped \(2\*\*32 added\) before the SysClock fit, at packet\(s\) "
+        rf"\[{wrap_row}\] \(time\(s\) \[([0-9.]+)\] s\)",
+        description,
+    )
+    assert match is not None, description
+    # the time of the first packet after the wrap, as the synthetic SysClock says
+    wrap_time = _sys_clock_ns(true_counter[wrap_row]) / 1e9
+    assert abs(float(match.group(1)) - wrap_time) < 1e-5
+    assert len(warnings) == 1 and match.group(0) in warnings[0]
