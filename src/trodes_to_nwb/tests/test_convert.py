@@ -346,6 +346,32 @@ def test_convert_full_with_inspector_error(mocker, tmp_path):
     assert "Importance.CRITICAL: check_subject_exists" in report
 
 
+def test_convert_without_position_tracking_passes_strict(tmp_path):
+    """A session with no .videoPositionTracking file (e.g. sleep only, or
+    tracked later with DLC) converts with strict=True: no empty Position, which
+    fails NWB validation (missing SpatialSeries), is written."""
+    output_dir = tmp_path / "nwb"
+    video_directory = tmp_path / "video"
+    video_directory.mkdir()
+    exclude_reconfig_yaml = data_path / "20230622_sample_metadataProbeReconfig.yml"
+    create_nwbs(
+        path=data_path,
+        output_dir=str(output_dir),
+        fs_gui_dir=data_path,
+        n_workers=1,
+        query_expression=(
+            f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
+            " and file_extension != '.videoPositionTracking'"
+        ),
+        device_metadata_paths=get_included_device_metadata_paths(),
+        video_directory=str(video_directory),
+    )
+    with NWBHDF5IO(output_dir / "sample20230622.nwb", "r") as io:
+        nwbfile = io.read()
+        assert "position" not in nwbfile.processing["behavior"].data_interfaces
+        assert len(nwbfile.processing["video_files"]["video"].time_series) == 2
+
+
 def check_module_entries(test, reference):
     todo = [
         "camera_sample_frame_counts",

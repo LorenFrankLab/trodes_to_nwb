@@ -994,12 +994,6 @@ def add_position(
             name="behavior", description="Contains all behavior-related data"
         )
 
-    if "position" not in nwb_file.processing["behavior"].data_interfaces:
-        position = Position(name="position")
-        nwb_file.processing["behavior"].add(position)
-    else:
-        position = nwb_file.processing["behavior"]["position"]
-
     # get epoch data to seperate dio timestamps into epochs
     if (not ptp_enabled) and (not len(nwb_file.epochs)):
         raise ValueError(
@@ -1069,7 +1063,12 @@ def add_position(
                     key for key in position_df.columns.tolist() if key in valid_keys
                 ]
                 if len(key_set) > 0:
-                    position.create_spatial_series(
+                    # created with its first series: an empty Position is not
+                    # valid NWB (it needs a SpatialSeries)
+                    behavior = nwb_file.processing["behavior"]
+                    if "position" not in behavior.data_interfaces:
+                        behavior.add(Position(name="position"))
+                    behavior["position"].create_spatial_series(
                         name=f"led_{led_number}_series_{epoch}",
                         description=", ".join(["xloc", "yloc"]),
                         data=np.asarray(position_df[key_set]),
