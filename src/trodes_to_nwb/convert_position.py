@@ -85,6 +85,13 @@ ARRIVAL_STEP_WINDOW_S = 10.0
 ARRIVAL_STEP_MIN_S = 0.030
 # The Trodes counter (PosTimestamp, .rec sample count) is 32-bit
 TRODES_COUNTER_PERIOD = 2**32
+# accuracy of frame times from the .rec clock plus the camera latency, measured
+# on 20 lab cameras that stayed on PTP time by timing 1-300 s of their frames
+# this way: 99% of frames within 0.1-0.8 ms on most, about 5 ms on the two
+# whose latency drifted during the file
+REC_TIME_PLUS_LATENCY_ACCURACY = (
+    "typically within 1 ms; up to about 5 ms where the camera's latency drifts"
+)
 # Ends the errors raised for PTP camera files whose frames cannot be timed
 UNEXPECTED_CAMERA_TIMING = (
     "This is unexpected; please report it as an issue at "
@@ -2375,7 +2382,8 @@ def camera_timing_message(
             f"{camera_timing.fallback_seconds:.1f} s "
             f"({camera_timing.fallback_fraction:.1%} of frames, "
             f"{_stretches(camera_timing.n_stretches)}); those frames are timed "
-            f"from the .rec clock {sign} {abs(latency_ms):.0f} ms camera latency."
+            f"from the .rec clock {sign} {abs(latency_ms):.0f} ms camera latency "
+            f"({REC_TIME_PLUS_LATENCY_ACCURACY})."
         )
     n_unchecked = _n_frames_by_method(camera_timing, "ptp_unchecked")
     if n_unchecked:
@@ -2418,7 +2426,8 @@ def _camera_timing_note(camera_timing: CameraTiming) -> str:
         clauses.append(
             f"Timestamps for {camera_timing.fallback_seconds:.1f} s of this "
             f"camera's frames ({_stretches(camera_timing.n_stretches)}) come from "
-            "the .rec clock because the camera clock was not on PTP time"
+            "the .rec clock because the camera clock was not on PTP time "
+            f"({REC_TIME_PLUS_LATENCY_ACCURACY})"
         )
     n_unchecked = _n_frames_by_method(camera_timing, "ptp_unchecked")
     if n_unchecked:
@@ -2539,7 +2548,8 @@ def add_camera_timing_fallback_intervals(
         description=(
             "how the frames are timed: 'rec_time_plus_latency' = the line "
             "through their arrival times (see the table description) plus this "
-            "camera file's latency (column latency); 'untimed' = not at all "
+            "camera file's latency (column latency), "
+            f"{REC_TIME_PLUS_LATENCY_ACCURACY}; 'untimed' = not at all "
             "(too few frames on PTP time to estimate the latency, or in 1970 "
             "without a .rec arrival time); 'ptp_unchecked' = the camera clock, "
             "unchecked"

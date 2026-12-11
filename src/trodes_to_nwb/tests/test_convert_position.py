@@ -1089,7 +1089,8 @@ def test_ptp_fallback(ptp_session, tmp_path, bad_frames, shift_ns, reason):
     note = (
         f"Timestamps for {timing.fallback_seconds:.1f} s of this camera's frames "
         "(1 stretch) come from the .rec clock because the camera clock was not "
-        "on PTP time; see intervals/camera_timing_fallback."
+        "on PTP time (typically within 1 ms; up to about 5 ms where the camera's "
+        "latency drifts); see intervals/camera_timing_fallback."
     )
     position = nwbfile.processing["behavior"]["position"]
     assert position["led_0_series_1"].description == f"xloc, yloc. {note}"
@@ -2660,7 +2661,8 @@ def test_report_camera_timing(caplog):
     partial_line = (
         "a.1.videoTimeStamps.cameraHWSync: camera clock not on PTP time for "
         "206.0 s (8.1% of frames, 1 stretch); those frames are timed from the "
-        ".rec clock minus 104 ms camera latency. See "
+        ".rec clock minus 104 ms camera latency (typically within 1 ms; up to "
+        "about 5 ms where the camera's latency drifts). See "
         "intervals/camera_timing_fallback."
     )
     whole_line = (
