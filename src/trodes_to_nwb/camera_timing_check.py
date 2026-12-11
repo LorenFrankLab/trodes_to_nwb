@@ -223,11 +223,14 @@ def check_camera_timing(
         - ``reason``: ``"clock_1970"``, ``"clock_offset"``, both
           (comma-separated) or ``""``;
         - ``action``: ``"none"``, ``"partial_fallback"`` (those frames get
-          their fitted arrival time plus the latency),
-          ``"whole_file_fallback"`` (every frame gets its fitted arrival
-          time), ``"not_checked"`` (the .rec
-          counter restarts within the epoch; the camera clock is kept) or
-          ``"error"`` (the frames cannot be timed; see ``error``);
+          their fitted arrival time plus the latency), ``"untimed"`` (no
+          frame gets a time: too few frames on PTP time to estimate the
+          latency, or every frame in 1970 without an arrival time; conversion
+          writes no position for the file and copies its video without
+          adding it), ``"not_checked"`` (no frame has a .rec arrival time,
+          e.g. the epoch has no .rec file; the camera clock is kept
+          unchecked) or ``"error"`` (the frames cannot be timed; see
+          ``error``);
         - ``max_abs_offset``: largest absolute de-jittered offset (seconds)
           over all frames: the camera clock minus the line fitted to its camera
           clock segment's arrival times (see
@@ -298,31 +301,37 @@ def check_camera_timing(
             timing, error, position_frames = None, session_error, None
             if not session_error:
                 try:
-                    # raises if the epoch has no .rec file
                     epoch_rec_filepaths = _get_epoch_rec_filepaths(
                         session_df, camera.epoch
                     )
-                    if camera.epoch != clock_epoch:
+                    if epoch_rec_filepaths and camera.epoch != clock_epoch:
                         # free the previous epoch's clock before reading the next
                         rec_clock = clock_epoch = None
                         rec_clock = _rec_clock(epoch_rec_filepaths)
                         clock_epoch = camera.epoch
                     # the same steps as conversion: time the frames (raises if
-                    # they cannot be timed, e.g. times go backwards) ...
+                    # they cannot be timed, e.g. times go backwards; an epoch
+                    # without a .rec file keeps the camera clock unchecked) ...
                     timing = _get_camera_timing(
                         camera.full_path,
                         rec_clock=rec_clock,
-                        epoch_slice=rec_clock.epoch_slice(epoch_rec_filepaths),
+                        epoch_slice=(
+                            rec_clock.epoch_slice(epoch_rec_filepaths)
+                            if epoch_rec_filepaths
+                            else None
+                        ),
                         offset_window=ptp_offset_window,
                     )
                     # ... then position, including the timing pause (raises if
-                    # it is not found; the frames are timed anyway)
-                    position_df = get_position_timestamps(
-                        camera.full_path,
-                        ptp_enabled=True,
-                        camera_timing={camera.full_path: timing},
-                    )
-                    position_frames = position_df["video_frame_ind"].to_numpy()
+                    # it is not found; the frames are timed anyway), unless no
+                    # frame has a time: conversion writes no position then
+                    if not timing.is_untimed:
+                        position_df = get_position_timestamps(
+                            camera.full_path,
+                            ptp_enabled=True,
+                            camera_timing={camera.full_path: timing},
+                        )
+                        position_frames = position_df["video_frame_ind"].to_numpy()
                 except ValueError as conversion_error:
                     error = str(conversion_error)
             row = {

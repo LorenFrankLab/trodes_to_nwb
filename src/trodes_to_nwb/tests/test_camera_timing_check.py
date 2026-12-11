@@ -152,25 +152,30 @@ def test_check_camera_timing_no_pause(tmp_path):
     def remove_pause(hw_ns, pos):
         diff = np.diff(pos.astype(np.int64))
         first = np.flatnonzero(diff > 0.4 * 30_000)[0] + 1
-        pos[first:] -= pos[first] - pos[first - 1] - (pos[first - 1] - pos[first - 2])
+        shift = pos[first] - pos[first - 1] - (pos[first - 1] - pos[first - 2])
+        pos[first:] -= shift
+        # the camera clock too, so the frames stay on PTP time
+        hw_ns[first:] -= np.uint64(int(shift) * 1_000_000_000 // 30_000)
 
     folder = _perturbed_folder(tmp_path, remove_pause)
     result = check_camera_timing(folder, f"{SAMPLE} and epoch == 1")
     assert result.error.iloc[0].startswith(
         f"{HW_SYNC.format(1)}: no acquisition timing pause"
     )
-    assert result.action.iloc[0] in ("none", "partial_fallback", "whole_file_fallback")
+    assert result.action.iloc[0] in ("none", "partial_fallback")
     assert result.n_frames.iloc[0] == 270
 
 
 def test_check_camera_timing_window():
-    """A window that excludes the sample's offsets: whole-file fallback."""
+    """A window that excludes the sample's offsets: no frame is on PTP time,
+    so there is no latency to add and the file is untimed."""
     result = check_camera_timing(
         data_path,
         query_expression=f"{SAMPLE} and epoch == 1",
         ptp_offset_window=(-0.03, 0.1),
     )
-    assert list(result.action) == ["whole_file_fallback"]
+    assert list(result.action) == ["untimed"]
+    assert list(result.error) == [""]
     assert list(result.reason) == ["clock_offset"]
 
 
@@ -232,15 +237,17 @@ def test_check_camera_timing_reads_only_camera_epochs(tmp_path, monkeypatch):
 
 def test_check_camera_timing_camera_epoch_without_rec(tmp_path):
     """A camera file whose epoch has no .rec file (the session's only .rec
-    file is another epoch's): its row says so instead of the check failing."""
+    file is another epoch's): as in conversion, its camera clock is kept
+    unchecked."""
     for source in data_path.glob("20230622_sample_*"):
         if source.name not in (HW_SYNC.format(1), "20230622_sample_02_a1.rec"):
             (tmp_path / source.name).symlink_to(source)
     result = check_camera_timing(tmp_path, SAMPLE)
     assert list(result.camera_file) == [HW_SYNC.format(2)]
-    assert list(result.action) == ["error"]
-    assert result.error.iloc[0].startswith("Epoch 2 has no .rec file")
-    assert np.isnan(result.n_frames.iloc[0])
+    assert list(result.action) == ["not_checked"]
+    assert list(result.error) == [""]
+    assert list(result.reason) == ["outside_rec"]
+    assert result.n_frames.iloc[0] > 0
 
 
 def test_check_camera_timing_rec_files_out_of_order(tmp_path):
