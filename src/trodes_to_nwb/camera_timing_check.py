@@ -237,7 +237,7 @@ def check_camera_timing(
           clock segment's arrival times (see
           :func:`trodes_to_nwb.convert_position.compute_ptp_offsets`), not the
           raw camera clock minus each frame's arrival time, so late deliveries
-          and frames in a .rec pause do not raise it;
+          and frames in a .rec gap do not raise it;
         - ``error``: the error conversion would raise for this camera file
           (e.g. no timing pause) or for the session's .rec files of epochs
           with a camera file (e.g. out of order, or some without SysClock;
