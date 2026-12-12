@@ -364,9 +364,6 @@ def _create_nwb(
     add_tasks(nwb_file, metadata)
     add_associated_files(nwb_file, metadata)
     add_header_device(nwb_file, rec_header)
-    add_associated_video_files(
-        nwb_file, metadata, session_df, video_directory, convert_video
-    )
     add_optogenetics(nwb_file, metadata, device_metadata)
 
     if not behavior_only:
@@ -405,6 +402,9 @@ def _create_nwb(
     logger.info("ADDING POSITION")
     # add position
     ptp_enabled = False if disable_ptp else detect_ptp_from_header(rec_header)
+    sample_count = (
+        nwb_file.processing["sample_count"].data_interfaces["sample_count"].data
+    )
     if ptp_enabled:
         add_position(
             nwb_file,
@@ -418,10 +418,19 @@ def _create_nwb(
             session_df,
             ptp_enabled=ptp_enabled,
             rec_dci_timestamps=rec_dci_timestamps,
-            sample_count=nwb_file.processing["sample_count"]
-            .data_interfaces["sample_count"]
-            .data,
+            sample_count=sample_count,
         )
+    # without PTP, video timestamps are aligned with the epochs and DIO above
+    add_associated_video_files(
+        nwb_file,
+        metadata,
+        session_df,
+        video_directory,
+        convert_video,
+        ptp_enabled=ptp_enabled,
+        rec_dci_timestamps=rec_dci_timestamps,
+        sample_count=sample_count,
+    )
 
     # write file
     output_path = Path(f"{output_dir}/{session[1]}{session[0]}.nwb")
