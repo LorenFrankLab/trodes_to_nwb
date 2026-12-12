@@ -2112,9 +2112,10 @@ def camera_timing_message(
             f"({camera_timing.fallback_fraction:.1%} of frames, "
             f"{camera_timing.fallback_seconds:.1f} s in "
             f"{_stretches(camera_timing.n_stretches)}) have no usable camera DIO "
-            "pulse (they were exposed during a .rec pause or outside the "
-            "recording, or, in a short stretch beside a .rec pause, their pulses "
-            "disagree with the camera clock); they are timed on the line through "
+            "pulse (they were exposed while the .rec file had no packets, as in "
+            "a stall, or outside the recording, or, in a short stretch beside a "
+            ".rec pause, their pulses disagree with the camera clock); they are "
+            "timed on the line through "
             "the pulse times of the frames around them against the camera clock."
         )
     elif camera_timing.has_fallback:
@@ -2282,19 +2283,20 @@ def add_camera_timing_fallback_intervals(
             "spanning its epoch's .rec file(s), and its position and video are "
             "not in this file. In a recording "
             "without PTP that has a camera DIO channel, each frame after the "
-            "acquisition timing pause gets the time of the camera DIO pulse "
-            "that triggered it, matched on a line of pulse time against camera "
-            "clock; 'no_dio_pulse' rows list the frames that have no pulse "
-            "(exposed during a .rec pause or outside the recording), and "
+            "acquisition timing pause gets the time of its own camera DIO pulse, "
+            "matched on a line of pulse time against camera clock; "
+            "'no_dio_pulse' rows list the frames that have no pulse (exposed "
+            "while the .rec file had no packets, as in a stall, or outside the "
+            "recording), and "
             "'dio_pulse_off_line' rows the frames of a short stretch beside a "
             ".rec pause whose pulses disagree with the camera clock, both timed on "
             "the line through the pulse times of the matched frames within "
             f"{DIO_FIT_S:g} s of camera clock before and after them "
             "('dio_pulse_line'), accurate "
             "to the fit, typically well under 1 ms, except frames exposed during "
-            "a .rec pause where the .rec time base steps against SysClock (issue "
-            "#279): the time base is not defined in the pause, so they can be off "
-            "by up to the step's size, given in the camera file's warning."
+            "a .rec gap (a stall) where the .rec time base steps against SysClock "
+            "(issue #279): the time base is not defined in the gap, so they can be "
+            "off by up to the step's size, given in the camera file's warning."
         ),
     )
     table.add_column(
@@ -2314,8 +2316,9 @@ def add_camera_timing_fallback_intervals(
             "recording without PTP and without a camera DIO channel ('camera "
             "ticks') to align the camera with; "
             "'no_dio_pulse' = recording without PTP whose camera DIO channel has "
-            "no pulse for the frames (exposed during a .rec pause or outside the "
-            "recording); 'dio_pulse_off_line' = recording without PTP whose camera "
+            "no pulse for the frames (exposed while the .rec file had no packets, "
+            "as in a stall, or outside the recording); 'dio_pulse_off_line' = "
+            "recording without PTP whose camera "
             f"DIO pulses, in a stretch of at most {MAX_UNTRUSTED_STRETCH_FRAMES} "
             "frames beside a .rec pause, are more than a quarter frame period off "
             "the line through the other pulses against the camera clock"
@@ -2659,7 +2662,7 @@ def get_camera_timing(
     of its epoch (see :func:`compute_ptp_offsets`): frames whose camera
     clock is on PTP time keep it; the others are timed from the .rec clock
     (see :func:`_get_ptp_frame_timestamps`). Without PTP (``ptp=False``),
-    each frame gets the time of the camera DIO pulse that triggered it (see
+    each frame gets the time of its own camera DIO pulse (see
     :func:`_get_camera_dio_timing`) if ``nwb_file`` has a camera DIO channel
     (:func:`has_camera_dio`), or else no frame is timed: the cameras'
     position is not written, and their video files are copied but not added.
@@ -2787,7 +2790,7 @@ def get_position_timestamps(
     :func:`compute_ptp_offsets`). Frames whose camera clock is on PTP time keep
     it; the others are timed from the .rec clock (see
     :func:`_get_ptp_frame_timestamps`). Without PTP, each frame gets the time
-    of the camera DIO pulse that triggered it (see
+    of its own camera DIO pulse (see
     :func:`_match_frames_to_dio_pulses`); without camera DIO, no frame has a
     time (``ptp=False`` in :func:`_get_camera_timing`), and this raises.
     Position drops the frames before the acquisition timing pause and frames
@@ -3179,7 +3182,7 @@ class PulseOffLineError(ValueError):
 
 
 class DioMatch(NamedTuple):
-    """Camera frames matched to the camera DIO pulses that triggered them.
+    """Camera frames matched to their own camera DIO pulses.
 
     Attributes
     ----------
@@ -3264,11 +3267,15 @@ class TimeBaseStep(NamedTuple):
         )
 
 
-# HWframeCount is a 16-bit counter in a 32-bit field: it wraps from 65535 to 1.
+# On PvAPI cameras HWframeCount is a 16-bit counter in a 32-bit field: it
+# wraps from 65535 to 1.
 FRAME_COUNT_PERIOD = 65535
-# When the camera restarts acquisition, it stops triggering, so its DIO pulse
-# train has a gap: 0.5-0.6 s at the acquisition timing pause on lab data, and
-# at least 0.54 s (median 0.72 s) at mid-file restarts. A gap this long
+# When the camera restarts acquisition, it stops sending pulses, so its DIO
+# pulse train has a gap: 0.5-0.6 s at the acquisition timing pause on lab data,
+# and at least 0.54 s (median 0.72 s) at the mid-file restarts seen on lab
+# data. The timing blink after a Trodes Pause leaves such a gap; a camera
+# restart by Trodes' frame-stall watchdog or after a queue error has no
+# minimum gap. A gap this long
 # (seconds) between pulses can start a counter run (see
 # `_match_frames_to_dio_pulses`).
 DIO_RESTART_GAP_S = DEFAULT_MIN_PTP_PAUSE_S
@@ -3660,7 +3667,7 @@ def _match_frames_to_dio_pulses(
     recording_start: float,
     pulse_shifts: tuple[tuple[int, float], ...] = (),
 ) -> DioMatch:
-    """Match a non-PTP camera's frames to the camera DIO pulses that triggered them.
+    """Match a non-PTP camera's frames to their own camera DIO pulses.
 
     Each exposure sends one pulse on the camera DIO channel, recorded on the
     .rec clock. Frames are matched to pulses in three steps.
@@ -3684,8 +3691,8 @@ def _match_frames_to_dio_pulses(
        camera whose counter never restarts, the start of the pulse train
        counts as such a gap if the .rec file recorded for at least
        ``DIO_RESTART_GAP_S`` before it. Only the frames up
-       to the first missing pulse after ``g`` (a .rec pause drops the
-       pulses during it; the camera keeps exposing), and in the run's first
+       to the first missing pulse after ``g`` (a stall drops the pulses of
+       the frames the camera exposes during it), and in the run's first
        ``DIO_FIT_S`` of camera clock, are anchored this way. Arrival times
        are not used to pair frames with pulses: the camera's latency
        (50-119 ms on most lab data, 22 ms on one behavior-only file) is often
@@ -3714,7 +3721,8 @@ def _match_frames_to_dio_pulses(
        matched frames against their camera clock predicts each frame's
        pulse time, and the nearest pulse within half a frame period is its
        pulse (:func:`_match_clock_segment`). The line carries straight
-       across a .rec pause, and the frames exposed during it have no pulse.
+       across any .rec gap; frames exposed while the .rec file has no
+       packets (a stall) have no pulse.
        A free-running camera clock drifts
        against the .rec clock by parts per million, and its rate wanders
        (by about 2 ms against one line over 15 min on lab data), so a line
@@ -3821,7 +3829,7 @@ def _match_frames_to_dio_pulses(
             f"after it. {UNEXPECTED_DIO_TIMING}"
         )
     pulse_step = np.diff(clock_pulses)
-    # a pulse is missing after this one (a .rec pause or camera restart)
+    # a pulse is missing after this one (a .rec gap or camera restart)
     is_gap_after = np.append(pulse_step > 1.5 * frame_period, True)
     train_start = np.flatnonzero(pulse_step > DIO_RESTART_GAP_S) + 1
     if not first_run and pulses[0] - recording_start >= DIO_RESTART_GAP_S:
@@ -4533,15 +4541,16 @@ def _get_camera_dio_timing(
     """Time a non-PTP camera file's frames by its camera DIO pulses.
 
     See :func:`_match_frames_to_dio_pulses`. Frames after the acquisition
-    timing pause without a pulse (exposed during a .rec pause, or outside the
-    recording) are listed in the fallback rows, with reason
-    ``"no_dio_pulse"`` and method ``"dio_pulse_line"``; those of a short
-    stretch beside a .rec pause whose pulses disagree with the camera clock
-    line, with reason ``"dio_pulse_off_line"``. A camera file with any is
-    logged as one warning. Frames before the pause, which position
-    drops, are timed on the line of the frames after it, as before, and not
-    listed. A camera file whose frame counter never restarts started after
-    the pause: all its frames are after it.
+    timing pause without a pulse (exposed while the .rec file had no
+    packets, as in a stall, or outside the recording) are listed in the
+    fallback rows, with reason ``"no_dio_pulse"`` and method
+    ``"dio_pulse_line"``; those of a short stretch beside a .rec pause whose
+    pulses disagree with the camera clock line, with reason
+    ``"dio_pulse_off_line"``. A camera file with any is logged as one
+    warning. Frames before the pause, which position drops, are timed on the
+    line of the frames after it, as before, and not listed. A camera file
+    whose frame counter never restarts started after the pause: all its
+    frames are after it.
 
     Parameters
     ----------
@@ -4650,7 +4659,7 @@ def _get_camera_dio_timing(
             "camera DIO pulses after it are shifted against the camera clock. "
             "Frames were counted across the step by SysClock: each frame keeps "
             "its own pulse time, on the ephys time base, which steps with them. "
-            "Frames without a pulse in a .rec pause at a step can be off by up "
+            "Frames without a pulse in a .rec gap at a step can be off by up "
             "to the step's size."
         )
     if n_stretches:

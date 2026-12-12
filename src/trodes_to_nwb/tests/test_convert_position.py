@@ -2940,7 +2940,7 @@ def _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind):
 
 def test_non_ptp_camera_dio_frames_get_their_pulses(tmp_path, caplog):
     """Without PTP, with a camera DIO channel: every frame after the timing
-    pause gets the time of the pulse that triggered it, not its arrival time
+    pause gets the time of its own pulse, not its arrival time
     (50-82 ms later); frames before the pause, without position, are within
     0.2 ms of their exposure on the camera clock line. Position and video
     share the times. No fallback rows, warning or description note."""
@@ -2995,9 +2995,10 @@ def test_non_ptp_camera_dio_rec_pause(tmp_path, caplog):
         f"{camera_name}: {len(no_pulse)} frames after the acquisition timing "
         f"pause ({len(no_pulse) / len(times):.1%} of frames, "
         f"{timing.fallback_seconds:.1f} s in 1 stretch) have no usable camera "
-        "DIO pulse (they were exposed during a .rec pause or outside the "
-        "recording, or, in a short stretch beside a .rec pause, their pulses "
-        "disagree with the camera clock); they are timed on the line through "
+        "DIO pulse (they were exposed while the .rec file had no packets, as "
+        "in a stall, or outside the recording, or, in a short stretch beside a "
+        ".rec pause, their pulses disagree with the camera clock); they are "
+        "timed on the line through "
         "the pulse times of the frames around them against the camera clock. See "
         "intervals/camera_timing_fallback."
     ]
@@ -3010,9 +3011,9 @@ def test_non_ptp_camera_dio_rec_pause(tmp_path, caplog):
 
 
 def test_non_ptp_camera_dio_many_rec_pauses(tmp_path):
-    """Eight .rec pauses of 0.3-6 s, one right after the timing pause (before
-    the first minute of anchored frames ends) and two 1 s apart: one fallback
-    row each, every other frame at its pulse."""
+    """Eight .rec gaps (stalls) of 0.3-6 s, one right after the timing pause
+    (before the first minute of anchored frames ends) and two 1 s apart: one
+    fallback row each, every other frame at its pulse."""
     rec_pauses = [
         (20.0, 20.3),
         (70.0, 76.0),
@@ -3374,7 +3375,7 @@ def test_match_frames_no_agreeing_arrival_raises():
 )
 def test_non_ptp_camera_dio_time_base_step_raises(tmp_path, n_periods, match):
     """Issue #260 without PTP: the NWB time base steps forward by 3 frame
-    periods across a .rec pause, so the pulses after it are that much later
+    periods across a .rec gap, so the pulses after it are that much later
     against the camera clock, and lie on its line. The frames would get
     pulses 3 frames off; raise naming the file instead. (A step by a fraction
     of a period puts the pulses off the line, and is counted across by
@@ -3439,8 +3440,8 @@ def test_non_ptp_camera_dio_camera_clock_step(tmp_path, step_s):
 
 
 def test_non_ptp_camera_dio_camera_clock_step_in_rec_pause_raises(tmp_path):
-    """The camera clock jumps 1.5 s during a .rec pause: the pulses of the
-    frames exposed during the pause are missing, so the frames after the
+    """The camera clock jumps 1.5 s during a .rec gap (a stall): the pulses of
+    the frames exposed during the gap are missing, so the frames after the
     jump can be paired with pulses neither by count nor on the camera clock
     line. Raise naming the file and frames."""
     session = _camera_dio_session(
@@ -3475,7 +3476,7 @@ def test_non_ptp_camera_dio_counter_step_without_rec_pause(
     jump are off the camera clock line; the frames are counted across the
     jump by SysClock, which does not jump, and every frame gets its own
     pulse, on the NWB
-    time base, which jumps with them; the frames of a 2 s .rec pause after
+    time base, which jumps with them; the frames of a 2 s .rec gap after
     the jump get the line, jumped too, within 0.2 ms of their exposure. One
     warning names the step, and one the frames without a pulse."""
     session = _camera_dio_session(
@@ -3501,7 +3502,7 @@ def test_non_ptp_camera_dio_counter_step_without_rec_pause(
         "pulses after it are shifted against the camera clock. Frames were "
         "counted across the step by SysClock: each frame keeps its own pulse "
         "time, on the ephys time base, which steps with them. Frames without a "
-        "pulse in a .rec pause at a step can be off by up to the step's size."
+        "pulse in a .rec gap at a step can be off by up to the step's size."
     ]
 
 
@@ -3525,21 +3526,21 @@ def test_non_ptp_camera_dio_counter_step_without_sys_clock_raises(tmp_path):
 @pytest.mark.parametrize(
     "rec_pause, step_s",
     [
-        # issue #260 without PTP: 1.4 frame periods across a 2 s .rec pause
+        # issue #260 without PTP: 1.4 frame periods across a 2 s .rec gap
         ((120.0, 122.0), 1.4 * DIO_FRAME_PERIOD),
-        # +22 ms at a 0.5 s .rec pause, during which pulses are missing
+        # +22 ms at a 0.5 s .rec gap, during which pulses are missing
         ((200.0, 200.5), 0.022),
     ],
 )
 def test_non_ptp_camera_dio_time_base_step_at_rec_pause(
     tmp_path, caplog, rec_pause, step_s
 ):
-    """The Trodes counter jumps across a .rec pause by more than SysClock, by
-    a fraction of a frame period, so the pulses after the pause are off the
-    camera clock line. SysClock spans the pause, so it counts the frames
-    across it: every frame with a pulse gets its own pulse. The frames
-    exposed during the pause have none; they get the line, on one side of
-    the step or the other (the time base is undefined in the pause), and are
+    """The Trodes counter jumps across a .rec gap (a stall) by more than
+    SysClock, by a fraction of a frame period, so the pulses after the gap
+    are off the camera clock line. SysClock spans the gap, so it counts the
+    frames across it: every frame with a pulse gets its own pulse. The
+    frames exposed during the gap have none; they get the line, on one side
+    of the step or the other (the time base is undefined in the gap), and are
     listed. One warning names the step."""
     session = _camera_dio_session(
         tmp_path, rec_pauses=[rec_pause], time_base_steps=[step_s]
@@ -3550,7 +3551,7 @@ def test_non_ptp_camera_dio_time_base_step_at_rec_pause(
     has_pulse = ~np.isnan(pulse)
     has_pulse[:N_PRE_PAUSE] = False
     np.testing.assert_array_equal(times[has_pulse], pulse[has_pulse])
-    # the frames exposed during the pause
+    # the frames exposed during the gap
     in_pause = ~has_pulse
     in_pause[:N_PRE_PAUSE] = False
     pause_s = rec_pause[1] - rec_pause[0]
@@ -3654,7 +3655,7 @@ def test_non_ptp_camera_dio_short_stretch_after_rec_pause(
 
 
 def test_non_ptp_camera_dio_short_stretches_latency_noise(tmp_path):
-    """Like SC57 20240507: 94 .rec pauses leaving short stretches of pulses
+    """Like SC57 20240507: 94 .rec gaps leaving short stretches of pulses
     between them (here 0.35 s, 10-23 frames, of a 65.6 Hz camera, the
     fastest non-PTP camera in the lab's data), with half the frames
     delivered up to 30 ms late (more than on lab data, where the medians of
