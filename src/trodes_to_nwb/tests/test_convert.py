@@ -176,6 +176,69 @@ def test_convert_ptp_offset_window(tmp_path, caplog):
     ]
 
 
+def test_convert_non_ptp_without_camera_dio(tmp_path, caplog):
+    """The sample's metadata lists no camera DIO channel. Converted without
+    PTP, its cameras cannot be timed to within 1 ms (by arrival they would be
+    40-100 ms late), so they get no times: the session converts without their
+    position and video series (the video files are copied), each camera file is logged as one
+    warning and listed as one untimed row spanning its epoch's .rec packets,
+    there is no PTP summary, and the NWB Inspector finds nothing new."""
+    with caplog.at_level(logging.INFO, logger="convert"):
+        _convert_sample(tmp_path, disable_ptp=True)
+    with NWBHDF5IO(tmp_path / "sample20230622.nwb", "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        intervals = nwbfile.intervals["camera_timing_fallback"].to_dataframe()
+        # no empty containers, which would not be valid NWB
+        assert "position" not in nwbfile.processing["behavior"].data_interfaces
+        assert "video_files" not in nwbfile.processing
+        epochs = nwbfile.epochs.to_dataframe()
+    assert sorted(path.name for path in tmp_path.glob("*.h264")) == [
+        f"20230622_sample_0{epoch}_a1.1.h264" for epoch in (1, 2)
+    ]
+    assert list(intervals.reason) == ["no_camera_dio"] * 2
+    assert list(intervals.method) == ["untimed"] * 2
+    assert intervals.latency.isna().all()
+    # each row spans its epoch's .rec packets, within the epoch (which starts
+    # when the .rec file was created, seconds before its first packet)
+    for row, (_, epoch) in zip(
+        intervals.sort_values("camera_file").itertuples(),
+        epochs.iterrows(),
+        strict=True,
+    ):
+        assert epoch.start_time < row.start_time < row.stop_time
+        assert row.stop_time == pytest.approx(epoch.stop_time, abs=0.1)
+    warnings = [
+        record.message for record in caplog.records if record.levelname == "WARNING"
+    ]
+    for epoch in (1, 2):
+        camera_file = f"20230622_sample_0{epoch}_a1.1.videoTimeStamps.cameraHWSync"
+        assert [line for line in warnings if line.startswith(camera_file)] == [
+            f"{camera_file}: no PTP, and no camera DIO channel ('camera ticks' in "
+            "the metadata's behavioral_events) to align the camera with, so its "
+            "frames cannot be timed to within 1 ms (by arrival at the recording "
+            "computer they would be 40-100 ms late): its position is not written, "
+            "and its video file is copied but not added to the NWB file. See "
+            "intervals/camera_timing_fallback."
+        ]
+    assert not any("Camera timing summary" in message for message in caplog.messages)
+    # the only message about the table or the missing series: the table's
+    # latency column is all NaN
+    messages = [
+        message
+        for message in nwbinspector.inspect_nwbfile(
+            nwbfile_path=tmp_path / "sample20230622.nwb",
+            config=nwbinspector.load_config("dandi"),
+        )
+        if any(
+            name in f"{message.object_name} {message.location}"
+            for name in ("camera_timing_fallback", "position", "video")
+        )
+    ]
+    assert [message.check_function_name for message in messages] == [
+        "check_col_not_nan"
+    ]
+
+
 def test_convert_ptp_all_on_ptp_summary(tmp_path, caplog):
     with caplog.at_level(logging.INFO, logger="convert"):
         _convert_sample(tmp_path)
