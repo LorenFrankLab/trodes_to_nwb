@@ -642,7 +642,8 @@ def test_partial_copy_joined_into_session_raises(tmp_path):
 @pytest.mark.parametrize(
     "second_counter_start, second_offset_s",
     [
-        # separate epochs: Trodes restarts its counter, the second file is later
+        # separate epochs: the counter starts over in the second file, which is
+        # later
         pytest.param(500, 60.0, id="separate_epochs"),
         # one epoch split across two files: the counter continues after a gap
         pytest.param(1000 + N_PACKETS + 30, 0.0, id="split_epoch"),
@@ -721,7 +722,7 @@ RESTART_SAMPLE = N_RESTART_PACKETS // 2
     ],
 )
 def test_counter_restart_mid_file_names_restart(tmp_path, counter_after, has_sys_clock):
-    # acquisition restarted while recording: the counter starts over, the
+    # files joined or a hardware reset: the counter starts over, the
     # packets stay well-formed and SysClock goes on
     counter = np.concatenate(
         [

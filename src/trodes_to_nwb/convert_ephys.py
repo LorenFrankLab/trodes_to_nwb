@@ -692,12 +692,12 @@ def _is_counter_restart(
 ) -> bool:
     """Whether the packets after a backward step of the Trodes counter are data.
 
-    Trodes cannot reset the hardware counter, but the counter starts over when
-    acquisition is stopped and restarted, so data recorded after a restart, or
-    from a second recording joined to the first, follow a backward step. Unlike
-    garbage, they are well-formed: the first ``MIN_VALID_RUN_PACKETS`` packets
-    after the step have the sync byte 0x55 and a counter that advances 1 to
-    2**31 - 1 ticks per packet (modulo 2**32), and, with SysClock, SysClock
+    Trodes cannot reset the hardware counter, and acquisition cannot restart
+    into a .rec file that already has data, so data after a backward step come
+    from a second recording joined to the first or from a hardware (MCU) reset.
+    Unlike garbage, they are well-formed: the first ``MIN_VALID_RUN_PACKETS``
+    packets after the step have the sync byte 0x55 and a counter that advances 1
+    to 2**31 - 1 ticks per packet (modulo 2**32), and, with SysClock, SysClock
     lies within ``SYSCLOCK_MAX_NS_BEFORE_CREATION`` before and
     ``SYSCLOCK_MAX_NS_AFTER_CREATION`` after the file's creation time and does
     not go backward, from the packet before the step on. The SysClock test
@@ -830,8 +830,8 @@ def _counter_restart_hint(
         f" The Trodes counter starts over at sample {file_start + step + 1} (from "
         f"{counter[0]} to {counter[1]}), and the {MIN_VALID_RUN_PACKETS} packets "
         "from there on look valid, so this is probably a counter restart "
-        "(acquisition restarted while recording, or files joined), not garbage "
-        "at the end of the file."
+        "(files joined, or a hardware/MCU reset), not garbage at the end of the "
+        "file."
     )
 
 
