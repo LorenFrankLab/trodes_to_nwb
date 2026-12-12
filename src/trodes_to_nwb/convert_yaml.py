@@ -7,6 +7,7 @@ import logging
 import uuid
 from copy import deepcopy
 from datetime import datetime
+from pathlib import Path
 from xml.etree import ElementTree
 
 import pandas as pd
@@ -47,7 +48,9 @@ def load_metadata(
     Returns
     -------
     tuple[dict, list[dict]]
-        The yaml generator metadata and list of device metadatas.
+        The yaml generator metadata and list of device metadatas. Relative
+        ``associated_files`` paths are resolved against the folder of
+        ``metadata_path``.
     """
     metadata = None
     with open(metadata_path) as stream:
@@ -63,9 +66,7 @@ def load_metadata(
     for path in device_metadata_paths:
         with open(path) as stream:
             device_metadata.append(yaml.safe_load(stream))
-    if metadata["associated_files"] is not None:
-        for file in metadata["associated_files"]:
-            file["task_epochs"] = [file["task_epochs"]]
+    prepare_associated_files(metadata, metadata_path)
     if metadata["associated_video_files"] is not None:
         for file in metadata["associated_video_files"]:
             file["task_epochs"] = [file["task_epochs"]]
@@ -414,6 +415,51 @@ def add_tasks(nwbfile: NWBFile, metadata: dict) -> None:
         nwbfile.processing["tasks"].add(task)
 
 
+def prepare_associated_files(metadata: dict, metadata_path: str | Path) -> None:
+    """Put the metadata's ``associated_files`` entries in the form used here.
+
+    Modifies ``metadata`` in place: each entry's ``task_epochs`` becomes a
+    list, and a relative ``path`` is resolved against the folder of
+    ``metadata_path``, not the current working directory.
+
+    Parameters
+    ----------
+    metadata : dict
+        Session metadata as read from the YAML file.
+    metadata_path : str or Path
+        Path of the metadata YAML file.
+    """
+    for file in metadata.get("associated_files") or []:
+        file["task_epochs"] = [file["task_epochs"]]
+        file["path"] = str(Path(metadata_path).parent / file["path"])
+
+
+def check_associated_files(metadata: dict, metadata_path: str | Path) -> None:
+    """Raise if a file listed in the metadata's ``associated_files`` is missing.
+
+    Parameters
+    ----------
+    metadata : dict
+        Session metadata, with paths resolved by `prepare_associated_files`.
+    metadata_path : str or Path
+        Path of the metadata YAML file, named in the error.
+
+    Raises
+    ------
+    FileNotFoundError
+        If a listed path is not an existing file. The message names the
+        metadata file, the entry, its epochs and the path.
+    """
+    for file in metadata.get("associated_files") or []:
+        if not Path(file["path"]).is_file():
+            raise FileNotFoundError(
+                f"{metadata_path}: the `associated_files` entry {file['name']!r} "
+                f"(epochs {file['task_epochs']}) has no file at {file['path']}. "
+                "Correct its `path` in this metadata file (a relative path is "
+                "relative to the metadata file's folder), or add the file."
+            )
+
+
 def add_associated_files(nwbfile: NWBFile, metadata: dict) -> None:
     """Adds associated files processing module. Reads in file referenced in metadata and stores in processing
 
@@ -423,24 +469,20 @@ def add_associated_files(nwbfile: NWBFile, metadata: dict) -> None:
         nwb file being assembled
     metadata : dict
         metadata from the yaml generator
+
+    Raises
+    ------
+    FileNotFoundError
+        If a file listed in ``associated_files`` does not exist.
     """
     if "associated_files" not in metadata:
         return
 
-    logger = logging.getLogger("convert")
+    # create_nwbs has run check_associated_files, which names the metadata file
     associated_files = []
     for file in metadata["associated_files"]:
-        # read file content
-        content = ""
-        try:
-            with open(file["path"]) as open_file:
-                content = open_file.read()
-        except FileNotFoundError as err:
-            logger.info(f"ERROR: associated file {file['path']} does not exist")
-            logger.info(str(err))
-        except OSError as err:
-            logger.info(f"ERROR: Cannot read file at {file['path']}")
-            logger.info(str(err))
+        with open(file["path"]) as open_file:
+            content = open_file.read()
         # convert task epoch values into strings
         task_epochs = "".join([str(element) + ", " for element in file["task_epochs"]])
         associated_files.append(

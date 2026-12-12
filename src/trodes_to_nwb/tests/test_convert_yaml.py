@@ -1,17 +1,17 @@
-import logging
 import os
 import shutil
 from datetime import datetime
 
+import pytest
 from hdmf.common.table import DynamicTable, VectorData
 from ndx_franklab_novela import CameraDevice, Probe, Shank, ShanksElectrode
 from pynwb.file import ProcessingModule, Subject
 
-from trodes_to_nwb import convert, convert_rec_header, convert_yaml
+from trodes_to_nwb import convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import add_associated_video_files
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, sample_session_dir
 
 
 def test_initial_nwb_creation():
@@ -313,9 +313,7 @@ def test_add_tasks():
         assert task_df["task_environment"][0] == task_metadata["task_environment"]
 
 
-def test_add_associated_files(capsys):
-    # Create a logger
-    logger = convert.setup_logger("convert", "testing.log")
+def test_add_associated_files():
     # Set up test data
     metadata_path = data_path / "20230622_sample_metadata.yml"
     metadata, _ = convert_yaml.load_metadata(metadata_path, [])
@@ -342,22 +340,28 @@ def test_add_associated_files(capsys):
         == "test file 1"
     )
 
-    # Test printed errormessage for missing file
-    # Change path of files to be relative to this directory
+    # a missing file raises instead of being stored with empty content
     metadata["associated_files"][0]["path"] = "bad_path.txt"
     metadata["associated_files"][0]["name"] = "bad_path.txt"
     metadata["associated_files"].pop(1)
+    with pytest.raises(FileNotFoundError, match="bad_path.txt"):
+        convert_yaml.add_associated_files(nwbfile, metadata)
+
+
+def test_associated_file_paths_are_relative_to_metadata(tmp_path, monkeypatch):
+    metadata_dir = sample_session_dir(tmp_path)
+    # the working directory has no associated files
+    monkeypatch.chdir(tmp_path)
+
+    metadata, _ = convert_yaml.load_metadata(
+        metadata_dir / "20230622_sample_metadata.yml", []
+    )
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     convert_yaml.add_associated_files(nwbfile, metadata)
-    printed_warning = False
-    for handler in logger.handlers:
-        if isinstance(handler, logging.FileHandler):
-            log_file_path = handler.baseFilename
-            with open(log_file_path) as log_file:
-                for line in log_file.readlines():
-                    if "ERROR: associated file bad_path.txt does not exist" in line:
-                        printed_warning = True
-                    break
-    assert printed_warning
+    assert (
+        nwbfile.processing["associated_files"]["associated2.txt"].content
+        == "test file 2"
+    )
 
 
 def test_add_associated_video_files():
@@ -398,3 +402,27 @@ def test_add_associated_video_files():
 
     # cleanup
     shutil.rmtree(video_directory)
+
+
+def test_add_associated_video_files_raises_without_matching_hw_sync(tmp_path):
+    metadata, _ = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml", []
+    )
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    convert_yaml.add_cameras(nwbfile, metadata)
+    path_df = get_file_info(data_path)
+    session_df = path_df[path_df.animal == "sample"]
+    # epoch 2's only .cameraHWSync is for another video index
+    renamed = session_df.full_path.str.contains("_02_a1.1.videoTimeStamps", regex=False)
+    session_df = session_df.assign(
+        full_path=session_df.full_path.str.replace(
+            "_02_a1.1.videoTimeStamps", "_02_a1.2.videoTimeStamps", regex=False
+        ),
+        tag_index=session_df.tag_index.mask(renamed, 2),
+    )
+    with pytest.raises(
+        FileNotFoundError, match=r"No \.cameraHWSync file matches .*_02_a1\.1\.h264"
+    ):
+        add_associated_video_files(
+            nwbfile, metadata, session_df, video_directory=str(tmp_path)
+        )
