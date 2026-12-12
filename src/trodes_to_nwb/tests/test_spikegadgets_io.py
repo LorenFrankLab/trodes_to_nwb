@@ -363,113 +363,177 @@ def test_interpolation_read_data_chunk(raw_io_interpolated):
     assert data_chunk.shape == (n_samples_to_read, num_channels)
 
 
+def _trodes_channel_order(n_total: int) -> list[int]:
+    """hwChan IDs in packet order, inverting Trodes' convertHWchan.
+
+    convertHWchan maps hwChan ``h`` to packet position
+    ``(h % 32) * (n_total // 32) + h // 32``.
+    """
+    n_cards = n_total // 32
+    order = [None] * n_total
+    for hw_chan in range(n_total):
+        order[(hw_chan % 32) * n_cards + hw_chan // 32] = hw_chan
+    return order
+
+
 def test_produce_ephys_channel_ids():
     """
     Test the static method _produce_ephys_channel_ids for various configurations.
 
-    Verifies the correct interleaved channel ID order is generated for different
-    total channel counts and channels per chip, including edge cases and
-    error handling.
+    Verifies that Intan channels are de-interleaved by 32-channel cards as
+    Trodes' convertHWchan does, that other devices use hwChan order, and the
+    edge and error cases.
     """
-    # Case 1: Standard 128 channels, 32 per chip (4 chips)
-    n_total_1 = 128
-    n_per_chip_1 = 32
-    full_expected_1 = []
-    for k in range(n_per_chip_1):
-        full_expected_1.extend(
-            [k + i * n_per_chip_1 for i in range(n_total_1 // n_per_chip_1)]
-        )
-    result_1 = SpikeGadgetsRawIO._produce_ephys_channel_ids(
-        n_total_1, n_total_1, n_per_chip_1
-    )
-    assert result_1 == full_expected_1
-    assert len(result_1) == n_total_1
+    # Intan: 128 channels (4 cards), 64 channels (2 cards), 32 channels (1 card)
+    for n_total in (128, 64, 32):
+        result = SpikeGadgetsRawIO._produce_ephys_channel_ids(n_total, n_total)
+        assert result == _trodes_channel_order(n_total)
+    assert SpikeGadgetsRawIO._produce_ephys_channel_ids(128, 128)[:8] == [
+        0,
+        32,
+        64,
+        96,
+        1,
+        33,
+        65,
+        97,
+    ]
+    assert SpikeGadgetsRawIO._produce_ephys_channel_ids(32, 32) == list(range(32))
 
-    # Case 2: Smaller case - 64 channels, 32 per chip (2 chips)
-    n_total_2 = 64
-    n_per_chip_2 = 32
-    full_expected_2 = []
-    for k in range(n_per_chip_2):
-        full_expected_2.extend(
-            [k + i * n_per_chip_2 for i in range(n_total_2 // n_per_chip_2)]
-        )
-    result_2 = SpikeGadgetsRawIO._produce_ephys_channel_ids(
-        n_total_2, n_total_2, n_per_chip_2
-    )
-    assert result_2 == full_expected_2
-    assert len(result_2) == n_total_2
-
-    # Case 3: Different chip size - 64 channels, 16 per chip (4 chips)
-    n_total_3 = 64
-    n_per_chip_3 = 16
-    full_expected_3 = []
-    for k in range(n_per_chip_3):
-        full_expected_3.extend(
-            [k + i * n_per_chip_3 for i in range(n_total_3 // n_per_chip_3)]
-        )
-
-    result_3 = SpikeGadgetsRawIO._produce_ephys_channel_ids(
-        n_total_3, n_total_3, n_per_chip_3
-    )
-    assert result_3 == full_expected_3
-    assert len(result_3) == n_total_3
-
-    # Case 4: Single chip - 32 channels, 32 per chip (1 chip)
-    n_total_4 = 32
-    n_per_chip_4 = 32
-    expected_4 = list(range(32))  # Should just be 0, 1, 2, ..., 31
-    result_4 = SpikeGadgetsRawIO._produce_ephys_channel_ids(
-        n_total_4, n_total_4, n_per_chip_4
-    )
-    assert result_4 == expected_4
-    assert len(result_4) == n_total_4
-
-    # case 5: Not all channels recorded
+    # Not all channels recorded
     n_total_5 = 128
-    n_recorded_5 = 127
-    n_per_chip_5 = 32
     missing_hw_channel = 2
-
-    full_expected_5 = []
-    for k in range(n_per_chip_5):
-        full_expected_5.extend(
-            [k + i * n_per_chip_5 for i in range(n_total_5 // n_per_chip_5)]
-        )
-    full_expected_5 = [x for x in full_expected_5 if x != missing_hw_channel]
+    full_expected_5 = [
+        x for x in _trodes_channel_order(n_total_5) if x != missing_hw_channel
+    ]
     hw_channels_recorded_5 = [
         str(x) for x in np.arange(n_total_5) if x != missing_hw_channel
     ]
     result_5 = SpikeGadgetsRawIO._produce_ephys_channel_ids(
         n_total_5,
-        n_recorded_5,
-        n_per_chip_5,
+        n_total_5 - 1,
         hw_channels_recorded=hw_channels_recorded_5,
     )
     assert result_5 == full_expected_5
-    assert len(result_5) == n_recorded_5
+
+    # Non-Intan device: packet position is the hwChan itself
+    assert SpikeGadgetsRawIO._produce_ephys_channel_ids(
+        128, 128, device="neuropixels1"
+    ) == list(range(128))
+    assert SpikeGadgetsRawIO._produce_ephys_channel_ids(
+        64, 3, hw_channels_recorded=["5", "1", "40"], device="neuropixels1"
+    ) == [1, 5, 40]
 
     # --- Edge Cases ---
-    result_6 = SpikeGadgetsRawIO._produce_ephys_channel_ids(0, 0, 32)
-    assert result_6 == []
-    result_7 = SpikeGadgetsRawIO._produce_ephys_channel_ids(128, 128, 0)
-    assert result_7 == []
-    result_8 = SpikeGadgetsRawIO._produce_ephys_channel_ids(0, 0, 0)
-    assert result_8 == []
+    assert SpikeGadgetsRawIO._produce_ephys_channel_ids(0, 0) == []
 
     # --- Error Cases ---
-    with pytest.raises(ValueError) as excinfo:
-        SpikeGadgetsRawIO._produce_ephys_channel_ids(127, 127, 32)
-    assert "multiple of channels per chip" in str(excinfo.value)
-    with pytest.raises(ValueError) as excinfo:
-        SpikeGadgetsRawIO._produce_ephys_channel_ids(65, 65, 16)
-    assert "multiple of channels per chip" in str(excinfo.value)
-    with pytest.raises(ValueError) as excinfo:
-        SpikeGadgetsRawIO._produce_ephys_channel_ids(
-            64,
-            63,
-            16,
-        )
-    assert "hw_channels_recorded must be provided" in str(excinfo.value)
-    with pytest.raises(ValueError) as excinfo:
-        SpikeGadgetsRawIO._produce_ephys_channel_ids(64, 63, 16, ["1", "2", "3"])
-    assert "hw_channels_recorded must be provided" in str(excinfo.value)
+    for n_total in (127, 65):
+        with pytest.raises(ValueError, match="must be a multiple of 32"):
+            SpikeGadgetsRawIO._produce_ephys_channel_ids(n_total, n_total)
+    with pytest.raises(ValueError, match="hw_channels_recorded must be provided"):
+        SpikeGadgetsRawIO._produce_ephys_channel_ids(64, 63)
+    with pytest.raises(ValueError, match="hw_channels_recorded must be provided"):
+        SpikeGadgetsRawIO._produce_ephys_channel_ids(64, 63, ["1", "2", "3"])
+
+
+# --- Channel order from the header (#280) ---
+
+CHANNEL_ORDER_REC_FILE = data_path / "20230622_sample_01_a1.rec"
+N_PACKETS_COPIED = 200
+
+
+@pytest.fixture(scope="module")
+def channel_order_source():
+    """Header text, packet bytes and parsed reader of a real 128-channel file.
+
+    The file is Trodes 2.4.0 with ``device="intan" chanPerChip="32"``.
+    """
+    if not CHANNEL_ORDER_REC_FILE.exists():
+        pytest.skip(f"Test data file not found: {CHANNEL_ORDER_REC_FILE}")
+    with open(CHANNEL_ORDER_REC_FILE, "rb") as f:
+        head = f.read(2_000_000)
+    end = head.index(b"</Configuration>") + len(b"</Configuration>")
+    end = head.index(b"\n", end) + 1  # the header ends with its line
+    header = head[:end].decode("utf8")
+    assert '<SpikeConfiguration device="intan" chanPerChip="32"' in header
+    io = SpikeGadgetsRawIO(filename=str(CHANNEL_ORDER_REC_FILE))
+    io._parse_header()
+    packet_size = io._raw_memmap.shape[1]
+    with open(CHANNEL_ORDER_REC_FILE, "rb") as f:
+        f.seek(end)
+        packets = f.read(packet_size * N_PACKETS_COPIED)
+    return header, packets, io
+
+
+def _write_rec(path, header: str, packets: bytes) -> SpikeGadgetsRawIO:
+    path.write_bytes(header.encode("utf8") + packets)
+    io = SpikeGadgetsRawIO(filename=str(path))
+    io._parse_header()
+    return io
+
+
+def _ephys(io: SpikeGadgetsRawIO) -> tuple[list[str], np.ndarray]:
+    stream_index = io.get_stream_index_from_id("trodes")
+    channels = io.header["signal_channels"]
+    ids = channels[channels["stream_id"] == "trodes"]["id"].tolist()
+    data = io._get_analogsignal_chunk(0, 0, 0, N_PACKETS_COPIED, stream_index, None)
+    return ids, data
+
+
+@pytest.mark.parametrize(
+    "spike_conf",
+    [
+        '<SpikeConfiguration device="intan" chanPerChip="64"',
+        '<SpikeConfiguration device="intan" chanPerChip="1541263592"',
+        '<SpikeConfiguration chanPerChip="64"',  # missing device: Trodes default
+    ],
+)
+def test_channel_order_ignores_chan_per_chip(
+    channel_order_source, tmp_path, spike_conf
+):
+    """chanPerChip does not change the channel order; Trodes uses 32-channel cards."""
+    header, packets, original = channel_order_source
+    io = _write_rec(
+        tmp_path / "chan_per_chip.rec",
+        header.replace(
+            '<SpikeConfiguration device="intan" chanPerChip="32"', spike_conf
+        ),
+        packets,
+    )
+    ids, data = _ephys(io)
+    assert ids == [str(x) for x in _trodes_channel_order(128)]
+    original_ids, original_data = _ephys(original)
+    assert ids == original_ids
+    np.testing.assert_array_equal(data, original_data)
+
+
+def test_channel_order_non_intan_device(channel_order_source, tmp_path):
+    """A non-Intan device stores hwChan h at packet position h."""
+    header, packets, original = channel_order_source
+    io = _write_rec(
+        tmp_path / "neuropixels.rec",
+        header.replace(
+            '<SpikeConfiguration device="intan"',
+            '<SpikeConfiguration device="neuropixels1"',
+        ),
+        packets,
+    )
+    ids, data = _ephys(io)
+    assert ids == [str(x) for x in range(128)]
+    # Same bytes, so the column at each packet position is unchanged.
+    np.testing.assert_array_equal(data, _ephys(original)[1])
+
+
+def test_channel_order_rejects_non_multiple_of_32(channel_order_source, tmp_path):
+    """Intan numChannels that is not a multiple of 32 raises naming the file."""
+    header, packets, _ = channel_order_source
+    assert 'numChannels="128"' in header
+    path = tmp_path / "bad_num_channels.rec"
+    path.write_bytes(
+        header.replace('numChannels="128"', 'numChannels="144"').encode("utf8")
+        + packets
+    )
+    io = SpikeGadgetsRawIO(filename=str(path))
+    with pytest.raises(ValueError, match=r"bad_num_channels\.rec.*multiple of 32"):
+        io._parse_header()
