@@ -9,6 +9,9 @@ Intended as a temporary solution until official support is available in Neo.
 # see https://github.com/NeuralEnsemble/python-neo/pull/1303
 
 import functools
+import logging
+import re
+from typing import NamedTuple
 from xml.etree import ElementTree
 
 import numpy as np
@@ -27,6 +30,121 @@ TIMESTAMP_SIZE_BYTES = 4  # uint32
 SYSCLOCK_SIZE_BYTES = 8  # int64
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
+
+# ECU digital line names: "DinN"/"DoutN" in Trodes 1.x headers, "ECU_DinN"/
+# "ECU_DoutN" from Trodes 2.2.3 on.
+ECU_DIO_ID_PATTERN = re.compile(r"(?:ECU_)?(Din|Dout)(\d+)")
+ECU_N_LINES = 32  # digital inputs, and separately digital outputs
+ECU_DOUT_START_BYTE = 4  # Dout1 follows the 4 bytes of Din1-Din32
+
+
+class DioBitCorrection(NamedTuple):
+    """An ECU digital channel moved from its header bit to its hardware bit.
+
+    Positions are ``(startByte, bit)`` with startByte relative to the ECU
+    device, as in the .rec header.
+    """
+
+    header: tuple[int, int]  # the header's position, shared with `shared_with`
+    hardware: tuple[int, int]  # the position the channel is read from
+    shared_with: str  # id of the channel at its hardware position on that bit
+
+
+def _ecu_hardware_position(channel_id: str) -> tuple[int, int] | None:
+    """Hardware ``(startByte, bit)`` of an ECU digital line, from its id.
+
+    ``DinN`` is at byte ``(N-1)//8``, bit ``(N-1)%8``; ``DoutN`` is at byte
+    ``4 + (N-1)//8``, bit ``(N-1)%8``, for N in 1-32. Returns None for an id
+    that is not ``[ECU_]DinN`` or ``[ECU_]DoutN`` with N in 1-32.
+    """
+    match = ECU_DIO_ID_PATTERN.fullmatch(channel_id)
+    if match is None:
+        return None
+    direction, number = match.group(1), int(match.group(2))
+    if not 1 <= number <= ECU_N_LINES:
+        return None
+    first_byte = ECU_DOUT_START_BYTE if direction == "Dout" else 0
+    return first_byte + (number - 1) // BITS_PER_BYTE, (number - 1) % BITS_PER_BYTE
+
+
+def _ecu_dio_bit_corrections(
+    ecu_device: ElementTree.Element, filename: str
+) -> dict[str, DioBitCorrection]:
+    """Find ECU digital channels the header maps onto another channel's bit.
+
+    Some Trodes device profiles and workspaces map one ECU digital channel to
+    the same startByte and bit as another, e.g. ``Dout25`` on ``Dout17``'s bit
+    (byte 6, bit 0) with byte 7 bit 0 unmapped, or ``Dout32`` on ``Dout31``'s
+    bit (#282). Reading the header mapping gives both channels the same data.
+
+    Where channels share a bit and one of them is at its hardware position
+    (see `_ecu_hardware_position`), each other channel on that bit is moved
+    to its own hardware position if no channel uses that position. A shared
+    bit that this cannot resolve keeps the header mapping, with a warning.
+    Channels on a bit of their own, and ids that are not ``[ECU_]DinN`` or
+    ``[ECU_]DoutN``, are never moved.
+
+    Parameters
+    ----------
+    ecu_device : ElementTree.Element
+        The header's ``<Device name="ECU">`` element.
+    filename : str
+        The .rec file, named in the warnings.
+
+    Returns
+    -------
+    dict[str, DioBitCorrection]
+        ``{channel id: correction}`` for each channel to read from its
+        hardware position instead of its header position.
+    """
+    logger = logging.getLogger("convert")
+    channels_at = {}  # (startByte, bit) -> ids of the channels there
+    for channel in ecu_device:
+        if channel.attrib.get("dataType") == "digital":
+            position = (int(channel.attrib["startByte"]), int(channel.attrib["bit"]))
+            channels_at.setdefault(position, []).append(channel.attrib["id"])
+    used = set(channels_at)
+
+    corrections = {}
+    for position, ids in channels_at.items():
+        if len(ids) < 2:
+            continue
+        shared = f"startByte {position[0]} bit {position[1]}"
+        anchor = next(
+            (id_ for id_ in ids if _ecu_hardware_position(id_) == position), None
+        )
+        if anchor is None:
+            logger.warning(
+                f"{filename}: ECU digital channels {', '.join(ids)} share "
+                f"{shared} and none of them is at its hardware position; keeping "
+                "the header mapping, so they hold the same data (#282)."
+            )
+            continue
+        for channel_id in ids:
+            if channel_id == anchor:
+                continue
+            hardware = _ecu_hardware_position(channel_id)
+            if hardware is None or hardware in used:
+                reason = (
+                    "its id is not [ECU_]DinN or [ECU_]DoutN"
+                    if hardware is None
+                    else f"its hardware position startByte {hardware[0]} bit "
+                    f"{hardware[1]} is used by another channel"
+                )
+                logger.warning(
+                    f"{filename}: ECU digital channel {channel_id} is mapped to "
+                    f"{shared}, the bit of {anchor}, but {reason}; keeping the "
+                    "header mapping, so both hold the same data (#282)."
+                )
+                continue
+            logger.warning(
+                f"{filename}: ECU digital channel {channel_id} is mapped to "
+                f"{shared}, the bit of {anchor}; reading it from its hardware "
+                f"position startByte {hardware[0]} bit {hardware[1]} instead (#282)."
+            )
+            corrections[channel_id] = DioBitCorrection(position, hardware, anchor)
+            used.add(hardware)
+    return corrections
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -247,9 +365,17 @@ class SpikeGadgetsRawIO(BaseRawIO):
         elif "headstageSensor" in device_bytes:
             self._multiplexed_byte_start = device_bytes["headstageSensor"]
 
+        # ECU digital channels read from their hardware bit instead of the
+        # header's, where the header maps two channels to one bit (#282)
+        self.dio_bit_corrections: dict[str, DioBitCorrection] = {}
+
         # walk through xml devices
         for device in hconf:
             device_name = device.attrib["name"]
+            if device_name == "ECU":
+                self.dio_bit_corrections = _ecu_dio_bit_corrections(
+                    device, self.filename
+                )
             for channel in device:
                 if (
                     device.attrib["name"] in ["Multiplexed", "headstageSensor"]
@@ -374,17 +500,20 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
                     self._mask_channels_ids[stream_id].append(channel.attrib["id"])
 
+                    start_byte = int(channel.attrib["startByte"])
+                    bit = int(channel.attrib["bit"])
+                    if device_name == "ECU" and chan_id in self.dio_bit_corrections:
+                        start_byte, bit = self.dio_bit_corrections[chan_id].hardware
+
                     # to handle digital data, need to split the data by bits
-                    num_bytes = device_bytes[device_name] + int(
-                        channel.attrib["startByte"]
-                    )
+                    num_bytes = device_bytes[device_name] + start_byte
                     chan_byte_mask = np.zeros(packet_size, dtype="bool")
                     chan_byte_mask[num_bytes] = True
                     self._mask_channels_bytes[stream_id].append(chan_byte_mask)
 
                     # within the concatenated, masked bytes, mask the bit (flipped order)
                     chan_bit_mask = np.zeros(BITS_PER_BYTE * 1, dtype="bool")
-                    chan_bit_mask[int(channel.attrib["bit"])] = True
+                    chan_bit_mask[bit] = True
                     chan_bit_mask = np.flip(chan_bit_mask)
                     self._mask_channels_bits[stream_id].append(chan_bit_mask)
 
