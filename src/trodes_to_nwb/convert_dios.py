@@ -160,6 +160,13 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
             description = f"{full_channel_id}, input={input_flag} (digital {direction})"
         if full_channel_id in bit_corrections:
             correction = bit_corrections[full_channel_id]
+            logging.getLogger("convert").warning(
+                "DIO channel %s: the .rec header maps it to %s's bit, so it was "
+                "read from its hardware bit (startByte %d, bit %d) (#282).",
+                full_channel_id,
+                correction.shared_with,
+                *correction.hardware,
+            )
             description += (
                 f"; the .rec header maps it to {correction.shared_with}'s bit "
                 f"(startByte {correction.header[0]}, bit {correction.header[1]}), "

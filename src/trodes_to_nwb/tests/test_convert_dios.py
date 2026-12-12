@@ -326,7 +326,7 @@ def test_ecu_dio_shared_bit_read_from_hardware_bit(
         },
     )
     io = SpikeGadgetsRawIO(filename=str(path))
-    with caplog.at_level(logging.WARNING, logger="convert"):
+    with caplog.at_level(logging.INFO, logger="convert"):
         io._parse_header()
 
     assert io.dio_bit_corrections == {
@@ -338,6 +338,10 @@ def test_ecu_dio_shared_bit_read_from_hardware_bit(
     expected = _header_positions(header, ecu_offset)
     expected[moved] = (ecu_offset + true_position[0], true_position[1])
     assert _mask_positions(io) == expected
+    # logged at info level, not as a warning
+    assert [r.levelno for r in caplog.records if "ECU digital" in r.getMessage()] == [
+        logging.INFO
+    ]
     assert _ecu_warnings(caplog) == [
         f"{path}: ECU digital channel {moved} is mapped to startByte "
         f"{header_position[0]} bit {header_position[1]}, the bit of "
@@ -441,7 +445,7 @@ def test_ecu_dio_unresolvable_shared_bit_keeps_header(
     assert _ecu_warnings(caplog) == [f"{path}: {warning}"]
 
 
-def test_add_dios_describes_corrected_channel(ecu_dio_source, tmp_path):
+def test_add_dios_describes_corrected_channel(ecu_dio_source, tmp_path, caplog):
     """The NWB series of a corrected channel holds its true bit and says so."""
     header, packets, ecu_offset = ecu_dio_source
     path = _write_ecu_dio_rec(
@@ -460,8 +464,14 @@ def test_add_dios_describes_corrected_channel(ecu_dio_source, tmp_path):
     ]
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
 
-    add_dios(nwbfile, [path], metadata)
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        add_dios(nwbfile, [path], metadata)
 
+    # one warning, for the converted channel that was corrected
+    assert [r.getMessage() for r in caplog.records if "#282" in r.getMessage()] == [
+        "DIO channel ECU_Dout25: the .rec header maps it to ECU_Dout17's bit, so "
+        "it was read from its hardware bit (startByte 7, bit 0) (#282)."
+    ]
     events = nwbfile.processing["behavior"]["behavioral_events"]
     assert events["dout25"].description == (
         "ECU_Dout25, input=0 (digital output); the .rec header maps it to "

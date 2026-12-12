@@ -79,8 +79,9 @@ def _ecu_dio_bit_corrections(
 
     Where channels share a bit and one of them is at its hardware position
     (see `_ecu_hardware_position`), each other channel on that bit is moved
-    to its own hardware position if no channel uses that position. A shared
-    bit that this cannot resolve keeps the header mapping, with a warning.
+    to its own hardware position if no channel uses that position (logged at
+    info level). A shared bit that this cannot resolve keeps the header
+    mapping, with a warning.
     Channels on a bit of their own, and ids that are not ``[ECU_]DinN`` or
     ``[ECU_]DoutN``, are never moved.
 
@@ -137,7 +138,9 @@ def _ecu_dio_bit_corrections(
                     "header mapping, so both hold the same data (#282)."
                 )
                 continue
-            logger.warning(
+            # info, not warning: most lab headers have this and few sessions use
+            # the channel; add_dios warns for a corrected channel it converts
+            logger.info(
                 f"{filename}: ECU digital channel {channel_id} is mapped to "
                 f"{shared}, the bit of {anchor}; reading it from its hardware "
                 f"position startByte {hardware[0]} bit {hardware[1]} instead (#282)."
