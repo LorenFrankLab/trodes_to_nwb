@@ -316,8 +316,8 @@ def test_raw_scaling_ntrodes_agree():
 
 
 def test_raw_scaling_yaml_fallback_warns_when_not_trodes_default(caplog):
-    """Without rawScalingToUv Trodes uses 0.195 uV; a YAML value of 1 (V) would
-    scale the data by 10**6 relative to that, so it warns (and is used)."""
+    """Without rawScalingToUv Trodes uses about 0.195 uV; a YAML value of 1 (V)
+    would scale the data by 10**6 relative to that, so it warns (and is used)."""
     with caplog.at_level(logging.WARNING, logger="convert"):
         scaling = get_raw_scaling_to_uv(
             _spike_config(None), {"raw_data_to_volts": 1.0}, "old.rec"

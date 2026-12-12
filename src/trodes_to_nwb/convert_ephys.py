@@ -18,8 +18,10 @@ from trodes_to_nwb import convert_rec_header
 from .spike_gadgets_raw_io import SpikeGadgetsRawIO, SpikeGadgetsRawIOPartial
 
 MICROVOLTS_PER_VOLT = 1e6
-# Trodes reads a missing rawScalingToUv as 0.195 uV (Intan); see
-# SpikeConfiguration parsing in Trodes' configuration.cpp
+# Trodes 2.2.3+ reads a missing rawScalingToUv as 0.195 uV (Intan); see
+# SpikeConfiguration parsing in Trodes' configuration.cpp. Older builds (1.8.2,
+# 1.9.1) don't write the attribute and hardcode AD_CONVERSION_FACTOR 12780, i.e.
+# 12780/65536 = 0.19501 uV per count.
 TRODES_DEFAULT_RAW_SCALING_TO_UV = 0.195
 VOLTS_PER_MICROVOLT = 1e-6
 MILLISECONDS_PER_SECOND = 1e3
@@ -358,7 +360,9 @@ def get_raw_scaling_to_uv(
     per ntrode, and all ntrodes must agree, because the converter writes one
     scaling for the whole e-series. The metadata YAML's ``raw_data_to_volts``
     is only needed for older .rec files whose header lacks it. Trodes itself
-    reads a missing value as 0.195 uV, so a different YAML value logs a warning.
+    uses about 0.195 uV then (2.2.3+ reads a missing value as 0.195; 1.8.2 and
+    1.9.1 hardcode 12780/65536 = 0.19501), so a different YAML value logs a
+    warning.
 
     Parameters
     ----------
@@ -410,8 +414,8 @@ def get_raw_scaling_to_uv(
         yaml_uv = yaml_volts * MICROVOLTS_PER_VOLT
         if not np.isclose(yaml_uv, TRODES_DEFAULT_RAW_SCALING_TO_UV):
             logging.getLogger("convert").warning(
-                f"{recfile}: the .rec header has no rawScalingToUv, which Trodes "
-                f"reads as {TRODES_DEFAULT_RAW_SCALING_TO_UV} uV; using the "
+                f"{recfile}: the .rec header has no rawScalingToUv, for which "
+                f"Trodes uses about {TRODES_DEFAULT_RAW_SCALING_TO_UV} uV; using the "
                 f"metadata raw_data_to_volts={yaml_volts} ({yaml_uv} uV) instead. "
                 "Check that this headstage's scaling really differs."
             )
