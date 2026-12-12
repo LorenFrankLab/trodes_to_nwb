@@ -16,7 +16,11 @@ from datetime import datetime
 
 from trodes_to_nwb.convert_analog import add_analog_data
 from trodes_to_nwb.convert_dios import add_dios
-from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
+from trodes_to_nwb.convert_ephys import (
+    RecFileDataChunkIterator,
+    add_raw_ephys,
+    same_start_hint,
+)
 from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_optogenetics import add_optogenetic_epochs, add_optogenetics
 from trodes_to_nwb.convert_position import add_associated_video_files, add_position
@@ -120,7 +124,9 @@ def check_file_timing(filepaths: list[str], logger: logging.Logger):
     Raises
     ------
     ValueError
-        If the timing of the files is not consistent or if files cannot be correctly parsed
+        If two or more files start at the same Trodes timestamp and system
+        time, so that they are probably copies of one recording, if the timing
+        of the files is not consistent, or if files cannot be correctly parsed.
     """
     if len(filepaths) == 0:
         return
@@ -138,6 +144,9 @@ def check_file_timing(filepaths: list[str], logger: logging.Logger):
             + "Cannot determine timing consistency."
         )
     sys_clock = sys_clock[0]  # all values are the same so just take the first one
+    same_start = same_start_hint(io_list)
+    if same_start:
+        raise ValueError("Files start at the same time:" + same_start)
     start_times = []
     end_times = []
     for i, io in enumerate(io_list):
