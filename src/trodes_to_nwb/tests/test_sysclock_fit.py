@@ -62,8 +62,8 @@ def test_sample_file_fit_passes():
 
 
 def test_unequal_jump_raises(tmp_path, sample_clocks):
-    """SysClock jumps 60 s in the middle while the counter steps by one tick, as
-    at a pause where the two clocks jump by different amounts."""
+    """SysClock jumps 60 s in the middle while the counter steps by one tick, so
+    the two clocks jump by different amounts."""
     counter, sys_clock = sample_clocks
     n_packets = len(sys_clock)
     jumped = sys_clock.copy()
@@ -182,7 +182,7 @@ def test_describe_clock_disagreement_names_the_jump(
 
 
 def test_describe_clock_disagreement_pause_split_across_packets():
-    """At a real pause (Marcus 20260727 10_s10) SysClock jumped 1.9 s after one
+    """At a real gap (Marcus 20260727 10_s10) SysClock jumped 1.9 s after one
     packet and the counter 43.4 s after the next. Both jumps count."""
     trodestime, _, _, _ = _synthetic_clocks(counter_jump_s=43.4)
     _, sys_clock_ns, _, _ = _synthetic_clocks(

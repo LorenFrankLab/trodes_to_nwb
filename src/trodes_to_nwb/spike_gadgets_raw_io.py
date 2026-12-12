@@ -42,8 +42,8 @@ SYSCLOCK_RESIDUAL_CHUNK_SIZE = 2**20
 # where SysClock and the counter part ways while ignoring single packets far off.
 SYSCLOCK_STEP_WINDOW = 16
 # A clock that advances less than this (s) between two packets is continuous
-# there. The shortest real gap in a .rec is a file-part boundary or pause, at
-# least the writer's 100 ms pull interval; one packet is 33 us at 30 kHz.
+# there; one packet is 33 us at 30 kHz. Real gaps can be shorter (dropped
+# packets), but there both clocks jump by the same amount.
 CLOCK_CONTINUOUS_MAX_STEP_S = 0.1
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
@@ -235,7 +235,7 @@ def _describe_clock_disagreement(
         )
     packet = window.start + k + SYSCLOCK_STEP_WINDOW - 1
     # The side medians place the step only to within a few packets, and at a
-    # pause the two clocks can jump in neighbouring packets, so take each
+    # gap the two clocks can jump in neighbouring packets, so take each
     # clock's net advance over the packets around it.
     first = max(packet - SYSCLOCK_STEP_WINDOW, 0)
     last = min(packet + SYSCLOCK_STEP_WINDOW + 1, len(trodestime) - 1)
@@ -254,8 +254,9 @@ def _describe_clock_disagreement(
     if counter_continuous and not sys_clock_continuous:
         return (
             f"SysClock jumps {sys_clock_jump_s:+.1f} s {where} while the Trodes "
-            "counter is continuous, as when the computer's clock is set (e.g. by "
-            "NTP); the counter's times are the ones to trust."
+            "counter is continuous, as when the computer's clock is changed (by "
+            "NTP or by hand) or the computer stalls; the counter's times are the "
+            "ones to trust."
         )
     if sys_clock_continuous and not counter_continuous:
         return (
@@ -1366,8 +1367,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
                     i_start,
                 )
                 + " Possible causes: a stretch where they run at different rates, "
-                "a jump in one clock, unequal jumps at a pause, or garbage packets "
-                "at the end of the file (#235). See issue #260."
+                "a jump in one clock, both clocks jumping by different amounts "
+                "across a gap (a Trodes pause moves both by the same amount, so "
+                "one of them misbehaved there), or garbage packets at the end of "
+                "the file (#235). See issue #260."
             )
 
     @functools.lru_cache(maxsize=1)
