@@ -997,23 +997,41 @@ class SpikeGadgetsRawIO(BaseRawIO):
         np.ndarray
             A NumPy array containing the adjusted system timestamps.
         """
-        NANOSECONDS_PER_SECOND = 1e9
         # get trodes timestamp values
         trodestime = self.get_analogsignal_timestamps(i_start, i_stop)
         # Convert
         trodestime_index = np.asarray(trodestime, dtype=np.float64)
         if not self.regressed_systime_parameters:
-            # get raw systime values
-            systime_seconds = self.get_sys_clock(i_start, i_stop)
-            # regress
-            slope, intercept, _, _, _ = linregress(trodestime_index, systime_seconds)
-            self.regressed_systime_parameters = {
-                "slope": slope,
-                "intercept": intercept,
-            }
-        else:
-            slope = self.regressed_systime_parameters["slope"]
-            intercept = self.regressed_systime_parameters["intercept"]
+            self._fit_systime_regression(
+                trodestime_index, self.get_sys_clock(i_start, i_stop)
+            )
+        return self._apply_regressed_systime(trodestime_index)
+
+    def _fit_systime_regression(
+        self, trodestime: np.ndarray, systime: np.ndarray
+    ) -> None:
+        """Fit and store the linear map from Trodes timestamps to the SysClock.
+
+        Parameters
+        ----------
+        trodestime : np.ndarray, shape (n_samples,)
+            Trodes timestamps of the samples.
+        systime : np.ndarray, shape (n_samples,)
+            SysClock values (ns) of the same samples.
+        """
+        slope, intercept, _, _, _ = linregress(
+            np.asarray(trodestime, dtype=np.float64), systime
+        )
+        self.regressed_systime_parameters = {
+            "slope": slope,
+            "intercept": intercept,
+        }
+
+    def _apply_regressed_systime(self, trodestime_index: np.ndarray) -> np.ndarray:
+        """Map Trodes timestamps to seconds with the stored SysClock regression."""
+        NANOSECONDS_PER_SECOND = 1e9
+        slope = self.regressed_systime_parameters["slope"]
+        intercept = self.regressed_systime_parameters["intercept"]
         adjusted_timestamps = intercept + slope * trodestime_index
         return (adjusted_timestamps) / NANOSECONDS_PER_SECOND
 
@@ -1039,13 +1057,49 @@ class SpikeGadgetsRawIO(BaseRawIO):
         np.ndarray
             A NumPy array containing the computed system time values.
         """
-        MILLISECONDS_PER_SECOND = 1e3
         # get values
         trodestime = self.get_analogsignal_timestamps(i_start, i_stop)
+        return self._apply_header_systime(trodestime)
+
+    def _apply_header_systime(self, trodestime: np.ndarray) -> np.ndarray:
+        """Map Trodes timestamps to seconds, anchored at the header creation time."""
+        MILLISECONDS_PER_SECOND = 1e3
         initial_time = self.get_analogsignal_timestamps(0, 1)[0]
         return (trodestime - initial_time) * (1.0 / self._sampling_rate) + int(
             self.system_time_at_creation
         ) / MILLISECONDS_PER_SECOND
+
+    def trodes_timestamps_to_systime(self, trodes_timestamps: np.ndarray) -> np.ndarray:
+        """Map arbitrary Trodes timestamps to system time with this file's mapping.
+
+        This is the mapping used for the file's own samples (and hence its ephys
+        and DIO timestamps, see `get_digitalsignal`): the SysClock regression when
+        the file records a SysClock, otherwise the header-anchored sampling-rate
+        formula. Both are linear in the Trodes timestamp, so the mapping is defined
+        for timestamps that are not sample times, including ones outside the
+        file's recorded range.
+
+        Parameters
+        ----------
+        trodes_timestamps : np.ndarray, shape (n_times,)
+            Trodes timestamps (sample counts at the file's sampling rate). May be
+            non-integer.
+
+        Returns
+        -------
+        np.ndarray, shape (n_times,)
+            System time in seconds (Unix time), as stored in the NWB file.
+        """
+        trodes_timestamps = np.asarray(trodes_timestamps, dtype=np.float64)
+        if self.sysClock_byte:
+            if not self.regressed_systime_parameters:
+                # fit the regression on the whole file, as get_digitalsignal does
+                self._fit_systime_regression(
+                    self.get_analogsignal_timestamps(0, None),
+                    self.get_sys_clock(0, None),
+                )
+            return self._apply_regressed_systime(trodes_timestamps)
+        return self._apply_header_systime(trodes_timestamps)
 
     def _interpolate_raw_memmap(
         self,
