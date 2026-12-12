@@ -1083,16 +1083,22 @@ class RecClock:
         The session's .rec readers in packet order (``rec_dci.neo_io``).
     sample_count : np.ndarray, shape (n_packets,)
         Trodes timestamp of each packet of the session, in the same order.
-    rec_dci_timestamps : np.ndarray, shape (n_packets,)
+    rec_dci_timestamps : np.ndarray, shape (n_packets,), optional
         The converter's timestamp (seconds) of each packet, used as the host
-        clock only for recordings without SysClock.
+        clock only for recordings without SysClock, and required for them.
+
+    Raises
+    ------
+    ValueError
+        If ``sample_count`` does not have one value per packet, or a .rec file
+        has no SysClock and ``rec_dci_timestamps`` is not given.
     """
 
     def __init__(
         self,
         neo_io: list,
         sample_count: np.ndarray,
-        rec_dci_timestamps: np.ndarray,
+        rec_dci_timestamps: np.ndarray | None = None,
     ):
         self.sample_count = sample_count
         self._neo_io = neo_io
@@ -1106,6 +1112,10 @@ class RecClock:
                 ".rec packets"
             )
         self.has_sys_clock = all(io.sysClock_byte for io in neo_io)
+        if not self.has_sys_clock and rec_dci_timestamps is None:
+            raise ValueError(
+                "rec_dci_timestamps is required for .rec files without SysClock"
+            )
 
     def epoch_slice(self, rec_filepaths: list[str]) -> slice:
         """Packets of an epoch's .rec files.
@@ -1847,6 +1857,10 @@ class CameraTiming(NamedTuple):
         found on the frames' arrival times or, if no frame has one
         (``"not_checked"``), on the camera clock; None if there is no pause
         or no frame. Position drops the frames before it.
+    max_abs_offset : float
+        Largest absolute de-jittered offset (seconds; see
+        :class:`PTPOffsetSummary`) over all frames; NaN if the frames were not
+        checked (no frame, or ``"not_checked"``).
     """
 
     frame_timestamps: np.ndarray
@@ -1858,6 +1872,7 @@ class CameraTiming(NamedTuple):
     fallback_seconds: float
     n_stretches: int
     first_frame_after_pause: int | None
+    max_abs_offset: float = np.nan
 
     @property
     def has_fallback(self) -> bool:
@@ -2310,6 +2325,7 @@ def _get_ptp_frame_timestamps(
         fallback_seconds=fallback_seconds,
         n_stretches=n_stretches,
         first_frame_after_pause=summary.first_frame_after_pause,
+        max_abs_offset=float(np.nanmax(np.abs(summary.offset_s))),
     )
     if runs:
         logger.warning(camera_timing_message(camera_filepath, camera_timing))
@@ -2999,27 +3015,30 @@ def get_position_timestamps(
     ]
 
     # Get position tracking information
-    try:
-        position_tracking = pd.DataFrame(
-            convert_datafile_to_pandas(read_trodes_datafile(position_tracking_filepath))
-        ).set_index("time")
-        is_repeat_timestamp = detect_repeat_timestamps(position_tracking.index)
-        position_tracking = position_tracking.iloc[~is_repeat_timestamp]
+    if position_tracking_filepath is not None:
+        try:
+            position_tracking = pd.DataFrame(
+                convert_datafile_to_pandas(
+                    read_trodes_datafile(position_tracking_filepath)
+                )
+            ).set_index("time")
+            is_repeat_timestamp = detect_repeat_timestamps(position_tracking.index)
+            position_tracking = position_tracking.iloc[~is_repeat_timestamp]
 
-        # Match the camera frames to the position tracking
-        # Number of video frames can be different from online tracking because
-        # online tracking can be started or stopped before video is stopped.
-        # Additionally, for offline tracking, frames can be skipped if the
-        # frame is labeled as bad.
-        video_timestamps = pd.merge(
-            video_timestamps,
-            position_tracking,
-            right_index=True,
-            left_index=True,
-            how="left",
-        )
-    except (FileNotFoundError, TypeError):
-        pass
+            # Match the camera frames to the position tracking
+            # Number of video frames can be different from online tracking because
+            # online tracking can be started or stopped before video is stopped.
+            # Additionally, for offline tracking, frames can be skipped if the
+            # frame is labeled as bad.
+            video_timestamps = pd.merge(
+                video_timestamps,
+                position_tracking,
+                right_index=True,
+                left_index=True,
+                how="left",
+            )
+        except (FileNotFoundError, TypeError):
+            pass
 
     if ptp_enabled:
         # position and video both use these times
