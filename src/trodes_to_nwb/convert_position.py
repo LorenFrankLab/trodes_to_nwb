@@ -3273,8 +3273,9 @@ FRAME_COUNT_PERIOD = 65535
 # `_match_frames_to_dio_pulses`).
 DIO_RESTART_GAP_S = DEFAULT_MIN_PTP_PAUSE_S
 # A frame anchoring a counter run must arrive at most this long (seconds)
-# after its pulse. Frames arrive 50-119 ms after exposure on lab data, up to
-# 0.27 s more after a delivery stall; a run anchored after the wrong gap is
+# after its pulse. Frames arrive 50-119 ms after exposure on most lab data
+# (22 ms on RS64 20260627 drinking, a behavior-only file), up to 0.27 s more
+# after a delivery stall; a run anchored after the wrong gap is
 # off by at least that gap.
 MAX_ANCHOR_LATENCY_S = 1.0
 # A run is anchored on its first frame whose arrival time minus camera clock
@@ -3686,10 +3687,11 @@ def _match_frames_to_dio_pulses(
        to the first missing pulse after ``g`` (a .rec pause drops the
        pulses during it; the camera keeps exposing), and in the run's first
        ``DIO_FIT_S`` of camera clock, are anchored this way. Arrival times
-       are not used to pair frames with pulses: the camera's latency is
-       50-119 ms on lab data, more than a frame period, and differs between
-       cameras. A later camera clock segment is anchored the same way from
-       the last matched frame before it: frame count ``c`` goes with that
+       are not used to pair frames with pulses: the camera's latency
+       (50-119 ms on most lab data, 22 ms on one behavior-only file) is often
+       more than a frame period, and differs between cameras and recordings.
+       A later camera clock segment is anchored the same way from the last
+       matched frame before it: frame count ``c`` goes with that
        frame's pulse plus ``c`` minus its count. A run whose pulses cannot
        be counted from a gap (none before it, no frame whose arrival agrees,
        a pulse missing, the anchor
