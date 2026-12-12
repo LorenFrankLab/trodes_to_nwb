@@ -27,7 +27,6 @@ from trodes_to_nwb.convert_position import (
     add_camera_timing_fallback_intervals,
     add_position,
     get_camera_timing,
-    has_camera_dio,
     raise_on_ptp_mismatch,
     report_camera_timing,
 )
@@ -481,45 +480,31 @@ def _create_nwb(
     sample_count = (
         nwb_file.processing["sample_count"].data_interfaces["sample_count"].data
     )
-    camera_timing = None
-    if ptp_enabled or not has_camera_dio(nwb_file):
-        # position and video use these frame times of each camera file; without
-        # PTP or camera DIO, no frame has a time
-        camera_timing = get_camera_timing(
-            metadata,
-            session_df,
-            RecClock(rec_dci.neo_io, sample_count, rec_dci_timestamps),
-            ptp_offset_window,
-            ptp=ptp_enabled,
-        )
-        # strict mode raises here, before any position or video is added or
-        # any video is copied
-        if ptp_enabled and on_ptp_mismatch == "raise":
-            raise_on_ptp_mismatch(camera_timing)
-    add_position(
-        nwb_file,
+    # position and video use these frame times of each camera file: with PTP
+    # the camera clock, checked against the .rec clock; without, the camera DIO
+    # pulses or, without camera DIO, none
+    camera_timing = get_camera_timing(
         metadata,
         session_df,
-        ptp_enabled=ptp_enabled,
-        rec_dci_timestamps=rec_dci_timestamps,
-        sample_count=sample_count,
-        camera_timing=camera_timing,
+        RecClock(rec_dci.neo_io, sample_count, rec_dci_timestamps),
+        ptp_offset_window,
+        ptp=ptp_enabled,
+        nwb_file=nwb_file,
     )
-    # without PTP, video timestamps are aligned with the epochs and camera DIO
-    # above, if any
+    # strict mode raises here, before any position or video is added or any
+    # video is copied
+    if ptp_enabled and on_ptp_mismatch == "raise":
+        raise_on_ptp_mismatch(camera_timing)
+    add_position(nwb_file, metadata, session_df, camera_timing=camera_timing)
     add_associated_video_files(
         nwb_file,
         metadata,
         session_df,
         video_directory,
         convert_video,
-        ptp_enabled=ptp_enabled,
-        rec_dci_timestamps=rec_dci_timestamps,
-        sample_count=sample_count,
         camera_timing=camera_timing,
     )
-    if camera_timing is not None:
-        add_camera_timing_fallback_intervals(nwb_file, camera_timing, ptp_offset_window)
+    add_camera_timing_fallback_intervals(nwb_file, camera_timing, ptp_offset_window)
     if ptp_enabled:
         report_camera_timing(camera_timing, logger)
 
