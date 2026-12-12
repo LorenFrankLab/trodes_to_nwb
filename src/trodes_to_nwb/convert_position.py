@@ -3142,8 +3142,9 @@ def get_video_timestamps_no_ptp(
     drift against it. Either way it is a smooth clock with an unknown offset
     and rate, so it is always mapped onto system time.
 
-    The frames captured during the epoch are aligned to system time exactly as
-    the non-PTP position timestamps are (:func:`get_position_timestamps`):
+    The frames that arrived during the epoch are aligned to system time
+    exactly as the non-PTP position timestamps are
+    (:func:`get_position_timestamps`):
     ``PosTimestamp`` is looked up in the rec files' own sample count -> system
     time table (never divided by the header sampling rate), then fit against
     ``HWframeCount`` and corrected for the camera-to-MCU lag. A least-squares
@@ -3176,7 +3177,7 @@ def get_video_timestamps_no_ptp(
     Raises
     ------
     ValueError
-        If no frame of the video was captured during the epoch's recording, if
+        If no frame of the video arrived during the epoch's recording, if
         fewer than ``MIN_ALIGNED_FRAMES`` frames could be aligned to system
         time, or if the camera clock does not fit the aligned frame times to
         within one frame period.
@@ -3196,11 +3197,11 @@ def get_video_timestamps_no_ptp(
     ]
     # Not a tolerance check: frames just outside the recording (e.g. the last
     # frame a few tens of ms after the last sample) get times from the camera
-    # clock below. Raise only if no frame at all was captured during the
+    # clock below. Raise only if no frame at all arrived during the
     # epoch, when the camera clock can be neither checked nor aligned.
     if not np.isin(pos_timestamps, epoch_samples).any():
         raise ValueError(
-            f"No video frame in {video_timestamps_filepath} was captured during "
+            f"No video frame in {video_timestamps_filepath} arrived during "
             f"epoch {epoch}'s recording (no PosTimestamp matches the epoch's "
             "sample counts); cannot place the video in time."
         )
