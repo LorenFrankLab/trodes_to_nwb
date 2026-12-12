@@ -202,9 +202,9 @@ def test_add_statescript_events_after_recording_end_are_extrapolated():
 
 
 def test_add_statescript_extrapolates_far_outside_the_recording(tmp_path):
-    """StateScript often runs for minutes before record is pressed: events far
-    before (and after) the recorded range use the file's linear mapping, as long
-    as some event lies inside the range."""
+    """Events far before (and after) the recorded range, as in a log written in
+    standalone mode, use the file's linear mapping, as long as some event lies
+    inside the range."""
     trodes_ts, sample_nwb_times = _sample_times(SAMPLE_REC)
     inside = np.flatnonzero(trodes_ts % SAMPLES_PER_MS == 0)[100]
     inside_ms = trodes_ts[inside] // SAMPLES_PER_MS

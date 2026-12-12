@@ -71,7 +71,9 @@ Log Line Formats:
     ``dropped_fragment`` : The first line after the comments and controller
         messages at the top of the log, if it is only integers separated by
         spaces and matches no format: a record whose timestamp was cut off when
-        logging began (e.g. `` 0 8``). Dropped with a warning.
+        logging began (e.g. `` 0 8``). Dropped with a warning. A Pause and
+        resume can also cut or join a line mid-file; such a line is not
+        dropped and raises as ``unknown``.
 
     ``unknown`` : Any other line, e.g. one whose first field is not a
         non-negative integer timestamp (``12.5 UP 2``, ``garbage``), a timestamp
@@ -154,6 +156,8 @@ _CONTROLLER_MESSAGE_RE = re.compile(
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
 # A record whose timestamp was cut off: only integers separated by spaces
 # (` 0 8`, `0`), as the first line of a log that started logging mid-record.
+# A Pause and resume can also cut or join a line mid-file; only the first
+# record is matched against this.
 _CUT_OFF_RECORD_RE = re.compile(r"[0-9]+( +[0-9]+)*")
 # Line terminators. Only these split lines (str.splitlines would also split at
 # form feeds and other control characters inside garbage).
@@ -849,10 +853,11 @@ def _statescript_times_to_nwb(
 
     When an epoch is split across several .rec files, each log time is mapped
     with the file whose recorded sample-count range contains it. A log time
-    outside every file's range (StateScript keeps running before and after a
-    recording) is mapped with the nearest file: the clock is continuous and the
-    mapping is linear in the sample count, so it extends beyond the samples, at
-    any distance: StateScript often runs for minutes before record is pressed.
+    outside every file's range is mapped with the nearest file: the clock is
+    continuous and the mapping is linear in the sample count, so it extends
+    beyond the samples, at any distance. In Trodes-linked mode StateScript logs
+    only while Trodes records, so such times come from a log written in
+    standalone mode or a log paired with another .rec file.
     At least one event must lie inside the epoch's recorded range, otherwise the
     log does not belong to this recording (or uses another clock origin).
 
