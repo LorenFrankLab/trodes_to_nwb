@@ -439,3 +439,41 @@ def test_ecu_dio_unresolvable_shared_bit_keeps_header(
     channel_25 = rename.get("ECU_Dout25", "ECU_Dout25")
     _assert_same_signal(io, channel_25, "ECU_Din2", STATES_Q)  # Dout17's bit
     assert _ecu_warnings(caplog) == [f"{path}: {warning}"]
+
+
+def test_add_dios_describes_corrected_channel(ecu_dio_source, tmp_path):
+    """The NWB series of a corrected channel holds its true bit and says so."""
+    header, packets, ecu_offset = ecu_dio_source
+    path = _write_ecu_dio_rec(
+        tmp_path / "layout_a.rec",
+        header,
+        packets,
+        ecu_offset,
+        {(0, 0): PATTERN_P, (0, 1): PATTERN_Q, (7, 0): PATTERN_P, (6, 0): PATTERN_Q},
+    )
+    metadata, _ = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml", []
+    )
+    metadata["behavioral_events"] = [
+        {"description": channel, "name": channel.lower()}
+        for channel in ("Din1", "Din2", "Dout17", "Dout25")
+    ]
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+
+    add_dios(nwbfile, [path], metadata)
+
+    events = nwbfile.processing["behavior"]["behavioral_events"]
+    assert events["dout25"].description == (
+        "ECU_Dout25, input=0 (digital output); the .rec header maps it to "
+        "ECU_Dout17's bit (startByte 6, bit 0), so it was read from its "
+        "hardware bit (startByte 7, bit 0) (#282)"
+    )
+    assert events["dout17"].description == "ECU_Dout17, input=0 (digital output)"
+    for channel, reference in (("dout25", "din1"), ("dout17", "din2")):
+        np.testing.assert_array_equal(
+            events[channel].data[:], events[reference].data[:]
+        )
+        np.testing.assert_array_equal(
+            events[channel].timestamps[:], events[reference].timestamps[:]
+        )
+    assert not np.array_equal(events["dout25"].data[:], events["dout17"].data[:])
