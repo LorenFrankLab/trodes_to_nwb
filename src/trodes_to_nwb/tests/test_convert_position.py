@@ -1,10 +1,12 @@
 import os
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 from pynwb import NWBHDF5IO
 from pynwb.behavior import Position
+from pynwb.testing.mock.file import mock_NWBFile
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import (
@@ -16,7 +18,11 @@ from trodes_to_nwb.convert_position import (
     estimate_camera_time_from_mcu_time,
     estimate_camera_to_mcu_lag,
     find_acquisition_timing_pause,
+    find_camera_hw_sync,
     find_large_frame_jumps,
+    find_position_tracking_files,
+    find_video_file,
+    get_position_timestamps,
     get_framerate,
     parse_dtype,
     read_trodes_datafile,
@@ -357,3 +363,328 @@ def test_add_position_non_ptp():
                         validated = True
                         break
             assert validated, f"Could not find matching series for {series}"
+
+
+def _session_df(root, names):
+    for name in names:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    return get_file_info(root)
+
+
+def test_find_video_file_matches_exact_name(tmp_path):
+    session_df = _session_df(
+        tmp_path, ["20250618_rat_01_r1.1.h264", "20250618_rat_01_r1.10.h264"]
+    )
+    assert find_video_file(session_df, "20250618_rat_01_r1.1.h264") == str(
+        tmp_path / "20250618_rat_01_r1.1.h264"
+    )
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["20250618_rat_01_r1.10.h264"],  # name is a prefix of another camera
+        ["20250618_rat_01_r1.1_old/20250618_rat_02_r1.1.h264"],  # in a dir name
+    ],
+    ids=["other_camera", "directory_name"],
+)
+def test_find_video_file_does_not_match_substrings(tmp_path, names):
+    session_df = _session_df(tmp_path, names)
+    with pytest.raises(FileNotFoundError, match="associated_video_files"):
+        find_video_file(session_df, "20250618_rat_01_r1.1.h264")
+
+
+def test_find_video_file_falls_back_to_other_video_extension(tmp_path):
+    session_df = _session_df(tmp_path, ["20250618_rat_01_r1.1.mp4"])
+    assert find_video_file(session_df, "20250618_rat_01_r1.1.h264") == str(
+        tmp_path / "20250618_rat_01_r1.1.mp4"
+    )
+
+
+def test_find_video_file_prefers_exact_name_over_other_extension(tmp_path):
+    session_df = _session_df(
+        tmp_path, ["20250618_rat_01_r1.1.mp4", "20250618_rat_01_r1.1.h264"]
+    )
+    assert find_video_file(session_df, "20250618_rat_01_r1.1.h264") == str(
+        tmp_path / "20250618_rat_01_r1.1.h264"
+    )
+
+
+def test_find_video_file_raises_on_multiple_matches(tmp_path):
+    session_df = _session_df(
+        tmp_path, ["20250618_rat_01_r1.1.h264", "copy/20250618_rat_01_r1.1.h264"]
+    )
+    with pytest.raises(ValueError, match="copy"):
+        find_video_file(session_df, "20250618_rat_01_r1.1.h264")
+
+
+def test_find_camera_hw_sync_matches_camera(tmp_path):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1.2.h264",
+            "20250618_rat_01_r1.1.videoTimeStamps.cameraHWSync",
+            "20250618_rat_01_r1.2.videoTimeStamps.cameraHWSync",
+            "20250618_rat_02_r1.2.videoTimeStamps.cameraHWSync",
+        ],
+    )
+    video = str(tmp_path / "20250618_rat_01_r1.2.h264")
+    assert find_camera_hw_sync(session_df, video) == str(
+        tmp_path / "20250618_rat_01_r1.2.videoTimeStamps.cameraHWSync"
+    )
+
+
+def test_find_camera_hw_sync_matches_tag_of_split_epoch(tmp_path):
+    # one epoch recorded in two parts, each with its own video and sync file
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1a.1.h264",
+            "20250618_rat_01_r1b.1.h264",
+            "20250618_rat_01_r1a.1.videoPositionTracking",
+            "20250618_rat_01_r1a.1.videoTimeStamps.cameraHWSync",
+            "20250618_rat_01_r1b.1.videoTimeStamps.cameraHWSync",
+        ],
+    )
+    for name, tag in [
+        ("20250618_rat_01_r1a.1.h264", "r1a"),
+        ("20250618_rat_01_r1b.1.h264", "r1b"),
+        ("20250618_rat_01_r1a.1.videoPositionTracking", "r1a"),
+    ]:
+        assert find_camera_hw_sync(session_df, str(tmp_path / name)) == str(
+            tmp_path / f"20250618_rat_01_{tag}.1.videoTimeStamps.cameraHWSync"
+        )
+
+
+def test_find_camera_hw_sync_ignores_other_tag_copy(tmp_path):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1.1.h264",
+            "20250618_rat_01_r1.1.videoTimeStamps.cameraHWSync",
+            "old/20250618_rat_01_r1b.1.videoTimeStamps.cameraHWSync",
+        ],
+    )
+    video = str(tmp_path / "20250618_rat_01_r1.1.h264")
+    assert find_camera_hw_sync(session_df, video) == str(
+        tmp_path / "20250618_rat_01_r1.1.videoTimeStamps.cameraHWSync"
+    )
+
+
+def test_find_camera_hw_sync_raises_on_same_tag_copy(tmp_path):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1.1.h264",
+            "20250618_rat_01_r1.1.videoTimeStamps.cameraHWSync",
+            "old/20250618_rat_01_r1.1.videoTimeStamps.cameraHWSync",
+        ],
+    )
+    with pytest.raises(ValueError, match="old"):
+        find_camera_hw_sync(session_df, str(tmp_path / "20250618_rat_01_r1.1.h264"))
+
+
+def test_find_camera_hw_sync_raises_when_missing(tmp_path):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1.2.h264",
+            "20250618_rat_01_r1.1.videoTimeStamps.cameraHWSync",
+            "20250618_rat_01_r1b.2.videoTimeStamps.cameraHWSync",
+        ],
+    )
+    # the message lists the epoch's files
+    with pytest.raises(FileNotFoundError, match=r"r1b\.2\.videoTimeStamps"):
+        find_camera_hw_sync(session_df, str(tmp_path / "20250618_rat_01_r1.2.h264"))
+
+
+def test_add_position_raises_when_tracking_has_no_camera_hw_sync(tmp_path):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1.1.videoPositionTracking",
+            "20250618_rat_01_r1.2.videoTimeStamps.cameraHWSync",
+        ],
+    )
+    metadata = {"cameras": [], "tasks": [{"camera_id": 0, "task_epochs": [1]}]}
+    with pytest.raises(FileNotFoundError, match="r1.1.videoPositionTracking"):
+        add_position(mock_NWBFile(), metadata, session_df)
+
+
+@pytest.mark.parametrize("with_rec", [False, True])
+def test_find_position_tracking_files_raises_on_stray_tag_copy(tmp_path, with_rec):
+    names = [
+        "20250618_rat_01_r1.1.videoPositionTracking",
+        "old/20250618_rat_01_r1b.1.videoPositionTracking",
+    ]
+    if with_rec:
+        names.append("20250618_rat_01_r1.rec")
+    session_df = _session_df(tmp_path, names)
+    with pytest.raises(ValueError, match=r"(?s)stray copies:.*old/20250618_rat_01_r1b"):
+        find_position_tracking_files(session_df, epoch=1)
+
+
+def test_find_position_tracking_files_of_split_epoch(tmp_path):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1b.rec",
+            "20250618_rat_01_r1a.rec",
+            "20250618_rat_01_r1b.1.videoPositionTracking",
+            "20250618_rat_01_r1a.1.videoPositionTracking",
+            "20250618_rat_01_r1a.2.videoPositionTracking",
+        ],
+    )
+    assert find_position_tracking_files(session_df, epoch=1) == [
+        str(tmp_path / "20250618_rat_01_r1a.1.videoPositionTracking"),
+        str(tmp_path / "20250618_rat_01_r1b.1.videoPositionTracking"),
+    ]
+
+
+def test_find_position_tracking_files_raises_on_same_tag_copy_of_split_epoch(
+    tmp_path,
+):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1a.rec",
+            "20250618_rat_01_r1b.rec",
+            "20250618_rat_01_r1a.1.videoPositionTracking",
+            "20250618_rat_01_r1b.1.videoPositionTracking",
+            "old/20250618_rat_01_r1b.1.videoPositionTracking",
+        ],
+    )
+    with pytest.raises(ValueError, match="old/20250618_rat_01_r1b"):
+        find_position_tracking_files(session_df, epoch=1)
+
+
+def _copy_with_offset(source, destination, field, offset):
+    """Copy a Trodes binary file, adding `offset` to one field of its data."""
+    content = source.read_bytes()
+    end = content.index(b"<End settings>") + len(b"<End settings>\n")
+    records = read_trodes_datafile(source)["data"].copy()
+    records[field] += np.array(offset, dtype=records.dtype[field].base)
+    destination.write_bytes(content[:end] + records.tobytes())
+
+
+SPLIT_EPOCH_METADATA = {
+    "cameras": [{"id": 0, "meters_per_pixel": 0.001}],
+    "tasks": [{"camera_id": [0], "task_epochs": [1]}],
+}
+
+
+SPLIT_EPOCH_SOURCE = "20230622_sample_01_a1.1"
+HW_SYNC = ".videoTimeStamps.cameraHWSync"
+
+
+def _write_split_epoch(tmp_path, later_tag, shift_ns):
+    """Write epoch 1 as parts r1a and r1b, copies of a sample epoch's files.
+
+    The `later_tag` part has its cameraHWSync times shifted by `shift_ns` and
+    xloc + 1, to check that data stays with its times.
+    """
+    source = data_path / SPLIT_EPOCH_SOURCE
+    for tag in ["r1a", "r1b"]:
+        later = tag == later_tag
+        stem = tmp_path / f"20230622_sample_01_{tag}"
+        stem.with_suffix(".rec").touch()
+        _copy_with_offset(
+            Path(f"{source}.videoPositionTracking"),
+            Path(f"{stem}.1.videoPositionTracking"),
+            "xloc",
+            int(later),
+        )
+        _copy_with_offset(
+            Path(f"{source}{HW_SYNC}"),
+            Path(f"{stem}.1{HW_SYNC}"),
+            "HWTimestamp",
+            shift_ns * later,
+        )
+
+
+@pytest.mark.parametrize("later_tag", ["r1b", "r1a"])
+def test_add_position_concatenates_split_epoch(tmp_path, later_tag):
+    # the parts are concatenated in time order whatever their tags
+    shift_ns = 20 * 10**9
+    _write_split_epoch(tmp_path, later_tag, shift_ns)
+    nwbfile = mock_NWBFile()
+
+    add_position(nwbfile, SPLIT_EPOCH_METADATA, get_file_info(tmp_path))
+
+    source = data_path / SPLIT_EPOCH_SOURCE
+    part = get_position_timestamps(
+        f"{source}{HW_SYNC}", f"{source}.videoPositionTracking"
+    )
+    expected_time = np.concatenate([part.index, part.index + shift_ns / 1e9])
+    series = nwbfile.processing["behavior"]["position"]["led_0_series_1"]
+    assert np.all(np.diff(series.timestamps) > 0)
+    np.testing.assert_allclose(series.timestamps, expected_time, rtol=0, atol=1e-6)
+    xy = np.asarray(part[["xloc", "yloc"]])
+    np.testing.assert_array_equal(series.data, np.concatenate([xy, xy + [1, 0]]))
+    frame_index = nwbfile.processing["position_frame_index"]["series_1"]
+    # frame index within each part's own video
+    np.testing.assert_array_equal(
+        frame_index.data, np.concatenate([part.video_frame_ind] * 2)
+    )
+    labels = nwbfile.processing["non_repeat_timestamp_labels"]["series_1"].data
+    n_labels = part.non_repeat_timestamp_labels.max()
+    np.testing.assert_array_equal(
+        labels,
+        np.concatenate(
+            [
+                part.non_repeat_timestamp_labels,
+                part.non_repeat_timestamp_labels + n_labels,
+            ]
+        ),
+    )
+
+
+def test_add_position_raises_on_overlapping_parts(tmp_path):
+    _write_split_epoch(tmp_path, "r1b", shift_ns=0)
+    with pytest.raises(ValueError, match="overlap"):
+        add_position(mock_NWBFile(), SPLIT_EPOCH_METADATA, get_file_info(tmp_path))
+
+
+def test_add_position_raises_on_split_epoch_without_ptp(tmp_path):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1a.rec",
+            "20250618_rat_01_r1b.rec",
+            "20250618_rat_01_r1a.1.videoPositionTracking",
+            "20250618_rat_01_r1b.1.videoPositionTracking",
+        ],
+    )
+    nwbfile = mock_NWBFile()
+    nwbfile.add_epoch(0.0, 10.0, "01_r1a")
+    with pytest.raises(NotImplementedError, match="r1b.1.videoPositionTracking"):
+        add_position(nwbfile, SPLIT_EPOCH_METADATA, session_df, ptp_enabled=False)
+
+
+def test_find_position_tracking_files_uses_first_camera(tmp_path):
+    session_df = _session_df(
+        tmp_path,
+        [
+            "20250618_rat_01_r1.2.videoPositionTracking",
+            "20250618_rat_01_r1.1.videoPositionTracking",
+        ],
+    )
+    # reversed so the choice does not depend on get_file_info's sort order
+    session_df = session_df.iloc[::-1]
+    assert find_position_tracking_files(session_df, epoch=1) == [
+        str(tmp_path / "20250618_rat_01_r1.1.videoPositionTracking")
+    ]
+    assert find_position_tracking_files(session_df, epoch=2) == []
+
+
+def test_find_video_file_ignores_links_to_the_same_file(tmp_path):
+    # e.g. a DeepLabCut project folder of symlinks to the raw videos
+    video = tmp_path / "20250618_rat_01_r1.1.h264"
+    link = tmp_path / "dlc" / "videos" / video.name
+    link.parent.mkdir(parents=True)
+    video.touch()
+    link.symlink_to(video)
+
+    assert find_video_file(get_file_info(tmp_path), video.name) == str(video)
