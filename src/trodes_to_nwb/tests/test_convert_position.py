@@ -1451,7 +1451,7 @@ def test_ptp_missing_camera_timing_raises(ptp_session, tmp_path):
 
 
 def test_ptp_frozen_pos_timestamp_keeps_ptp_time(ptp_session, tmp_path):
-    """Frames that arrived while the .rec clock was paused (mid-file) or
+    """Frames that arrived while the stream was stalled (mid-file) or
     stopped (at the end), camera on PTP time, are not compared and keep their
     HWTimestamp: across a camera clock gap of 2 s with the frame count
     advancing to match, and after a frame counter restart where the camera
@@ -1479,7 +1479,7 @@ def test_ptp_frozen_pos_timestamp_keeps_ptp_time(ptp_session, tmp_path):
 
 
 def test_ptp_frozen_pos_timestamp_in_fallback(ptp_session, tmp_path):
-    """Frames that arrived while the .rec clock was paused, inside a 1970
+    """Frames that arrived while the stream was stalled, inside a 1970
     stretch, are timed on the stretch's line, close to their true time."""
     session_df, metadata, _ = ptp_session
     nwbfile, rec_clock = _ptp_nwbfile(ptp_session)
@@ -1544,8 +1544,8 @@ def test_ptp_camera_clock_jump_in_fallback(ptp_session, tmp_path):
 def test_ptp_frozen_pos_timestamp_camera_jump_in_1970_untimed(
     ptp_session, tmp_path, caplog
 ):
-    """A camera clock jump at a frame that arrived while the .rec clock was
-    paused, inside a 1970 stretch, with no compared frame after it before the
+    """A camera clock jump at a frame that arrived while the stream was
+    stalled, inside a 1970 stretch, with no compared frame after it before the
     clock locks to PTP time: that camera clock segment has no arrival time
     and is in 1970, so its frames get no times. The rest of the camera is
     timed as usual (the rest of the 1970 stretch within 2 ms of the truth);
@@ -2405,7 +2405,7 @@ def test_ptp_late_lock_with_delivery_stalls_converts():
         pytest.param(
             _late_block_after_pause, _true_counter, 50, id="late_block_after_pause"
         ),
-        # real case: 20260914_James epoch 6, a 40 s .rec pause with one frame
+        # real case: 20260914_James epoch 6, a 40 s .rec gap with one frame
         # 8.47 s off on the per-frame check
         pytest.param(
             _no_packets_for_40_s, _counter_held_for_10_s, 40, id="counter_held"
@@ -2413,13 +2413,14 @@ def test_ptp_late_lock_with_delivery_stalls_converts():
     ],
 )
 def test_ptp_pos_timestamp_in_rec_pause_not_compared(packet_clock, counter, pause_s):
-    """The .rec file has no packets for 40-50 s (recording paused) while the
-    camera runs on. A frame whose PosTimestamp falls in the pause has its
-    arrival time interpolated across the pause, which is not a measurement:
-    here either the packets of the first 0.3 s after the pause reach the
-    computer in one late block (interpolated arrivals up to 0.3 s late), or
-    the Trodes counter stops for part of the pause (interpolated arrivals up
-    to 10 s early; frames during the stop repeat one PosTimestamp). These
+    """The .rec file has no packets for 40-50 s (a stall; a Trodes Pause
+    would stop the camera file too) while the camera runs on. A frame whose
+    PosTimestamp falls in the gap has its arrival time interpolated across
+    the gap, which is not a measurement: here either the packets of the
+    first 0.3 s after the gap reach the computer in one late block
+    (interpolated arrivals up to 0.3 s late), or the Trodes counter stops
+    for part of the gap (interpolated arrivals up to 10 s early; frames
+    during the stop repeat one PosTimestamp). These
     frames are not compared, the camera clock is one segment on PTP time,
     and no frame falls back."""
     n_frames = 3 * 60 * 30
@@ -2446,12 +2447,12 @@ def test_ptp_pos_timestamp_in_rec_pause_not_compared(packet_clock, counter, paus
 
 
 def test_ptp_pos_timestamp_in_rec_pause_at_counter_wrap_not_compared():
-    """A 40 s .rec pause during which the Trodes counter stops for 10 s and
+    """A 40 s .rec gap during which the Trodes counter stops for 10 s and
     then wraps (real case: 20231008_SC1002_12_h1, whose counter drops from
-    4,002,114,765 to 766,450 across a pause; one frame per camera 0.38-0.46 s
+    4,002,114,765 to 766,450 across a gap; one frame per camera 0.38-0.46 s
     off on the per-frame check). Frames whose PosTimestamp is after the last
     packet before the wrap, or before the first packet after it, lie between
-    those two packets, 40 s apart: they are in the pause and not compared,
+    those two packets, 40 s apart: they are in the gap and not compared,
     rather than extrapolated from one side. No frame falls back."""
     n_frames = 3 * 60 * 30
     pause_start, pause_s = T0 + 60, 40

@@ -52,7 +52,7 @@ CAMERA_TIMING_FALLBACK_TABLE = "camera_timing_fallback"
 # Why: the camera clock is not on PTP time ("clock_1970", "clock_offset"), or
 # it cannot be checked because the frames have no .rec arrival time: they
 # arrived outside the .rec recording (its epoch has no .rec file, or the .rec
-# was paused or stopped; "outside_rec") or the .rec counter restarts within
+# was stopped; "outside_rec") or the .rec counter restarts within
 # a .rec file ("counter_restart"); or, without PTP, the frame is not timed by
 # its own camera DIO pulse ("no_camera_dio", "no_dio_pulse",
 # "dio_pulse_off_line")
@@ -360,7 +360,7 @@ def _first_frame_after_timing_pause(
 
     The pause is looked for (:func:`_first_frame_after_pause`) among the
     frames whose ``PosTimestamp`` differs from the previous frame's: a
-    repeated ``PosTimestamp`` (the .rec clock was paused or stopped) gives no
+    repeated ``PosTimestamp`` (the stream stopped or stalled) gives no
     new arrival time.
 
     Parameters
@@ -544,7 +544,7 @@ def find_camera_dio_channel(nwb_file: NWBFile) -> np.ndarray:
 def _unwrap_frame_count(frame_count: np.ndarray) -> np.ndarray:
     """Unwrap a camera's frame counter.
 
-    On AVT cameras the counter wraps from 65535 to 1.
+    On PvAPI cameras the counter wraps from 65535 to 1.
 
     Parameters
     ----------
@@ -677,11 +677,11 @@ class PTPOffsetSummary(NamedTuple):
     is_comparable : np.ndarray of bool, shape (n_frames,)
         False where ``rec_time`` does not give the frame's arrival time: its
         ``PosTimestamp`` equals the previous or the next frame's (Trodes'
-        counter froze, .rec paused or stopped, while the camera kept running;
-        the first frame of such a run may already be stale), or it has no
-        packet of its own and the packets around it are more than
+        counter froze: the stream stopped or stalled while the camera kept
+        running; the first frame of such a run may already be stale), or it
+        has no packet of its own and the packets around it are more than
         ``MAX_INTERPOLATION_GAP_S`` apart (it is inside a gap of the .rec
-        file, e.g. a pause).
+        file, e.g. a stall).
     segment : np.ndarray of int, shape (n_frames,)
         Camera clock segment of each frame, numbered from 0 in frame order
         (see :func:`_camera_clock_segments`). Within a segment the camera
@@ -1153,8 +1153,8 @@ def compute_ptp_offsets(
     or after the last packet, the nearest packet's SysClock plus the tick
     difference times the epoch's SysClock seconds per tick. Only the epoch's
     packets are searched, without copying them, and SysClock is read only at
-    the packets used. Frames that arrived while the .rec clock was paused or
-    stopped, or inside a gap of the .rec file, are not comparable; see
+    the packets used. Frames that arrived while the stream was stopped or
+    stalled, or inside a gap of the .rec file, are not comparable; see
     ``PTPOffsetSummary.is_comparable``.
 
     Whether the camera clock is on PTP time can only change where the clock
@@ -1278,8 +1278,8 @@ def _camera_clock_segments(
       stepped.
 
     The frame period is the median camera clock step over steps of one
-    frame. A segment with no comparable frame (all arrived while the .rec
-    clock was paused or stopped, or inside a .rec gap) cannot be checked on
+    frame. A segment with no comparable frame (all arrived while the stream
+    was stopped or stalled, or inside a .rec gap) cannot be checked on
     its own. It is joined to the segment before it, or else after it, if
     the camera clock advances by one frame period (within half a period)
     between them without crossing 1970: only the frame counter restarted,
@@ -1885,7 +1885,7 @@ def _get_ptp_frame_timestamps(
     Frames are classified by their de-jittered offset, the camera clock minus
     their camera clock segment's line through its arrival times (see
     :func:`compute_ptp_offsets`), so frames delivered late to the recording
-    computer, or whose ``PosTimestamp`` falls in a .rec pause, are not off
+    computer, or whose ``PosTimestamp`` falls in a .rec gap, are not off
     PTP time.
 
     - Frames on PTP time keep their ``HWTimestamp``.
@@ -2248,12 +2248,12 @@ def add_camera_timing_fallback_intervals(
             "camera clock, so that frames arriving late do not pull it. "
             "Arrival times are the host clock (the .rec file's raw SysClock), "
             "the same clock as PTP camera time; frames whose arrival time is "
-            "unknown (they arrived while the .rec clock was paused or stopped, "
+            "unknown (they arrived while the stream was stopped or stalled, "
             "or inside a gap of the .rec file) are not used for the fit. A "
             "frame's camera clock is on PTP time if it is after 1970 and its "
             "camera clock time minus its segment's line is within "
             f"[{offset_window[0]}, {offset_window[1]}] s, so frames delivered "
-            "late or in a .rec pause are not timed from the .rec clock. Frames "
+            "late or in a .rec gap are not timed from the .rec clock. Frames "
             "that are not are timed on their segment's line. One row per run "
             "of consecutive such frames within one segment of one camera file, "
             "split where the camera made no frames for more than "
@@ -2308,7 +2308,7 @@ def add_camera_timing_fallback_intervals(
             "'clock_offset' = camera clock outside the window in the table "
             "description; 'outside_rec' = no .rec arrival time to check the "
             "camera clock against: the frames arrived while the .rec was not "
-            "recording (paused, stopped, or no .rec file for the epoch); "
+            "recording (stopped, or no .rec file for the epoch); "
             "'counter_restart' = the .rec counter restarts within a .rec file, "
             "so frames cannot be matched to packets; 'no_camera_dio' = "
             "recording without PTP and without a camera DIO channel ('camera "
