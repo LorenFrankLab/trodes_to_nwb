@@ -1,3 +1,5 @@
+import re
+
 import numpy as np
 import pytest
 
@@ -381,8 +383,8 @@ def test_produce_ephys_channel_ids():
     Test the static method _produce_ephys_channel_ids for various configurations.
 
     Verifies that Intan channels are de-interleaved by 32-channel cards as
-    Trodes' convertHWchan does, that other devices use hwChan order, and the
-    edge and error cases.
+    Trodes' convertHWchan does, that other devices raise, and the edge and
+    error cases.
     """
     # Intan: 128 channels (4 cards), 64 channels (2 cards), 32 channels (1 card)
     for n_total in (128, 64, 32):
@@ -417,12 +419,8 @@ def test_produce_ephys_channel_ids():
     assert result_5 == full_expected_5
 
     # Non-Intan device: packet position is the hwChan itself
-    assert SpikeGadgetsRawIO._produce_ephys_channel_ids(
-        128, 128, device="neuropixels1"
-    ) == list(range(128))
-    assert SpikeGadgetsRawIO._produce_ephys_channel_ids(
-        64, 3, hw_channels_recorded=["5", "1", "40"], device="neuropixels1"
-    ) == [1, 5, 40]
+    with pytest.raises(ValueError, match='device "neuropixels1" is not supported'):
+        SpikeGadgetsRawIO._produce_ephys_channel_ids(128, 128, device="neuropixels1")
 
     # --- Edge Cases ---
     assert SpikeGadgetsRawIO._produce_ephys_channel_ids(0, 0) == []
@@ -509,20 +507,20 @@ def test_channel_order_ignores_chan_per_chip(
 
 
 def test_channel_order_non_intan_device(channel_order_source, tmp_path):
-    """A non-Intan device stores hwChan h at packet position h."""
-    header, packets, original = channel_order_source
-    io = _write_rec(
-        tmp_path / "neuropixels.rec",
-        header.replace(
-            '<SpikeConfiguration device="intan"',
-            '<SpikeConfiguration device="neuropixels1"',
-        ),
-        packets,
-    )
-    ids, data = _ephys(io)
-    assert ids == [str(x) for x in range(128)]
-    # Same bytes, so the column at each packet position is unchanged.
-    np.testing.assert_array_equal(data, _ephys(original)[1])
+    """A non-Intan ephys device raises naming the file."""
+    header, packets, _ = channel_order_source
+    path = tmp_path / "neuropixels.rec"
+    with pytest.raises(
+        ValueError, match=re.escape(f'{path}: ephys device "neuropixels1"')
+    ):
+        _write_rec(
+            path,
+            header.replace(
+                '<SpikeConfiguration device="intan"',
+                '<SpikeConfiguration device="neuropixels1"',
+            ),
+            packets,
+        )
 
 
 def test_channel_order_rejects_non_multiple_of_32(channel_order_source, tmp_path):

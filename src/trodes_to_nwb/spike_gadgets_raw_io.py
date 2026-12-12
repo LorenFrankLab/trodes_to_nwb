@@ -91,14 +91,15 @@ class SpikeGadgetsRawIO(BaseRawIO):
         attribute is not used here. For 128 channels (4 cards) the channel IDs
         are: 0, 32, 64, 96, 1, 33, 65, 97, ..., 127.
 
-        Trodes 2.5.1 and later apply this conversion only when the
-        SpikeConfiguration ``device`` is ``"intan"`` (configuration.cpp:2938 at
-        295ecadb); for any other device the packet position is the hwChan
-        itself. (Builds before 2.5.1 skip it only for ``"neuropixels1"``, and
-        1.x builds always apply it.) Trodes refuses to load a file whose
-        ``numChannels`` is not a multiple of 32
-        (``HardwareConfiguration::loadFromXML``, configuration.cpp:808 at
-        295ecadb).
+        Other devices raise: Trodes' rule for them changed between versions
+        (2.5.1 and later apply the conversion only when the SpikeConfiguration
+        ``device`` is ``"intan"``, configuration.cpp:2938 at 295ecadb, and use
+        the hwChan as the packet position otherwise; builds before 2.5.1 skip
+        it only for ``"neuropixels1"``; 1.x builds always apply it), and no
+        lab recording on another device converts today (see issue #236).
+        Trodes refuses to load a file whose ``numChannels`` is not a multiple
+        of 32 (``HardwareConfiguration::loadFromXML``, configuration.cpp:808
+        at 295ecadb).
 
         Parameters
         ----------
@@ -125,8 +126,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
         Raises
         ------
         ValueError
-            If `device` is ``"intan"`` and `n_total_channels` is not a multiple
-            of 32, or if `hw_channels_recorded` is missing or has the wrong
+            If `device` is not ``"intan"``, if `n_total_channels` is not a
+            multiple of 32, or if `hw_channels_recorded` is missing or has the wrong
             length when not all channels are recorded.
 
         See Also
@@ -137,20 +138,22 @@ class SpikeGadgetsRawIO(BaseRawIO):
         if n_total_channels == 0:
             return []  # Handle edge case of zero channels
 
-        if device == "intan":
-            if n_total_channels % CHANNELS_PER_CARD != 0:
-                raise ValueError(
-                    f"numChannels ({n_total_channels}) must be a multiple of "
-                    f"{CHANNELS_PER_CARD} for an Intan device"
-                )
-            n_cards = n_total_channels // CHANNELS_PER_CARD
-            channel_names = [
-                k + i * CHANNELS_PER_CARD
-                for k in range(CHANNELS_PER_CARD)
-                for i in range(n_cards)
-            ]
-        else:
-            channel_names = list(range(n_total_channels))
+        if device != "intan":
+            raise ValueError(
+                f'ephys device "{device}" is not supported: only Intan headstages '
+                "are (see issue #236)"
+            )
+        if n_total_channels % CHANNELS_PER_CARD != 0:
+            raise ValueError(
+                f"numChannels ({n_total_channels}) must be a multiple of "
+                f"{CHANNELS_PER_CARD} for an Intan device"
+            )
+        n_cards = n_total_channels // CHANNELS_PER_CARD
+        channel_names = [
+            k + i * CHANNELS_PER_CARD
+            for k in range(CHANNELS_PER_CARD)
+            for i in range(n_cards)
+        ]
 
         if n_total_channels == n_channels_recorded:
             # case where all channels are recorded, no censoring required
