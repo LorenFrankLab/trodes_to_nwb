@@ -86,8 +86,8 @@ def test_read_trodes_datafile_correct_settings(tmp_path):
 
 
 def test_read_trodes_datafile_empty_and_colon_values(tmp_path):
-    """Trodes writes "Camera_name: %1", which has no value when the camera has
-    no name, and a path value may itself contain ": "."""
+    """Trodes 2.4.2 and later write "Camera_name: %1", which has no value when
+    the camera has no name, and a path value may itself contain ": "."""
     filename = tmp_path / "camera.cameraHWSync"
     content = (
         "<Start settings>\n"
