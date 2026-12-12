@@ -75,7 +75,15 @@ class SensorConfig:
 # ``conversion`` maps the raw int16 counts to the SI unit. The SpikeGadgets sensor
 # sensitivities are 0.000061 g/LSB = 1/16384 (accelerometer, +/-2 g full scale) and
 # 0.061 deg/s/LSB = 2000/32768 (gyroscope, +/-2000 deg/s full scale); these are
-# converted to m/s^2 and rad/s with the constants below.
+# converted to m/s^2 and rad/s with the constants below. The accelerometer scale
+# (about 2/32767 g per count) is confirmed on lab data at headstage firmware 2.3
+# and 4.5: at rest |a| is about 16,400 counts, about 1 g. Trodes' display uses
+# 2/511 g per count for firmware < 3.0, which the firmware-2.3 data contradict.
+# For the magnetometer and the ECU analog channels Trodes defines ranges in its
+# display only (magnetometer +/-5276 uT X/Y and +/-9634 uT Z per 32767 counts at
+# firmware >= 3.0, +/-4.7 G below 3.0; ECU Ain +/-10 V per 32767; ECU Aout
+# 0-5 V per 65536). These are unconfirmed, so those channels are stored as raw
+# counts.
 STANDARD_GRAVITY_M_S2 = 9.80665  # standard gravity, m/s^2 (CODATA / ISO 80000)
 DEG_TO_RAD = np.pi / 180.0
 ACCEL_G_PER_LSB = 0.000061
@@ -101,19 +109,19 @@ SENSOR_TYPE_CONFIG: dict[str, SensorConfig] = {
         pattern=r"(?:Headstage_)?Gyro[XYZ]$",
     ),
     "magnetometer": SensorConfig(
-        conversion=1.0,  # no calibrated magnetometer scaling is defined
+        conversion=1.0,  # raw counts; Trodes' display range is unconfirmed
         unit="N/A",
         description="Headstage magnetometer",
         pattern=r"(?:Headstage_)?Mag[XYZ]$",
     ),
     "analog_input": SensorConfig(
-        conversion=1.0,  # raw counts; no counts->volts factor is defined
+        conversion=1.0,  # raw counts; Trodes' display range is unconfirmed
         unit="N/A",
         description="ECU analog input",
         pattern=r"(?:ECU_)?Ain\d+$",
     ),
     "analog_output": SensorConfig(
-        conversion=1.0,  # raw counts; no counts->volts factor is defined
+        conversion=1.0,  # raw counts; Trodes' display range is unconfirmed
         unit="N/A",
         description="ECU analog output",
         pattern=r"(?:ECU_)?Aout\d+$",
