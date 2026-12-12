@@ -265,7 +265,7 @@ def create_nwbs(
         or a step of the .rec time base), and the difference is taken from a straight line fitted to
         each segment's arrival times against its camera clock, robust to late
         arrivals. Frames delivered late to the computer, or whose arrival
-        time is unknown because the .rec file was paused (every frame of a
+        time is unknown because the stream stopped or stalled (every frame of a
         run sharing one PosTimestamp, the first included), therefore do not
         count as off PTP time. Frames with no known arrival time (outside
         the .rec recording) keep their camera clock times unchecked, or, in
