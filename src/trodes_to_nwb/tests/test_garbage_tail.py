@@ -240,7 +240,7 @@ def test_short_valid_run_after_garbage_is_dropped(tmp_path):
 
 
 def _restarted_packets(head: np.ndarray, n_packets: int) -> np.ndarray:
-    """Packets after acquisition restarts: the counter starts over, SysClock goes on."""
+    """Packets after a counter restart: the counter starts over, SysClock goes on."""
     ticks = np.arange(n_packets)
     sysclock = None
     if "sysclock" in head.dtype.names:

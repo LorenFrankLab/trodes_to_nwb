@@ -466,14 +466,15 @@ def _raise_if_counter_restart(
 ) -> None:
     """Raise if the packets after a garbage-tail cut are data on a restarted counter.
 
-    Trodes cannot reset the hardware counter, but the counter starts over when
-    acquisition is stopped and restarted, so data recorded after a restart, or
-    from a second recording joined to the first, follow a backward step. Unlike
-    garbage, they are well-formed: the first `MIN_VALID_RUN_PACKETS` packets after
-    the step have the sync byte 0x55 and a counter that advances 1 to 2**31 - 1
-    ticks per packet (modulo 2**32), and, with SysClock, SysClock lies within
-    `sysclock_bounds_ns` and does not go backward, from the packet before the
-    step on. The SysClock test rejects old packets replayed after newer ones.
+    Trodes cannot reset the hardware counter, and acquisition cannot restart
+    into a .rec file that already has data, so data after a backward step come
+    from a second recording joined to the first or from a hardware (MCU) reset.
+    Unlike garbage, they are well-formed: the first `MIN_VALID_RUN_PACKETS`
+    packets after the step have the sync byte 0x55 and a counter that advances
+    1 to 2**31 - 1 ticks per packet (modulo 2**32), and, with SysClock, SysClock
+    lies within `sysclock_bounds_ns` and does not go backward, from the packet
+    before the step on. The SysClock test rejects old packets replayed after
+    newer ones.
 
     Reads the packet before the cut and the `MIN_VALID_RUN_PACKETS` packets after
     it.
@@ -521,10 +522,9 @@ def _raise_if_counter_restart(
             f"to {trodes_timestamp[1]} at packet {n_valid} (counted from 0), and "
             f"the first {MIN_VALID_RUN_PACKETS} of the {packets.shape[0] - n_valid} "
             "packets from there to the end of the file are well-formed. This "
-            "looks like a counter restart (acquisition restarted while the file "
-            "was open, or two recordings joined into one file), not garbage, so "
-            "the converter will not cut it as a garbage tail. Inspect the file "
-            "before converting it."
+            "looks like a counter restart (two recordings joined into one file, "
+            "or a hardware/MCU reset), not garbage, so the converter will not "
+            "cut it as a garbage tail. Inspect the file before converting it."
         )
 
 
