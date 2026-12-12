@@ -106,6 +106,13 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
     # description (#116 traceability + #117 direction).
     channel_input_map = _get_digital_channel_input_map(recfile[0])
 
+    # Channels read from their hardware bit because the header put them on
+    # another channel's bit (#282), noted in their descriptions.
+    bit_corrections = {}
+    for io in neo_io:
+        for channel_id, correction in io.dio_bit_corrections.items():
+            bit_corrections.setdefault(channel_id, correction)
+
     # Loop through the channels from the metadata YAML and add a TimeSeries for each one
     stream_name = "ECU_digital"
     # Address issue where some Trodes verions have ECU_ prefix and some don't
@@ -151,6 +158,21 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
         else:
             direction = "input" if input_flag == "1" else "output"
             description = f"{full_channel_id}, input={input_flag} (digital {direction})"
+        if full_channel_id in bit_corrections:
+            correction = bit_corrections[full_channel_id]
+            logging.getLogger("convert").warning(
+                "DIO channel %s: the .rec header maps it to %s's bit, so it was "
+                "read from its hardware bit (startByte %d, bit %d) (#282).",
+                full_channel_id,
+                correction.shared_with,
+                *correction.hardware,
+            )
+            description += (
+                f"; the .rec header maps it to {correction.shared_with}'s bit "
+                f"(startByte {correction.header[0]}, bit {correction.header[1]}), "
+                "so it was read from its hardware bit (startByte "
+                f"{correction.hardware[0]}, bit {correction.hardware[1]}) (#282)"
+            )
         ts = TimeSeries(
             name=channel_name_map[channel_name]["name"],
             comments=channel_name_map[channel_name]["comments"],
