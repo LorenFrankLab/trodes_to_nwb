@@ -394,7 +394,7 @@ def test_get_trodes_camera_names(tmp_path):
     _write_video(tmp_path, "20250101_rat_01_s1.1", b"Cam A (1)")
     # second epoch, same camera: only the HWSync file exists
     _write_video(tmp_path, "20250101_rat_02_r1.1", b"Cam A (1)", timestamps_file=False)
-    # older Trodes: no Camera_name line
+    # Trodes before 2.4.2: no Camera_name line
     _write_video(tmp_path, "20250101_rat_03_s2.1")
     assert _camera_names(
         tmp_path,

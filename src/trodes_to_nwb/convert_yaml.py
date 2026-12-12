@@ -131,7 +131,8 @@ def parse_trodes_camera_name(camera_name: str) -> tuple[str | None, str | None]:
     The Trodes camera module writes one of these formats, depending on the
     camera driver it used:
 
-    - Vimba: ``"Allied Vision <model> <serial number>"``, e.g.
+    - Vimba (the lab's Trodes 2.5.0 builds):
+      ``"Allied Vision <model> <serial number>"``, e.g.
       ``"Allied Vision Manta G-158C (E0022756) 50-0503429241"``. The serial
       number is empty if the driver could not read it. The model's trailing
       order code (``"(E0022756)"``) is dropped, so the model is the same as

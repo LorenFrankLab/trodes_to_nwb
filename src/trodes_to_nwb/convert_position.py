@@ -183,7 +183,7 @@ def get_trodes_camera_names(
     links those files to a camera id. The name is read from the
     ``.cameraHWSync`` file that times the video (see `find_video_files`) and
     from the ``.videoTimeStamps`` file of the same name, if there is one.
-    Older Trodes versions do not write the setting; camera ids with no such
+    Trodes writes the setting only from version 2.4.2; camera ids with no such
     setting are left out. A setting that is not printable text (some
     recordings hold uninitialized memory there) is ignored with a warning.
 
