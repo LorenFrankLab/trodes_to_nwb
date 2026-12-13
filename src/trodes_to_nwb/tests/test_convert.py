@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 import yaml
 from pynwb import NWBHDF5IO
 
@@ -15,6 +16,11 @@ from trodes_to_nwb.convert import (
     create_nwbs,
     get_included_device_metadata_paths,
     setup_logger,
+)
+from trodes_to_nwb.convert_analog import _get_ecu_analog_channel_ids
+from trodes_to_nwb.convert_ephys import (
+    MAXIMUM_ITERATOR_SIZE,
+    RecFileDataChunkIterator,
 )
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
@@ -143,7 +149,9 @@ def test_convert_full_with_inspector_error(mocker):
     shutil.rmtree(video_directory)
 
 
-def _write_trodes_split(rec_path: Path, out_dir: Path, n_first: int) -> None:
+def _write_trodes_split(
+    rec_path: Path, out_dir: Path, n_first: int, n_gap: int = 0
+) -> None:
     """Write a .rec into out_dir the way Trodes splits a recording.
 
     Trodes (``RecordThread::startNextFilePart``) ends ``<base>.rec`` and goes
@@ -159,6 +167,9 @@ def _write_trodes_split(rec_path: Path, out_dir: Path, n_first: int) -> None:
         Folder to write ``<base>.rec`` and ``<base>.part2.rec`` into.
     n_first : int
         Number of packets in ``<base>.rec``; the rest go to part 2.
+    n_gap : int, optional
+        Number of packets after those to leave out, so that part 2 does not
+        directly continue ``<base>.rec``. By default 0 (a Trodes split).
 
     """
     io = SpikeGadgetsRawIO(filename=str(rec_path))
@@ -171,12 +182,18 @@ def _write_trodes_split(rec_path: Path, out_dir: Path, n_first: int) -> None:
         f.seek(0)
         header = f.read(header_size).decode()
         first = f.read(n_first * packet_size)
+        f.seek(n_gap * packet_size, os.SEEK_CUR)
         rest = f.read()
     # Both files hold whole packets only (the recording has no partial tail).
-    assert len(rest) == (n_packets - n_first) * packet_size
+    n_second_start = n_first + n_gap
+    assert len(rest) == (n_packets - n_second_start) * packet_size
 
-    timestamp = int(io.get_analogsignal_timestamps(n_first, n_first + 1)[0])
-    system_time_ms = int(io.get_sys_clock(n_first, n_first + 1)[0]) // 1_000_000
+    timestamp = int(
+        io.get_analogsignal_timestamps(n_second_start, n_second_start + 1)[0]
+    )
+    system_time_ms = (
+        int(io.get_sys_clock(n_second_start, n_second_start + 1)[0]) // 1_000_000
+    )
     part2_header, n_timestamp = re.subn(
         r'timestampAtCreation="\d+"', f'timestampAtCreation="{timestamp}"', header
     )
@@ -279,22 +296,10 @@ def test_convert_split_recording_matches_unsplit(tmp_path):
             rtol=0,
             atol=time_tolerance,
         )
-        unsplit_data = unsplit_analog.data[:]
-        split_data = split_analog.data[:]
-        assert split_data.shape == unsplit_data.shape
-        # Multiplexed channels (headstage accelerometer, gyroscope,
-        # magnetometer) are rebuilt per file and read 0 until their first
-        # update in that file. So at the start of part 2 they may read 0 for a
-        # few ms instead of holding the last part 1 value (184 samples here);
-        # everything else must match exactly.
-        channel_ids = unsplit_analog.description.split("   ")[:-1]
-        is_multiplexed = np.isin(channel_ids, list(rec_io.multiplexed_channel_xml))
-        differs = split_data != unsplit_data
-        assert not differs[:, ~is_multiplexed].any()
-        assert (split_data[differs] == 0).all()
-        differing_rows = np.flatnonzero(differs.any(axis=1))
-        assert np.all(differing_rows >= n_first)
-        assert np.all(differing_rows < n_first + 0.01 * sampling_rate)
+        # Including the multiplexed channels (headstage accelerometer,
+        # gyroscope, magnetometer), which hold their last part 1 value into
+        # part 2 until their first update there.
+        np.testing.assert_array_equal(split_analog.data[:], unsplit_analog.data[:])
 
         unsplit_events = unsplit.processing["behavior"]["behavioral_events"]
         split_events = split.processing["behavior"]["behavioral_events"]
@@ -326,6 +331,61 @@ def test_convert_split_recording_matches_unsplit(tmp_path):
         )
         np.testing.assert_array_equal(split_epochs.stop_time, unsplit_epochs.stop_time)
         assert split_epochs.tags.tolist() == unsplit_epochs.tags.tolist() == [["01_a1"]]
+
+
+def _read_multiplexed(rec_files: list[Path]) -> np.ndarray:
+    """The multiplexed analog columns the analog iterator gives for rec_files."""
+    analog_channel_ids = _get_ecu_analog_channel_ids(rec_files[0])
+    rec_dci = RecFileDataChunkIterator(
+        [str(rec_file) for rec_file in rec_files],
+        nwb_hw_channel_order=analog_channel_ids,
+        stream_id="ECU_analog",
+        is_analog=True,
+    )
+    n_time, n_channel = rec_dci._get_maxshape()
+    data = rec_dci._get_data((slice(0, n_time), slice(0, n_channel)))
+    return data[:, len(analog_channel_ids) :]
+
+
+@pytest.mark.parametrize(
+    "max_iterator_size",
+    [
+        MAXIMUM_ITERATOR_SIZE,
+        # Each file split into pieces. The pieces start on packets without a
+        # multiplexed update: a piece's seed also replaces a channel updated in
+        # its first packet (#177), which this test is not about.
+        100_000,
+    ],
+)
+@pytest.mark.parametrize("n_gap", [0, 100])
+def test_multiplexed_analog_carries_into_continuing_file_only(
+    tmp_path, n_gap, max_iterator_size
+):
+    """Part 2 holds part 1's last multiplexed values only if it continues it."""
+    base = "20230622_sample_01_a1"
+    rec_io = SpikeGadgetsRawIO(filename=str(data_path / f"{base}.rec"))
+    rec_io.parse_header()
+    n_first = rec_io._raw_memmap.shape[0] // 2
+    _write_trodes_split(data_path / f"{base}.rec", tmp_path, n_first, n_gap)
+    part2_path = tmp_path / f"{base}.part2.rec"
+    unsplit = rec_io.get_analogsignal_multiplexed()[n_first + n_gap :]
+    part2_io = SpikeGadgetsRawIO(filename=str(part2_path))
+    part2_io.parse_header()
+    restarted = part2_io.get_analogsignal_multiplexed()
+    # Holding the values and restarting them give different part 2 data.
+    assert (unsplit != restarted).any()
+
+    with patch(
+        "trodes_to_nwb.convert_ephys.MAXIMUM_ITERATOR_SIZE", new=max_iterator_size
+    ):
+        multiplexed = _read_multiplexed([tmp_path / f"{base}.rec", part2_path])
+
+    np.testing.assert_array_equal(
+        multiplexed[:n_first], rec_io.get_analogsignal_multiplexed()[:n_first]
+    )
+    # Across a gap the held values would be stale, so part 2 restarts them.
+    expected = unsplit if n_gap == 0 else restarted
+    np.testing.assert_array_equal(multiplexed[n_first:], expected)
 
 
 def check_module_entries(test, reference):

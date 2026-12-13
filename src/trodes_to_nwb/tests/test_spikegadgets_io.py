@@ -1,7 +1,11 @@
 import numpy as np
 import pytest
 
-from trodes_to_nwb.spike_gadgets_raw_io import InsertedMemmap, SpikeGadgetsRawIO
+from trodes_to_nwb.spike_gadgets_raw_io import (
+    InsertedMemmap,
+    SpikeGadgetsRawIO,
+    continues_recording,
+)
 from trodes_to_nwb.tests.utils import data_path
 
 # --- Fixture for SpikeGadgetsRawIO instance ---
@@ -473,3 +477,32 @@ def test_produce_ephys_channel_ids():
     with pytest.raises(ValueError) as excinfo:
         SpikeGadgetsRawIO._produce_ephys_channel_ids(64, 63, 16, ["1", "2", "3"])
     assert "hw_channels_recorded must be provided" in str(excinfo.value)
+
+
+def _reader_with_timestamps(timestamps: list[int]) -> SpikeGadgetsRawIO:
+    """A reader whose packets hold only the given Trodes timestamps."""
+    io = object.__new__(SpikeGadgetsRawIO)
+    io._raw_memmap = np.asarray(timestamps, dtype="<u4").view(np.uint8).reshape(-1, 4)
+    io._timestamp_byte = 0
+    io.interpolate_dropped_packets = False
+    return io
+
+
+@pytest.mark.parametrize(
+    "previous, following, expected",
+    [
+        ([10, 11], [12, 13], True),
+        ([10, 11], [14, 15], False),  # gap
+        ([10, 11], [11, 12], False),  # repeated packet
+        ([2**32 - 2, 2**32 - 1], [0, 1], True),  # counter wraps at the join
+        ([], [12, 13], False),
+        ([10, 11], [], False),
+    ],
+)
+def test_continues_recording(previous, following, expected):
+    assert (
+        continues_recording(
+            _reader_with_timestamps(previous), _reader_with_timestamps(following)
+        )
+        is expected
+    )
