@@ -11,6 +11,7 @@ from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
 
+from trodes_to_nwb import convert_yaml
 from trodes_to_nwb.convert import (
     check_file_timing,
     create_nwbs,
@@ -22,8 +23,10 @@ from trodes_to_nwb.convert_ephys import (
     MAXIMUM_ITERATOR_SIZE,
     RecFileDataChunkIterator,
 )
+from trodes_to_nwb.convert_dios import add_dios
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
+from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path, session_data_path
 
 MICROVOLTS_PER_VOLT = 1e6
@@ -285,7 +288,6 @@ def test_convert_split_recording_matches_unsplit(tmp_path):
             rtol=0,
             atol=time_tolerance,
         )
-        part2_start_time = split_ephys.timestamps[n_first]
 
         unsplit_analog = unsplit.processing["analog"]["analog"]["analog"]
         split_analog = split.processing["analog"]["analog"]["analog"]
@@ -305,20 +307,13 @@ def test_convert_split_recording_matches_unsplit(tmp_path):
         split_events = split.processing["behavior"]["behavioral_events"]
         assert set(split_events.time_series) == set(unsplit_events.time_series)
         for name, unsplit_dio in unsplit_events.time_series.items():
-            split_states = split_events[name].data[:]
-            split_times = split_events[name].timestamps[:]
-            # Each file's DIO series starts with that file's first state, so
-            # part 2 may add an entry at its first sample that repeats the
-            # state before it; that entry is not a state change.
-            repeats_at_part2_start = (
-                np.isclose(split_times, part2_start_time, rtol=0, atol=time_tolerance)
-                & np.r_[False, split_states[1:] == split_states[:-1]]
-            )
+            # Part 2's first state repeats the state part 1 ended on, so it is
+            # no state change and adds no entry.
             np.testing.assert_array_equal(
-                split_states[~repeats_at_part2_start], unsplit_dio.data[:]
+                split_events[name].data[:], unsplit_dio.data[:]
             )
             np.testing.assert_allclose(
-                split_times[~repeats_at_part2_start],
+                split_events[name].timestamps[:],
                 unsplit_dio.timestamps[:],
                 rtol=0,
                 atol=time_tolerance,
@@ -386,6 +381,72 @@ def test_multiplexed_analog_carries_into_continuing_file_only(
     # Across a gap the held values would be stale, so part 2 restarts them.
     expected = unsplit if n_gap == 0 else restarted
     np.testing.assert_array_equal(multiplexed[n_first:], expected)
+
+
+def _read_dios(rec_files: list[Path]) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Each DIO series (states, timestamps) add_dios makes from rec_files."""
+    metadata, _ = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml", [data_path / "tetrode_12.5.yml"]
+    )
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    add_dios(nwbfile, rec_files, metadata)
+    events = nwbfile.processing["behavior"]["behavioral_events"]
+    return {
+        name: (np.asarray(series.data), np.asarray(series.timestamps))
+        for name, series in events.time_series.items()
+    }
+
+
+@pytest.mark.parametrize(
+    "cut, n_gap",
+    [("middle", 0), ("at_light_2_change", 0), ("middle", 100)],
+)
+def test_dio_first_state_of_continuing_file(tmp_path, cut, n_gap):
+    """Part 2's first DIO state is an entry unless it continues part 1's state.
+
+    Directly after part 1 it is an entry only if it differs from the state
+    part 1 ended on (a change at the boundary packet); after a gap it is
+    always one, as the start of a new recording.
+    """
+    base = "20230622_sample_01_a1"
+    rec_path = data_path / f"{base}.rec"
+    rec_io = SpikeGadgetsRawIO(filename=str(rec_path))
+    rec_io.parse_header()
+    sampling_rate = rec_io._sampling_rate
+    n_first = rec_io._raw_memmap.shape[0] // 2
+    if cut == "at_light_2_change":
+        # Light_2 is Din2: start part 2 on the packet where it changes
+        change_times, _ = rec_io.get_digitalsignal("ECU_digital", "ECU_Din2")
+        change_index = np.searchsorted(
+            rec_io.get_regressed_systime(0, None), change_times[1:]
+        )
+        n_first = int(change_index[np.argmin(np.abs(change_index - n_first))])
+    _write_trodes_split(rec_path, tmp_path, n_first, n_gap)
+    part_paths = [tmp_path / f"{base}.rec", tmp_path / f"{base}.part2.rec"]
+
+    split = _read_dios(part_paths)
+    if n_gap == 0:
+        expected = _read_dios([rec_path])
+    else:
+        # As converting each part on its own and joining the two.
+        part1 = _read_dios(part_paths[:1])
+        part2 = _read_dios(part_paths[1:])
+        expected = {
+            name: (
+                np.concatenate([part1[name][0], part2[name][0]]),
+                np.concatenate([part1[name][1], part2[name][1]]),
+            )
+            for name in part1
+        }
+        # The kept entry repeats part 1's last state on every channel here.
+        assert all(part2[name][0][0] == part1[name][0][-1] for name in part1)
+
+    assert set(split) == set(expected)
+    for name, (states, timestamps) in split.items():
+        np.testing.assert_array_equal(states, expected[name][0])
+        np.testing.assert_allclose(
+            timestamps, expected[name][1], rtol=0, atol=0.25 / sampling_rate
+        )
 
 
 def check_module_entries(test, reference):
