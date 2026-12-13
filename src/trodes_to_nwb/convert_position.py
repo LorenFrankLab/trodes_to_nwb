@@ -214,8 +214,13 @@ def convert_datafile_to_pandas(datafile: dict[str, Any]) -> pd.DataFrame:
     pd.DataFrame
         A pandas DataFrame containing the converted data.
     """
+    # Each field has shape (n_rows, 1); squeeze only axis 1 so a one-row file
+    # stays a one-row column instead of becoming a scalar.
     return pd.DataFrame(
-        {key: np.squeeze(datafile["data"][key]) for key in datafile["data"].dtype.names}
+        {
+            key: np.squeeze(datafile["data"][key], axis=1)
+            for key in datafile["data"].dtype.names
+        }
     )
 
 
@@ -859,13 +864,22 @@ def get_position_timestamps(
         # online tracking can be started or stopped before video is stopped.
         # Additionally, for offline tracking, frames can be skipped if the
         # frame is labeled as bad.
-        video_timestamps = pd.merge(
-            video_timestamps,
-            position_tracking,
-            right_index=True,
-            left_index=True,
-            how="left",
-        )
+        # A file with no row at any frame time has no usable positions: Trodes
+        # 2.2.3 online tracking wrote a single zero record for the whole epoch.
+        if not position_tracking.index.isin(video_timestamps.index).any():
+            logger.warning(
+                f"{position_tracking_filepath} has no row at any camera frame"
+                f" time in {position_timestamps_filepath}; its positions are"
+                " unusable and are left out."
+            )
+        else:
+            video_timestamps = pd.merge(
+                video_timestamps,
+                position_tracking,
+                right_index=True,
+                left_index=True,
+                how="left",
+            )
     except (FileNotFoundError, TypeError):
         pass
 
