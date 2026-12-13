@@ -214,8 +214,13 @@ def convert_datafile_to_pandas(datafile: dict[str, Any]) -> pd.DataFrame:
     pd.DataFrame
         A pandas DataFrame containing the converted data.
     """
+    # Each field has shape (n_rows, 1); squeeze only axis 1 so a one-row file
+    # stays a one-row column instead of becoming a scalar.
     return pd.DataFrame(
-        {key: np.squeeze(datafile["data"][key]) for key in datafile["data"].dtype.names}
+        {
+            key: np.squeeze(datafile["data"][key], axis=1)
+            for key in datafile["data"].dtype.names
+        }
     )
 
 

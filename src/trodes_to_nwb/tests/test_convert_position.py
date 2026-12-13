@@ -83,6 +83,20 @@ def test_read_trodes_datafile_correct_settings(tmp_path):
     assert np.array_equal(expected_data.field2, np.array([2, 4], dtype=np.uint32))
 
 
+def test_convert_datafile_to_pandas_one_row(tmp_path):
+    filename = tmp_path / "one_row.videoPositionTracking"
+    content = "<Start settings>\nfields: <time uint32><xloc uint16><yloc uint16>\n<End settings>\n"
+    row = np.array([(7, 100, 200)], dtype=[("t", "<u4"), ("x", "<u2"), ("y", "<u2")])
+    with open(filename, "wb") as file:
+        file.write(content.encode())
+        file.write(row.tobytes())
+
+    result = convert_datafile_to_pandas(read_trodes_datafile(filename))
+
+    assert result.shape == (1, 3)
+    assert result.iloc[0].tolist() == [7, 100, 200]
+
+
 def test_read_trodes_datafile_incorrect_settings(tmp_path):
     filename = tmp_path / "incorrect_test_file.bin"
     content = "Incorrect content\n"
