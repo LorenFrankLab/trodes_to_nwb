@@ -1,9 +1,11 @@
 import os
+import re
 import shutil
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import yaml
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
@@ -15,6 +17,7 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 from trodes_to_nwb.tests.utils import data_path, session_data_path
 
 MICROVOLTS_PER_VOLT = 1e6
@@ -138,6 +141,191 @@ def test_convert_full_with_inspector_error(mocker):
     os.remove(output_file_path)
     os.remove(output_report_path)
     shutil.rmtree(video_directory)
+
+
+def _write_trodes_split(rec_path: Path, out_dir: Path, n_first: int) -> None:
+    """Write a .rec into out_dir the way Trodes splits a recording.
+
+    Trodes (``RecordThread::startNextFilePart``) ends ``<base>.rec`` and goes
+    on in ``<base>.part2.rec``, which begins with a freshly written config
+    header whose ``timestampAtCreation`` and ``systemTimeAtCreation`` are those
+    of the split. Each file is the header followed by whole packets.
+
+    Parameters
+    ----------
+    rec_path : Path
+        The unsplit recording.
+    out_dir : Path
+        Folder to write ``<base>.rec`` and ``<base>.part2.rec`` into.
+    n_first : int
+        Number of packets in ``<base>.rec``; the rest go to part 2.
+
+    """
+    io = SpikeGadgetsRawIO(filename=str(rec_path))
+    io.parse_header()
+    n_packets, packet_size = io._raw_memmap.shape
+    with open(rec_path, "rb") as f:
+        while b"</Configuration>" not in f.readline():
+            pass
+        header_size = f.tell()
+        f.seek(0)
+        header = f.read(header_size).decode()
+        first = f.read(n_first * packet_size)
+        rest = f.read()
+    # Both files hold whole packets only (the recording has no partial tail).
+    assert len(rest) == (n_packets - n_first) * packet_size
+
+    timestamp = int(io.get_analogsignal_timestamps(n_first, n_first + 1)[0])
+    system_time_ms = int(io.get_sys_clock(n_first, n_first + 1)[0]) // 1_000_000
+    part2_header, n_timestamp = re.subn(
+        r'timestampAtCreation="\d+"', f'timestampAtCreation="{timestamp}"', header
+    )
+    part2_header, n_system_time = re.subn(
+        r'systemTimeAtCreation="[ \d]+"',
+        f'systemTimeAtCreation="{system_time_ms:20d}"',
+        part2_header,
+    )
+    assert n_timestamp == n_system_time == 1
+
+    base = rec_path.name.removesuffix(".rec")
+    (out_dir / f"{base}.rec").write_bytes(header.encode() + first)
+    (out_dir / f"{base}.part2.rec").write_bytes(part2_header.encode() + rest)
+
+
+def test_convert_split_recording_matches_unsplit(tmp_path):
+    """A recording Trodes split in two converts to the same NWB as unsplit."""
+    base = "20230622_sample_01_a1"
+    rec_path = data_path / f"{base}.rec"
+    rec_io = SpikeGadgetsRawIO(filename=str(rec_path))
+    rec_io.parse_header()
+    n_first = rec_io._raw_memmap.shape[0] // 2
+    sampling_rate = rec_io._sampling_rate
+    # The two files' times come from separate sysclock regressions (one per
+    # file), so they agree with the unsplit times to well within a sample
+    # (3.1 us = 0.1 sample measured), not exactly.
+    time_tolerance = 0.25 / sampling_rate
+
+    # Epoch 1 only, so each conversion reads one .rec: drop the epoch 2 entries
+    # that need epoch 2 files.
+    metadata = yaml.safe_load((data_path / "20230622_sample_metadata.yml").read_text())
+    metadata["fs_gui_yamls"] = [
+        entry for entry in metadata["fs_gui_yamls"] if entry["epochs"] == [1]
+    ]
+    metadata["associated_video_files"] = [
+        entry
+        for entry in metadata["associated_video_files"]
+        if entry["task_epochs"] == 1
+    ]
+
+    device_metadata = list(get_included_device_metadata_paths())
+    nwb_paths = {}
+    for layout in ["unsplit", "split"]:
+        session_dir = tmp_path / layout / "data"
+        session_dir.mkdir(parents=True)
+        (session_dir / "20230622_sample_metadata.yml").write_text(
+            yaml.safe_dump(metadata)
+        )
+        for suffix in [
+            ".stateScriptLog",
+            ".1.h264",
+            ".1.trackgeometry",
+            ".1.videoPositionTracking",
+            ".1.videoTimeStamps",
+            ".1.videoTimeStamps.cameraHWSync",
+        ]:
+            (session_dir / f"{base}{suffix}").symlink_to(data_path / f"{base}{suffix}")
+        if layout == "unsplit":
+            (session_dir / f"{base}.rec").symlink_to(rec_path)
+        else:
+            _write_trodes_split(rec_path, session_dir, n_first)
+        output_dir = tmp_path / layout / "nwb"
+        output_dir.mkdir()
+        video_dir = tmp_path / layout / "video"
+        video_dir.mkdir()
+        create_nwbs(
+            path=session_dir,
+            device_metadata_paths=device_metadata,
+            output_dir=str(output_dir),
+            video_directory=str(video_dir),
+            n_workers=1,
+            fs_gui_dir=data_path,
+        )
+        nwb_paths[layout] = output_dir / "sample20230622.nwb"
+
+    with (
+        NWBHDF5IO(nwb_paths["unsplit"]) as unsplit_io,
+        NWBHDF5IO(nwb_paths["split"]) as split_io,
+    ):
+        unsplit = unsplit_io.read()
+        split = split_io.read()
+
+        unsplit_ephys = unsplit.acquisition["e-series"]
+        split_ephys = split.acquisition["e-series"]
+        np.testing.assert_array_equal(split_ephys.data[:], unsplit_ephys.data[:])
+        np.testing.assert_allclose(
+            split_ephys.timestamps[:],
+            unsplit_ephys.timestamps[:],
+            rtol=0,
+            atol=time_tolerance,
+        )
+        part2_start_time = split_ephys.timestamps[n_first]
+
+        unsplit_analog = unsplit.processing["analog"]["analog"]["analog"]
+        split_analog = split.processing["analog"]["analog"]["analog"]
+        assert split_analog.description == unsplit_analog.description
+        np.testing.assert_allclose(
+            split_analog.timestamps[:],
+            unsplit_analog.timestamps[:],
+            rtol=0,
+            atol=time_tolerance,
+        )
+        unsplit_data = unsplit_analog.data[:]
+        split_data = split_analog.data[:]
+        assert split_data.shape == unsplit_data.shape
+        # Multiplexed channels (headstage accelerometer, gyroscope,
+        # magnetometer) are rebuilt per file and read 0 until their first
+        # update in that file. So at the start of part 2 they may read 0 for a
+        # few ms instead of holding the last part 1 value (184 samples here);
+        # everything else must match exactly.
+        channel_ids = unsplit_analog.description.split("   ")[:-1]
+        is_multiplexed = np.isin(channel_ids, list(rec_io.multiplexed_channel_xml))
+        differs = split_data != unsplit_data
+        assert not differs[:, ~is_multiplexed].any()
+        assert (split_data[differs] == 0).all()
+        differing_rows = np.flatnonzero(differs.any(axis=1))
+        assert np.all(differing_rows >= n_first)
+        assert np.all(differing_rows < n_first + 0.01 * sampling_rate)
+
+        unsplit_events = unsplit.processing["behavior"]["behavioral_events"]
+        split_events = split.processing["behavior"]["behavioral_events"]
+        assert set(split_events.time_series) == set(unsplit_events.time_series)
+        for name, unsplit_dio in unsplit_events.time_series.items():
+            split_states = split_events[name].data[:]
+            split_times = split_events[name].timestamps[:]
+            # Each file's DIO series starts with that file's first state, so
+            # part 2 may add an entry at its first sample that repeats the
+            # state before it; that entry is not a state change.
+            repeats_at_part2_start = (
+                np.isclose(split_times, part2_start_time, rtol=0, atol=time_tolerance)
+                & np.r_[False, split_states[1:] == split_states[:-1]]
+            )
+            np.testing.assert_array_equal(
+                split_states[~repeats_at_part2_start], unsplit_dio.data[:]
+            )
+            np.testing.assert_allclose(
+                split_times[~repeats_at_part2_start],
+                unsplit_dio.timestamps[:],
+                rtol=0,
+                atol=time_tolerance,
+            )
+
+        unsplit_epochs = unsplit.epochs.to_dataframe()
+        split_epochs = split.epochs.to_dataframe()
+        np.testing.assert_array_equal(
+            split_epochs.start_time, unsplit_epochs.start_time
+        )
+        np.testing.assert_array_equal(split_epochs.stop_time, unsplit_epochs.stop_time)
+        assert split_epochs.tags.tolist() == unsplit_epochs.tags.tolist() == [["01_a1"]]
 
 
 def check_module_entries(test, reference):
