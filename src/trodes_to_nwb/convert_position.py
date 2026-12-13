@@ -864,13 +864,22 @@ def get_position_timestamps(
         # online tracking can be started or stopped before video is stopped.
         # Additionally, for offline tracking, frames can be skipped if the
         # frame is labeled as bad.
-        video_timestamps = pd.merge(
-            video_timestamps,
-            position_tracking,
-            right_index=True,
-            left_index=True,
-            how="left",
-        )
+        # A file with no row at any frame time has no usable positions: Trodes
+        # 2.2.3 online tracking wrote a single zero record for the whole epoch.
+        if not position_tracking.index.isin(video_timestamps.index).any():
+            logger.warning(
+                f"{position_tracking_filepath} has no row at any camera frame"
+                f" time in {position_timestamps_filepath}; its positions are"
+                " unusable and are left out."
+            )
+        else:
+            video_timestamps = pd.merge(
+                video_timestamps,
+                position_tracking,
+                right_index=True,
+                left_index=True,
+                how="left",
+            )
     except (FileNotFoundError, TypeError):
         pass
 

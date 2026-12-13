@@ -10,6 +10,7 @@
 - Add method to rectify nwb converted with incorrect trodes config #166
 - Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
 - Read a Trodes data file (`.videoPositionTracking`, `.cameraHWSync`) with one data row instead of raising a pandas `ValueError` #285
+- Warn and leave out the positions when no row of a `.videoPositionTracking` file is at a camera frame time (Trodes 2.2.3 online tracking wrote a single zero record), instead of writing all-NaN position series #285
 
 ### Optogenetics
 

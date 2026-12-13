@@ -1,3 +1,4 @@
+import logging
 import os
 
 import numpy as np
@@ -18,6 +19,7 @@ from trodes_to_nwb.convert_position import (
     find_acquisition_timing_pause,
     find_large_frame_jumps,
     get_framerate,
+    get_position_timestamps,
     parse_dtype,
     read_trodes_datafile,
     remove_acquisition_timing_pause_non_ptp,
@@ -95,6 +97,73 @@ def test_convert_datafile_to_pandas_one_row(tmp_path):
 
     assert result.shape == (1, 3)
     assert result.iloc[0].tolist() == [7, 100, 200]
+
+
+def _write_trodes_datafile(path, fields, rows):
+    """Write a Trodes binary data file with the given `fields` header and rows."""
+    with open(path, "wb") as file:
+        file.write(f"<Start settings>\nfields: {fields}\n<End settings>\n".encode())
+        file.write(rows.tobytes())
+
+
+@pytest.fixture
+def ptp_camera_hwsync(tmp_path):
+    """60 PTP camera frames with a 1 s acquisition pause after frame 4.
+
+    Returns the file path and the frames' PosTimestamp, shape (60,).
+    """
+    n_frames = 60
+    pos_timestamp = np.arange(n_frames, dtype=np.uint32) * 1000 + 5000
+    hw_timestamp = 1.7e18 + np.arange(n_frames) * 33_000_000
+    hw_timestamp[5:] += 1_000_000_000
+    rows = np.zeros(n_frames, dtype=[("p", "<u4"), ("f", "<u4"), ("h", "<u8")])
+    rows["p"], rows["f"], rows["h"] = pos_timestamp, np.arange(n_frames), hw_timestamp
+    path = tmp_path / "s.1.videoTimeStamps.cameraHWSync"
+    _write_trodes_datafile(
+        path, "<PosTimestamp uint32><HWframeCount uint32><HWTimestamp uint64>", rows
+    )
+    return path, pos_timestamp
+
+
+TRACKING_FIELDS = "<time uint32><xloc uint16><yloc uint16><xloc2 uint16><yloc2 uint16>"
+TRACKING_DTYPE = [
+    (c, "<u4" if c == "time" else "<u2")
+    for c in ("time", "xloc", "yloc", "xloc2", "yloc2")
+]
+
+
+def test_get_position_timestamps_merges_tracking(tmp_path, ptp_camera_hwsync):
+    hwsync_path, pos_timestamp = ptp_camera_hwsync
+    rows = np.zeros(pos_timestamp.size, dtype=TRACKING_DTYPE)
+    rows["time"], rows["xloc"] = pos_timestamp, np.arange(pos_timestamp.size) + 10
+    tracking_path = tmp_path / "s.1.videoPositionTracking"
+    _write_trodes_datafile(tracking_path, TRACKING_FIELDS, rows)
+
+    position_df = get_position_timestamps(hwsync_path, tracking_path)
+
+    # frames 0-4 precede the acquisition pause and are dropped
+    assert np.array_equal(position_df.xloc, np.arange(5, pos_timestamp.size) + 10)
+    assert np.array_equal(position_df.video_frame_ind, np.arange(5, pos_timestamp.size))
+
+
+def test_get_position_timestamps_tracking_matches_no_frame(
+    tmp_path, ptp_camera_hwsync, caplog
+):
+    """A tracking file with only one zero record (Trodes 2.2.3 online tracking)."""
+    hwsync_path, pos_timestamp = ptp_camera_hwsync
+    tracking_path = tmp_path / "s.1.videoPositionTracking"
+    _write_trodes_datafile(
+        tracking_path, TRACKING_FIELDS, np.zeros(1, dtype=TRACKING_DTYPE)
+    )
+
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        position_df = get_position_timestamps(hwsync_path, tracking_path)
+
+    assert not {"xloc", "yloc", "xloc2", "yloc2"} & set(position_df.columns)
+    assert np.array_equal(position_df.video_frame_ind, np.arange(5, pos_timestamp.size))
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert str(tracking_path) in warnings[0].getMessage()
 
 
 def test_read_trodes_datafile_incorrect_settings(tmp_path):
