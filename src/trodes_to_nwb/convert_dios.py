@@ -9,7 +9,7 @@ from pynwb import NWBFile, TimeSeries
 from pynwb.behavior import BehavioralEvents
 
 from .convert_rec_header import read_header
-from .spike_gadgets_raw_io import SpikeGadgetsRawIO
+from .spike_gadgets_raw_io import SpikeGadgetsRawIO, continues_recording
 
 
 def _get_digital_channel_input_map(recfile: str) -> dict[str, str | None]:
@@ -117,12 +117,24 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
 
     all_timestamps = [[] for _ in channel_name_map]
     all_state_changes = [[] for _ in channel_name_map]
+    # each channel's state at the end of the previous file
+    last_states = [None for _ in channel_name_map]
     # Loop through io objects and get timestamps and state changes for each channel
-    for io in neo_io:
+    for file_index, io in enumerate(neo_io):
+        is_continuation = file_index > 0 and continues_recording(
+            neo_io[file_index - 1], io
+        )
         for i, channel_name in enumerate(channel_name_map):
             timestamps, state_changes = io.get_digitalsignal(
                 stream_name, prefix + channel_name
             )
+            last_state = state_changes[-1]
+            # Each file's series starts with its first state. In a file that
+            # directly continues the previous one that entry is no change
+            # unless it differs from the state the previous file ended on.
+            if is_continuation and state_changes[0] == last_states[i]:
+                timestamps, state_changes = timestamps[1:], state_changes[1:]
+            last_states[i] = last_state
             all_timestamps[i].append(timestamps)
             all_state_changes[i].append(state_changes)
     for channel_name, state_changes, timestamps in zip(

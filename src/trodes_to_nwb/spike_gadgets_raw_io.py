@@ -1350,3 +1350,36 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         )
         # clip the setting of the first state
         return dio_change_times[1:], change_dir_trim[1:]
+
+
+def continues_recording(
+    previous_io: SpikeGadgetsRawIO, next_io: SpikeGadgetsRawIO
+) -> bool:
+    """Whether ``next_io``'s first packet directly follows ``previous_io``'s last.
+
+    True when the first Trodes timestamp of ``next_io`` is the last one of
+    ``previous_io`` plus one (modulo the uint32 wrap), as between the parts of a
+    recording Trodes split into ``<base>.rec``, ``<base>.part2.rec``, ... A new
+    epoch, or any gap, starts a new recording; so does an empty file.
+
+    Parameters
+    ----------
+    previous_io : SpikeGadgetsRawIO
+        Reader of the earlier file, header parsed.
+    next_io : SpikeGadgetsRawIO
+        Reader of the file after it, header parsed.
+
+    Returns
+    -------
+    bool
+        Whether ``next_io`` directly continues ``previous_io``.
+    """
+    if previous_io._raw_memmap.shape[0] == 0 or next_io._raw_memmap.shape[0] == 0:
+        return False
+    first = int(next_io.get_analogsignal_timestamps(0, 1)[0])
+    # A reader that interpolates dropped packets inserts them on its first
+    # timestamp read, so read once before taking its packet count.
+    previous_io.get_analogsignal_timestamps(0, 1)
+    n_previous = previous_io._raw_memmap.shape[0]
+    last = int(previous_io.get_analogsignal_timestamps(n_previous - 1, n_previous)[0])
+    return first == (last + 1) % 2**32
