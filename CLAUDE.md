@@ -76,6 +76,24 @@ Required files per session:
 - Parallel processing support via Dask for batch conversions
 - NWB validation using nwbinspector after conversion
 
+## Trodes file format
+
+Check claims about what Trodes writes against its [source](https://bitbucket.org/mkarlsso/trodes)
+at the version that recorded the file (header `trodesVersion` and `compileDate`; `commitHead` can
+be stale). Release notes are weaker evidence than the code. Confirm a reading on real files before
+changing the converter.
+
+- Packet layout: `Trodes/src-config/configuration.cpp`. Devices are ordered by
+  `packetOrderPreference`; byte 0 is sync; SysClock and the uint32 counter follow the aux bytes.
+- Long recordings are split into `<base>.rec`, `<base>.part2.rec`, `<base>.part3.rec`, ...
+  (`Trodes/src-threads/recordThread.cpp`). Order parts numerically; the counter continues across them.
+- Trodes playback and export load an external workspace from `-reconfig` or a `<base>.trodesconf`
+  beside the .rec. The converter does not: it reads only SpikeConfiguration from an explicit
+  `header_reconfig_path` and everything else from the embedded header.
+- Dropped packets: the converter fills single drops in the e-series only, so the e-series can be
+  longer than `sample_count`, analog and DIO. Align across them by timestamp, not index.
+  Trodes' exporters instead interpolate linearly over gaps up to `-interp N`.
+
 ## Testing
 
 - Unit tests in `src/trodes_to_nwb/tests/`
