@@ -225,3 +225,82 @@ def test_directory_with_only_skipped_files_returns_empty_frame(tmp_path):
         "file_extension",
         "full_path",
     ]
+
+
+SPLIT_BASE = "20201108_peanut_20_h3"
+
+
+def test_split_recording_parts_are_read_in_part_order(tmp_path):
+    # Trodes splits a long recording into <base>.rec, <base>.part2.rec, ...
+    # The parts must parse as one tag, ordered by integer part number (part10
+    # after part9, not after the plain .rec as a string sort would put it).
+    rec_names = [f"{SPLIT_BASE}.rec"] + [
+        f"{SPLIT_BASE}.part{n}.rec" for n in range(2, 11)
+    ]
+    for name in rec_names:
+        (tmp_path / name).touch()
+    (tmp_path / "20201108_peanut_metadata.yml").touch()
+    (tmp_path / f"{SPLIT_BASE}.2.h264").touch()  # camera 2, not a part
+
+    df = get_file_info(tmp_path)
+
+    rec = df[df.file_extension == ".rec"]
+    assert [Path(p).name for p in rec.full_path] == rec_names
+    assert set(rec.tag) == {"h3"}
+    assert list(rec.tag_index) == list(range(1, 11))
+    video = df[df.file_extension == ".h264"].iloc[0]
+    assert (video.tag, video.tag_index) == ("h3", 2)
+
+
+@pytest.mark.parametrize(
+    "present, missing",
+    [
+        # A lone later part: the plain .rec (part 1) is absent.
+        ([".part2.rec"], [".rec"]),
+        # A gap in the middle.
+        ([".rec", ".part3.rec"], [".part2.rec"]),
+        ([".part2.rec", ".part4.rec"], [".rec", ".part3.rec"]),
+    ],
+)
+def test_split_recording_with_missing_part_raises(present, missing, tmp_path):
+    # Converting the parts that are there would leave a gap in the epoch, so
+    # the scan names the epoch and every missing file.
+    for suffix in present:
+        (tmp_path / f"{SPLIT_BASE}{suffix}").touch()
+    with pytest.raises(ValueError, match="lack a part") as excinfo:
+        get_file_info(tmp_path)
+    missing_names = ", ".join(f"{SPLIT_BASE}{suffix}" for suffix in missing)
+    assert f"{SPLIT_BASE} (epoch 20): missing {missing_names}" in str(excinfo.value)
+
+
+def test_part_check_is_per_recording_not_per_epoch(tmp_path):
+    # One epoch may hold several .rec files; only a recording that uses the
+    # .part{N} naming must have all its parts. A second, unsplit recording in
+    # the same epoch neither needs parts nor fills a gap.
+    (tmp_path / f"{SPLIT_BASE}.rec").touch()
+    (tmp_path / f"{SPLIT_BASE}.part2.rec").touch()
+    (tmp_path / "20201108_peanut_20_h4.rec").touch()
+    df = get_file_info(tmp_path)  # must not raise
+    assert len(df[df.epoch == 20]) == 3
+
+    (tmp_path / f"{SPLIT_BASE}.part2.rec").rename(tmp_path / f"{SPLIT_BASE}.part3.rec")
+    with pytest.raises(ValueError, match=f"missing {SPLIT_BASE}.part2.rec"):
+        get_file_info(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        f"{SPLIT_BASE}.part1.rec",  # Trodes numbers the second file part2
+        f"{SPLIT_BASE}.part0.rec",
+        f"{SPLIT_BASE}.part02.rec",  # Trodes does not zero-pad part numbers
+        f"{SPLIT_BASE}.partx.rec",
+        f"{SPLIT_BASE}.part2.h264",  # only .rec files are split into parts
+    ],
+)
+def test_part_names_trodes_does_not_write_raise(bad_name, tmp_path):
+    (tmp_path / f"{SPLIT_BASE}.rec").touch()
+    (tmp_path / bad_name).touch()
+    with pytest.raises(ValueError, match="naming convention") as excinfo:
+        get_file_info(tmp_path)
+    assert bad_name in str(excinfo.value)

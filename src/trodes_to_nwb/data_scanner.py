@@ -4,6 +4,7 @@ session information (date, animal, epoch).
 """
 
 import logging
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -34,6 +35,13 @@ SHARED_FILE_EXTENSIONS = {"yml", "trackgeometry", "mp4"}
 # non-conforming file with one of these would silently drop that epoch's data,
 # so the scan raises. New extensions default to raising.
 TRODES_FILE_EXTENSIONS = set(VALID_FILE_EXTENSIONS) - SHARED_FILE_EXTENSIONS
+
+# Trodes splits a long recording into "<base>.rec", "<base>.part2.rec",
+# "<base>.part3.rec", ... (it numbers the second file 2 and never writes
+# ".part1" or zero-padded numbers). The part number is the .rec tag_index; the
+# plain "<base>.rec" is part 1. The pattern matches a .rec stem, or its tag
+# token alone ("<tag>.part{N}"); either way "base" is what precedes ".part".
+REC_PART_PATTERN = re.compile(r"(?P<base>[^.]+)\.part(?P<part>[2-9]|[1-9][0-9]+)")
 
 
 def _process_path(
@@ -76,14 +84,24 @@ def _process_path(
             tag_index = 1
         else:
             # {date}_{animal}_{epoch}_{tag}.{ext} -- exactly four tokens (animal
-            # names may not contain "_"); the tag may carry a ".{cameraN}" suffix.
+            # names may not contain "_"); the tag may carry a ".{cameraN}"
+            # suffix, or for a .rec a ".part{N}" suffix.
             date, animal_name, epoch, tag = parts
             date = int(date)
             epoch = int(epoch)
-            # The tag itself (e.g. "s1", "r3") is a string; only an optional
-            # trailing ".{cameraN}" suffix becomes the integer tag_index.
-            tag, *camera = tag.split(".")
-            tag_index = int(camera[0]) if camera else 1
+            rec_part = (
+                REC_PART_PATTERN.fullmatch(tag) if path.suffix == ".rec" else None
+            )
+            if rec_part:
+                # A later part of a Trodes split recording: its part number
+                # orders it after the plain .rec (part 1) of the same tag.
+                tag = rec_part["base"]
+                tag_index = int(rec_part["part"])
+            else:
+                # The tag itself (e.g. "s1", "r3") is a string; only an optional
+                # trailing ".{cameraN}" suffix becomes the integer tag_index.
+                tag, *camera = tag.split(".")
+                tag_index = int(camera[0]) if camera else 1
         if not animal_name.strip():
             # An empty animal token (e.g. "20230622__01_a1") has the right arity
             # and integer date/epoch, so the unpack succeeds -- but it is not a
@@ -109,6 +127,39 @@ def _process_path(
     )
 
 
+def _missing_rec_parts(rec_paths: list[Path]) -> dict[str, list[str]]:
+    """Find the absent files of Trodes split recordings.
+
+    Parameters
+    ----------
+    rec_paths : list[Path]
+        The ``.rec`` files of a scan.
+
+    Returns
+    -------
+    missing : dict[str, list[str]]
+        For each recording with a ``<base>.part{N}.rec`` file, keyed by
+        ``<base>``, the names of the parts 1 (``<base>.rec``) to its highest
+        ``N`` that are not in ``rec_paths``. Recordings with every part present
+        are left out.
+
+    """
+    names = {p.name for p in rec_paths}
+    last_part = {}
+    for name in names:
+        rec_part = REC_PART_PATTERN.fullmatch(name.removesuffix(".rec"))
+        if rec_part:
+            base = rec_part["base"]
+            last_part[base] = max(last_part.get(base, 0), int(rec_part["part"]))
+    missing = {}
+    for base, last in sorted(last_part.items()):
+        expected = [f"{base}.rec"] + [f"{base}.part{n}.rec" for n in range(2, last + 1)]
+        absent = [name for name in expected if name not in names]
+        if absent:
+            missing[base] = absent
+    return missing
+
+
 def get_file_info(path: Path) -> pd.DataFrame:
     """Get information about the files in a directory for grouping.
 
@@ -130,6 +181,16 @@ def get_file_info(path: Path) -> pd.DataFrame:
         convention. Converting would silently drop that epoch's data, so the
         scan stops and lists every such file. Non-conforming ``.yml``,
         ``.trackgeometry`` and ``.mp4`` files are skipped and logged instead.
+    ValueError
+        If a Trodes split recording (``<base>.rec``, ``<base>.part2.rec``,
+        ``<base>.part3.rec``, ...) lacks a part up to its highest part number,
+        e.g. a ``.part2.rec`` without its ``<base>.rec``. Converting would
+        leave a gap in that epoch, so the scan names each missing file.
+
+    Notes
+    -----
+    The rows are sorted by date, animal, epoch and tag_index, so the parts of
+    a split recording follow each other in part order.
 
     """
     logger = logging.getLogger("convert")
@@ -172,12 +233,32 @@ def get_file_info(path: Path) -> pd.DataFrame:
         raise ValueError(
             f"{len(misnamed)} Trodes file(s) do not match the naming convention "
             f"'{SESSION_FILENAME_CONVENTION}' (date YYYYMMDD, animal without '_', "
-            "epoch an integer). Converting would leave out their recording, "
+            "epoch an integer; the later parts of a split recording are "
+            "'{date}_{animal}_{epoch}_{tag}.part2.rec', '.part3.rec', ...). "
+            "Converting would leave out their recording, "
             "video or position data. Rename them to the convention, or move them "
             f"out of {path}. Every file under {path} is checked, before "
             "`query_expression` is applied, so to convert some sessions without "
             "renaming these files, point `path` at a folder holding only those "
             f"sessions:\n{listing}"
+        )
+
+    # Every .rec left here parsed (a misnamed one raised above).
+    missing_parts = _missing_rec_parts([p for p in paths if p.suffix == ".rec"])
+    if missing_parts:
+        listing = "\n".join(
+            f"  - {base} (epoch {base.split('_')[2]}): missing {', '.join(absent)}"
+            for base, absent in missing_parts.items()
+        )
+        raise ValueError(
+            f"{len(missing_parts)} Trodes split recording(s) under {path} lack "
+            "a part. Trodes writes a long recording as <base>.rec, "
+            "<base>.part2.rec, <base>.part3.rec, ... and the parts are read "
+            "as one epoch in that order, so a missing part would leave a gap "
+            f"in the epoch. Add the missing file(s) under {path} (subfolders "
+            "are scanned too), or move the recording's parts out of it. Every "
+            f"file under {path} is checked, before `query_expression` is "
+            f"applied:\n{listing}"
         )
 
     if skipped:
