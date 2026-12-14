@@ -172,14 +172,14 @@ def test_backward_timestamps_are_reported_across_chunks(tmp_path, monkeypatch):
     ts[15:] -= 0.8
     ts[25:] -= 0.8
     path = _write_nwb(tmp_path / "ts.nwb", ts=ts)
-    (defect,) = cn.check_nwb(path)
+    assert cn.check_nwb(path) == []  # the full scan is opt-in
+    (defect,) = cn.check_nwb(path, check_timestamps=True)
     assert defect.issue == "#172"
     assert "3 backward step(s)" in defect.message  # into samples 10, 15 and 25
     assert "first into sample 10" in defect.message
     # the largest fall below an earlier time, computed over the whole array at once
     max_drop = np.max(np.maximum.accumulate(ts) - ts)
     assert f"up to {max_drop:.6f} s" in defect.message
-    assert cn.check_nwb(path, check_timestamps=False) == []
 
 
 def test_command_line_exit_code(clean_nwb, tmp_path, capsys):
@@ -189,6 +189,14 @@ def test_command_line_exit_code(clean_nwb, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "no known defects found" in out
     assert f"{bug}: #157" in out
+
+
+def test_command_line_timestamp_scan_is_opt_in(tmp_path):
+    ts = T0 + np.arange(N_PACKETS) / 30_000
+    ts[100] -= 1.0
+    path = str(_write_nwb(tmp_path / "ts.nwb", ts=ts))
+    assert cn.main([path]) == 0
+    assert cn.main(["--timestamps", path]) == 1
 
 
 @pytest.mark.skipif(data_path is None, reason="test data not downloaded")

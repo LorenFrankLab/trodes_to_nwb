@@ -135,6 +135,6 @@ It checks for:
 | #157 | Headstage accelerometer/gyroscope columns decoded with the wrong update flag (files written before the fix). Patch with `trodes_to_nwb.convert_analog.update_analog_data` or reconvert. | In the first 100,000 analog rows, the columns step from a non-zero value to 0 far more often than held data can. |
 | #282 | The `Dout25` (`Dout32`) series is a copy of `Dout17` (`Dout31`). | The two series are identical and change state. |
 | #221 | Video timestamps are on the camera's own clock (around 1970). | Video timestamps before 2000 while the ephys is on Unix time. |
-| #172 | e-series timestamps go backward. | A scan of all e-series timestamps; skip it with `check_timestamps=False` (`--no-timestamps`), since it reads 8 bytes per sample. |
+| #172 | e-series timestamps go backward. | Only with `check_timestamps=True` (`--timestamps`): a scan of all e-series timestamps. It reads 8 bytes per sample (~9 GB for a 10-hour session), which takes minutes per large file on a network file server, so use it for single files you suspect rather than for a whole archive. |
 
 Each finding names the issue that describes the bug and the object in the file that is affected.

@@ -6,7 +6,7 @@ that the NWB file alone can confirm are checked.
 
 Usage from the command line::
 
-    python -m trodes_to_nwb.check_nwb FILE.nwb [FILE.nwb ...] [--no-timestamps]
+    python -m trodes_to_nwb.check_nwb FILE.nwb [FILE.nwb ...] [--timestamps]
 """
 
 import argparse
@@ -52,7 +52,7 @@ class NwbDefect:
 
 
 def check_nwb(
-    nwb_path: str | Path, n_rows: int = 100_000, check_timestamps: bool = True
+    nwb_path: str | Path, n_rows: int = 100_000, check_timestamps: bool = False
 ) -> list[NwbDefect]:
     """Check an NWB file written by trodes_to_nwb for known converter defects.
 
@@ -67,7 +67,9 @@ def check_nwb(
         By default 100_000.
     check_timestamps : bool, optional
         Whether to scan all e-series timestamps for backward steps. This reads the
-        whole timestamps array (8 bytes per sample) in chunks. By default True.
+        whole timestamps array (8 bytes per sample, ~9 GB for 10 h at 30 kHz), so
+        it takes minutes per large file on a network file server. Use it for single
+        files you suspect, not for scanning an archive. By default False.
 
     Returns
     -------
@@ -233,14 +235,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("nwb_paths", nargs="+", help="NWB files to check")
     parser.add_argument(
-        "--no-timestamps",
+        "--timestamps",
         action="store_true",
-        help="skip the full scan of e-series timestamps",
+        help="also scan all e-series timestamps for backward steps (reads the "
+        "whole timestamps array: minutes per large file)",
     )
     args = parser.parse_args(argv)
     found = False
     for path in args.nwb_paths:
-        defects = check_nwb(path, check_timestamps=not args.no_timestamps)
+        defects = check_nwb(path, check_timestamps=args.timestamps)
         if not defects:
             print(f"{path}: no known defects found")
         for defect in defects:
