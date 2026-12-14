@@ -110,3 +110,31 @@ Developers should install from source.
     + `query_expression`: A query expression to select which files to convert. For example, if you have several animals in your folder, you could write `"animal == 'sample'"` to select only the sample animal. Defaults to `None` which converts all files in the directory.
 
     For complete example code of the conversion, see the [tutorial notebook](notebooks/conversion_tutorial.ipynb)
+
+## Checking existing NWB files
+
+`check_nwb` reports known converter bugs that left wrong data in NWB files that were already converted. It opens the file read-only.
+
+```python
+from trodes_to_nwb.check_nwb import check_nwb
+
+for defect in check_nwb("/path/to/session.nwb"):
+    print(defect.issue, defect.location, defect.message)
+```
+
+Or from the command line, for many files at once (the exit code is 1 if any file has a defect):
+
+```bash
+python -m trodes_to_nwb.check_nwb /path/to/*.nwb
+```
+
+It checks for:
+
+| Issue | What is wrong | How it is found |
+|---|---|---|
+| #157 | Headstage accelerometer/gyroscope columns decoded with the wrong update flag (files written before the fix). Patch with `trodes_to_nwb.convert_analog.update_analog_data` or reconvert. | In the first 100,000 analog rows, the columns step from a non-zero value to 0 far more often than held data can. |
+| #282 | The `Dout25` (`Dout32`) series is a copy of `Dout17` (`Dout31`). | The two series are identical and change state. |
+| #221 | Video timestamps are on the camera's own clock (around 1970). | Video timestamps before 2000 while the ephys is on Unix time. |
+| #172 | e-series timestamps go backward. | A scan of all e-series timestamps; skip it with `check_timestamps=False` (`--no-timestamps`), since it reads 8 bytes per sample. |
+
+Each finding names the issue that describes the bug and the object in the file that is affected.
