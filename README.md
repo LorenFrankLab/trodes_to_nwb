@@ -109,4 +109,6 @@ Developers should install from source.
     + `n_workers`: Number of workers to use for parallel processing. Defaults to 1.
     + `query_expression`: A query expression to select which files to convert. For example, if you have several animals in your folder, you could write `"animal == 'sample'"` to select only the sample animal. Defaults to `None` which converts all files in the directory.
 
+    Each NWB file records the version and git commit of the code that wrote it. See [Which code wrote this NWB file](docs/provenance.md).
+
     For complete example code of the conversion, see the [tutorial notebook](notebooks/conversion_tutorial.ipynb)

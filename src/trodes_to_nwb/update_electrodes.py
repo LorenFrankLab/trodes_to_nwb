@@ -15,6 +15,7 @@ from dateutil.tz import tzutc
 from pynwb import NWBFile
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
+from trodes_to_nwb.provenance import append_update_record
 
 logger = logging.getLogger("convert")
 
@@ -312,6 +313,9 @@ def update_electrodes_from_config(
     The per-column writes themselves are not transactional, however: a hard
     interruption (e.g. power loss) during the write phase could still leave the
     electrodes table partially updated. Back up the file first if that matters.
+
+    A successful update is recorded in the file's ``general/source_script``
+    (see :mod:`trodes_to_nwb.provenance`).
     """
     nwb_file_path = Path(nwb_file_path)
     if not nwb_file_path.exists():
@@ -431,6 +435,11 @@ def update_electrodes_from_config(
         # All columns validated; perform the writes. This loop cannot raise.
         for col, arr in prepared.items():
             electrodes_group[col][...] = arr
+        append_update_record(
+            f,
+            "update_electrodes_from_config",
+            [metadata_path, *probe_metadata_paths, trodesconf_path],
+        )
 
     logger.info(
         f"Successfully updated electrodes table in {nwb_file_path} "
