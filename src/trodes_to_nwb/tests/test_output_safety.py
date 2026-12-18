@@ -221,3 +221,14 @@ def test_create_nwb_refuses_existing_output_before_converting(tmp_path, monkeypa
             session_file_info([20230101]),
             output_dir=str(tmp_path),
         )
+
+
+def test_create_nwbs_requires_output_dir(tmp_path):
+    # No default: a forgotten output_dir must not fall back to a shared folder.
+    with pytest.raises(TypeError, match="output_dir"):
+        create_nwbs(path=tmp_path)
+
+
+def test_create_nwb_requires_output_dir():
+    with pytest.raises(TypeError, match="output_dir"):
+        convert._create_nwb((20230101, "rat"), session_file_info([20230101]))
