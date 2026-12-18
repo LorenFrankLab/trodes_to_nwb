@@ -27,7 +27,7 @@ from pynwb.device import DeviceModel
 from pynwb.file import ProcessingModule, Subject
 
 import trodes_to_nwb.metadata_validation
-from trodes_to_nwb import __version__
+from trodes_to_nwb.provenance import conversion_record
 
 
 def load_metadata(
@@ -101,7 +101,7 @@ def initialize_nwb(metadata: dict, first_epoch_config: ElementTree) -> NWBFile:
         session_id=metadata["session_id"],
         # notes=self.link_to_notes, TODO
         experiment_description=metadata["experiment_description"],
-        source_script="trodes_to_nwb " + __version__,
+        source_script=conversion_record(),
         source_script_file_name="convert.py",
     )
     return nwbfile

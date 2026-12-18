@@ -12,6 +12,7 @@ from trodes_to_nwb.convert_analog import (
     update_analog_data,
 )
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
+from trodes_to_nwb.provenance import conversion_record
 from trodes_to_nwb.tests.utils import data_path
 
 
@@ -133,6 +134,17 @@ def test_update_analog_data():
     # compare one non-zero multiplexed channel across all timepoints
     test_index = 14
     assert (correct_data[:, test_index] == updated_data[:, test_index]).all()
+
+    # the update is recorded after the conversion's own record, which is kept
+    assert correct_nwbfile.source_script == conversion_record()
+    update_lines = updated_nwbfile.source_script.removeprefix(
+        conversion_record() + "\n"
+    ).split("\n")
+    assert update_lines[0] == "update: update_analog_data"
+    assert (
+        update_lines[-1]
+        == "update_inputs: 20230622_sample_01_a1.rec, 20230622_sample_02_a1.rec"
+    )
 
     # cleanup
     os.remove(buggy_filename)

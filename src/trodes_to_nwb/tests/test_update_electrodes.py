@@ -172,6 +172,15 @@ def test_update_electrodes_from_config_identity():
                 original_df[col]
             ), f"Column {col} changed after identity update"
 
+        # the update is recorded, naming the files it was computed from
+        update_lines = updated_nwb.source_script.split("\n")
+        assert "update: update_electrodes_from_config" in update_lines
+        input_names = [
+            Path(path).name
+            for path in [METADATA_PATH, *PROBE_METADATA_PATHS, TRODESCONF_FILE]
+        ]
+        assert update_lines[-1] == "update_inputs: " + ", ".join(input_names)
+
 
 def test_update_electrodes_from_config_swapped():
     """Test that updating with a config that has swapped channels
