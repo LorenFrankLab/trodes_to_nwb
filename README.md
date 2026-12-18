@@ -10,6 +10,8 @@ It then validates the NWB file using the [NWB Inspector](https://github.com/Neur
 
 This replaces [rec_to_nwb](https://github.com/LorenFrankLab/rec_to_nwb).
 
+To learn which clock each timestamp in the NWB file is on and how it was computed, see [Timing](docs/timing.md).
+
 ## Installation
 
 You can install `trodes_to_nwb` in two ways.
