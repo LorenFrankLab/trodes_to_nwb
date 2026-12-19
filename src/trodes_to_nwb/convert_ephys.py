@@ -74,9 +74,10 @@ def compress_1d(data: np.ndarray, compress: bool) -> np.ndarray | H5DataIO:
     -------
     np.ndarray or H5DataIO
         ``data`` wrapped for a compressed write if ``compress``, otherwise
-        ``data`` unchanged, which is written as one contiguous block.
+        ``data`` unchanged, which is written as one contiguous block. An
+        empty ``data`` is returned unchanged, because HDF5 cannot chunk it.
     """
-    if not compress:
+    if not compress or len(data) == 0:
         return data
     return H5DataIO(
         data,

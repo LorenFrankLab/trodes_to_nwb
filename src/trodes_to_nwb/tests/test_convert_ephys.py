@@ -2,14 +2,41 @@ import os
 
 import numpy as np
 import pynwb
+import pynwb.testing.mock.file
 import pytest
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
-from trodes_to_nwb.convert_ephys import COMPRESSION, DEFAULT_CHUNK_1D, add_raw_ephys
+from trodes_to_nwb.convert_ephys import (
+    COMPRESSION,
+    DEFAULT_CHUNK_1D,
+    add_raw_ephys,
+    compress_1d,
+)
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path, hdf5_filters
 
 MICROVOLTS_PER_VOLT = 1e6
+
+
+def test_compress_1d_writes_empty_array(tmp_path):
+    """An empty array cannot be chunked, so it is written unchunked and uncompressed."""
+    nwbfile = pynwb.testing.mock.file.mock_NWBFile()
+    nwbfile.add_acquisition(
+        pynwb.TimeSeries(
+            name="empty",
+            data=compress_1d(np.zeros(0, dtype=np.int16), compress=True),
+            unit="n/a",
+            timestamps=compress_1d(np.zeros(0), compress=True),
+        )
+    )
+    filename = tmp_path / "empty.nwb"
+    with pynwb.NWBHDF5IO(filename, "w") as io:
+        io.write(nwbfile)
+
+    with pynwb.NWBHDF5IO(filename, "r") as io:
+        series = io.read().acquisition["empty"]
+        assert series.data.shape == (0,)
+        assert series.timestamps.shape == (0,)
 
 
 @pytest.mark.parametrize("compress", [True, False])
