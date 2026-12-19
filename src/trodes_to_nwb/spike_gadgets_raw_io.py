@@ -27,6 +27,8 @@ TIMESTAMP_SIZE_BYTES = 4  # uint32
 SYSCLOCK_SIZE_BYTES = 8  # int64
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
+# packets read at a time when looking for digital state changes
+DIGITAL_BLOCK_PACKETS = 2**20
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -899,81 +901,103 @@ class SpikeGadgetsRawIO(BaseRawIO):
             - An array of timestamps when the signal changed.
             - An array of the change direction (0 or 1) for each timestamp.
         """
-        # stream_id = self.header["signal_streams"][stream_index]["id"]
+        return self.get_digitalsignals(stream_id, [channel_id])[0]
 
+    def get_digitalsignals(
+        self, stream_id: str, channel_ids: list[str]
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        """
+        Retrieves the digital signal changes for several channels of a stream.
+
+        The file is read once for all the channels, a block of packets at a time.
+
+        Parameters
+        ----------
+        stream_id : str
+            The ID of the stream to retrieve the signals from.
+        channel_ids : list of str
+            The IDs of the channels within the stream.
+
+        Returns
+        -------
+        list of tuple of np.ndarray
+            For each channel, in the order of `channel_ids`:
+            - An array of timestamps when the signal changed, shape (n_changes + 1,).
+              The first is the time of the first packet.
+            - An array of the state after each change (0 or 1), shape
+              (n_changes + 1,). The first is the state in the first packet.
+        """
         # for now, allow only reading the entire dataset
         i_start = 0
         i_stop = None
 
-        channel_index = -1
-        for i, chan_id in enumerate(self._mask_channels_ids[stream_id]):
-            if chan_id == channel_id:
-                channel_index = i
-                break
-        assert (
-            channel_index >= 0
-        ), f"channel_id {channel_id} not found in stream {stream_id}"
+        stream_channel_ids = list(self._mask_channels_ids[stream_id])
+        byte_columns = []
+        bits = []
+        for channel_id in channel_ids:
+            assert (
+                channel_id in stream_channel_ids
+            ), f"channel_id {channel_id} not found in stream {stream_id}"
+            channel_index = stream_channel_ids.index(channel_id)
+            byte_columns.append(
+                int(np.argmax(self._mask_channels_bytes[stream_id][channel_index]))
+            )
+            # the bit mask is stored most significant bit first
+            bits.append(
+                BITS_PER_BYTE
+                - 1
+                - int(np.argmax(self._mask_channels_bits[stream_id][channel_index]))
+            )
 
-        # num_chan = len(self._mask_channels_bytes[stream_id])
-        # re_order = None
-        # if channel_indexes is None:
-        #     # no loop : entire stream mask
-        #     stream_mask = self._mask_streams[stream_id]
-        # else:
-        #     # accumulate mask
-        #     if isinstance(channel_indexes, slice):
-        #         chan_inds = np.arange(num_chan)[channel_indexes]
-        #     else:
-        #         chan_inds = channel_indexes
-
-        #         if np.any(np.diff(channel_indexes) < 0):
-        #             # handle channel are not ordered
-        #             sorted_channel_indexes = np.sort(channel_indexes)
-        #             re_order = np.array(
-        #                 [
-        #                     list(sorted_channel_indexes).index(ch)
-        #                     for ch in channel_indexes
-        #                 ]
-        #             )
-
-        #     stream_mask = np.zeros(raw_packets.shape[1], dtype="bool")
-        #     for chan_ind in chan_inds:
-        #         chan_mask = self._mask_channels_bytes[stream_id][chan_ind]
-        #         stream_mask |= chan_mask
-
-        # this copies the data from the memmap into memory
-        byte_mask = self._mask_channels_bytes[stream_id][channel_index]
-        raw_packets_masked = self._raw_memmap[i_start:i_stop, byte_mask]
-
-        bit_mask = self._mask_channels_bits[stream_id][channel_index]
-        continuous_dio = np.unpackbits(raw_packets_masked, axis=1)[:, bit_mask].reshape(
-            -1
-        )
-        change_dir = np.diff(continuous_dio).astype(
-            np.int8
-        )  # possible values: [-1, 0, 1]
-        change_dir_trim = change_dir[change_dir != 0]  # keeps -1 and 1
-        change_dir_trim[change_dir_trim == -1] = 0  # change -1 to 0
-        # resulting array has 1 when there is a change from 0 to 1,
-        # 0 when there is change from 1 to 0
+        # one column per byte that holds a requested channel
+        read_columns = sorted(set(byte_columns))
+        first_bytes = None
+        previous_bytes = None
+        change_packets = [[] for _ in channel_ids]
+        change_states = [[] for _ in channel_ids]
+        n_packets = self._raw_memmap.shape[0]
+        for block_start in range(0, n_packets, DIGITAL_BLOCK_PACKETS):
+            block_bytes = np.take(
+                self._raw_memmap[
+                    block_start : min(block_start + DIGITAL_BLOCK_PACKETS, n_packets)
+                ],
+                read_columns,
+                axis=1,
+            )
+            if previous_bytes is None:
+                first_bytes = previous_bytes = block_bytes[0]
+            # bits that differ from the packet before
+            changed_bits = block_bytes ^ np.concatenate(
+                (previous_bytes[np.newaxis], block_bytes[:-1])
+            )
+            previous_bytes = block_bytes[-1]
+            for column_index, byte_column in enumerate(read_columns):
+                changed = np.flatnonzero(changed_bits[:, column_index])
+                changed_byte_bits = changed_bits[changed, column_index]
+                changed_byte_values = block_bytes[changed, column_index]
+                for j, bit in enumerate(bits):
+                    if byte_columns[j] != byte_column:
+                        continue
+                    bit_changed = ((changed_byte_bits >> bit) & 1).astype(bool)
+                    change_packets[j].append(changed[bit_changed] + block_start)
+                    change_states[j].append(
+                        (changed_byte_values[bit_changed] >> bit) & 1
+                    )
 
         # track the timestamps when there is a change from 0 to 1 or 1 to 0
         if self.sysClock_byte:
             timestamps = self.get_regressed_systime(i_start, i_stop)
         else:
             timestamps = self.get_systime_from_trodes_timestamps(i_start, i_stop)
-        dio_change_times = timestamps[np.where(change_dir)[0] + 1]
 
-        # insert the first timestamp with the first value
-        dio_change_times = np.insert(dio_change_times, 0, timestamps[0])
-        change_dir_trim = np.insert(change_dir_trim, 0, continuous_dio[0])
-
-        change_dir_trim = change_dir_trim.astype(np.uint8)
-
-        # if re_order is not None:
-        #     raw_unit16 = raw_unit16[:, re_order]
-
-        return dio_change_times, change_dir_trim
+        digital_signals = []
+        for j, bit in enumerate(bits):
+            # the first timestamp with the first value, then each change
+            first_state = (first_bytes[read_columns.index(byte_columns[j])] >> bit) & 1
+            packets = np.concatenate(([0], *change_packets[j]))
+            states = np.concatenate(([first_state], *change_states[j]))
+            digital_signals.append((timestamps[packets], states.astype(np.uint8)))
+        return digital_signals
 
     @functools.lru_cache(maxsize=1)
     def get_regressed_systime(
@@ -1323,30 +1347,33 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
             )
         return analog_multiplexed_data
 
-    def get_digitalsignal(
-        self, stream_id: int, channel_id: int
-    ) -> tuple[np.ndarray, np.ndarray]:
+    def get_digitalsignals(
+        self, stream_id: str, channel_ids: list[str]
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
         """
-        Retrieves the digital signal changes for a given stream and channel.
+        Retrieves the digital signal changes for several channels of a stream.
 
-        This method returns the timestamps and the change direction (0 to 1 or 1 to 0) for the specified channel in the stream.
+        Unlike the superclass, the state in the first packet is left out: a
+        partial file does not begin the recording.
 
         Parameters
         ----------
-        stream_id : int
-            The ID of the stream to retrieve the signal from.
-        channel_id : int
-            The ID of the channel within the stream.
+        stream_id : str
+            The ID of the stream to retrieve the signals from.
+        channel_ids : list of str
+            The IDs of the channels within the stream.
 
         Returns
         -------
-        tuple of np.ndarray
-            A tuple containing:
-            - An array of timestamps when the signal changed.
-            - An array of the change direction (0 or 1) for each timestamp.
+        list of tuple of np.ndarray
+            For each channel, in the order of `channel_ids`:
+            - An array of timestamps when the signal changed, shape (n_changes,).
+            - An array of the state after each change (0 or 1), shape (n_changes,).
         """
-        dio_change_times, change_dir_trim = super().get_digitalsignal(
-            stream_id, channel_id
-        )
         # clip the setting of the first state
-        return dio_change_times[1:], change_dir_trim[1:]
+        return [
+            (dio_change_times[1:], change_dir_trim[1:])
+            for dio_change_times, change_dir_trim in super().get_digitalsignals(
+                stream_id, channel_ids
+            )
+        ]

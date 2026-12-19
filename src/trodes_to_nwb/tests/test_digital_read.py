@@ -1,0 +1,200 @@
+"""Check the DIO read against the packet bytes, decoded one channel at a time."""
+
+import numpy as np
+import pytest
+
+from trodes_to_nwb import spike_gadgets_raw_io
+from trodes_to_nwb.convert_rec_header import read_header
+from trodes_to_nwb.spike_gadgets_raw_io import (
+    SpikeGadgetsRawIO,
+    SpikeGadgetsRawIOPartial,
+)
+from trodes_to_nwb.tests.utils import data_path
+
+REC_FILE = data_path / "20230622_sample_01_a1.rec"
+
+
+def header_digital_channels(rec_file) -> dict[str, dict[str, tuple[int, int]]]:
+    """(byte, bit) of every digital channel in a packet, by stream and channel id.
+
+    Read from the header: a packet is one sync byte followed by each device's bytes
+    in header order.
+    """
+    channels = {}
+    device_start = 1
+    for device in read_header(rec_file).find("HardwareConfiguration"):
+        for channel in device:
+            if channel.attrib["dataType"] == "digital":
+                channels.setdefault(device.attrib["name"] + "_digital", {})[
+                    channel.attrib["id"]
+                ] = (
+                    device_start + int(channel.attrib["startByte"]),
+                    int(channel.attrib["bit"]),
+                )
+        device_start += int(device.attrib["numBytes"])
+    return channels
+
+
+def state_changes(
+    packets: np.ndarray, byte: int, bit: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """One channel's state in the first packet, then each packet where it changes.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        Packet indices, shape (n_changes + 1,), and the state from each of those
+        packets on, shape (n_changes + 1,).
+    """
+    state = (packets[:, byte] >> bit) & 1
+    changed = np.flatnonzero(state[1:] != state[:-1]) + 1
+    changed = np.concatenate(([0], changed))
+    return changed, state[changed]
+
+
+@pytest.fixture(scope="module")
+def raw_io() -> SpikeGadgetsRawIO:
+    io = SpikeGadgetsRawIO(filename=str(REC_FILE))
+    io.parse_header()
+    return io
+
+
+@pytest.fixture(scope="module")
+def packets(raw_io) -> np.ndarray:
+    return np.asarray(raw_io._raw_memmap)
+
+
+@pytest.mark.parametrize("stream_id", ["ECU_digital", "Controller_DIO_digital"])
+def test_digitalsignals_match_packet_bytes(raw_io, packets, stream_id):
+    channels = header_digital_channels(REC_FILE)[stream_id]
+    assert list(channels) == raw_io._mask_channels_ids[stream_id]
+    timestamps = raw_io.get_regressed_systime(0, None)
+
+    signals = raw_io.get_digitalsignals(stream_id, list(channels))
+
+    assert len(signals) == len(channels)
+    n_changes = 0
+    for (times, states), (byte, bit) in zip(signals, channels.values(), strict=True):
+        expected_packets, expected_states = state_changes(packets, byte, bit)
+        np.testing.assert_array_equal(states, expected_states)
+        np.testing.assert_array_equal(times, timestamps[expected_packets])
+        assert states.dtype == np.uint8
+        assert times.dtype == np.float64
+        n_changes += len(expected_packets) - 1
+    if stream_id == "ECU_digital":
+        # the sample file has channels that change and channels that never do
+        assert n_changes > 500
+        assert min(len(states) for _, states in signals) == 1
+
+
+def test_digitalsignals_follow_the_requested_channels(raw_io):
+    stream_id = "ECU_digital"
+    channel_ids = raw_io._mask_channels_ids[stream_id]
+    every = raw_io.get_digitalsignals(stream_id, channel_ids)
+    busiest = int(np.argmax([len(states) for _, states in every]))
+    # out of header order, with a repeat, and channels that share a byte
+    picked = [busiest + 1, busiest, 0, busiest]
+
+    signals = raw_io.get_digitalsignals(stream_id, [channel_ids[i] for i in picked])
+
+    for (times, states), i in zip(signals, picked, strict=True):
+        np.testing.assert_array_equal(times, every[i][0])
+        np.testing.assert_array_equal(states, every[i][1])
+    times, states = raw_io.get_digitalsignal(stream_id, channel_ids[busiest])
+    np.testing.assert_array_equal(times, every[busiest][0])
+    np.testing.assert_array_equal(states, every[busiest][1])
+
+
+def test_unknown_digital_channel_raises(raw_io):
+    with pytest.raises(AssertionError, match="not_a_channel not found"):
+        raw_io.get_digitalsignals("ECU_digital", ["ECU_Din1", "not_a_channel"])
+
+
+def test_partial_file_leaves_out_the_first_state(raw_io, packets):
+    start, stop = 50_000, 250_000
+    stream_id = "ECU_digital"
+    channels = header_digital_channels(REC_FILE)[stream_id]
+    raw_io.get_regressed_systime(0, None)  # the fit a partial file inherits
+    part = SpikeGadgetsRawIOPartial(raw_io, start_index=start, stop_index=stop)
+    timestamps = part.get_regressed_systime(0, None)
+
+    signals = part.get_digitalsignals(stream_id, list(channels))
+
+    n_changes = 0
+    for (times, states), (byte, bit) in zip(signals, channels.values(), strict=True):
+        expected_packets, expected_states = state_changes(
+            packets[start:stop], byte, bit
+        )
+        np.testing.assert_array_equal(states, expected_states[1:])
+        np.testing.assert_array_equal(times, timestamps[expected_packets[1:]])
+        n_changes += len(states)
+    assert n_changes > 100
+    times, states = part.get_digitalsignal(stream_id, list(channels)[0])
+    np.testing.assert_array_equal(states, signals[0][1])
+
+
+class CountingPackets:
+    """Packets that count how many rows are read from them."""
+
+    def __init__(self, packets: np.ndarray):
+        self.packets = packets
+        self.shape = packets.shape
+        self.rows_read = 0
+
+    def __getitem__(self, index):
+        rows = self.packets[index]
+        self.rows_read += rows.shape[0] if rows.ndim == 2 else 1
+        return rows
+
+
+# (byte, bit): three channels share byte 1, one is alone in byte 3
+SYNTHETIC_CHANNELS = {"a": (1, 0), "b": (1, 7), "c": (1, 3), "d": (3, 5)}
+
+
+def synthetic_io(packets) -> SpikeGadgetsRawIO:
+    """A reader over in-memory packets, timed by packet index."""
+    io = SpikeGadgetsRawIO(filename="synthetic.rec")
+    io._raw_memmap = packets
+    io.sysClock_byte = False
+    io.get_systime_from_trodes_timestamps = lambda i_start, i_stop: np.arange(
+        packets.shape[0], dtype=np.float64
+    )
+    io._mask_channels_ids = {"digital": list(SYNTHETIC_CHANNELS)}
+    io._mask_channels_bytes = {"digital": []}
+    io._mask_channels_bits = {"digital": []}
+    for byte, bit in SYNTHETIC_CHANNELS.values():
+        byte_mask = np.zeros(packets.shape[1], dtype=bool)
+        byte_mask[byte] = True
+        io._mask_channels_bytes["digital"].append(byte_mask)
+        # as the header parser stores it: most significant bit first
+        io._mask_channels_bits["digital"].append(np.flip(np.arange(8) == bit))
+    return io
+
+
+@pytest.mark.parametrize("block_packets", [1, 7, 64, 2**20])
+def test_synthetic_packets_match_packet_bytes(monkeypatch, block_packets):
+    # blocks smaller than the data, so that changes fall on block edges
+    monkeypatch.setattr(spike_gadgets_raw_io, "DIGITAL_BLOCK_PACKETS", block_packets)
+    rng = np.random.default_rng(0)
+    packets = np.zeros((500, 4), dtype=np.uint8)
+    # byte 1: mostly constant with scattered changes; byte 3: changes nearly every packet
+    packets[:, 1] = np.repeat(rng.integers(0, 256, 50, dtype=np.uint8), 10)
+    packets[:, 3] = rng.integers(0, 256, 500, dtype=np.uint8)
+    # changes in the second and the last packet, and on both sides of a block edge
+    packets[1, 1] ^= 0x01
+    packets[63:65, 1] ^= 0x80
+    packets[-1, 1] ^= 0x08
+    counting = CountingPackets(packets)
+    io = synthetic_io(counting)
+
+    signals = io.get_digitalsignals("digital", list(SYNTHETIC_CHANNELS))
+
+    for (times, states), (byte, bit) in zip(
+        signals, SYNTHETIC_CHANNELS.values(), strict=True
+    ):
+        expected_packets, expected_states = state_changes(packets, byte, bit)
+        assert len(expected_packets) > 10
+        np.testing.assert_array_equal(states, expected_states)
+        np.testing.assert_array_equal(times, expected_packets.astype(np.float64))
+    # every channel comes from one read of the packets
+    assert counting.rows_read == 500
