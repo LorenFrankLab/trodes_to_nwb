@@ -7,6 +7,7 @@ import pytest
 
 from trodes_to_nwb import spike_gadgets_raw_io
 from trodes_to_nwb.spike_gadgets_raw_io import (
+    InsertedMemmap,
     SpikeGadgetsRawIO,
     SpikeGadgetsRawIOPartial,
 )
@@ -242,6 +243,28 @@ def test_synthetic_packets_match_packet_decode(monkeypatch, block_packets, seed)
             io.get_analogsignal_multiplexed(i_start=i_start, i_stop=i_stop),
             expected[i_start:i_stop],
         )
+
+
+def test_synthetic_interpolated_packets_match_packet_decode(monkeypatch):
+    monkeypatch.setattr(spike_gadgets_raw_io, "MULTIPLEXED_BLOCK_PACKETS", 64)
+    raw = synthetic_packets(500, seed=4)
+    # a filled-in packet lands on each block boundary from 64 to 448, and one
+    # lands inside a block
+    inserted = InsertedMemmap(raw, np.array([64, 127, 190, 253, 316, 379, 442, 450]))
+    boundaries = np.arange(64, 500, 64)
+    assert set(boundaries) < set(inserted.inserted_locations)
+    packets = raw[inserted.mapped_index]
+    channels = list(SYNTHETIC_CHANNELS.values())
+    io = synthetic_io(inserted, SYNTHETIC_CHANNELS)
+    expected = hold_last_sent_value(
+        packets, channels, packet_values(packets[0], channels)
+    )
+    # the packet before each boundary carries a new value for this channel
+    always_sent = list(SYNTHETIC_CHANNELS).index("always_sent")
+    assert np.all(
+        expected[boundaries - 1, always_sent] != expected[boundaries - 2, always_sent]
+    )
+    np.testing.assert_array_equal(io.get_analogsignal_multiplexed(), expected)
 
 
 def test_synthetic_partial_starts_from_the_first_padding_packet():
