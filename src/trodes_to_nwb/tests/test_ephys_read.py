@@ -3,7 +3,12 @@
 import numpy as np
 import pytest
 
-from trodes_to_nwb.convert_ephys import DEFAULT_CHUNK_TIME_DIM, _scale_to_int16
+from trodes_to_nwb.convert_ephys import (
+    DEFAULT_CHUNK_MAX_CHANNEL_DIM,
+    DEFAULT_CHUNK_TIME_DIM,
+    RecFileDataChunkIterator,
+    _scale_to_int16,
+)
 from trodes_to_nwb.spike_gadgets_raw_io import InsertedMemmap, SpikeGadgetsRawIO
 from trodes_to_nwb.tests.utils import data_path
 
@@ -131,3 +136,34 @@ def test_scale_to_int16_matches_whole_array_scaling():
         expected = (np.concatenate(pieces) * conversion).astype("int16")
         assert scaled.dtype == np.int16
         np.testing.assert_array_equal(scaled, expected)
+
+
+@pytest.mark.parametrize(
+    "stream_id, is_analog", [("trodes", False), ("ECU_analog", True)]
+)
+def test_iterator_buffers_are_whole_hdf5_chunks(stream_id, is_analog):
+    iterator = RecFileDataChunkIterator(
+        [str(path) for path in REC_FILES], stream_id=stream_id, is_analog=is_analog
+    )
+    n_time, n_channels = iterator.maxshape
+    chunk_shape = (
+        DEFAULT_CHUNK_TIME_DIM,
+        min(n_channels, DEFAULT_CHUNK_MAX_CHANNEL_DIM),
+    )
+
+    assert iterator.chunk_shape == chunk_shape
+    assert n_time > iterator.buffer_shape[0]  # more than one buffer in time
+    for selection in iterator.buffer_selection_generator:
+        for axis_slice, chunk_length in zip(selection, chunk_shape, strict=True):
+            assert axis_slice.start % chunk_length == 0
+        assert selection[1] == slice(0, n_channels)
+
+
+def test_iterator_accepts_chunk_mb():
+    iterator = RecFileDataChunkIterator(
+        [str(REC_FILES[0])], stream_id="trodes", chunk_mb=1.0
+    )
+    assert iterator.chunk_shape != (
+        DEFAULT_CHUNK_TIME_DIM,
+        DEFAULT_CHUNK_MAX_CHANNEL_DIM,
+    )

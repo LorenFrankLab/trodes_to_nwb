@@ -263,6 +263,17 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             for neo_io in self.neo_io
         ]
 
+        # Buffers hdmf builds from this chunk shape are whole HDF5 chunks, so no
+        # chunk is written (and with a compression filter, compressed) twice.
+        if "chunk_mb" not in kwargs:
+            n_time_total, n_channel_total = self._get_maxshape()
+            kwargs.setdefault(
+                "chunk_shape",
+                (
+                    min(DEFAULT_CHUNK_TIME_DIM, int(n_time_total)),
+                    min(DEFAULT_CHUNK_MAX_CHANNEL_DIM, n_channel_total),
+                ),
+            )
         super().__init__(**kwargs)
 
     def _get_data(self, selection: tuple[slice]) -> np.ndarray:
