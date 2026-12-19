@@ -82,7 +82,11 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             number of threads that read and scale the data, by default the number
             of CPUs, at most 8. The analog stream is always read by one thread.
         kwargs : dict
-            additional arguments to pass to GenericDataChunkIterator
+            additional arguments to pass to GenericDataChunkIterator. Unless
+            `chunk_mb` or `chunk_shape` is given, `chunk_shape` defaults to
+            (min(DEFAULT_CHUNK_TIME_DIM, n_time), min(DEFAULT_CHUNK_MAX_CHANNEL_DIM,
+            n_channels)), the chunks the NWB datasets are written with; a
+            `buffer_shape` must then be a multiple of it.
         """
         if not rec_file_path:
             raise FileNotFoundError("Must provide at least one rec file path")
@@ -247,8 +251,10 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             for neo_io in self.neo_io
         ]
 
-        # Buffers hdmf builds from this chunk shape are whole HDF5 chunks, so no
-        # chunk is written (and with a compression filter, compressed) twice.
+        # Match the chunks that add_raw_ephys and add_analog_data give H5DataIO.
+        # hdmf makes each buffer a whole multiple of chunk_shape (cut short only
+        # at the end of the data), so no HDF5 chunk is split between two
+        # buffers and written (and with a compression filter, compressed) twice.
         if "chunk_mb" not in kwargs:
             n_time_total, n_channel_total = self._get_maxshape()
             kwargs.setdefault(
@@ -358,8 +364,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
 
         The rows are read and scaled a block at a time, by several threads when
         there is more than one block. The values equal
-        ``(raw * conversion).astype("int16")`` for the whole range. Scaling in
-        blocks also keeps the float64 intermediate small.
+        ``(raw * conversion).astype("int16")`` for the whole range.
 
         Parameters
         ----------
