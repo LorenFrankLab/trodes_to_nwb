@@ -204,13 +204,15 @@ def scaled_packet_bytes(iterator: RecFileDataChunkIterator) -> np.ndarray:
     return np.concatenate(scaled)
 
 
-def threaded_iterator(n_read_threads: int) -> RecFileDataChunkIterator:
+def threaded_iterator(
+    n_read_threads: int, conversion: float = CONVERSION
+) -> RecFileDataChunkIterator:
     """An e-series iterator over both files with the channels out of file order."""
     order = np.random.default_rng(3).permutation(128)
     return RecFileDataChunkIterator(
         [str(path) for path in REC_FILES],
         nwb_hw_channel_order=order,
-        conversion=CONVERSION,
+        conversion=conversion,
         stream_id="trodes",
         n_read_threads=n_read_threads,
     )
@@ -247,6 +249,21 @@ def test_iterator_data_matches_scaled_packet_bytes(
         data = iterator._get_data(selection)
         assert data.dtype == np.int16
         np.testing.assert_array_equal(data, expected_eseries[selection])
+
+
+@pytest.mark.parametrize("n_read_threads", [1, 8])
+def test_iterator_scaling_overflows_like_the_whole_array_expression(
+    monkeypatch, n_read_threads
+):
+    monkeypatch.setattr(convert_ephys, "READ_BLOCK_TIME_DIM", 1000)
+    selection = (slice(0, 5000), slice(0, 128))
+    raw = threaded_iterator(1, conversion=1.0)._get_data(selection)
+    conversion = 40.0
+    assert np.any(np.abs(raw * conversion) > np.iinfo(np.int16).max)
+
+    data = threaded_iterator(n_read_threads, conversion)._get_data(selection)
+
+    np.testing.assert_array_equal(data, (raw * conversion).astype("int16"))
 
 
 @pytest.mark.parametrize("n_read_threads", [1, 4])

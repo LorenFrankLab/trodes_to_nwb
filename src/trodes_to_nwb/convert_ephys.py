@@ -403,9 +403,14 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 stream_index=self.stream_index,
                 channel_indexes=channel_indexes,
             )
-            scaled[block_start - i_start : block_stop - i_start] = (
-                block * self.conversion
-            ).astype("int16")
+            # same values as (block * conversion).astype("int16"), written straight
+            # into the result
+            np.multiply(
+                block,
+                self.conversion,
+                out=scaled[block_start - i_start : block_stop - i_start],
+                casting="unsafe",
+            )
 
         block_starts = range(i_start, i_stop, READ_BLOCK_TIME_DIM)
         if self.n_read_threads == 1 or len(block_starts) == 1:
