@@ -325,6 +325,14 @@ class SpikeGadgetsRawIO(BaseRawIO):
                     num_bytes_offset = device_bytes[device_name] + int(
                         channel.attrib["startByte"]
                     )
+                    if num_bytes_offset + EPHYS_SAMPLE_SIZE_BYTES > packet_size:
+                        raise ValueError(
+                            f"SpikeGadgets: {self.filename}: analog channel "
+                            f"{channel.attrib['id']} starts at packet byte "
+                            f"{num_bytes_offset}, but its "
+                            f"{EPHYS_SAMPLE_SIZE_BYTES} bytes do not fit in "
+                            f"the {packet_size}-byte packet"
+                        )
                     chan_mask_bytes = np.zeros(packet_size, dtype="bool")
                     chan_mask_bytes[
                         num_bytes_offset : num_bytes_offset + EPHYS_SAMPLE_SIZE_BYTES

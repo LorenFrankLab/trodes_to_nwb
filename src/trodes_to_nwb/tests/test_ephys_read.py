@@ -106,6 +106,30 @@ def test_get_analogsignal_chunk_matches_packet_bytes(raw_io, stream_id, selectio
         assert chunk.shape == expected.shape
 
 
+@pytest.mark.parametrize("bytes_past_end", [2, 1], ids=["both_bytes", "high_byte"])
+def test_parse_header_rejects_analog_channel_outside_packet(
+    raw_io, tmp_path, bytes_past_end
+):
+    with open(REC_FILES[0], "rb") as f:
+        contents = f.read(1_000_000)
+    header_end = contents.index(b"</Configuration>") + len(b"</Configuration>\n")
+    packet_size = raw_io._raw_memmap.shape[1]
+    # the ECU device's bytes start at packet byte 2, after the sync byte and
+    # the one Controller_DIO byte
+    start_byte = packet_size - 2 - (2 - bytes_past_end)
+    original = b'startByte="8" id="ECU_Ain1"'
+    assert contents[:header_end].count(original) == 1
+    header = contents[:header_end].replace(
+        original, f'startByte="{start_byte}" id="ECU_Ain1"'.encode()
+    )
+    bad_rec = tmp_path / "bad_analog_channel.rec"
+    bad_rec.write_bytes(header + contents[header_end : header_end + 10 * packet_size])
+
+    io = SpikeGadgetsRawIO(filename=str(bad_rec))
+    with pytest.raises(ValueError, match=r"bad_analog_channel\.rec.*ECU_Ain1"):
+        io.parse_header()
+
+
 def test_get_analogsignal_chunk_repeats_interpolated_packets():
     io = SpikeGadgetsRawIO(filename=str(REC_FILES[0]))
     io.parse_header()
