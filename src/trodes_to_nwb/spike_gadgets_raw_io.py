@@ -211,12 +211,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
         # first bytes is 0x55
         packet_size = 1
         device_bytes = {}
-        device_num_bytes = {}
         for device in hconf:
             device_name = device.attrib["name"]
             num_bytes = int(device.attrib["numBytes"])
             device_bytes[device_name] = packet_size
-            device_num_bytes[device_name] = num_bytes
             packet_size += num_bytes
         self.sysClock_byte = device_bytes.get("SysClock", False)
 
@@ -328,27 +326,19 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
                     self._mask_channels_ids[stream_id].append(channel.attrib["id"])
 
-                    num_bytes_offset = device_bytes[device_name] + int(
-                        channel.attrib["startByte"]
-                    )
+                    start_byte = int(channel.attrib["startByte"])
+                    device_size = int(device.attrib["numBytes"])
+                    if not 0 <= start_byte <= device_size - EPHYS_SAMPLE_SIZE_BYTES:
+                        raise ValueError(
+                            f"SpikeGadgets: {self.filename}: analog channel "
+                            f"{chan_id} has startByte {start_byte}, but its "
+                            f"{EPHYS_SAMPLE_SIZE_BYTES} bytes do not fit in the "
+                            f"{device_size} bytes of device {device_name}"
+                        )
+                    num_bytes_offset = device_bytes[device_name] + start_byte
                     channel_bytes = range(
                         num_bytes_offset, num_bytes_offset + EPHYS_SAMPLE_SIZE_BYTES
                     )
-                    device_stop = (
-                        device_bytes[device_name] + device_num_bytes[device_name]
-                    )
-                    if (
-                        channel_bytes.start < device_bytes[device_name]
-                        or channel_bytes.stop > device_stop
-                    ):
-                        raise ValueError(
-                            f"SpikeGadgets: {self.filename}: analog channel "
-                            f"{chan_id} has startByte "
-                            f"{channel.attrib['startByte']}, but its "
-                            f"{EPHYS_SAMPLE_SIZE_BYTES} bytes do not fit in the "
-                            f"{device_num_bytes[device_name]} bytes of device "
-                            f"{device_name}"
-                        )
                     for byte in channel_bytes:
                         if byte in analog_byte_owner:
                             raise ValueError(
@@ -358,9 +348,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
                             )
                         analog_byte_owner[byte] = chan_id
                     chan_mask_bytes = np.zeros(packet_size, dtype="bool")
-                    chan_mask_bytes[
-                        num_bytes_offset : num_bytes_offset + EPHYS_SAMPLE_SIZE_BYTES
-                    ] = True
+                    chan_mask_bytes[channel_bytes] = True
                     self._mask_channels_bytes[stream_id].append(chan_mask_bytes)
                     chan_mask_bits = np.zeros(
                         packet_size * BITS_PER_BYTE, dtype="bool"
@@ -630,13 +618,11 @@ class SpikeGadgetsRawIO(BaseRawIO):
         byte_columns = (
             byte_starts[:, np.newaxis] + np.arange(EPHYS_SAMPLE_SIZE_BYTES)
         ).reshape(-1)
-        # one copy: gather each requested channel's bytes, in the requested
-        # channel order (a slice spanning interpolated packets is first
-        # gathered by InsertedMemmap). The .rec stores little-endian int16,
-        # and the view assumes a little-endian host.
+        # one copy: gather each requested channel's little-endian bytes, in the
+        # requested channel order
         raw_unit16 = np.take(
             self._raw_memmap[i_start:i_stop], byte_columns, axis=1
-        ).view("int16")
+        ).view("<i2")
 
         if stream_id == "ECU_analog":
             # automatically include the interleaved analog signals:
