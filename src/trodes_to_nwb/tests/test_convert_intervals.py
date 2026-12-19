@@ -56,7 +56,9 @@ def test_add_sample_count(compress):
     rec_dci = RecFileDataChunkIterator(recfile, stream_id="trodes")
 
     # add sample counts
-    add_sample_count(nwbfile, rec_dci, compress=compress)
+    trodes_sample = add_sample_count(nwbfile, rec_dci, compress=compress)
+    # returned as a plain array whether or not it is wrapped for compression
+    assert type(trodes_sample) is np.ndarray
 
     assert "sample_count" in nwbfile.processing
 
@@ -76,6 +78,10 @@ def test_add_sample_count(compress):
                 read_nwbfile.processing["sample_count"]["sample_count"].data[:]
                 == old_nwbfile.processing["sample_count"]["sample_count"].data[:]
             ).all()
+            np.testing.assert_array_equal(
+                read_nwbfile.processing["sample_count"]["sample_count"].data[:],
+                trodes_sample,
+            )
             assert np.allclose(
                 read_nwbfile.processing["sample_count"]["sample_count"].timestamps[:]
                 * NANOSECONDS_PER_SECOND,  # Account for error in old file timestamps

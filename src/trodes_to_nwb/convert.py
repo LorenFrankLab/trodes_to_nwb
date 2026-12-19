@@ -407,7 +407,7 @@ def _create_nwb(
         compress=compress,
     )
     logger.info("ADDING SAMPLE COUNTS")
-    add_sample_count(nwb_file, rec_dci, compress=compress)
+    trodes_sample = add_sample_count(nwb_file, rec_dci, compress=compress)
     logger.info("ADDING EPOCHS")
     add_epochs(
         nwbfile=nwb_file,
@@ -431,9 +431,7 @@ def _create_nwb(
             session_df,
             ptp_enabled=ptp_enabled,
             rec_dci_timestamps=rec_dci_timestamps,
-            sample_count=nwb_file.processing["sample_count"]
-            .data_interfaces["sample_count"]
-            .data,
+            sample_count=trodes_sample,
         )
 
     # write file

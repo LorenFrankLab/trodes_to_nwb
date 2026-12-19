@@ -70,7 +70,7 @@ def add_sample_count(
     nwbfile: NWBFile,
     rec_dci: RecFileDataChunkIterator,
     compress: bool = True,
-):
+) -> np.ndarray:
     """add sample counts to nwbfile
     nwbfile : NWBFile
         nwbfle to add sample counts to
@@ -79,6 +79,12 @@ def add_sample_count(
     compress : bool, optional
         Whether to compress the sample counts and timestamps with
         ``convert_ephys.COMPRESSION``, by default True.
+
+    Returns
+    -------
+    np.ndarray, shape (n_samples,)
+        The acquisition system sample counts, unwrapped even when they are
+        written compressed.
     """
     if "sample_count" in nwbfile.processing:
         try:
@@ -111,3 +117,4 @@ def add_sample_count(
             unit="int64",
         )
     )
+    return trodes_sample
