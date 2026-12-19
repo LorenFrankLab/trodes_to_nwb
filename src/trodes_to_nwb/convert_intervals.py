@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 from pynwb import NWBFile, TimeSeries
 
-from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, compress_1d
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 MILLISECONDS_PER_SECOND = 1e3
@@ -69,12 +69,22 @@ def add_epochs(
 def add_sample_count(
     nwbfile: NWBFile,
     rec_dci: RecFileDataChunkIterator,
-):
+    compress: bool = True,
+) -> np.ndarray:
     """add sample counts to nwbfile
     nwbfile : NWBFile
         nwbfle to add sample counts to
     rec_dci: RecFileDataChunkIterator
         rec file iterator with all the rec files for the session already in it
+    compress : bool, optional
+        Whether to compress the sample counts and timestamps with
+        ``convert_ephys.COMPRESSION``, by default True.
+
+    Returns
+    -------
+    np.ndarray, shape (n_samples,)
+        The acquisition system sample counts, unwrapped even when they are
+        written compressed.
     """
     if "sample_count" in nwbfile.processing:
         try:
@@ -102,8 +112,9 @@ def add_sample_count(
         TimeSeries(
             name="sample_count",
             description="acquisition system sample count",
-            data=trodes_sample,
-            timestamps=systime,
+            data=compress_1d(trodes_sample, compress),
+            timestamps=compress_1d(systime, compress),
             unit="int64",
         )
     )
+    return trodes_sample

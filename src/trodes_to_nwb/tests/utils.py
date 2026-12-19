@@ -21,3 +21,20 @@ else:
     data_path = yaml_path
 
 del yaml_path
+
+# HDF5 paths of the datasets that ``compress`` applies to
+LARGE_DATASETS = [
+    "acquisition/e-series/data",
+    "acquisition/e-series/timestamps",
+    "processing/analog/analog/analog/data",
+    "processing/analog/analog/analog/timestamps",
+    "processing/sample_count/sample_count/data",
+    "processing/sample_count/sample_count/timestamps",
+]
+
+
+def hdf5_filters(dataset) -> dict[int, tuple]:
+    """Return the HDF5 filters of an h5py dataset as ``{filter id: options}``."""
+    plist = dataset.id.get_create_plist()
+    filters = [plist.get_filter(i) for i in range(plist.get_nfilters())]
+    return {filter_id: options for filter_id, _, options, _ in filters}

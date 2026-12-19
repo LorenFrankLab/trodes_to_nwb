@@ -4,6 +4,7 @@ import shutil
 import h5py
 import numpy as np
 import pynwb
+import pytest
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_analog import (
@@ -12,7 +13,7 @@ from trodes_to_nwb.convert_analog import (
     update_analog_data,
 )
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, hdf5_filters
 
 
 def test_add_analog_data():
@@ -36,10 +37,8 @@ def test_add_analog_data():
         assert "analog" in read_nwbfile.processing
         assert "analog" in read_nwbfile.processing["analog"].data_interfaces
         assert "analog" in read_nwbfile.processing["analog"]["analog"].time_series
-        assert read_nwbfile.processing["analog"]["analog"]["analog"].data.chunks == (
-            16384,
-            22,
-        )
+        analog = read_nwbfile.processing["analog"]["analog"]["analog"]
+        assert analog.data.chunks == (16384, 22)
 
         with pynwb.NWBHDF5IO(rec_to_nwb_file, "r", load_namespaces=True) as io2:
             old_nwbfile = io2.read()
@@ -80,7 +79,8 @@ def test_add_analog_data():
     # os.remove(filename)
 
 
-def test_update_analog_data():
+@pytest.mark.parametrize("compress", [True, False])
+def test_update_analog_data(compress):
     """Test that update_analog_data correctly overwrites data in an existing NWB file."""
     rec_files = [
         data_path / "20230622_sample_01_a1.rec",
@@ -94,7 +94,7 @@ def test_update_analog_data():
     # make file with data
     nwbfile = convert_yaml.initialize_nwb(metadata, rec_header)
     get_analog_channel_names(rec_header)
-    add_analog_data(nwbfile, rec_files)
+    add_analog_data(nwbfile, rec_files, compress=compress)
 
     # save file
     ref_filename = "correctly_added_analog.nwb"
@@ -117,7 +117,12 @@ def test_update_analog_data():
     assert (buggy_data == 0).all(), "Buggy data should be all zeros before update"
 
     # Run the update function (timestamps default to those already in the NWB file)
+    with h5py.File(buggy_filename, "r") as f:
+        filters_before = hdf5_filters(f[analog_hdf5_path])
     update_analog_data(buggy_filename, rec_files)
+    with h5py.File(buggy_filename, "r") as f:
+        # the in-place update keeps the layout it found
+        assert hdf5_filters(f[analog_hdf5_path]) == filters_before
 
     print("buggy file name: \n", buggy_filename)
     with pynwb.NWBHDF5IO(ref_filename, "r", load_namespaces=True) as io:
