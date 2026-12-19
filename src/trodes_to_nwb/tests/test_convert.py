@@ -18,7 +18,7 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path, hdf5_filters
+from trodes_to_nwb.tests.utils import LARGE_DATASETS, data_path, hdf5_filters
 
 MICROVOLTS_PER_VOLT = 1e6
 
@@ -57,16 +57,6 @@ def test_get_included_device_metadata_paths():
     assert all(probe.exists() for probe in probes)
 
 
-LARGE_DATASETS = [
-    "acquisition/e-series/data",
-    "acquisition/e-series/timestamps",
-    "processing/analog/analog/analog/data",
-    "processing/analog/analog/analog/timestamps",
-    "processing/sample_count/sample_count/data",
-    "processing/sample_count/sample_count/timestamps",
-]
-
-
 @pytest.mark.parametrize("compress", [True, False])
 def test_convert_full(compress):
     device_metadata = get_included_device_metadata_paths()
@@ -98,6 +88,11 @@ def test_convert_full(compress):
                 assert filters[hdf5plugin.BLOSC2_ID][4:7] == (6, 2, 5), name
             else:
                 assert filters == {}, name
+        # the analog series is timed by the same clock as the e-series
+        np.testing.assert_array_equal(
+            file["processing/analog/analog/analog/timestamps"][:],
+            file["acquisition/e-series/timestamps"][:],
+        )
 
     rec_to_nwb_file = data_path / "minirec20230622_.nwb"
     with NWBHDF5IO(output_file_path) as io:

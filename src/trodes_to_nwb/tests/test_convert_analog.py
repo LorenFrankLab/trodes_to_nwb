@@ -83,7 +83,8 @@ def test_add_analog_data(compress):
     # os.remove(filename)
 
 
-def test_update_analog_data():
+@pytest.mark.parametrize("compress", [True, False])
+def test_update_analog_data(compress):
     """Test that update_analog_data correctly overwrites data in an existing NWB file."""
     rec_files = [
         data_path / "20230622_sample_01_a1.rec",
@@ -97,7 +98,7 @@ def test_update_analog_data():
     # make file with data
     nwbfile = convert_yaml.initialize_nwb(metadata, rec_header)
     get_analog_channel_names(rec_header)
-    add_analog_data(nwbfile, rec_files)
+    add_analog_data(nwbfile, rec_files, compress=compress)
 
     # save file
     ref_filename = "correctly_added_analog.nwb"
@@ -120,7 +121,12 @@ def test_update_analog_data():
     assert (buggy_data == 0).all(), "Buggy data should be all zeros before update"
 
     # Run the update function (timestamps default to those already in the NWB file)
+    with h5py.File(buggy_filename, "r") as f:
+        filters_before = hdf5_filters(f[analog_hdf5_path])
     update_analog_data(buggy_filename, rec_files)
+    with h5py.File(buggy_filename, "r") as f:
+        # the in-place update keeps the layout it found
+        assert hdf5_filters(f[analog_hdf5_path]) == filters_before
 
     print("buggy file name: \n", buggy_filename)
     with pynwb.NWBHDF5IO(ref_filename, "r", load_namespaces=True) as io:

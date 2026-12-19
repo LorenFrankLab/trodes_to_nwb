@@ -1,19 +1,23 @@
 import os
 
+import h5py
 import numpy as np
 import pynwb
 import pynwb.testing.mock.file
 import pytest
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
+from trodes_to_nwb.convert_analog import add_analog_data
 from trodes_to_nwb.convert_ephys import (
     COMPRESSION,
     DEFAULT_CHUNK_1D,
+    RecFileDataChunkIterator,
     add_raw_ephys,
     compress_1d,
 )
+from trodes_to_nwb.convert_intervals import add_sample_count
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path, hdf5_filters
+from trodes_to_nwb.tests.utils import LARGE_DATASETS, data_path, hdf5_filters
 
 MICROVOLTS_PER_VOLT = 1e6
 
@@ -35,8 +39,54 @@ def test_compress_1d_writes_empty_array(tmp_path):
 
     with pynwb.NWBHDF5IO(filename, "r") as io:
         series = io.read().acquisition["empty"]
-        assert series.data.shape == (0,)
-        assert series.timestamps.shape == (0,)
+        for dataset in (series.data, series.timestamps):
+            assert dataset.shape == (0,)
+            assert dataset.chunks is None
+            assert hdf5_filters(dataset) == {}
+
+
+def _write_large_datasets(filename, compress):
+    """Writes the e-series, analog and sample count of one .rec file."""
+    metadata, probe_metadata = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml", [data_path / "tetrode_12.5.yml"]
+    )
+    recfile = [data_path / "20230622_sample_01_a1.rec"]
+    rec_header = convert_rec_header.read_header(recfile[0])
+    nwbfile = convert_yaml.initialize_nwb(metadata, rec_header)
+    spike_config = rec_header.find("SpikeConfiguration")
+    convert_yaml.add_electrode_groups(
+        nwbfile,
+        metadata,
+        probe_metadata,
+        convert_rec_header.make_hw_channel_map(metadata, spike_config),
+        convert_rec_header.make_ref_electrode_map(metadata, spike_config),
+    )
+    add_raw_ephys(
+        nwbfile, recfile, list(range(len(nwbfile.electrodes))), compress=compress
+    )
+    add_analog_data(nwbfile, recfile, compress=compress)
+    add_sample_count(
+        nwbfile,
+        RecFileDataChunkIterator(recfile, stream_id="trodes"),
+        compress=compress,
+    )
+    with pynwb.NWBHDF5IO(filename, "w") as io:
+        io.write(nwbfile)
+
+
+def test_compression_is_lossless(tmp_path):
+    """Every compressed dataset reads back equal to the uncompressed one."""
+    compressed = tmp_path / "compressed.nwb"
+    uncompressed = tmp_path / "uncompressed.nwb"
+    _write_large_datasets(compressed, compress=True)
+    _write_large_datasets(uncompressed, compress=False)
+
+    with h5py.File(compressed, "r") as fc, h5py.File(uncompressed, "r") as fu:
+        for name in LARGE_DATASETS:
+            assert list(hdf5_filters(fc[name])) == [COMPRESSION.filter_id], name
+            assert hdf5_filters(fu[name]) == {}, name
+            assert fc[name].dtype == fu[name].dtype, name
+            np.testing.assert_array_equal(fc[name][:], fu[name][:], err_msg=name)
 
 
 @pytest.mark.parametrize("compress", [True, False])
