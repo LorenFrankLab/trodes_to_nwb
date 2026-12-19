@@ -1329,7 +1329,10 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         if self.previous_multiplex_state is None:
             # assume first segment. Default to superclass behavior
             return super()._multiplexed_start_values(channel_names)
-        return np.asarray(self.previous_multiplex_state)[: len(channel_names)]
+        all_channel_names = list(self.multiplexed_channel_xml.keys())
+        return np.asarray(self.previous_multiplex_state)[
+            [all_channel_names.index(name) for name in channel_names]
+        ]
 
     def get_digitalsignal(
         self, stream_id: int, channel_id: int

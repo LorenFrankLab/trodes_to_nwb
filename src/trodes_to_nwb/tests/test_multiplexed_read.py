@@ -206,6 +206,9 @@ def test_partial_file_starts_from_previous_state(
     # the previous state is replaced as soon as a channel is sent
     assert not np.array_equal(expected[-1, :6], previous_state[:6])
     np.testing.assert_array_equal(part.get_analogsignal_multiplexed(), expected)
+    np.testing.assert_array_equal(
+        part.get_analogsignal_multiplexed([names[5], names[1]]), expected[:, [5, 1]]
+    )
 
     # without a previous state the part starts from its own first packet
     first_part = SpikeGadgetsRawIOPartial(raw_io, start_index=0, stop_index=start)
