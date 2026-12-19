@@ -268,6 +268,25 @@ def test_synthetic_interpolated_packets_match_packet_decode(monkeypatch):
     np.testing.assert_array_equal(io.get_analogsignal_multiplexed(), expected)
 
 
+def test_decode_after_dropped_packets_are_filled_in():
+    raw = synthetic_packets(500, seed=6)
+    channels = list(SYNTHETIC_CHANNELS.values())
+    io = synthetic_io(raw, SYNTHETIC_CHANNELS)
+    np.testing.assert_array_equal(
+        io.get_analogsignal_multiplexed(),
+        hold_last_sent_value(raw, channels, packet_values(raw[0], channels)),
+    )
+    # reading timestamps with interpolation on fills in dropped packets after
+    # the first decode; the next decode follows the filled-in packets
+    io.interpolate_index = np.array([100, 300])
+    io._interpolate_raw_memmap()
+    packets = raw[io._raw_memmap.mapped_index]
+    np.testing.assert_array_equal(
+        io.get_analogsignal_multiplexed(),
+        hold_last_sent_value(packets, channels, packet_values(packets[0], channels)),
+    )
+
+
 def test_synthetic_partial_starts_from_the_first_padding_packet():
     packets = synthetic_packets(500, seed=3)
     channels = list(SYNTHETIC_CHANNELS.values())

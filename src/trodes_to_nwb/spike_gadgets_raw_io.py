@@ -1121,6 +1121,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
         # """Interpolates single dropped packets in the analog data."""
         print("Interpolate memmap: ", self.filename)
         self._raw_memmap = InsertedMemmap(self._raw_memmap, self.interpolate_index)
+        # the multiplexed updates were found at the packet positions before the fill
+        self._multiplexed_update_cache = None
 
     def get_stream_index_from_id(self, stream_id: int) -> int:
         return np.where(self.header["signal_streams"]["id"] == stream_id)[0][0]
