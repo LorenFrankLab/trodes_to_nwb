@@ -30,7 +30,7 @@ def raw_io() -> SpikeGadgetsRawIO:
 def decode_channels(
     packets: np.ndarray, byte_masks: np.ndarray, channels: np.ndarray
 ) -> np.ndarray:
-    """Decode little-endian int16 samples one channel at a time.
+    """Decode little-endian int16 samples from each channel's two mask bytes.
 
     Parameters
     ----------
@@ -44,14 +44,12 @@ def decode_channels(
     -------
     np.ndarray, shape (n_time, n_channels)
     """
-    decoded = np.empty((packets.shape[0], len(channels)), dtype=np.int16)
-    for column, channel in enumerate(channels):
-        low_byte, high_byte = np.flatnonzero(byte_masks[channel])
-        samples = packets[:, low_byte].astype(np.uint16) | (
-            packets[:, high_byte].astype(np.uint16) << 8
-        )
-        decoded[:, column] = samples.view(np.int16)
-    return decoded
+    byte_pairs = np.array(
+        [np.flatnonzero(byte_masks[channel]) for channel in channels], dtype=int
+    ).reshape(-1, 2)
+    low = packets[:, byte_pairs[:, 0]].astype(np.uint16)
+    high = packets[:, byte_pairs[:, 1]].astype(np.uint16)
+    return (low | high << 8).view(np.int16)
 
 
 def channel_selections(n_channels: int) -> dict:
@@ -94,16 +92,12 @@ def test_get_analogsignal_chunk_matches_packet_bytes(raw_io, stream_id, selectio
         raw_io._mask_channels_bytes[stream_id],
         channels,
     )
-    assert chunk.dtype == np.int16
-    # the ECU_analog stream appends the multiplexed channels after the requested ones
-    np.testing.assert_array_equal(chunk[:, : len(channels)], expected)
     if stream_id == "ECU_analog":
-        np.testing.assert_array_equal(
-            chunk[:, len(channels) :],
-            raw_io.get_analogsignal_multiplexed()[i_start:i_stop],
-        )
-    else:
-        assert chunk.shape == expected.shape
+        # the multiplexed channels follow the requested ones
+        multiplexed = raw_io.get_analogsignal_multiplexed()[i_start:i_stop]
+        expected = np.concatenate([expected, multiplexed], axis=1)
+    assert chunk.dtype == np.int16
+    np.testing.assert_array_equal(chunk, expected)
 
 
 @pytest.mark.parametrize("stream_id", ["Controller_DIO_digital", "ECU_digital"])
@@ -113,45 +107,49 @@ def test_get_analogsignal_chunk_rejects_digital_stream(raw_io, stream_id):
         raw_io._get_analogsignal_chunk(0, 0, 0, 10, stream_index, None)
 
 
-@pytest.mark.parametrize(
-    "channel, start_byte, message",
-    [
-        # the sample's ECU device has 32 bytes; ECU_Aout4 already uses the last two
-        ("ECU_Ain1", 31, "ECU_Ain1 has startByte 31.*32 bytes of device ECU"),
-        ("ECU_Ain1", 32, "ECU_Ain1 has startByte 32.*32 bytes of device ECU"),
-        ("ECU_Ain1", 300, "ECU_Ain1 has startByte 300.*32 bytes of device ECU"),
-        ("ECU_Ain1", -1, "ECU_Ain1 has startByte -1.*32 bytes of device ECU"),
-        # ECU_Ain1 uses startBytes 8 and 9
-        ("ECU_Ain2", 9, "ECU_Ain1 and ECU_Ain2 both use packet byte"),
-        ("ECU_Ain2", 8, "ECU_Ain1 and ECU_Ain2 both use packet byte"),
-    ],
-    ids=[
-        "high_byte_past_device",
-        "past_device",
-        "past_packet",
-        "before_device",
-        "overlapping",
-        "same_bytes",
-    ],
-)
-def test_parse_header_rejects_misplaced_analog_channel(
-    raw_io, tmp_path, channel, start_byte, message
-):
-    with open(REC_FILES[0], "rb") as f:
-        contents = f.read(1_000_000)
-    header_end = contents.index(b"</Configuration>") + len(b"</Configuration>\n")
-    packet_size = raw_io._raw_memmap.shape[1]
-    header = contents[:header_end]
-    original = re.search(rf'startByte="\d+" id="{channel}"'.encode(), header).group()
+def write_rec_with_start_byte(
+    raw_io: SpikeGadgetsRawIO, path, channel: str, start_byte: int
+) -> None:
+    """Write the header of raw_io's file, with one channel moved, and 10 packets."""
+    header_size = raw_io._raw_memmap.offset
+    with open(raw_io.filename, "rb") as f:
+        header = f.read(header_size)
+        packets = f.read(10 * raw_io._raw_memmap.shape[1])
+    original = re.search(rf'startByte="-?\d+" id="{channel}"'.encode(), header).group()
     assert header.count(original) == 1
-    header = header.replace(
-        original, f'startByte="{start_byte}" id="{channel}"'.encode()
-    )
+    moved = f'startByte="{start_byte}" id="{channel}"'.encode()
+    path.write_bytes(header.replace(original, moved) + packets)
+
+
+# the sample's ECU device has 32 bytes, and ECU_Aout4 already uses the last two
+@pytest.mark.parametrize(
+    "start_byte",
+    [31, 32, 300, -1],
+    ids=["high_byte_past_device", "past_device", "past_packet", "before_device"],
+)
+def test_parse_header_rejects_analog_channel_outside_device(
+    raw_io, tmp_path, start_byte
+):
     bad_rec = tmp_path / "bad_analog_channel.rec"
-    bad_rec.write_bytes(header + contents[header_end : header_end + 10 * packet_size])
+    write_rec_with_start_byte(raw_io, bad_rec, "ECU_Ain1", start_byte)
 
     io = SpikeGadgetsRawIO(filename=str(bad_rec))
-    with pytest.raises(ValueError, match=rf"bad_analog_channel\.rec.*{message}"):
+    message = rf"bad_analog_channel\.rec.*ECU_Ain1 has startByte {start_byte}.*32 bytes"
+    with pytest.raises(ValueError, match=message):
+        io.parse_header()
+
+
+# ECU_Ain1 uses startBytes 8 and 9
+@pytest.mark.parametrize("start_byte", [9, 8], ids=["overlapping", "same_bytes"])
+def test_parse_header_rejects_analog_channels_sharing_bytes(
+    raw_io, tmp_path, start_byte
+):
+    bad_rec = tmp_path / "bad_analog_channel.rec"
+    write_rec_with_start_byte(raw_io, bad_rec, "ECU_Ain2", start_byte)
+
+    io = SpikeGadgetsRawIO(filename=str(bad_rec))
+    message = r"bad_analog_channel\.rec.*ECU_Ain1 and ECU_Ain2 both use packet byte"
+    with pytest.raises(ValueError, match=message):
         io.parse_header()
 
 
@@ -201,13 +199,12 @@ def test_scale_to_int16_matches_whole_array_scaling(lengths, conversion):
     ],
 )
 def test_iterator_output_matches_packet_bytes_across_buffers(
-    stream_id, conversion, chunk_shape, buffer_shape
+    raw_io, stream_id, conversion, chunk_shape, buffer_shape
 ):
     is_analog = stream_id == "ECU_analog"
-    header = SpikeGadgetsRawIO(filename=str(REC_FILES[0]))
-    header.parse_header()
-    channels = header.header["signal_channels"]
-    stream_channel_ids = list(channels["id"][channels["stream_id"] == stream_id])
+    stream_index = raw_io.get_stream_index_from_id(stream_id)
+    channels = raw_io.header["signal_channels"]
+    stream_channel_ids = channels["id"][channels["stream_id"] == stream_id]
     channel_order = np.random.default_rng(3).permutation(stream_channel_ids)
 
     iterator = RecFileDataChunkIterator(
@@ -228,7 +225,7 @@ def test_iterator_output_matches_packet_bytes_across_buffers(
     for chunk in iterator:
         output[chunk.selection] = chunk.data
 
-    channel_indexes = np.array([stream_channel_ids.index(c) for c in channel_order])
+    channel_indexes = raw_io.channel_id_to_index(stream_index, channel_order)
     expected = np.concatenate(
         [
             decode_channels(
@@ -265,8 +262,7 @@ def test_iterator_buffers_are_whole_hdf5_chunks(stream_id, is_analog):
     assert iterator.chunk_shape == chunk_shape
     assert n_time > iterator.buffer_shape[0]  # more than one buffer in time
     for selection in iterator.buffer_selection_generator:
-        for axis_slice, chunk_length in zip(selection, chunk_shape, strict=True):
-            assert axis_slice.start % chunk_length == 0
+        assert selection[0].start % DEFAULT_CHUNK_TIME_DIM == 0
         assert selection[1] == slice(0, n_channels)
 
 
