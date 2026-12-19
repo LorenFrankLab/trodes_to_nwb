@@ -21,12 +21,13 @@ from neo.rawio.baserawio import (  # TODO the import location was updated for th
 )
 from scipy.stats import linregress
 
-INT_16_CONVERSION = 256
 BITS_PER_BYTE = 8
 TIMESTAMP_SIZE_BYTES = 4  # uint32
 SYSCLOCK_SIZE_BYTES = 8  # int64
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
+# packets read at a time when looking for multiplexed channel updates
+MULTIPLEXED_BLOCK_PACKETS = 2**20
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -619,9 +620,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
         if stream_id == "ECU_analog":
             # automatically include the interleaved analog signals:
-            analog_multiplexed_data = self.get_analogsignal_multiplexed()[
-                i_start:i_stop, :
-            ]
+            analog_multiplexed_data = self.get_analogsignal_multiplexed(
+                i_start=i_start, i_stop=i_stop
+            )
             raw_unit16 = np.concatenate((raw_unit16, analog_multiplexed_data), axis=1)
 
         return raw_unit16
@@ -711,19 +712,26 @@ class SpikeGadgetsRawIO(BaseRawIO):
         raw_uint64 = raw_uint8.view(dtype=np.int64).reshape(-1)
         return raw_uint64
 
-    @functools.lru_cache(maxsize=2)
     def get_analogsignal_multiplexed(
-        self, channel_names: list[str] | None = None
+        self,
+        channel_names: list[str] | None = None,
+        i_start: int | None = None,
+        i_stop: int | None = None,
     ) -> np.ndarray:
         """Retrieves multiplexed analog signal data.
 
-        If `channel_names` is provided, it retrieves data for the specified channels.
-        Otherwise, it fetches all multiplexed channels.
+        A multiplexed channel is only sent in some packets. In every other packet it
+        keeps the last value sent. Before a channel's first value arrives it reads
+        as the bytes the first packet holds at the channel's position.
 
         Parameters
         ----------
         channel_names : list of str, optional
             A list of channel names to retrieve. If `None`, fetches all channels.
+        i_start : int, optional
+            First packet to return, by default the first packet of the file.
+        i_stop : int, optional
+            Packet to stop before, by default the end of the file.
 
         Returns
         -------
@@ -735,56 +743,13 @@ class SpikeGadgetsRawIO(BaseRawIO):
         ValueError
             If any specified `channel_names` are not found in the file.
         """
-        print("compute multiplex cache", self.filename)
-        if channel_names is None:
-            # read all multiplexed channels
-            channel_names = list(self.multiplexed_channel_xml.keys())
-        else:
-            for ch_name in channel_names:
-                if ch_name not in self.multiplexed_channel_xml:
-                    raise ValueError(f"Channel name '{ch_name}' not found in file.")
-
-        # because of the encoding scheme, it is easiest to read all the data in sequence
-        # one packet at a time
-        num_packet = self._raw_memmap.shape[0]
-        analog_multiplexed_data = np.empty(
-            (num_packet, len(channel_names)), dtype=np.int16
+        channel_names = self._check_multiplexed_channel_names(channel_names)
+        return self._hold_multiplexed_values(
+            i_start,
+            i_stop,
+            channel_names,
+            self._multiplexed_start_values(channel_names),
         )
-
-        # precompute the static data offsets
-        data_offsets = np.empty((len(channel_names), 3), dtype=int)
-        for j, ch_name in enumerate(channel_names):
-            ch_xml = self.multiplexed_channel_xml[ch_name]
-            data_offsets[j, 0] = int(
-                self._multiplexed_byte_start + int(ch_xml.attrib["startByte"])
-            )
-            data_offsets[j, 1] = int(
-                self._multiplexed_byte_start
-                + int(ch_xml.attrib["interleavedDataIDByte"])
-            )
-            data_offsets[j, 2] = int(ch_xml.attrib["interleavedDataIDBit"])
-        interleaved_data_id_byte_values = self._raw_memmap[:, data_offsets[:, 1]]
-        interleaved_data_id_bit_values = (
-            interleaved_data_id_byte_values >> data_offsets[:, 2]
-        ) & 1
-        # calculate which packets encode for which channel
-        initialize_stream_mask = np.logical_or(
-            (np.arange(num_packet) == 0)[:, None], interleaved_data_id_bit_values == 1
-        )
-        # read the data into int16
-        data = (
-            self._raw_memmap[:, data_offsets[:, 0]].astype(np.int16)
-            + self._raw_memmap[:, data_offsets[:, 0] + 1].astype(np.int16)
-            * INT_16_CONVERSION
-        )
-        # initialize the first row
-        analog_multiplexed_data[0] = data[0]
-        # for packets that do not have an update for a channel, use the previous value
-        for i in range(1, num_packet):
-            analog_multiplexed_data[i] = np.where(
-                initialize_stream_mask[i], data[i], analog_multiplexed_data[i - 1]
-            )
-        return analog_multiplexed_data
 
     def get_analogsignal_multiplexed_partial(
         self,
@@ -794,8 +759,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
         padding: int = 30000,
     ) -> np.ndarray:
         """Alternative method to access part of the multiplexed data.
-        Not memory efficient for many calls because it reads a buffer chunk before the requested data.
-        Better than get_analogsignal_multiplexed when need one call to specific time region
+
+        The values are decoded from `padding` packets before `i_start`, without the
+        packets before that. A channel that is not sent within the padding reads as
+        the bytes at its position in the first padding packet until its next value.
 
         Parameters
         ----------
@@ -811,71 +778,166 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
         Returns
         -------
-        np.ndarray
+        np.ndarray, shape (n_samples, n_channels)
             multiplex data
 
         Raises
         ------
         ValueError
-            _description_
+            If any specified `channel_names` are not found in the file.
         """
-        print("compute multiplex cache", self.filename)
+        channel_names = self._check_multiplexed_channel_names(channel_names)
+        decode_start = i_start - min(padding, i_start)
+        return self._hold_multiplexed_values(
+            i_start,
+            i_stop,
+            channel_names,
+            self._multiplexed_packet_values(decode_start, channel_names),
+            decode_start=decode_start,
+        )
+
+    def _check_multiplexed_channel_names(
+        self, channel_names: list[str] | None
+    ) -> list[str]:
+        """Returns the requested multiplexed channel names, by default all of them."""
         if channel_names is None:
-            # read all multiplexed channels
-            channel_names = list(self.multiplexed_channel_xml.keys())
-        else:
-            for ch_name in channel_names:
-                if ch_name not in self.multiplexed_channel_xml:
-                    raise ValueError(f"Channel name '{ch_name}' not found in file.")
-        # determine which packets to get from data
-        padding = min(padding, i_start)
-        i_start = i_start - padding
-        if i_stop is None:
-            i_stop = self._raw_memmap.shape[0]
+            return list(self.multiplexed_channel_xml.keys())
+        for ch_name in channel_names:
+            if ch_name not in self.multiplexed_channel_xml:
+                raise ValueError(f"Channel name '{ch_name}' not found in file.")
+        return list(channel_names)
 
-        # Make object to hold data
-        num_packet = i_stop - i_start
-        analog_multiplexed_data = np.empty(
-            (num_packet, len(channel_names)), dtype=np.int16
+    def _multiplexed_byte_offsets(self, channel_name: str) -> tuple[int, int, int]:
+        """Returns where a multiplexed channel sits in a packet.
+
+        Returns
+        -------
+        tuple of int
+            The first of the two bytes of its value, the byte holding its ID bit, and
+            the position of that bit. The bit is set in the packets that carry a new
+            value for the channel.
+        """
+        ch_xml = self.multiplexed_channel_xml[channel_name]
+        return (
+            self._multiplexed_byte_start + int(ch_xml.attrib["startByte"]),
+            self._multiplexed_byte_start + int(ch_xml.attrib["interleavedDataIDByte"]),
+            int(ch_xml.attrib["interleavedDataIDBit"]),
         )
 
-        # precompute the static data offsets
-        data_offsets = np.empty((len(channel_names), 3), dtype=int)
-        for j, ch_name in enumerate(channel_names):
-            ch_xml = self.multiplexed_channel_xml[ch_name]
-            data_offsets[j, 0] = int(
-                self._multiplexed_byte_start + int(ch_xml.attrib["startByte"])
-            )
-            data_offsets[j, 1] = int(
-                self._multiplexed_byte_start
-                + int(ch_xml.attrib["interleavedDataIDByte"])
-            )
-            data_offsets[j, 2] = int(ch_xml.attrib["interleavedDataIDBit"])
-        interleaved_data_id_byte_values = self._raw_memmap[
-            i_start:i_stop, data_offsets[:, 1]
-        ]
-        interleaved_data_id_bit_values = (
-            interleaved_data_id_byte_values >> data_offsets[:, 2]
-        ) & 1
-        # calculate which packets encode for which channel
-        initialize_stream_mask = np.logical_or(
-            (np.arange(num_packet) == 0)[:, None], interleaved_data_id_bit_values == 1
+    def _multiplexed_packet_values(
+        self, packet: int, channel_names: list[str]
+    ) -> np.ndarray:
+        """Returns the int16 at each channel's position in one packet, shape (n_channels,)."""
+        packet_bytes = self._raw_memmap[packet]
+        value_bytes = np.array(
+            [
+                packet_bytes[start_byte : start_byte + EPHYS_SAMPLE_SIZE_BYTES]
+                for start_byte, _, _ in map(
+                    self._multiplexed_byte_offsets, channel_names
+                )
+            ],
+            dtype=np.uint8,
         )
-        # read the data into int16
-        data = (
-            self._raw_memmap[i_start:i_stop, data_offsets[:, 0]].astype(np.int16)
-            + self._raw_memmap[i_start:i_stop, data_offsets[:, 0] + 1].astype(np.int16)
-            * INT_16_CONVERSION
-        )
-        # initialize the first row
-        analog_multiplexed_data[0] = data[0]
-        # for packets that do not have an update for a channel, use the previous value
-        # this method assumes that every channel has an update within the buffer
-        for i in range(1, num_packet):
-            analog_multiplexed_data[i] = np.where(
-                initialize_stream_mask[i], data[i], analog_multiplexed_data[i - 1]
+        return value_bytes.view("int16").reshape(-1)
+
+    def _multiplexed_start_values(self, channel_names: list[str]) -> np.ndarray:
+        """Returns the value each channel holds from the first packet, shape (n_channels,)."""
+        return self._multiplexed_packet_values(0, channel_names)
+
+    @functools.cached_property
+    def _multiplexed_updates(self) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        """The packets that carry a new value for each multiplexed channel.
+
+        Read from the file once, a block of packets at a time. It is far smaller
+        than the decoded signal, because a channel is only sent in some packets.
+
+        Returns
+        -------
+        dict
+            For each channel name, the packet indices with the channel's ID bit set,
+            shape (n_updates,), and the int16 values those packets carry, shape
+            (n_updates,).
+        """
+        channel_names = list(self.multiplexed_channel_xml.keys())
+        offsets = [self._multiplexed_byte_offsets(name) for name in channel_names]
+        id_bytes = sorted({id_byte for _, id_byte, _ in offsets})
+        update_packets = [[] for _ in channel_names]
+        update_values = [[] for _ in channel_names]
+        n_packets = self._raw_memmap.shape[0]
+        for block_start in range(0, n_packets, MULTIPLEXED_BLOCK_PACKETS):
+            block = self._raw_memmap[
+                block_start : min(block_start + MULTIPLEXED_BLOCK_PACKETS, n_packets)
+            ]
+            # one pass over the block for the ID bytes; the values are then read
+            # only from the packets that carry one
+            id_byte_values = np.take(block, id_bytes, axis=1)
+            for j, (start_byte, id_byte, id_bit) in enumerate(offsets):
+                updated = np.flatnonzero(
+                    (id_byte_values[:, id_bytes.index(id_byte)] >> id_bit) & 1
+                )
+                value_bytes = np.stack(
+                    (block[updated, start_byte], block[updated, start_byte + 1]),
+                    axis=1,
+                )
+                update_packets[j].append(updated + block_start)
+                update_values[j].append(value_bytes.view("int16").reshape(-1))
+        return {
+            name: (np.concatenate(update_packets[j]), np.concatenate(update_values[j]))
+            for j, name in enumerate(channel_names)
+        }
+
+    def _hold_multiplexed_values(
+        self,
+        i_start: int | None,
+        i_stop: int | None,
+        channel_names: list[str],
+        start_values: np.ndarray,
+        decode_start: int = 0,
+    ) -> np.ndarray:
+        """Returns each channel's value in every packet of a range.
+
+        Parameters
+        ----------
+        i_start : int, optional
+            First packet to return, by default the first packet of the file.
+        i_stop : int, optional
+            Packet to stop before, by default the end of the file.
+        channel_names : list of str
+            The multiplexed channels to return.
+        start_values : np.ndarray, shape (n_channels,)
+            The value each channel holds at packet `decode_start`, until the next
+            packet that carries a new value for it.
+        decode_start : int, optional
+            The packet the decoding starts from, by default 0. Values sent in or
+            before this packet are not used. It must not be after `i_start`.
+
+        Returns
+        -------
+        np.ndarray, shape (n_samples, n_channels)
+            The multiplexed analog signal data, int16.
+        """
+        i_start, i_stop, _ = slice(i_start, i_stop).indices(self._raw_memmap.shape[0])
+        held = np.empty((max(i_stop - i_start, 0), len(channel_names)), dtype=np.int16)
+        if held.shape[0] == 0:
+            return held
+        for j, name in enumerate(channel_names):
+            packets, values = self._multiplexed_updates[name]
+            first_update = np.searchsorted(packets, decode_start, side="right")
+            # the updates after i_start and before i_stop each begin a run of
+            # packets holding one value; the run before them holds the value at i_start
+            run_first = np.searchsorted(packets, i_start, side="right")
+            run_stop = np.searchsorted(packets, i_stop, side="left")
+            value_at_start = (
+                values[run_first - 1] if run_first > first_update else start_values[j]
             )
-        return analog_multiplexed_data[padding:]
+            run_edges = np.concatenate(
+                ([i_start], packets[run_first:run_stop], [i_stop])
+            )
+            held[:, j] = np.repeat(
+                np.concatenate(([value_at_start], values[run_first:run_stop])),
+                np.diff(run_edges),
+            )
+        return held
 
     def get_digitalsignal(
         self, stream_id: int, channel_id: int
@@ -1259,69 +1321,15 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
             ]  # find locations of single dropped packets
             self._interpolate_raw_memmap()
 
-    @functools.lru_cache(maxsize=2)
-    def get_analogsignal_multiplexed(
-        self, channel_names: list[str] | None = None
-    ) -> np.ndarray:
+    def _multiplexed_start_values(self, channel_names: list[str]) -> np.ndarray:
         """
         Overide of the superclass to use the last state of the previous file segment
         to define the first state of the current file segment.
         """
-        print("compute multiplex cache", self.filename)
-        if channel_names is None:
-            # read all multiplexed channels
-            channel_names = list(self.multiplexed_channel_xml.keys())
-        else:
-            for ch_name in channel_names:
-                if ch_name not in self.multiplexed_channel_xml:
-                    raise ValueError(f"Channel name '{ch_name}' not found in file.")
-
-        # because of the encoding scheme, it is easiest to read all the data in sequence
-        # one packet at a time
-        num_packet = self._raw_memmap.shape[0]
-        analog_multiplexed_data = np.empty(
-            (num_packet, len(channel_names)), dtype=np.int16
-        )
-
-        # precompute the static data offsets
-        data_offsets = np.empty((len(channel_names), 3), dtype=int)
-        for j, ch_name in enumerate(channel_names):
-            ch_xml = self.multiplexed_channel_xml[ch_name]
-            data_offsets[j, 0] = int(
-                self._multiplexed_byte_start + int(ch_xml.attrib["startByte"])
-            )
-            data_offsets[j, 1] = int(
-                self._multiplexed_byte_start
-                + int(ch_xml.attrib["interleavedDataIDByte"])
-            )
-            data_offsets[j, 2] = int(ch_xml.attrib["interleavedDataIDBit"])
-        interleaved_data_id_byte_values = self._raw_memmap[:, data_offsets[:, 1]]
-        interleaved_data_id_bit_values = (
-            interleaved_data_id_byte_values >> data_offsets[:, 2]
-        ) & 1
-        # calculate which packets encode for which channel
-        initialize_stream_mask = np.logical_or(
-            (np.arange(num_packet) == 0)[:, None], interleaved_data_id_bit_values == 1
-        )
-        # read the data into int16
-        data = (
-            self._raw_memmap[:, data_offsets[:, 0]].astype(np.int16)
-            + self._raw_memmap[:, data_offsets[:, 0] + 1].astype(np.int16)
-            * INT_16_CONVERSION
-        )
-        # initialize the first row
-        # if no previous state, assume first segment. Default to superclass behavior
-        analog_multiplexed_data[0] = data[0]
-        if self.previous_multiplex_state is not None:
-            # if previous state, use it to initialize elements of first row not updated in that packet
-            ind = np.where(initialize_stream_mask[0])[0]
-            analog_multiplexed_data[0][ind] = self.previous_multiplex_state[ind]
-        # for packets that do not have an update for a channel, use the previous value
-        for i in range(1, num_packet):
-            analog_multiplexed_data[i] = np.where(
-                initialize_stream_mask[i], data[i], analog_multiplexed_data[i - 1]
-            )
-        return analog_multiplexed_data
+        if self.previous_multiplex_state is None:
+            # assume first segment. Default to superclass behavior
+            return super()._multiplexed_start_values(channel_names)
+        return np.asarray(self.previous_multiplex_state)[: len(channel_names)]
 
     def get_digitalsignal(
         self, stream_id: int, channel_id: int
