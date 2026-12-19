@@ -1,0 +1,119 @@
+"""Check the analog read path against the packet bytes, decoded independently."""
+
+import numpy as np
+import pytest
+
+from trodes_to_nwb.spike_gadgets_raw_io import InsertedMemmap, SpikeGadgetsRawIO
+from trodes_to_nwb.tests.utils import data_path
+
+REC_FILES = [
+    data_path / "20230622_sample_01_a1.rec",
+    data_path / "20230622_sample_02_a1.rec",
+]
+
+
+@pytest.fixture(scope="module")
+def raw_io() -> SpikeGadgetsRawIO:
+    io = SpikeGadgetsRawIO(filename=str(REC_FILES[0]))
+    io.parse_header()
+    return io
+
+
+def decode_channels(
+    packets: np.ndarray, byte_masks: np.ndarray, channels: np.ndarray
+) -> np.ndarray:
+    """Decode little-endian int16 samples one channel at a time.
+
+    Parameters
+    ----------
+    packets : np.ndarray, shape (n_time, packet_bytes)
+    byte_masks : np.ndarray, shape (n_stream_channels, packet_bytes)
+        True at the two bytes of each channel.
+    channels : np.ndarray, shape (n_channels,)
+        Stream channel indices, in output column order.
+
+    Returns
+    -------
+    np.ndarray, shape (n_time, n_channels)
+    """
+    decoded = np.empty((packets.shape[0], len(channels)), dtype=np.int16)
+    for column, channel in enumerate(channels):
+        low_byte, high_byte = np.flatnonzero(byte_masks[channel])
+        samples = packets[:, low_byte].astype(np.uint16) | (
+            packets[:, high_byte].astype(np.uint16) << 8
+        )
+        decoded[:, column] = samples.view(np.int16)
+    return decoded
+
+
+def channel_selections(n_channels: int) -> dict:
+    rng = np.random.default_rng(0)
+    return {
+        "all": None,
+        "slice": slice(1, n_channels - 1),
+        "sorted": np.arange(n_channels)[::3],
+        "unsorted": rng.permutation(n_channels)[: n_channels // 2],
+        "all_unsorted": rng.permutation(n_channels),
+        "single": np.array([n_channels // 2]),
+        # neo passes an empty channel_ids list on as an empty float array
+        "empty": np.array([]),
+    }
+
+
+@pytest.mark.parametrize("stream_id", ["trodes", "ECU_analog"])
+@pytest.mark.parametrize(
+    "selection",
+    ["all", "slice", "sorted", "unsorted", "all_unsorted", "single", "empty"],
+)
+def test_get_analogsignal_chunk_matches_packet_bytes(raw_io, stream_id, selection):
+    stream_index = raw_io.get_stream_index_from_id(stream_id)
+    n_channels = raw_io.signal_channels_count(stream_index=stream_index)
+    channel_indexes = channel_selections(n_channels)[selection]
+    i_start, i_stop = 1000, 6000
+
+    chunk = raw_io._get_analogsignal_chunk(
+        0, 0, i_start, i_stop, stream_index, channel_indexes
+    )
+
+    if channel_indexes is None:
+        channels = np.arange(n_channels)
+    elif isinstance(channel_indexes, slice):
+        channels = np.arange(n_channels)[channel_indexes]
+    else:
+        channels = channel_indexes.astype(int)
+    expected = decode_channels(
+        np.asarray(raw_io._raw_memmap[i_start:i_stop]),
+        raw_io._mask_channels_bytes[stream_id],
+        channels,
+    )
+    assert chunk.dtype == np.int16
+    # the ECU_analog stream appends the multiplexed channels after the requested ones
+    np.testing.assert_array_equal(chunk[:, : len(channels)], expected)
+    if stream_id == "ECU_analog":
+        np.testing.assert_array_equal(
+            chunk[:, len(channels) :],
+            raw_io.get_analogsignal_multiplexed()[i_start:i_stop],
+        )
+    else:
+        assert chunk.shape == expected.shape
+
+
+def test_get_analogsignal_chunk_repeats_interpolated_packets():
+    io = SpikeGadgetsRawIO(filename=str(REC_FILES[0]))
+    io.parse_header()
+    packets = np.asarray(io._raw_memmap[:3000])
+    # pretend packets were dropped after rows 999, 1999 and 2000
+    io._raw_memmap = InsertedMemmap(io._raw_memmap, np.array([1000, 2000, 2001]))
+    stream_index = io.get_stream_index_from_id("trodes")
+    channels = np.random.default_rng(1).permutation(
+        io.signal_channels_count(stream_index=stream_index)
+    )
+
+    chunk = io._get_analogsignal_chunk(0, 0, 900, 2100, stream_index, channels)
+
+    source_rows = io._raw_memmap.mapped_index[900:2100]
+    assert len(np.unique(source_rows)) < len(source_rows)
+    expected = decode_channels(
+        packets[source_rows], io._mask_channels_bytes["trodes"], channels
+    )
+    np.testing.assert_array_equal(chunk, expected)

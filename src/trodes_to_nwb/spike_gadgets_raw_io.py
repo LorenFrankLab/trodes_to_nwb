@@ -451,11 +451,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 self._mask_channels_bytes[stream_id].append(chan_mask)
 
         # make mask as array (used in _get_analogsignal_chunk(...))
-        self._mask_streams = {}
         for stream_id, channels_bytes in self._mask_channels_bytes.items():
-            mask = np.array(channels_bytes)
-            self._mask_channels_bytes[stream_id] = mask
-            self._mask_streams[stream_id] = np.any(mask, axis=0)
+            self._mask_channels_bytes[stream_id] = np.array(channels_bytes)
 
         signal_streams = np.array(signal_streams, dtype=_signal_stream_dtype)
         signal_channels = np.array(signal_channels, dtype=_signal_channel_dtype)
@@ -578,44 +575,23 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """
         stream_id = self.header["signal_streams"][stream_index]["id"]
 
-        raw_unit8 = self._raw_memmap[i_start:i_stop]
-
-        num_chan = len(self._mask_channels_bytes[stream_id])
-        re_order = None
         if channel_indexes is None:
-            # no loop : entire stream mask
-            stream_mask = self._mask_streams[stream_id]
-        else:
-            # accumulate mask
-            if isinstance(channel_indexes, slice):
-                chan_inds = np.arange(num_chan)[channel_indexes]
-            else:
-                chan_inds = channel_indexes
-
-                if np.any(np.diff(channel_indexes) < 0):
-                    # handle channel are not ordered
-                    sorted_channel_indexes = np.sort(channel_indexes)
-                    re_order = np.array(
-                        [
-                            list(sorted_channel_indexes).index(ch)
-                            for ch in channel_indexes
-                        ]
-                    )
-
-            stream_mask = np.zeros(raw_unit8.shape[1], dtype="bool")
-            for chan_ind in chan_inds:
-                chan_mask = self._mask_channels_bytes[stream_id][chan_ind]
-                stream_mask |= chan_mask
-
-        # this copies the data from the memmap into memory
-        raw_unit8_mask = raw_unit8[:, stream_mask]
-        shape = raw_unit8_mask.shape
-        shape = (shape[0], shape[1] // 2)
-        # reshape the and retype by view
-        raw_unit16 = raw_unit8_mask.reshape(-1).view("int16").reshape(shape)
-
-        if re_order is not None:
-            raw_unit16 = raw_unit16[:, re_order]
+            channel_indexes = slice(None)
+        elif not isinstance(channel_indexes, slice):
+            # neo passes an empty selection as an empty float array
+            channel_indexes = np.asarray(channel_indexes, dtype=int)
+        # the first of each requested channel's two bytes within a packet
+        byte_starts = np.argmax(
+            self._mask_channels_bytes[stream_id][channel_indexes], axis=1
+        )
+        byte_columns = (
+            byte_starts[:, np.newaxis] + np.arange(EPHYS_SAMPLE_SIZE_BYTES)
+        ).reshape(-1)
+        # one copy from the memmap: each requested channel's bytes, in the
+        # requested channel order
+        raw_unit16 = np.take(
+            self._raw_memmap[i_start:i_stop], byte_columns, axis=1
+        ).view("int16")
 
         if stream_id == "ECU_analog":
             # automatically include the interleaved analog signals:
@@ -1220,7 +1196,6 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self._mask_channels_bits = full_io._mask_channels_bits
         self.multiplexed_channel_xml = full_io.multiplexed_channel_xml
         self._multiplexed_byte_start = full_io._multiplexed_byte_start
-        self._mask_streams = full_io._mask_streams
         self.selected_streams = full_io.selected_streams
         self._generate_minimal_annotations()
         self.regressed_systime_parameters = full_io.regressed_systime_parameters
