@@ -723,7 +723,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
         A multiplexed channel is only sent in some packets. In every other packet it
         keeps the last value sent. Before a channel's first value arrives it reads
-        as the bytes the first packet holds at the channel's position.
+        as the bytes the first packet holds at the channel's position. (A
+        `SpikeGadgetsRawIOPartial` with a previous state starts from that state
+        instead.)
 
         Parameters
         ----------
@@ -732,12 +734,13 @@ class SpikeGadgetsRawIO(BaseRawIO):
         i_start : int, optional
             First packet to return, by default the first packet of the file.
         i_stop : int, optional
-            Packet to stop before, by default the end of the file.
+            Packet to stop before, by default (`None`) the end of the file.
 
         Returns
         -------
         np.ndarray, shape (n_samples, n_channels)
-            A NumPy array containing the multiplexed analog signal data.
+            The multiplexed analog signal data, int16, one column per name in
+            `channel_names`.
 
         Raises
         ------
@@ -759,11 +762,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
         channel_names: list = None,
         padding: int = 30000,
     ) -> np.ndarray:
-        """Alternative method to access part of the multiplexed data.
+        """Returns part of the multiplexed data, ignoring packets before the padding.
 
-        The values are decoded from `padding` packets before `i_start`, without the
-        packets before that. A channel that is not sent within the padding reads as
-        the bytes at its position in the first padding packet until its next value.
+        Unlike `get_analogsignal_multiplexed`, the values are decoded from `padding`
+        packets before `i_start`, without the packets before that. A channel that is
+        not sent within the padding reads as the bytes at its position in the first
+        padding packet until its next value. The whole file is still scanned once.
 
         Parameters
         ----------
@@ -774,18 +778,21 @@ class SpikeGadgetsRawIO(BaseRawIO):
         channel_names : list[str], optional
             channels to get, by default None will get all multiplex channels
         padding : int, optional
-            how many packets before the desired series to load to ensure every channel receives update before requested,
-            by default 30000
+            How many packets before `i_start` to decode from (fewer if `i_start` is
+            closer to the start of the file), by default 30000. Values sent before
+            them are ignored.
 
         Returns
         -------
         np.ndarray, shape (n_samples, n_channels)
-            multiplex data
+            The multiplexed analog signal data, int16, one column per name in
+            `channel_names`.
 
         Raises
         ------
         ValueError
-            If any specified `channel_names` are not found in the file.
+            If any specified `channel_names` are not found in the file, or
+            `padding` is negative.
         """
         if padding < 0:
             raise ValueError(f"padding must not be negative, got {padding}")
@@ -861,20 +868,20 @@ class SpikeGadgetsRawIO(BaseRawIO):
         return self._multiplexed_packet_values(0, channel_names)
 
     def _multiplexed_updates(self) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-        """The packets that carry a new value for each multiplexed channel.
+        """Returns the packets that carry a new value for each multiplexed channel.
 
-        Read from the file once, a block of packets at a time, and kept on the
-        reader. It is far smaller than the decoded signal, because a channel is
-        only sent in some packets. (Not a `functools.cached_property`: before
-        Python 3.12 that holds one lock for every reader while it scans, so
-        readers in different threads would scan their files one at a time.)
+        Read from the file a block of packets at a time, and kept on the reader.
+        It is much smaller than the decoded signal when channels are sent sparsely
+        (every 300th packet in lab files). Not a `functools.cached_property`,
+        which before Python 3.12 makes readers in different threads scan one at
+        a time.
 
         Returns
         -------
-        dict
-            For each channel name, the packet indices with the channel's ID bit set,
-            shape (n_updates,), and the int16 values those packets carry, shape
-            (n_updates,).
+        dict of str to (np.ndarray, np.ndarray)
+            For every multiplexed channel, the packet indices with the channel's ID
+            bit set, shape (n_updates,), and the int16 values those packets carry,
+            shape (n_updates,).
         """
         if self._multiplexed_update_cache is not None:
             return self._multiplexed_update_cache
@@ -1259,7 +1266,9 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         stop_index : int
             Where this partial file stops in the complete file
         previous_multiplex_state : np.ndarray, optional
-            The last multiplex state in the previous partial file.
+            The last multiplex state in the previous partial file, shape
+            (n_multiplexed_channels,), in `multiplexed_channel_xml` order. It also
+            replaces a value sent in this part's first packet.
             If None, will default to behavior of SpikeGadgetsRawIO.
             Use None if first partial iterator for the rec file or if not accessing multiplex data.
             By default None
@@ -1328,8 +1337,9 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
 
     def _multiplexed_start_values(self, channel_names: list[str]) -> np.ndarray:
         """
-        Overide of the superclass to use the last state of the previous file segment
-        to define the first state of the current file segment.
+        Override of the superclass to use the last state of the previous file segment
+        to define the first state of the current file segment, also for a channel
+        sent in this segment's first packet.
         """
         if self.previous_multiplex_state is None:
             # assume first segment. Default to superclass behavior

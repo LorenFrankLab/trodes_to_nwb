@@ -355,7 +355,7 @@ def test_packets_are_scanned_once_for_any_number_of_reads():
     expected = hold_last_sent_value(
         packets, channels, packet_values(packets[0], channels)
     )
-    # more separate ranges than any small cache of whole-file results would hold
+    # 30 reads of different ranges
     for i_start in range(0, 3000, 100):
         np.testing.assert_array_equal(
             io.get_analogsignal_multiplexed(i_start=i_start, i_stop=i_start + 100),
