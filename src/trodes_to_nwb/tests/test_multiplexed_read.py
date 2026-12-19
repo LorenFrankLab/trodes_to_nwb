@@ -304,6 +304,24 @@ def test_synthetic_partial_starts_from_the_first_padding_packet():
     )
 
 
+def test_negative_padding_raises():
+    io = synthetic_io(synthetic_packets(50, seed=7), SYNTHETIC_CHANNELS)
+    with pytest.raises(ValueError, match="padding"):
+        io.get_analogsignal_multiplexed_partial(20, 30, padding=-1)
+
+
+@pytest.mark.parametrize(
+    "channel",
+    [(11, 0, 0), (12, 0, 0), (2, 12, 0), (2, 0, 8), (2, 0, -1), (-1, 0, 0)],
+    ids=["value_past_end", "value_after_end", "id_byte", "bit_8", "bit_-1", "neg"],
+)
+def test_channel_outside_the_packet_raises(channel):
+    # 12-byte packets: the value's two bytes, the ID byte and bit must fit
+    io = synthetic_io(synthetic_packets(50, seed=8), {"bad": channel})
+    with pytest.raises(ValueError, match="synthetic.rec.*'bad'"):
+        io.get_analogsignal_multiplexed()
+
+
 def test_value_sent_in_first_packet_is_kept():
     packets = np.zeros((6, 4), dtype=np.uint8)
     packets[0] = [1, 0, 0x34, 0x12]  # ID bit set in the first packet

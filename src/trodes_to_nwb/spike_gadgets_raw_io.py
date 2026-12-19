@@ -787,8 +787,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
         ValueError
             If any specified `channel_names` are not found in the file.
         """
+        if padding < 0:
+            raise ValueError(f"padding must not be negative, got {padding}")
         channel_names = self._check_multiplexed_channel_names(channel_names)
-        decode_start = i_start - min(padding, i_start)
+        decode_start = max(i_start - padding, 0)
         return self._hold_multiplexed_values(
             i_start,
             i_stop,
@@ -819,11 +821,24 @@ class SpikeGadgetsRawIO(BaseRawIO):
             value for the channel.
         """
         ch_xml = self.multiplexed_channel_xml[channel_name]
-        return (
-            self._multiplexed_byte_start + int(ch_xml.attrib["startByte"]),
-            self._multiplexed_byte_start + int(ch_xml.attrib["interleavedDataIDByte"]),
-            int(ch_xml.attrib["interleavedDataIDBit"]),
+        start_byte = self._multiplexed_byte_start + int(ch_xml.attrib["startByte"])
+        id_byte = self._multiplexed_byte_start + int(
+            ch_xml.attrib["interleavedDataIDByte"]
         )
+        id_bit = int(ch_xml.attrib["interleavedDataIDBit"])
+        packet_size = self._raw_memmap.shape[1]
+        if not (
+            0 <= start_byte <= packet_size - EPHYS_SAMPLE_SIZE_BYTES
+            and 0 <= id_byte < packet_size
+            and 0 <= id_bit < 8
+        ):
+            raise ValueError(
+                f"{self.filename}: multiplexed channel '{channel_name}' has value "
+                f"bytes {start_byte}-{start_byte + EPHYS_SAMPLE_SIZE_BYTES - 1}, ID "
+                f"byte {id_byte} and ID bit {id_bit}, which do not fit in a "
+                f"{packet_size}-byte packet"
+            )
+        return start_byte, id_byte, id_bit
 
     def _multiplexed_packet_values(
         self, packet: int, channel_names: list[str]
