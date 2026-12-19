@@ -935,33 +935,6 @@ class SpikeGadgetsRawIO(BaseRawIO):
             channel_index >= 0
         ), f"channel_id {channel_id} not found in stream {stream_id}"
 
-        # num_chan = len(self._mask_channels_bytes[stream_id])
-        # re_order = None
-        # if channel_indexes is None:
-        #     # no loop : entire stream mask
-        #     stream_mask = self._mask_streams[stream_id]
-        # else:
-        #     # accumulate mask
-        #     if isinstance(channel_indexes, slice):
-        #         chan_inds = np.arange(num_chan)[channel_indexes]
-        #     else:
-        #         chan_inds = channel_indexes
-
-        #         if np.any(np.diff(channel_indexes) < 0):
-        #             # handle channel are not ordered
-        #             sorted_channel_indexes = np.sort(channel_indexes)
-        #             re_order = np.array(
-        #                 [
-        #                     list(sorted_channel_indexes).index(ch)
-        #                     for ch in channel_indexes
-        #                 ]
-        #             )
-
-        #     stream_mask = np.zeros(raw_packets.shape[1], dtype="bool")
-        #     for chan_ind in chan_inds:
-        #         chan_mask = self._mask_channels_bytes[stream_id][chan_ind]
-        #         stream_mask |= chan_mask
-
         # this copies the data from the memmap into memory
         byte_mask = self._mask_channels_bytes[stream_id][channel_index]
         raw_packets_masked = self._raw_memmap[i_start:i_stop, byte_mask]
