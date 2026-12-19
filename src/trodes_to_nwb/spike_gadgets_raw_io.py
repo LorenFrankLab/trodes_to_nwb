@@ -606,6 +606,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
             A NumPy array containing the requested chunk of the analog signal data.
         """
         stream_id = self.header["signal_streams"][stream_index]["id"]
+        if stream_id.endswith("_digital"):
+            # digital channels are single bits, not two-byte samples
+            raise ValueError(
+                f"SpikeGadgets: {self.filename}: {stream_id} is a digital stream; "
+                "read it with get_digitalsignal"
+            )
 
         if channel_indexes is None:
             channel_indexes = slice(None)

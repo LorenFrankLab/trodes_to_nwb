@@ -106,6 +106,13 @@ def test_get_analogsignal_chunk_matches_packet_bytes(raw_io, stream_id, selectio
         assert chunk.shape == expected.shape
 
 
+@pytest.mark.parametrize("stream_id", ["Controller_DIO_digital", "ECU_digital"])
+def test_get_analogsignal_chunk_rejects_digital_stream(raw_io, stream_id):
+    stream_index = raw_io.get_stream_index_from_id(stream_id)
+    with pytest.raises(ValueError, match=f"{stream_id} is a digital stream"):
+        raw_io._get_analogsignal_chunk(0, 0, 0, 10, stream_index, None)
+
+
 @pytest.mark.parametrize(
     "channel, start_byte, message",
     [
