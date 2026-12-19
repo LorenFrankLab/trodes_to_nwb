@@ -34,35 +34,28 @@ DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
 
 
 def _scale_to_int16(pieces: list[np.ndarray], conversion: float) -> np.ndarray:
-    """Join pieces of data along time, scale them and truncate to int16.
+    """Scale pieces of data in place, truncating to int16, and join them along time.
 
     The values equal ``(np.concatenate(pieces) * conversion).astype("int16")``.
-    Scaling DEFAULT_CHUNK_TIME_DIM rows at a time keeps the float64
-    intermediate small instead of four times the size of the data.
+    Multiplying each piece into itself avoids the float64 copy of the whole
+    buffer, four times its size, that the expression makes.
 
     Parameters
     ----------
     pieces : list[np.ndarray]
         At least one int16 array of shape (n_time_i, n_channels), all with
-        the same n_channels, in time order.
+        the same n_channels, in time order. They are overwritten.
     conversion : float
         Factor each sample is multiplied by.
 
     Returns
     -------
     np.ndarray, shape (sum of n_time_i, n_channels)
-        The scaled data as int16.
+        The scaled data as int16; the only piece itself when there is one.
     """
-    scaled = np.empty(
-        (sum(len(piece) for piece in pieces), pieces[0].shape[1]), dtype="int16"
-    )
-    row = 0
     for piece in pieces:
-        for start in range(0, len(piece), DEFAULT_CHUNK_TIME_DIM):
-            block = piece[start : start + DEFAULT_CHUNK_TIME_DIM]
-            scaled[row : row + len(block)] = (block * conversion).astype("int16")
-            row += len(block)
-    return scaled
+        np.multiply(piece, conversion, out=piece, casting="unsafe")
+    return pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
 
 
 class RecFileDataChunkIterator(GenericDataChunkIterator):

@@ -176,17 +176,18 @@ def test_get_analogsignal_chunk_repeats_interpolated_packets():
     np.testing.assert_array_equal(chunk, expected)
 
 
-def test_scale_to_int16_matches_whole_array_scaling():
+@pytest.mark.parametrize("lengths", [[5000], [5000, 3, 12000]], ids=["one", "three"])
+@pytest.mark.parametrize("conversion", [0.195, 1.0, 3.7])  # 3.7 overflows int16
+def test_scale_to_int16_matches_whole_array_scaling(lengths, conversion):
     rng = np.random.default_rng(2)
-    lengths = [DEFAULT_CHUNK_TIME_DIM + 5, 3, 2 * DEFAULT_CHUNK_TIME_DIM]
     pieces = [rng.integers(-32768, 32768, size=(n, 4), dtype=np.int16) for n in lengths]
     pieces[0][0] = [-32768, 32767, 0, -1]
+    expected = (np.concatenate(pieces) * conversion).astype("int16")
 
-    for conversion in (0.195, 1.0):
-        scaled = _scale_to_int16(pieces, conversion)
-        expected = (np.concatenate(pieces) * conversion).astype("int16")
-        assert scaled.dtype == np.int16
-        np.testing.assert_array_equal(scaled, expected)
+    scaled = _scale_to_int16(pieces, conversion)
+
+    assert scaled.dtype == np.int16
+    np.testing.assert_array_equal(scaled, expected)
 
 
 @pytest.mark.parametrize(
