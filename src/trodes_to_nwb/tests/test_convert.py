@@ -3,7 +3,10 @@ import shutil
 from pathlib import Path
 from unittest.mock import patch
 
+import h5py
+import hdf5plugin
 import numpy as np
+import pytest
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
@@ -15,7 +18,7 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, hdf5_filters
 
 MICROVOLTS_PER_VOLT = 1e6
 
@@ -54,7 +57,18 @@ def test_get_included_device_metadata_paths():
     assert all(probe.exists() for probe in probes)
 
 
-def test_convert_full():
+LARGE_DATASETS = [
+    "acquisition/e-series/data",
+    "acquisition/e-series/timestamps",
+    "processing/analog/analog/analog/data",
+    "processing/analog/analog/analog/timestamps",
+    "processing/sample_count/sample_count/data",
+    "processing/sample_count/sample_count/timestamps",
+]
+
+
+@pytest.mark.parametrize("compress", [True, False])
+def test_convert_full(compress):
     device_metadata = get_included_device_metadata_paths()
 
     video_directory = data_path / "temp_video_directory_full_convert"
@@ -69,10 +83,21 @@ def test_convert_full():
         n_workers=1,
         query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
         fs_gui_dir=data_path,
+        compress=compress,
     )
 
     output_file_path = data_path / "sample20230622.nwb"
     assert output_file_path.exists()
+
+    with h5py.File(output_file_path, "r") as file:
+        for name in LARGE_DATASETS:
+            filters = hdf5_filters(file[name])
+            if compress:
+                # Blosc2 options 4 to 6: level 6, bit shuffle (2), zstd (5)
+                assert list(filters) == [hdf5plugin.BLOSC2_ID], name
+                assert filters[hdf5plugin.BLOSC2_ID][4:7] == (6, 2, 5), name
+            else:
+                assert filters == {}, name
 
     rec_to_nwb_file = data_path / "minirec20230622_.nwb"
     with NWBHDF5IO(output_file_path) as io:
@@ -93,7 +118,7 @@ def test_convert_full():
 
 def test_convert_full_partial_iterators():
     with patch("trodes_to_nwb.convert_ephys.MAXIMUM_ITERATOR_SIZE", new=5000):
-        test_convert_full()
+        test_convert_full(compress=True)
 
 
 def test_convert_full_with_inspector_error(mocker):

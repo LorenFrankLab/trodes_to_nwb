@@ -21,3 +21,10 @@ else:
     data_path = yaml_path
 
 del yaml_path
+
+
+def hdf5_filters(dataset) -> dict[int, tuple]:
+    """Return the HDF5 filters of an h5py dataset as ``{filter id: options}``."""
+    plist = dataset.id.get_create_plist()
+    filters = [plist.get_filter(i) for i in range(plist.get_nfilters())]
+    return {filter_id: options for filter_id, _, options, _ in filters}

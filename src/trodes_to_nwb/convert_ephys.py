@@ -5,6 +5,7 @@ into an NWB ElectricalSeries object. Includes a DataChunkIterator for efficient 
 import logging
 from warnings import warn
 
+import hdf5plugin
 import numpy as np
 from hdmf.backends.hdf5 import H5DataIO
 from hdmf.data_utils import GenericDataChunkIterator
@@ -31,6 +32,57 @@ MAXIMUM_ITERATOR_SIZE = int(
 )  # 30 min of data at 30 kHz
 DEFAULT_CHUNK_TIME_DIM = 16384
 DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
+# chunk length of the 1-D timestamp and sample count arrays (1 MB of float64)
+DEFAULT_CHUNK_1D = 131072
+
+# HDF5 filter for the large datasets: Blosc2 with zstd level 6 and bit shuffle.
+# Readers must import hdf5plugin (or set HDF5_PLUGIN_PATH) before opening the file.
+COMPRESSION = hdf5plugin.Blosc2(
+    cname="zstd", clevel=6, filters=hdf5plugin.Blosc2.BITSHUFFLE
+)
+
+
+def compression_kwargs(compress: bool) -> dict:
+    """Returns the ``H5DataIO`` keyword arguments that select the compression.
+
+    Parameters
+    ----------
+    compress : bool
+        Whether the dataset is to be compressed.
+
+    Returns
+    -------
+    dict
+        The filter settings of ``COMPRESSION`` if ``compress``, otherwise empty.
+    """
+    if not compress:
+        return {}
+    return {**COMPRESSION, "allow_plugin_filters": True}
+
+
+def compress_1d(data: np.ndarray, compress: bool) -> np.ndarray | H5DataIO:
+    """Wraps a 1-D array so that it is written chunked and compressed.
+
+    Parameters
+    ----------
+    data : np.ndarray, shape (n_samples,)
+        Timestamps or sample counts.
+    compress : bool
+        Whether the dataset is to be compressed.
+
+    Returns
+    -------
+    np.ndarray or H5DataIO
+        ``data`` wrapped for a compressed write if ``compress``, otherwise
+        ``data`` unchanged, which is written as one contiguous block.
+    """
+    if not compress:
+        return data
+    return H5DataIO(
+        data,
+        chunks=(min(len(data), DEFAULT_CHUNK_1D),),
+        **compression_kwargs(compress),
+    )
 
 
 class RecFileDataChunkIterator(GenericDataChunkIterator):
@@ -349,6 +401,7 @@ def add_raw_ephys(
     recfile: list[str],
     electrode_row_indices: list[int],
     metadata: dict = None,
+    compress: bool = True,
 ) -> None:
     """Adds the raw ephys data to a NWB file. Must be called after add_electrode_groups
 
@@ -362,6 +415,9 @@ def add_raw_ephys(
         which electrodes to add to table
     metadata : dict, optional
         metadata dictionary, useed only for conversion if not in rec, by default None
+    compress : bool, optional
+        Whether to compress the data and timestamps with ``COMPRESSION``, by
+        default True. Compressed files can only be read after ``import hdf5plugin``.
     """
 
     electrode_table_region = nwbfile.create_electrode_table_region(
@@ -393,21 +449,20 @@ def add_raw_ephys(
 
     # (16384, 32) chunks of dtype int16 (2 bytes) is 1 MB, which is recommended
     # by studies by the NWB team.
-    # could also add compression here. zstd/blosc-zstd are recommended by the NWB team, but
-    # they require the hdf5plugin library to be installed. gzip is available by default.
     data_data_io = H5DataIO(
         rec_dci,
         chunks=(
             DEFAULT_CHUNK_TIME_DIM,
             min(rec_dci.n_channel, DEFAULT_CHUNK_MAX_CHANNEL_DIM),
         ),
+        **compression_kwargs(compress),
     )
 
     # do we want to pull the timestamps from the rec file? or is there another source?
     eseries = ElectricalSeries(
         name="e-series",
         data=data_data_io,
-        timestamps=rec_dci.timestamps,
+        timestamps=compress_1d(rec_dci.timestamps, compress),
         electrodes=electrode_table_region,  # TODO
         conversion=VOLTS_PER_MICROVOLT,
         offset=0.0,  # TODO

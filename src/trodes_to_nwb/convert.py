@@ -196,6 +196,7 @@ def create_nwbs(
     query_expression: str | None = None,
     disable_ptp: bool = False,
     behavior_only: bool = False,
+    compress: bool = True,
 ):
     """
     Convert SpikeGadgets data to NWB format.
@@ -227,6 +228,12 @@ def create_nwbs(
     behavior_only : bool, optional
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
+    compress : bool, optional
+        Whether to compress the raw ephys, analog and sample count data and their
+        timestamps (Blosc2, zstd level 6, bit shuffle), by default True. This
+        roughly halves the file. Compressed files can only be read after
+        ``import hdf5plugin``. Set to False to write the uncompressed layout that
+        needs no plugin.
 
     """
 
@@ -258,6 +265,7 @@ def create_nwbs(
                     fs_gui_dir,
                     disable_ptp,
                     behavior_only=behavior_only,
+                    compress=compress,
                 )
                 return True
             except Exception as e:
@@ -288,6 +296,7 @@ def create_nwbs(
                 fs_gui_dir,
                 disable_ptp,
                 behavior_only=behavior_only,
+                compress=compress,
             )
 
 
@@ -302,6 +311,7 @@ def _create_nwb(
     fs_gui_dir: str = "",
     disable_ptp: bool = False,
     behavior_only: bool = False,
+    compress: bool = True,
 ):
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
@@ -383,6 +393,7 @@ def _create_nwb(
             rec_filepaths,
             map_row_ephys_data_to_row_electrodes_table,
             metadata,
+            compress=compress,
         )
     logger.info("ADDING DIO DATA")
     add_dios(nwb_file, rec_filepaths, metadata)
@@ -392,9 +403,10 @@ def _create_nwb(
         rec_filepaths,
         timestamps=rec_dci_timestamps,
         behavior_only=behavior_only,
+        compress=compress,
     )
     logger.info("ADDING SAMPLE COUNTS")
-    add_sample_count(nwb_file, rec_dci)
+    add_sample_count(nwb_file, rec_dci, compress=compress)
     logger.info("ADDING EPOCHS")
     add_epochs(
         nwbfile=nwb_file,

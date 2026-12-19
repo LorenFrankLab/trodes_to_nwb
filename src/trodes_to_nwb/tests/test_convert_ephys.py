@@ -2,16 +2,18 @@ import os
 
 import numpy as np
 import pynwb
+import pytest
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
-from trodes_to_nwb.convert_ephys import add_raw_ephys
+from trodes_to_nwb.convert_ephys import COMPRESSION, DEFAULT_CHUNK_1D, add_raw_ephys
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, hdf5_filters
 
 MICROVOLTS_PER_VOLT = 1e6
 
 
-def test_add_raw_ephys_single_rec():
+@pytest.mark.parametrize("compress", [True, False])
+def test_add_raw_ephys_single_rec(compress):
     # load metadata yml and make nwb file
     metadata_path = data_path / "20230622_sample_metadata.yml"
     probe_metadata = [data_path / "tetrode_12.5.yml"]
@@ -43,6 +45,7 @@ def test_add_raw_ephys_single_rec():
         nwbfile,
         recfile,
         map_row_ephys_data_to_row_electrodes_table,
+        compress=compress,
     )
 
     filename = "test_add_raw_ephys_single_rec.nwb"
@@ -52,7 +55,14 @@ def test_add_raw_ephys_single_rec():
     with pynwb.NWBHDF5IO(filename, "r", load_namespaces=True) as io:
         read_nwbfile = io.read()
         assert "e-series" in read_nwbfile.acquisition
-        assert read_nwbfile.acquisition["e-series"].data.chunks == (16384, 32)
+        eseries = read_nwbfile.acquisition["e-series"]
+        assert eseries.data.chunks == (16384, 32)
+        expected_filter_ids = [COMPRESSION.filter_id] if compress else []
+        assert list(hdf5_filters(eseries.data)) == expected_filter_ids
+        assert list(hdf5_filters(eseries.timestamps)) == expected_filter_ids
+        n_time = eseries.timestamps.shape[0]
+        expected_chunks = (min(n_time, DEFAULT_CHUNK_1D),) if compress else None
+        assert eseries.timestamps.chunks == expected_chunks
 
         with pynwb.NWBHDF5IO(rec_to_nwb_file, "r", load_namespaces=True) as io2:
             old_nwbfile = io2.read()
