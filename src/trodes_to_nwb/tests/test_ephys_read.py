@@ -1,5 +1,7 @@
 """Check the analog read path against the packet bytes, decoded independently."""
 
+import re
+
 import numpy as np
 import pytest
 
@@ -104,27 +106,45 @@ def test_get_analogsignal_chunk_matches_packet_bytes(raw_io, stream_id, selectio
         assert chunk.shape == expected.shape
 
 
-@pytest.mark.parametrize("bytes_past_end", [2, 1], ids=["both_bytes", "high_byte"])
-def test_parse_header_rejects_analog_channel_outside_packet(
-    raw_io, tmp_path, bytes_past_end
+@pytest.mark.parametrize(
+    "channel, start_byte, message",
+    [
+        # the sample's ECU device has 32 bytes; ECU_Aout4 already uses the last two
+        ("ECU_Ain1", 31, "ECU_Ain1 has startByte 31.*32 bytes of device ECU"),
+        ("ECU_Ain1", 32, "ECU_Ain1 has startByte 32.*32 bytes of device ECU"),
+        ("ECU_Ain1", 300, "ECU_Ain1 has startByte 300.*32 bytes of device ECU"),
+        ("ECU_Ain1", -1, "ECU_Ain1 has startByte -1.*32 bytes of device ECU"),
+        # ECU_Ain1 uses startBytes 8 and 9
+        ("ECU_Ain2", 9, "ECU_Ain1 and ECU_Ain2 both use packet byte"),
+        ("ECU_Ain2", 8, "ECU_Ain1 and ECU_Ain2 both use packet byte"),
+    ],
+    ids=[
+        "high_byte_past_device",
+        "past_device",
+        "past_packet",
+        "before_device",
+        "overlapping",
+        "same_bytes",
+    ],
+)
+def test_parse_header_rejects_misplaced_analog_channel(
+    raw_io, tmp_path, channel, start_byte, message
 ):
     with open(REC_FILES[0], "rb") as f:
         contents = f.read(1_000_000)
     header_end = contents.index(b"</Configuration>") + len(b"</Configuration>\n")
     packet_size = raw_io._raw_memmap.shape[1]
-    # the ECU device's bytes start at packet byte 2, after the sync byte and
-    # the one Controller_DIO byte
-    start_byte = packet_size - 2 - (2 - bytes_past_end)
-    original = b'startByte="8" id="ECU_Ain1"'
-    assert contents[:header_end].count(original) == 1
-    header = contents[:header_end].replace(
-        original, f'startByte="{start_byte}" id="ECU_Ain1"'.encode()
+    header = contents[:header_end]
+    original = re.search(rf'startByte="\d+" id="{channel}"'.encode(), header).group()
+    assert header.count(original) == 1
+    header = header.replace(
+        original, f'startByte="{start_byte}" id="{channel}"'.encode()
     )
     bad_rec = tmp_path / "bad_analog_channel.rec"
     bad_rec.write_bytes(header + contents[header_end : header_end + 10 * packet_size])
 
     io = SpikeGadgetsRawIO(filename=str(bad_rec))
-    with pytest.raises(ValueError, match=r"bad_analog_channel\.rec.*ECU_Ain1"):
+    with pytest.raises(ValueError, match=rf"bad_analog_channel\.rec.*{message}"):
         io.parse_header()
 
 

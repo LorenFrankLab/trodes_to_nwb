@@ -155,7 +155,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
         Raises
         ------
         ValueError
-            If the header XML is missing or invalid.
+            If the header XML is missing or invalid, if the spike configuration
+            lists more channels than the hardware configuration, if an analog
+            channel's two bytes (startByte onward) do not fit in its device's
+            bytes, or if two analog channels use the same packet byte.
         """
         # parse file until "</Configuration>"
         header_size = None
@@ -208,10 +211,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
         # first bytes is 0x55
         packet_size = 1
         device_bytes = {}
+        device_num_bytes = {}
         for device in hconf:
             device_name = device.attrib["name"]
             num_bytes = int(device.attrib["numBytes"])
             device_bytes[device_name] = packet_size
+            device_num_bytes[device_name] = num_bytes
             packet_size += num_bytes
         self.sysClock_byte = device_bytes.get("SysClock", False)
 
@@ -242,6 +247,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         self._mask_channels_bits = {}  # for digital data
 
         self.multiplexed_channel_xml = {}  # dictionary from id to channel xml
+        analog_byte_owner = {}  # packet byte -> id of the analog channel using it
         if "Multiplexed" in device_bytes:
             self._multiplexed_byte_start = device_bytes["Multiplexed"]
         elif "headstageSensor" in device_bytes:
@@ -325,14 +331,32 @@ class SpikeGadgetsRawIO(BaseRawIO):
                     num_bytes_offset = device_bytes[device_name] + int(
                         channel.attrib["startByte"]
                     )
-                    if num_bytes_offset + EPHYS_SAMPLE_SIZE_BYTES > packet_size:
+                    channel_bytes = range(
+                        num_bytes_offset, num_bytes_offset + EPHYS_SAMPLE_SIZE_BYTES
+                    )
+                    device_stop = (
+                        device_bytes[device_name] + device_num_bytes[device_name]
+                    )
+                    if (
+                        channel_bytes.start < device_bytes[device_name]
+                        or channel_bytes.stop > device_stop
+                    ):
                         raise ValueError(
                             f"SpikeGadgets: {self.filename}: analog channel "
-                            f"{channel.attrib['id']} starts at packet byte "
-                            f"{num_bytes_offset}, but its "
-                            f"{EPHYS_SAMPLE_SIZE_BYTES} bytes do not fit in "
-                            f"the {packet_size}-byte packet"
+                            f"{chan_id} has startByte "
+                            f"{channel.attrib['startByte']}, but its "
+                            f"{EPHYS_SAMPLE_SIZE_BYTES} bytes do not fit in the "
+                            f"{device_num_bytes[device_name]} bytes of device "
+                            f"{device_name}"
                         )
+                    for byte in channel_bytes:
+                        if byte in analog_byte_owner:
+                            raise ValueError(
+                                f"SpikeGadgets: {self.filename}: analog channels "
+                                f"{analog_byte_owner[byte]} and {chan_id} both "
+                                f"use packet byte {byte}"
+                            )
+                        analog_byte_owner[byte] = chan_id
                     chan_mask_bytes = np.zeros(packet_size, dtype="bool")
                     chan_mask_bytes[
                         num_bytes_offset : num_bytes_offset + EPHYS_SAMPLE_SIZE_BYTES
