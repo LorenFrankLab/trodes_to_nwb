@@ -190,6 +190,65 @@ def test_scale_to_int16_matches_whole_array_scaling():
 
 
 @pytest.mark.parametrize(
+    "stream_id, conversion, chunk_shape, buffer_shape",
+    [
+        # 128 channels: channel buffers of 48, 48 and 32
+        ("trodes", 0.195, (1000, 16), (7000, 48)),
+        # 12 analog + 10 multiplexed channels: the second channel buffer starts
+        # inside the multiplexed columns
+        ("ECU_analog", 1.0, (1000, 8), (7000, 16)),
+    ],
+)
+def test_iterator_output_matches_packet_bytes_across_buffers(
+    stream_id, conversion, chunk_shape, buffer_shape
+):
+    is_analog = stream_id == "ECU_analog"
+    header = SpikeGadgetsRawIO(filename=str(REC_FILES[0]))
+    header.parse_header()
+    channels = header.header["signal_channels"]
+    stream_channel_ids = list(channels["id"][channels["stream_id"] == stream_id])
+    channel_order = np.random.default_rng(3).permutation(stream_channel_ids)
+
+    iterator = RecFileDataChunkIterator(
+        [str(path) for path in REC_FILES],
+        nwb_hw_channel_order=channel_order,
+        conversion=conversion,
+        stream_id=stream_id,
+        is_analog=is_analog,
+        chunk_shape=chunk_shape,
+        buffer_shape=buffer_shape,
+    )
+    n_time, n_channels = iterator.maxshape
+    # buffers cross the file boundary, and the last one in time is partial
+    assert iterator.n_time[0] % buffer_shape[0] != 0
+    assert n_time % buffer_shape[0] != 0
+    assert n_channels % buffer_shape[1] != 0
+    output = np.zeros(iterator.maxshape, dtype=np.int16)
+    for chunk in iterator:
+        output[chunk.selection] = chunk.data
+
+    channel_indexes = np.array([stream_channel_ids.index(c) for c in channel_order])
+    expected = np.concatenate(
+        [
+            decode_channels(
+                np.asarray(io._raw_memmap),
+                io._mask_channels_bytes[stream_id],
+                channel_indexes,
+            )
+            for io in iterator.neo_io
+        ]
+    )
+    if is_analog:
+        # the multiplexed channels follow the analog ones, in header order
+        multiplexed = np.concatenate(
+            [io.get_analogsignal_multiplexed() for io in iterator.neo_io]
+        )
+        expected = np.concatenate([expected, multiplexed], axis=1)
+    expected = (expected * conversion).astype("int16")
+    np.testing.assert_array_equal(output, expected)
+
+
+@pytest.mark.parametrize(
     "stream_id, is_analog", [("trodes", False), ("ECU_analog", True)]
 )
 def test_iterator_buffers_are_whole_hdf5_chunks(stream_id, is_analog):
