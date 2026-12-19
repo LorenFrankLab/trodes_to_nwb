@@ -2,14 +2,13 @@ import os
 
 import numpy as np
 from pynwb import NWBHDF5IO
-import pytest
 
-from trodes_to_nwb.convert_ephys import COMPRESSION, RecFileDataChunkIterator
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_yaml import initialize_nwb, load_metadata
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path, hdf5_filters
+from trodes_to_nwb.tests.utils import data_path
 
 NANOSECONDS_PER_SECOND = 1e9
 
@@ -41,8 +40,7 @@ def test_add_epochs():
     assert list(epochs_df.stop_time) == list(old_epochs_df.stop_time)
 
 
-@pytest.mark.parametrize("compress", [True, False])
-def test_add_sample_count(compress):
+def test_add_sample_count():
     metadata_path = data_path / "20230622_sample_metadata.yml"
     metadata, _ = load_metadata(metadata_path, [])
     nwbfile = initialize_nwb(metadata, default_test_xml_tree())
@@ -56,8 +54,8 @@ def test_add_sample_count(compress):
     rec_dci = RecFileDataChunkIterator(recfile, stream_id="trodes")
 
     # add sample counts
-    trodes_sample = add_sample_count(nwbfile, rec_dci, compress=compress)
-    # returned as a plain array whether or not it is wrapped for compression
+    trodes_sample = add_sample_count(nwbfile, rec_dci)
+    # returned as a plain array, not the H5DataIO it is wrapped in for writing
     assert type(trodes_sample) is np.ndarray
 
     assert "sample_count" in nwbfile.processing
@@ -67,10 +65,6 @@ def test_add_sample_count(compress):
         io.write(nwbfile)
     with NWBHDF5IO(filename, "r", load_namespaces=True) as io:
         read_nwbfile = io.read()
-        sample_count = read_nwbfile.processing["sample_count"]["sample_count"]
-        expected_filter_ids = [COMPRESSION.filter_id] if compress else []
-        assert list(hdf5_filters(sample_count.data)) == expected_filter_ids
-        assert list(hdf5_filters(sample_count.timestamps)) == expected_filter_ids
         with NWBHDF5IO(rec_to_nwb_file, "r", load_namespaces=True) as io2:
             old_nwbfile = io2.read()
 

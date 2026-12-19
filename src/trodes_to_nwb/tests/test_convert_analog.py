@@ -12,12 +12,11 @@ from trodes_to_nwb.convert_analog import (
     get_analog_channel_names,
     update_analog_data,
 )
-from trodes_to_nwb.convert_ephys import COMPRESSION, RecFileDataChunkIterator
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.tests.utils import data_path, hdf5_filters
 
 
-@pytest.mark.parametrize("compress", [True, False])
-def test_add_analog_data(compress):
+def test_add_analog_data():
     # load metadata yml and make nwb file
     metadata_path = data_path / "20230622_sample_metadata.yml"
     metadata, _ = convert_yaml.load_metadata(metadata_path, [])
@@ -27,7 +26,7 @@ def test_add_analog_data(compress):
     # make file with data
     nwbfile = convert_yaml.initialize_nwb(metadata, rec_header)
     get_analog_channel_names(rec_header)
-    add_analog_data(nwbfile, [rec_file], compress=compress)
+    add_analog_data(nwbfile, [rec_file])
     # save file
     filename = "test_add_analog.nwb"
     with pynwb.NWBHDF5IO(filename, "w") as io:
@@ -40,9 +39,6 @@ def test_add_analog_data(compress):
         assert "analog" in read_nwbfile.processing["analog"]["analog"].time_series
         analog = read_nwbfile.processing["analog"]["analog"]["analog"]
         assert analog.data.chunks == (16384, 22)
-        expected_filter_ids = [COMPRESSION.filter_id] if compress else []
-        assert list(hdf5_filters(analog.data)) == expected_filter_ids
-        assert list(hdf5_filters(analog.timestamps)) == expected_filter_ids
 
         with pynwb.NWBHDF5IO(rec_to_nwb_file, "r", load_namespaces=True) as io2:
             old_nwbfile = io2.read()

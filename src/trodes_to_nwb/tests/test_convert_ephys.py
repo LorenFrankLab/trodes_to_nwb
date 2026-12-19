@@ -4,7 +4,6 @@ import h5py
 import numpy as np
 import pynwb
 import pynwb.testing.mock.file
-import pytest
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_analog import add_analog_data
@@ -86,11 +85,13 @@ def test_compression_is_lossless(tmp_path):
             assert list(hdf5_filters(fc[name])) == [COMPRESSION.filter_id], name
             assert hdf5_filters(fu[name]) == {}, name
             assert fc[name].dtype == fu[name].dtype, name
+            if fc[name].ndim == 1:
+                assert fc[name].chunks == (min(len(fc[name]), DEFAULT_CHUNK_1D),), name
+                assert fu[name].chunks is None, name
             np.testing.assert_array_equal(fc[name][:], fu[name][:], err_msg=name)
 
 
-@pytest.mark.parametrize("compress", [True, False])
-def test_add_raw_ephys_single_rec(compress):
+def test_add_raw_ephys_single_rec():
     # load metadata yml and make nwb file
     metadata_path = data_path / "20230622_sample_metadata.yml"
     probe_metadata = [data_path / "tetrode_12.5.yml"]
@@ -122,7 +123,6 @@ def test_add_raw_ephys_single_rec(compress):
         nwbfile,
         recfile,
         map_row_ephys_data_to_row_electrodes_table,
-        compress=compress,
     )
 
     filename = "test_add_raw_ephys_single_rec.nwb"
@@ -134,12 +134,6 @@ def test_add_raw_ephys_single_rec(compress):
         assert "e-series" in read_nwbfile.acquisition
         eseries = read_nwbfile.acquisition["e-series"]
         assert eseries.data.chunks == (16384, 32)
-        expected_filter_ids = [COMPRESSION.filter_id] if compress else []
-        assert list(hdf5_filters(eseries.data)) == expected_filter_ids
-        assert list(hdf5_filters(eseries.timestamps)) == expected_filter_ids
-        n_time = eseries.timestamps.shape[0]
-        expected_chunks = (min(n_time, DEFAULT_CHUNK_1D),) if compress else None
-        assert eseries.timestamps.chunks == expected_chunks
 
         with pynwb.NWBHDF5IO(rec_to_nwb_file, "r", load_namespaces=True) as io2:
             old_nwbfile = io2.read()
