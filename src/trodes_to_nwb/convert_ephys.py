@@ -83,7 +83,7 @@ def compress_1d(data: np.ndarray, compress: bool) -> np.ndarray | H5DataIO:
     return H5DataIO(
         data,
         chunks=(min(len(data), DEFAULT_CHUNK_1D),),
-        **compression_kwargs(compress),
+        **compression_kwargs(True),
     )
 
 
