@@ -888,6 +888,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         channel_names = list(self.multiplexed_channel_xml.keys())
         offsets = [self._multiplexed_byte_offsets(name) for name in channel_names]
         id_bytes = sorted({id_byte for _, id_byte, _ in offsets})
+        id_columns = [id_bytes.index(id_byte) for _, id_byte, _ in offsets]
         update_packets = [[] for _ in channel_names]
         update_values = [[] for _ in channel_names]
         n_packets = self._raw_memmap.shape[0]
@@ -898,14 +899,13 @@ class SpikeGadgetsRawIO(BaseRawIO):
             # one pass over the block for the ID bytes; the values are then read
             # only from the packets that carry one
             id_byte_values = np.take(block, id_bytes, axis=1)
-            for j, (start_byte, id_byte, id_bit) in enumerate(offsets):
+            for j, (start_byte, _, id_bit) in enumerate(offsets):
                 updated = np.flatnonzero(
-                    (id_byte_values[:, id_bytes.index(id_byte)] >> id_bit) & 1
+                    (id_byte_values[:, id_columns[j]] >> id_bit) & 1
                 )
-                value_bytes = np.stack(
-                    (block[updated, start_byte], block[updated, start_byte + 1]),
-                    axis=1,
-                )
+                value_bytes = block[
+                    updated, start_byte : start_byte + EPHYS_SAMPLE_SIZE_BYTES
+                ]
                 update_packets[j].append(updated + block_start)
                 update_values[j].append(value_bytes.view("int16").reshape(-1))
         self._multiplexed_update_cache = {

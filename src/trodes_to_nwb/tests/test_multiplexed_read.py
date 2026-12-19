@@ -18,7 +18,9 @@ REC_FILE = data_path / "20230622_sample_01_a1.rec"
 
 
 def hold_last_sent_value(
-    packets: np.ndarray, channels: list[tuple[int, int, int]], start_values: list[int]
+    packets: np.ndarray,
+    channels: list[tuple[int, int, int]],
+    start_values: list[int] | None = None,
 ) -> np.ndarray:
     """Decode multiplexed channels one packet at a time.
 
@@ -27,35 +29,38 @@ def hold_last_sent_value(
     packets : np.ndarray, shape (n_time, packet_bytes)
     channels : list of (start_byte, id_byte, id_bit)
         Where each channel's value and ID bit sit in a packet.
-    start_values : list of int
-        Each channel's value in the first packet. A later packet changes it when
-        the channel's ID bit is set.
+    start_values : list of int, optional
+        Each channel's value in the first packet, by default the bytes at its
+        position in the first packet. A later packet changes it when the
+        channel's ID bit is set.
 
     Returns
     -------
     np.ndarray, shape (n_time, n_channels)
     """
+    if start_values is None:
+        start_values = packet_values(packets[0], channels)
     held = np.empty((len(packets), len(channels)), dtype=np.int16)
     current = [int(value) for value in start_values]
     for i, packet in enumerate(packets):
         if i > 0:
             for j, (start_byte, id_byte, id_bit) in enumerate(channels):
                 if (int(packet[id_byte]) >> id_bit) & 1:
-                    current[j] = int.from_bytes(
-                        packet[start_byte : start_byte + 2].tobytes(),
-                        "little",
-                        signed=True,
-                    )
+                    current[j] = int16_at(packet, start_byte)
         held[i] = current
     return held
 
 
+def int16_at(packet: np.ndarray, start_byte: int) -> int:
+    """The little-endian int16 in a packet's two bytes from `start_byte`."""
+    return int.from_bytes(
+        packet[start_byte : start_byte + 2].tobytes(), "little", signed=True
+    )
+
+
 def packet_values(packet: np.ndarray, channels: list[tuple[int, int, int]]) -> list:
     """The int16 at each channel's position in one packet."""
-    return [
-        int.from_bytes(packet[start : start + 2].tobytes(), "little", signed=True)
-        for start, _, _ in channels
-    ]
+    return [int16_at(packet, start) for start, _, _ in channels]
 
 
 def channel_positions(io: SpikeGadgetsRawIO, names: list[str]) -> list:
@@ -122,7 +127,7 @@ def raw_io_expected(raw_io) -> np.ndarray:
     """The whole file's multiplexed channels, decoded packet by packet."""
     channels = channel_positions(raw_io, list(raw_io.multiplexed_channel_xml))
     packets = np.asarray(raw_io._raw_memmap)
-    return hold_last_sent_value(packets, channels, packet_values(packets[0], channels))
+    return hold_last_sent_value(packets, channels)
 
 
 def test_multiplexed_matches_packet_decode(raw_io, raw_io_expected):
@@ -173,9 +178,7 @@ def test_multiplexed_partial_decodes_from_the_padding(raw_io, i_start, i_stop, p
     channels = channel_positions(raw_io, list(raw_io.multiplexed_channel_xml))
     decode_start = i_start - min(padding, i_start)
     packets = np.asarray(raw_io._raw_memmap[decode_start:i_stop])
-    expected = hold_last_sent_value(
-        packets, channels, packet_values(packets[0], channels)
-    )[i_start - decode_start :]
+    expected = hold_last_sent_value(packets, channels)[i_start - decode_start :]
     np.testing.assert_array_equal(
         raw_io.get_analogsignal_multiplexed_partial(i_start, i_stop, padding=padding),
         expected,
@@ -229,9 +232,7 @@ def test_synthetic_packets_match_packet_decode(monkeypatch, block_packets, seed)
     packets = synthetic_packets(500, seed)
     channels = list(SYNTHETIC_CHANNELS.values())
     io = synthetic_io(packets, SYNTHETIC_CHANNELS)
-    expected = hold_last_sent_value(
-        packets, channels, packet_values(packets[0], channels)
-    )
+    expected = hold_last_sent_value(packets, channels)
     # the cases the synthetic packets are built to hold
     names = list(SYNTHETIC_CHANNELS)
     assert np.all(np.diff(expected[:, names.index("never_sent")]) == 0)
@@ -257,9 +258,7 @@ def test_synthetic_interpolated_packets_match_packet_decode(monkeypatch):
     packets = raw[inserted.mapped_index]
     channels = list(SYNTHETIC_CHANNELS.values())
     io = synthetic_io(inserted, SYNTHETIC_CHANNELS)
-    expected = hold_last_sent_value(
-        packets, channels, packet_values(packets[0], channels)
-    )
+    expected = hold_last_sent_value(packets, channels)
     # the packet before each boundary carries a new value for this channel
     always_sent = list(SYNTHETIC_CHANNELS).index("always_sent")
     assert np.all(
@@ -274,7 +273,7 @@ def test_decode_after_dropped_packets_are_filled_in():
     io = synthetic_io(raw, SYNTHETIC_CHANNELS)
     np.testing.assert_array_equal(
         io.get_analogsignal_multiplexed(),
-        hold_last_sent_value(raw, channels, packet_values(raw[0], channels)),
+        hold_last_sent_value(raw, channels),
     )
     # reading timestamps with interpolation on fills in dropped packets after
     # the first decode; the next decode follows the filled-in packets
@@ -283,7 +282,7 @@ def test_decode_after_dropped_packets_are_filled_in():
     packets = raw[io._raw_memmap.mapped_index]
     np.testing.assert_array_equal(
         io.get_analogsignal_multiplexed(),
-        hold_last_sent_value(packets, channels, packet_values(packets[0], channels)),
+        hold_last_sent_value(packets, channels),
     )
 
 
@@ -352,9 +351,7 @@ def test_packets_are_scanned_once_for_any_number_of_reads():
     packets = synthetic_packets(3000, seed=2)
     io = synthetic_io(CountingPackets(packets), SYNTHETIC_CHANNELS)
     channels = list(SYNTHETIC_CHANNELS.values())
-    expected = hold_last_sent_value(
-        packets, channels, packet_values(packets[0], channels)
-    )
+    expected = hold_last_sent_value(packets, channels)
     # 30 reads of different ranges
     for i_start in range(0, 3000, 100):
         np.testing.assert_array_equal(
