@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from trodes_to_nwb.convert_ephys import DEFAULT_CHUNK_TIME_DIM, _scale_to_int16
 from trodes_to_nwb.spike_gadgets_raw_io import InsertedMemmap, SpikeGadgetsRawIO
 from trodes_to_nwb.tests.utils import data_path
 
@@ -117,3 +118,16 @@ def test_get_analogsignal_chunk_repeats_interpolated_packets():
         packets[source_rows], io._mask_channels_bytes["trodes"], channels
     )
     np.testing.assert_array_equal(chunk, expected)
+
+
+def test_scale_to_int16_matches_whole_array_scaling():
+    rng = np.random.default_rng(2)
+    lengths = [DEFAULT_CHUNK_TIME_DIM + 5, 3, 2 * DEFAULT_CHUNK_TIME_DIM]
+    pieces = [rng.integers(-32768, 32768, size=(n, 4), dtype=np.int16) for n in lengths]
+    pieces[0][0] = [-32768, 32767, 0, -1]
+
+    for conversion in (0.195, 1.0):
+        scaled = _scale_to_int16(pieces, conversion)
+        expected = (np.concatenate(pieces) * conversion).astype("int16")
+        assert scaled.dtype == np.int16
+        np.testing.assert_array_equal(scaled, expected)
