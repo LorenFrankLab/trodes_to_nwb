@@ -1,5 +1,6 @@
 """Check the multiplexed analog decode against a packet-by-packet decoder."""
 
+import threading
 from xml.etree import ElementTree
 
 import numpy as np
@@ -325,3 +326,49 @@ def test_packets_are_scanned_once_for_any_number_of_reads():
         )
     # one scan of the packets, plus the first packet for each read's start values
     assert io._raw_memmap.rows_read == 3000 + 30
+
+
+class WaitingPackets:
+    """Packets whose block reads wait until `release` is set."""
+
+    def __init__(self, packets: np.ndarray, release: threading.Event):
+        self.packets = packets
+        self.shape = packets.shape
+        self.release = release
+        self.waiting = threading.Event()
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            self.waiting.set()
+            self.release.wait(timeout=30)
+        return self.packets[index]
+
+
+def test_readers_scan_their_files_at_the_same_time():
+    packets = synthetic_packets(500, seed=5)
+    other_done = threading.Event()
+    waiting_packets = WaitingPackets(packets, release=other_done)
+    waiting = synthetic_io(waiting_packets, SYNTHETIC_CHANNELS)
+    other = synthetic_io(packets.copy(), SYNTHETIC_CHANNELS)
+    results = {}
+
+    def read(name, io, done=None):
+        results[name] = io.get_analogsignal_multiplexed()
+        if done is not None:
+            done.set()
+
+    first = threading.Thread(target=read, args=("waiting", waiting))
+    second = threading.Thread(target=read, args=("other", other, other_done))
+    first.start()
+    try:
+        assert waiting_packets.waiting.wait(timeout=10)
+        second.start()
+        # one reader in the middle of its scan does not hold up another's
+        finished_while_waiting = other_done.wait(timeout=10)
+    finally:
+        other_done.set()
+        first.join()
+        if second.is_alive():
+            second.join()
+    assert finished_while_waiting
+    np.testing.assert_array_equal(results["waiting"], results["other"])

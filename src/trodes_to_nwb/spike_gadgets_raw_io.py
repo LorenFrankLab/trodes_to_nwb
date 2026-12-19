@@ -57,6 +57,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         self.filename = filename
         self.selected_streams = selected_streams
         self.interpolate_dropped_packets = interpolate_dropped_packets
+        self._multiplexed_update_cache = None
 
     def _source_name(self) -> str:
         """
@@ -844,12 +845,14 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """Returns the value each channel holds from the first packet, shape (n_channels,)."""
         return self._multiplexed_packet_values(0, channel_names)
 
-    @functools.cached_property
     def _multiplexed_updates(self) -> dict[str, tuple[np.ndarray, np.ndarray]]:
         """The packets that carry a new value for each multiplexed channel.
 
-        Read from the file once, a block of packets at a time. It is far smaller
-        than the decoded signal, because a channel is only sent in some packets.
+        Read from the file once, a block of packets at a time, and kept on the
+        reader. It is far smaller than the decoded signal, because a channel is
+        only sent in some packets. (Not a `functools.cached_property`: before
+        Python 3.12 that holds one lock for every reader while it scans, so
+        readers in different threads would scan their files one at a time.)
 
         Returns
         -------
@@ -858,6 +861,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
             shape (n_updates,), and the int16 values those packets carry, shape
             (n_updates,).
         """
+        if self._multiplexed_update_cache is not None:
+            return self._multiplexed_update_cache
         channel_names = list(self.multiplexed_channel_xml.keys())
         offsets = [self._multiplexed_byte_offsets(name) for name in channel_names]
         id_bytes = sorted({id_byte for _, id_byte, _ in offsets})
@@ -881,10 +886,11 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 )
                 update_packets[j].append(updated + block_start)
                 update_values[j].append(value_bytes.view("int16").reshape(-1))
-        return {
+        self._multiplexed_update_cache = {
             name: (np.concatenate(update_packets[j]), np.concatenate(update_values[j]))
             for j, name in enumerate(channel_names)
         }
+        return self._multiplexed_update_cache
 
     def _hold_multiplexed_values(
         self,
@@ -921,7 +927,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         if held.shape[0] == 0:
             return held
         for j, name in enumerate(channel_names):
-            packets, values = self._multiplexed_updates[name]
+            packets, values = self._multiplexed_updates()[name]
             first_update = np.searchsorted(packets, decode_start, side="right")
             # the updates after i_start and before i_stop each begin a run of
             # packets holding one value; the run before them holds the value at i_start
@@ -1250,6 +1256,7 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         # define some key information
         self.interpolate_index = None
         self.previous_multiplex_state = previous_multiplex_state
+        self._multiplexed_update_cache = None
 
         # copy conserved information from parsed_header from full_io
         self.header = full_io.header
