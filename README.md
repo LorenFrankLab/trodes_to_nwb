@@ -114,11 +114,11 @@ Developers should install from source.
 
 ## Reading the NWB files
 
-By default the large datasets (raw ephys, analog, sample count and their timestamps) are compressed with Blosc2 (zstd level 6, bit shuffle). This is lossless and makes the file half the size or smaller. The compression filter is not built into HDF5, so a reader has to load it before it reads the data:
+By default the large datasets (raw ephys, analog, sample count and their timestamps) are compressed with Blosc2 (zstd level 6, bit shuffle). This is lossless and typically shrinks the file to about half or less (one 128-channel session went from 54.1 GB to 20.5 GB); the ratio depends on the data. The compression filter is not built into HDF5, so a reader has to load it before it reads the data:
 
 + In Python, install [`hdf5plugin`](https://pypi.org/project/hdf5plugin/) and `import hdf5plugin` before opening the file with `pynwb`, `h5py` or SpikeInterface. `hdf5plugin` is installed with `trodes_to_nwb`.
-+ For command line tools such as `nwbinspector` or `dandi validate`, and for programs outside Python such as MATLAB or `h5dump`, set `HDF5_PLUGIN_PATH` to the folder printed by `python -c "import hdf5plugin; print(hdf5plugin.PLUGIN_PATH)"`.
++ For command line tools such as `nwbinspector`, `dandi validate` or `dandi upload`, and for programs outside Python such as MATLAB or `h5dump`, set `HDF5_PLUGIN_PATH` to the folder printed by `python -c "import hdf5plugin; print(hdf5plugin.PLUGIN_PATH)"`, run with the Python of an environment where `hdf5plugin` is installed.
 
-Without the filter, opening the file and reading the metadata still works, but reading a compressed dataset fails with `OSError: Can't synchronously read data (can't open directory ...)`.
+Without the filter, opening the file and reading the metadata still works, but reading a compressed dataset fails with an `OSError` such as `Can't synchronously read data (can't open directory ...)` or `Can't synchronously read data (can't find plugin ...)`.
 
 Pass `compress=False` to `create_nwbs` to write the uncompressed layout, which any HDF5 reader can open.

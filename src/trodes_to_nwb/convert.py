@@ -231,9 +231,10 @@ def create_nwbs(
     compress : bool, optional
         Whether to compress the raw ephys, analog and sample count data and their
         timestamps (Blosc2, zstd level 6, bit shuffle), by default True. This
-        roughly halves the file. Compressed files can only be read after
-        ``import hdf5plugin``. Set to False to write the uncompressed layout that
-        needs no plugin.
+        typically about halves the file. Reading the compressed datasets needs
+        the Blosc2 filter (``import hdf5plugin``, or ``HDF5_PLUGIN_PATH`` for
+        tools outside Python); the rest of the file can be read without it.
+        Set to False to write the uncompressed layout that needs no plugin.
 
     """
 

@@ -36,7 +36,7 @@ DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
 DEFAULT_CHUNK_1D = 131072
 
 # HDF5 filter for the large datasets: Blosc2 with zstd level 6 and bit shuffle.
-# Readers must import hdf5plugin (or set HDF5_PLUGIN_PATH) before opening the file.
+# Readers must import hdf5plugin (or set HDF5_PLUGIN_PATH) to read these datasets.
 COMPRESSION = hdf5plugin.Blosc2(
     cname="zstd", clevel=6, filters=hdf5plugin.Blosc2.BITSHUFFLE
 )
@@ -53,7 +53,8 @@ def compression_kwargs(compress: bool) -> dict:
     Returns
     -------
     dict
-        The filter settings of ``COMPRESSION`` if ``compress``, otherwise empty.
+        ``compression`` and ``compression_opts`` from ``COMPRESSION`` plus
+        ``allow_plugin_filters=True`` if ``compress``, otherwise empty.
     """
     if not compress:
         return {}
@@ -418,7 +419,7 @@ def add_raw_ephys(
         metadata dictionary, useed only for conversion if not in rec, by default None
     compress : bool, optional
         Whether to compress the data and timestamps with ``COMPRESSION``, by
-        default True. Compressed files can only be read after ``import hdf5plugin``.
+        default True.
     """
 
     electrode_table_region = nwbfile.create_electrode_table_region(

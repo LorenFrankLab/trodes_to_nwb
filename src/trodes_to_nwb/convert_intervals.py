@@ -78,8 +78,7 @@ def add_sample_count(
         rec file iterator with all the rec files for the session already in it
     compress : bool, optional
         Whether to compress the sample counts and timestamps with
-        ``convert_ephys.COMPRESSION``, by default True. Compressed files can only
-        be read after ``import hdf5plugin``.
+        ``convert_ephys.COMPRESSION``, by default True.
     """
     if "sample_count" in nwbfile.processing:
         try:

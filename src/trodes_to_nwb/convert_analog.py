@@ -57,8 +57,7 @@ def add_analog_data(
         Whether to process only behavior data, by default False.
     compress : bool, optional
         Whether to compress the data and timestamps with
-        ``convert_ephys.COMPRESSION``, by default True. Compressed files can only
-        be read after ``import hdf5plugin``.
+        ``convert_ephys.COMPRESSION``, by default True.
     **kwargs
         Additional keyword arguments.
     """
