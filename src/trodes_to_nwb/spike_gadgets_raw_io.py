@@ -581,7 +581,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         i_start: int,
         i_stop: int,
         stream_index: int,
-        channel_indexes: int | np.ndarray | slice | None = None,
+        channel_indexes: np.ndarray | list[int] | slice | None = None,
     ) -> np.ndarray:
         """Returns a chunk of the analog signal data from the .rec file.
 
@@ -597,13 +597,17 @@ class SpikeGadgetsRawIO(BaseRawIO):
             The stop index for the chunk.
         stream_index : int
             The index of the signal stream to be retrieved.
-        channel_indexes : int, np.ndarray, slice or None, optional
-            The specific channel(s) to retrieve from the stream. If `None`, retrieves all channels.
+        channel_indexes : np.ndarray of int, list of int, slice or None, optional
+            Stream channel indexes, in the order the columns are returned. If
+            `None`, retrieves all channels. neo's `get_analogsignal_chunk`
+            turns channel ids and boolean masks into these indexes.
 
         Returns
         -------
-        np.ndarray, shape (n_samples, n_channels)
-            A NumPy array containing the requested chunk of the analog signal data.
+        np.ndarray of int16, shape (n_samples, n_requested + n_multiplexed)
+            The raw samples, with columns in the requested order. For the
+            ECU_analog stream every multiplexed channel is appended after the
+            requested ones; n_multiplexed is 0 for other streams.
         """
         stream_id = self.header["signal_streams"][stream_index]["id"]
         if stream_id.endswith("_digital"):
@@ -616,7 +620,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
         if channel_indexes is None:
             channel_indexes = slice(None)
         elif not isinstance(channel_indexes, slice):
-            # neo passes an empty selection as an empty float array
+            # neo passes channel_ids on as an index array; an empty selection
+            # arrives as an empty float array, which cannot index
             channel_indexes = np.asarray(channel_indexes, dtype=int)
         # the first of each requested channel's two bytes within a packet
         byte_starts = np.argmax(
@@ -625,8 +630,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
         byte_columns = (
             byte_starts[:, np.newaxis] + np.arange(EPHYS_SAMPLE_SIZE_BYTES)
         ).reshape(-1)
-        # one copy from the memmap: each requested channel's bytes, in the
-        # requested channel order
+        # one copy: gather each requested channel's bytes, in the requested
+        # channel order (a slice spanning interpolated packets is first
+        # gathered by InsertedMemmap). The .rec stores little-endian int16,
+        # and the view assumes a little-endian host.
         raw_unit16 = np.take(
             self._raw_memmap[i_start:i_stop], byte_columns, axis=1
         ).view("int16")

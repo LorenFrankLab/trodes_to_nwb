@@ -37,13 +37,14 @@ def _scale_to_int16(pieces: list[np.ndarray], conversion: float) -> np.ndarray:
     """Join pieces of data along time, scale them and truncate to int16.
 
     The values equal ``(np.concatenate(pieces) * conversion).astype("int16")``.
-    Scaling a block of rows at a time keeps the float64 intermediate small
-    instead of four times the size of the data.
+    Scaling DEFAULT_CHUNK_TIME_DIM rows at a time keeps the float64
+    intermediate small instead of four times the size of the data.
 
     Parameters
     ----------
     pieces : list[np.ndarray]
-        Arrays of shape (n_time_i, n_channels), in time order.
+        At least one int16 array of shape (n_time_i, n_channels), all with
+        the same n_channels, in time order.
     conversion : float
         Factor each sample is multiplied by.
 
@@ -103,7 +104,11 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         behavior_only : bool, optional
             indicate if file contains only behavior data (no e-phys), by default False
         kwargs : dict
-            additional arguments to pass to GenericDataChunkIterator
+            additional arguments to pass to GenericDataChunkIterator. Unless
+            `chunk_mb` or `chunk_shape` is given, `chunk_shape` defaults to
+            (min(DEFAULT_CHUNK_TIME_DIM, n_time), min(DEFAULT_CHUNK_MAX_CHANNEL_DIM,
+            n_channels)), the chunks the NWB datasets are written with; a
+            `buffer_shape` must then be a multiple of it.
         """
         if not rec_file_path:
             raise FileNotFoundError("Must provide at least one rec file path")
@@ -263,8 +268,10 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             for neo_io in self.neo_io
         ]
 
-        # Buffers hdmf builds from this chunk shape are whole HDF5 chunks, so no
-        # chunk is written (and with a compression filter, compressed) twice.
+        # Match the chunks that add_raw_ephys and add_analog_data give H5DataIO.
+        # hdmf makes each buffer a whole multiple of chunk_shape (cut short only
+        # at the end of the data), so no HDF5 chunk is split between two
+        # buffers and written (and with a compression filter, compressed) twice.
         if "chunk_mb" not in kwargs:
             n_time_total, n_channel_total = self._get_maxshape()
             kwargs.setdefault(
