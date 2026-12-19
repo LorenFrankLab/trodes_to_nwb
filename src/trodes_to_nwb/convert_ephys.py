@@ -33,6 +33,31 @@ DEFAULT_CHUNK_TIME_DIM = 16384
 DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
 
 
+def _scale_to_int16(pieces: list[np.ndarray], conversion: float) -> np.ndarray:
+    """Scale pieces of data in place, truncating to int16, and join them along time.
+
+    The values equal ``(np.concatenate(pieces) * conversion).astype("int16")``.
+    Multiplying each piece into itself avoids the float64 copy of the whole
+    buffer, four times its size, that the expression makes.
+
+    Parameters
+    ----------
+    pieces : list[np.ndarray]
+        At least one int16 array of shape (n_time_i, n_channels), all with
+        the same n_channels, in time order. They are overwritten.
+    conversion : float
+        Factor each sample is multiplied by.
+
+    Returns
+    -------
+    np.ndarray, shape (sum of n_time_i, n_channels)
+        The scaled data as int16; the only piece itself when there is one.
+    """
+    for piece in pieces:
+        np.multiply(piece, conversion, out=piece, casting="unsafe")
+    return pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
+
+
 class RecFileDataChunkIterator(GenericDataChunkIterator):
     """Data chunk iterator for SpikeGadgets rec files."""
 
@@ -72,7 +97,11 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         behavior_only : bool, optional
             indicate if file contains only behavior data (no e-phys), by default False
         kwargs : dict
-            additional arguments to pass to GenericDataChunkIterator
+            additional arguments to pass to GenericDataChunkIterator. Unless
+            `chunk_mb` or `chunk_shape` is given, `chunk_shape` defaults to
+            (min(DEFAULT_CHUNK_TIME_DIM, n_time), min(DEFAULT_CHUNK_MAX_CHANNEL_DIM,
+            n_channels)), the chunks the NWB datasets are written with; a
+            `buffer_shape` must then be a multiple of it.
         """
         if not rec_file_path:
             raise FileNotFoundError("Must provide at least one rec file path")
@@ -232,6 +261,19 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             for neo_io in self.neo_io
         ]
 
+        # Match the chunks that add_raw_ephys and add_analog_data give H5DataIO.
+        # hdmf makes each buffer a whole multiple of chunk_shape (cut short only
+        # at the end of the data), so no HDF5 chunk is split between two
+        # buffers and written (and with a compression filter, compressed) twice.
+        if "chunk_mb" not in kwargs:
+            n_time_total, n_channel_total = self._get_maxshape()
+            kwargs.setdefault(
+                "chunk_shape",
+                (
+                    min(DEFAULT_CHUNK_TIME_DIM, int(n_time_total)),
+                    min(DEFAULT_CHUNK_MAX_CHANNEL_DIM, n_channel_total),
+                ),
+            )
         super().__init__(**kwargs)
 
     def _get_data(self, selection: tuple[slice]) -> np.ndarray:
@@ -296,7 +338,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 time_index[-1] - i,  # if finished in this stream
             )
 
-        data = (np.concatenate(data) * self.conversion).astype("int16")
+        data = _scale_to_int16(data, self.conversion)
         # Handle the appended multiplex data
         if (
             self.neo_io[0].header["signal_streams"][self.stream_index]["id"]
