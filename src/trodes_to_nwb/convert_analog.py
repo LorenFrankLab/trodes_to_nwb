@@ -107,7 +107,7 @@ def add_analog_data(
                 analog_channel_ids
             ),  # NOTE: matches rec_to_nwb system
             data=data_data_io,
-            timestamps=compress_1d(rec_dci.timestamps, compress),
+            timestamps=compress_1d(rec_dci.timestamps, compress, deferred_writes),
             unit="-1",
         )
     )

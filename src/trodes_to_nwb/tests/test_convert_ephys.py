@@ -4,6 +4,7 @@ import h5py
 import numpy as np
 import pynwb
 import pynwb.testing.mock.file
+import pytest
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_analog import add_analog_data
@@ -45,11 +46,39 @@ def test_compress_1d_writes_empty_array(tmp_path):
             assert hdf5_filters(dataset) == {}
 
 
+def test_compress_1d_defers_a_compressed_array():
+    data = np.arange(10.0)
+    deferred_writes = []
+
+    data_io = compress_1d(data, compress=True, deferred_writes=deferred_writes)
+
+    # created empty, with the layout of the array, to be filled afterwards
+    assert data_io.data is None
+    assert data_io.shape == (10,)
+    assert data_io.dtype == np.dtype("float64")
+    assert data_io.io_settings["chunks"] == (10,)
+    assert len(deferred_writes) == 1
+    assert deferred_writes[0][0] is data_io
+    assert deferred_writes[0][1] is data
+
+
+@pytest.mark.parametrize(
+    "data, compress",
+    [(np.arange(10.0), False), (np.zeros(0), True)],
+    ids=["uncompressed", "empty"],
+)
+def test_compress_1d_does_not_defer_what_is_not_compressed(data, compress):
+    deferred_writes = []
+
+    assert compress_1d(data, compress, deferred_writes=deferred_writes) is data
+    assert deferred_writes == []
+
+
 def _write_large_datasets(filename, compress, deferred_writes=None):
     """Writes the e-series, analog and sample count of one .rec file.
 
-    With a list for ``deferred_writes``, the e-series and analog data are
-    written as ``_create_nwb`` writes them: after the file, in compressed chunks.
+    With a list for ``deferred_writes``, their data and timestamps are written
+    as ``_create_nwb`` writes them: after the file, in compressed chunks.
     """
     metadata, probe_metadata = convert_yaml.load_metadata(
         data_path / "20230622_sample_metadata.yml", [data_path / "tetrode_12.5.yml"]
@@ -79,11 +108,12 @@ def _write_large_datasets(filename, compress, deferred_writes=None):
         nwbfile,
         RecFileDataChunkIterator(recfile, stream_id="trodes"),
         compress=compress,
+        deferred_writes=deferred_writes,
     )
     with pynwb.NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
-        for data_io, iterator in deferred_writes or []:
-            write_compressed_chunks(data_io.dataset, iterator)
+        for data_io, data in deferred_writes or []:
+            write_compressed_chunks(data_io.dataset, data)
 
 
 def test_compression_is_lossless(tmp_path):
@@ -112,8 +142,8 @@ def test_deferred_compressed_write_matches_the_filter_write(tmp_path):
     _write_large_datasets(deferred, compress=True, deferred_writes=deferred_writes)
     _write_large_datasets(through_filter, compress=True)
 
-    # the e-series and the analog data
-    assert len(deferred_writes) == 2
+    # the data and the timestamps of the e-series, analog and sample count
+    assert len(deferred_writes) == len(LARGE_DATASETS) == 6
     with h5py.File(deferred, "r") as fd, h5py.File(through_filter, "r") as ff:
         for name in LARGE_DATASETS:
             assert fd[name].shape == ff[name].shape, name

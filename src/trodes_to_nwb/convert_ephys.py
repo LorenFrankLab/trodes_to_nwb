@@ -61,7 +61,9 @@ def compression_kwargs(compress: bool) -> dict:
     return {**COMPRESSION, "allow_plugin_filters": True}
 
 
-def compress_1d(data: np.ndarray, compress: bool) -> np.ndarray | H5DataIO:
+def compress_1d(
+    data: np.ndarray, compress: bool, deferred_writes: list | None = None
+) -> np.ndarray | H5DataIO:
     """Wraps a 1-D array so that it is written chunked and compressed.
 
     Parameters
@@ -70,6 +72,11 @@ def compress_1d(data: np.ndarray, compress: bool) -> np.ndarray | H5DataIO:
         Timestamps or sample counts.
     compress : bool
         Whether the dataset is to be compressed.
+    deferred_writes : list, optional
+        If given and the array is compressed, the dataset is created empty and
+        ``(H5DataIO, data)`` is appended to this list, for the caller to fill
+        as described in ``chunked_data_io``. By default None: the data is
+        written with the rest of the file, compressed on one thread.
 
     Returns
     -------
@@ -80,11 +87,17 @@ def compress_1d(data: np.ndarray, compress: bool) -> np.ndarray | H5DataIO:
     """
     if not compress or len(data) == 0:
         return data
-    return H5DataIO(
-        data,
-        chunks=(min(len(data), DEFAULT_CHUNK_1D),),
-        **compression_kwargs(True),
-    )
+    chunks = (min(len(data), DEFAULT_CHUNK_1D),)
+    if deferred_writes is not None:
+        data_io = H5DataIO(
+            shape=data.shape,
+            dtype=data.dtype,
+            chunks=chunks,
+            **compression_kwargs(True),
+        )
+        deferred_writes.append((data_io, data))
+        return data_io
+    return H5DataIO(data, chunks=chunks, **compression_kwargs(True))
 
 
 def chunked_data_io(
@@ -510,7 +523,7 @@ def add_raw_ephys(
     eseries = ElectricalSeries(
         name="e-series",
         data=data_data_io,
-        timestamps=compress_1d(rec_dci.timestamps, compress),
+        timestamps=compress_1d(rec_dci.timestamps, compress, deferred_writes),
         electrodes=electrode_table_region,  # TODO
         conversion=VOLTS_PER_MICROVOLT,
         offset=0.0,  # TODO

@@ -381,8 +381,9 @@ def _create_nwb(
     )
     add_optogenetics(nwb_file, metadata, device_metadata)
 
-    # the compressed e-series and analog data: written after the rest of the
-    # file, with their chunks compressed by several threads
+    # the compressed e-series, analog and sample count data and timestamps:
+    # written after the rest of the file, with their chunks compressed by
+    # several threads
     deferred_writes = []
     if not behavior_only:
         add_electrode_groups(
@@ -413,7 +414,9 @@ def _create_nwb(
         deferred_writes=deferred_writes,
     )
     logger.info("ADDING SAMPLE COUNTS")
-    trodes_sample = add_sample_count(nwb_file, rec_dci, compress=compress)
+    trodes_sample = add_sample_count(
+        nwb_file, rec_dci, compress=compress, deferred_writes=deferred_writes
+    )
     logger.info("ADDING EPOCHS")
     add_epochs(
         nwbfile=nwb_file,
@@ -445,8 +448,8 @@ def _create_nwb(
     logger.info(f"WRITING: {output_path}")
     with NWBHDF5IO(output_path, "w") as io:
         io.write(nwb_file)
-        for data_io, iterator in deferred_writes:
-            write_compressed_chunks(data_io.dataset, iterator)
+        for data_io, data in deferred_writes:
+            write_compressed_chunks(data_io.dataset, data)
 
     # run NWB Inspector to validate file for best practices before upload to DANDI
     logger.info("RUNNING NWB INSPECTOR")
