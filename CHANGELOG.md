@@ -12,7 +12,7 @@
 - Add method to rectify nwb converted with incorrect trodes config #166
 - Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
 - Compress the raw ephys, analog and sample count data and their timestamps with Blosc2 (zstd level 6, bit shuffle) by default (see Release Notes); adds the `hdf5plugin` dependency (#21) #296
-- Compress the raw ephys and analog data with several threads (8 at most), which removes about two thirds of the time compression adds; the files are byte-identical. Adds the `blosc2` dependency #303
+- Compress the raw ephys, analog and sample count data and their timestamps with several threads (8 at most) while the next part of the recording is read, so that a compressed conversion takes about as long as an uncompressed one; the stored data is byte-identical. A write that fails now removes the incomplete output file. Adds the `blosc2` dependency #303
 
 ### Optogenetics
 
