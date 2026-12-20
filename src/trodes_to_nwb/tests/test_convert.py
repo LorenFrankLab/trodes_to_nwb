@@ -4,10 +4,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
 
+from trodes_to_nwb import convert_ephys
 from trodes_to_nwb.convert import (
     check_file_timing,
     create_nwbs,
@@ -94,6 +96,41 @@ def test_convert_full():
 def test_convert_full_partial_iterators():
     with patch("trodes_to_nwb.convert_ephys.MAXIMUM_ITERATOR_SIZE", new=5000):
         test_convert_full()
+
+
+def test_create_nwbs_passes_n_read_threads_to_the_eseries_iterator(
+    tmp_path, monkeypatch
+):
+    """The e-series iterator is built with the thread count given to create_nwbs."""
+
+    real_iterator_class = convert_ephys.RecFileDataChunkIterator
+
+    class StopAfterEseriesIterator(Exception):
+        pass
+
+    def build_then_stop(*args, **kwargs):
+        iterator = real_iterator_class(*args, **kwargs)
+        raise StopAfterEseriesIterator(iterator.n_read_threads)
+
+    monkeypatch.setattr(convert_ephys, "RecFileDataChunkIterator", build_then_stop)
+    # the conversion log is written to the working directory
+    monkeypatch.chdir(tmp_path)
+
+    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
+    with pytest.raises(StopAfterEseriesIterator) as stopped:
+        create_nwbs(
+            path=data_path,
+            device_metadata_paths=get_included_device_metadata_paths(),
+            output_dir=str(tmp_path),
+            video_directory=str(tmp_path),
+            fs_gui_dir=data_path,
+            n_workers=1,
+            query_expression=(
+                f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
+            ),
+            n_read_threads=3,
+        )
+    assert stopped.value.args == (3,)
 
 
 def test_convert_full_with_inspector_error(mocker):

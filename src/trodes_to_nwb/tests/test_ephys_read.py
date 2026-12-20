@@ -1,15 +1,16 @@
 """Check the analog read path against the packet bytes, decoded independently."""
 
 import re
+import threading
 
 import numpy as np
 import pytest
 
+from trodes_to_nwb import convert_ephys
 from trodes_to_nwb.convert_ephys import (
     DEFAULT_CHUNK_MAX_CHANNEL_DIM,
     DEFAULT_CHUNK_TIME_DIM,
     RecFileDataChunkIterator,
-    _scale_to_int16,
 )
 from trodes_to_nwb.spike_gadgets_raw_io import InsertedMemmap, SpikeGadgetsRawIO
 from trodes_to_nwb.tests.utils import data_path
@@ -174,20 +175,225 @@ def test_get_analogsignal_chunk_repeats_interpolated_packets():
     np.testing.assert_array_equal(chunk, expected)
 
 
-@pytest.mark.parametrize("lengths", [[5000], [5000, 3, 12000]], ids=["one", "three"])
-@pytest.mark.parametrize("conversion", [0.195, 1.0, 3.7])  # 3.7 overflows int16
-def test_scale_to_int16_matches_whole_array_scaling(lengths, conversion):
-    rng = np.random.default_rng(2)
-    pieces = [rng.integers(-32768, 32768, size=(n, 4), dtype=np.int16) for n in lengths]
-    pieces[0][0] = [-32768, 32767, 0, -1]
-    expected = (np.concatenate(pieces) * conversion).astype("int16")
-
-    scaled = _scale_to_int16(pieces, conversion)
-
-    assert scaled.dtype == np.int16
-    np.testing.assert_array_equal(scaled, expected)
+CONVERSION = 0.195
 
 
+def scaled_packet_bytes(iterator: RecFileDataChunkIterator) -> np.ndarray:
+    """Every file's samples, decoded from the packet bytes and scaled in one piece.
+
+    Returns
+    -------
+    np.ndarray, shape (n_time, n_channels)
+        Columns in the iterator's channel order. For the analog stream, the
+        multiplexed channels follow, in header order.
+    """
+    scaled = []
+    for neo_io in iterator.neo_io:
+        stream_id = neo_io.header["signal_streams"][iterator.stream_index]["id"]
+        signal_channels = neo_io.header["signal_channels"]
+        stream_channel_ids = list(
+            signal_channels["id"][signal_channels["stream_id"] == stream_id]
+        )
+        channels = np.array(
+            [stream_channel_ids.index(str(x)) for x in iterator.nwb_hw_channel_order]
+        )
+        decoded = decode_channels(
+            np.asarray(neo_io._raw_memmap),
+            neo_io._mask_channels_bytes[stream_id],
+            channels,
+        )
+        if iterator.is_analog:
+            decoded = np.concatenate(
+                [decoded, neo_io.get_analogsignal_multiplexed()], axis=1
+            )
+        scaled.append((decoded * iterator.conversion).astype("int16"))
+    return np.concatenate(scaled)
+
+
+def threaded_iterator(
+    n_read_threads: int | None, conversion: float = CONVERSION, rec_files=REC_FILES
+) -> RecFileDataChunkIterator:
+    """An e-series iterator over the files with the channels out of file order."""
+    order = np.random.default_rng(3).permutation(128)
+    return RecFileDataChunkIterator(
+        [str(path) for path in rec_files],
+        nwb_hw_channel_order=order,
+        conversion=conversion,
+        stream_id="trodes",
+        n_read_threads=n_read_threads,
+    )
+
+
+@pytest.fixture(scope="module")
+def expected_eseries() -> np.ndarray:
+    return scaled_packet_bytes(threaded_iterator(1))
+
+
+@pytest.fixture
+def small_read_blocks(monkeypatch):
+    """Read 1000 rows per block, so that each read is many blocks."""
+    monkeypatch.setattr(convert_ephys, "READ_BLOCK_TIME_DIM", 1000)
+
+
+@pytest.fixture
+def read_threads(monkeypatch) -> set:
+    """The threads that call get_analogsignal_chunk, added as they call it."""
+    threads = set()
+    read_chunk = SpikeGadgetsRawIO.get_analogsignal_chunk
+
+    def recording_read_chunk(self, **kwargs):
+        threads.add(threading.current_thread())
+        return read_chunk(self, **kwargs)
+
+    monkeypatch.setattr(
+        SpikeGadgetsRawIO, "get_analogsignal_chunk", recording_read_chunk
+    )
+    return threads
+
+
+@pytest.mark.usefixtures("small_read_blocks")
+@pytest.mark.parametrize("n_read_threads", [1, 3, 8])
+def test_iterator_data_matches_scaled_packet_bytes(expected_eseries, n_read_threads):
+    iterator = threaded_iterator(n_read_threads)
+    n_first_file = iterator.n_time[0]
+    n_time, n_channels = iterator.maxshape
+    assert expected_eseries.shape == (n_time, n_channels)
+
+    selections = [
+        (slice(0, 2500), slice(0, n_channels)),  # ends inside a block
+        (slice(10, 20), slice(0, n_channels)),  # less than one block
+        (slice(0, 3000), slice(0, n_channels)),  # whole blocks
+        (slice(n_first_file - 3000, n_first_file), slice(0, n_channels)),
+        (slice(n_first_file - 1500, n_first_file + 1700), slice(0, n_channels)),
+        (slice(n_first_file - 1000, n_first_file), slice(0, n_channels)),
+        (slice(n_time - 4321, n_time), slice(3, 40)),
+    ]
+    for selection in selections:
+        data = iterator._get_data(selection)
+        assert data.dtype == np.int16
+        np.testing.assert_array_equal(data, expected_eseries[selection])
+
+
+@pytest.mark.usefixtures("small_read_blocks")
+def test_iterator_scaling_overflows_like_the_whole_array_expression():
+    selection = (slice(0, 5000), slice(0, 128))
+    raw = threaded_iterator(1, conversion=1.0)._get_data(selection)
+    conversion = 40.0
+    assert np.any(np.abs(raw * conversion) > np.iinfo(np.int16).max)
+
+    data = threaded_iterator(8, conversion)._get_data(selection)
+
+    np.testing.assert_array_equal(data, (raw * conversion).astype("int16"))
+
+
+@pytest.mark.usefixtures("small_read_blocks")
+@pytest.mark.parametrize("n_read_threads", [1, 4])
+def test_iterator_reads_blocks_in_the_requested_threads(read_threads, n_read_threads):
+    iterator = threaded_iterator(n_read_threads)
+
+    iterator._get_data((slice(0, 20000), slice(0, 128)))
+
+    if n_read_threads == 1:
+        assert read_threads == {threading.main_thread()}
+    else:
+        assert threading.main_thread() not in read_threads
+        assert 1 < len(read_threads) <= n_read_threads
+
+
+@pytest.mark.xfail(
+    raises=ValueError,
+    strict=True,
+    reason="#217: a slice of an InsertedMemmap that stops at an inserted row "
+    "comes back one row short",
+)
+@pytest.mark.usefixtures("small_read_blocks")
+@pytest.mark.parametrize("n_read_threads", [1, 4])
+def test_iterator_reads_inserted_rows_at_block_edges(expected_eseries, n_read_threads):
+    iterator = threaded_iterator(n_read_threads, rec_files=REC_FILES[:1])
+    expected = expected_eseries[: iterator.n_time[0]]
+    neo_io = iterator.neo_io[0]
+    # pretend packets were dropped, so that inserted rows fall where blocks
+    # start and stop
+    neo_io._raw_memmap = InsertedMemmap(neo_io._raw_memmap, np.array([1000, 1999]))
+    np.testing.assert_array_equal(neo_io._raw_memmap.inserted_locations, [1000, 2000])
+    iterator.n_time[0] = neo_io._raw_memmap.shape[0]
+
+    data = iterator._get_data((slice(0, 4500), slice(0, 128)))
+
+    np.testing.assert_array_equal(
+        data, expected[neo_io._raw_memmap.mapped_index[:4500]]
+    )
+
+
+def fail_to_read(block: np.ndarray) -> np.ndarray:
+    raise OSError("block could not be read")
+
+
+WRONG_SHAPE = r"sample_01_a1\.rec: rows 3000:4000 were read as shape"
+
+
+@pytest.mark.usefixtures("small_read_blocks")
+@pytest.mark.parametrize(
+    "change_block, error, message",
+    [
+        (fail_to_read, OSError, "block could not be read"),
+        (lambda block: block[:-1], ValueError, WRONG_SHAPE),
+        # one column would otherwise be copied into every column
+        (lambda block: block[:, :1], ValueError, WRONG_SHAPE),
+    ],
+    ids=["read_error", "one_row_short", "one_column"],
+)
+def test_iterator_raises_when_a_block_goes_wrong(
+    monkeypatch, change_block, error, message
+):
+    iterator = threaded_iterator(4)
+    read_chunk = SpikeGadgetsRawIO.get_analogsignal_chunk
+
+    def changed_read_chunk(self, **kwargs):
+        block = read_chunk(self, **kwargs)
+        return change_block(block) if kwargs["i_start"] == 3000 else block
+
+    monkeypatch.setattr(SpikeGadgetsRawIO, "get_analogsignal_chunk", changed_read_chunk)
+
+    with pytest.raises(error, match=message):
+        iterator._get_data((slice(0, 20000), slice(0, 128)))
+
+
+@pytest.mark.parametrize("allowed_cpus, n_read_threads", [({0, 1}, 2), (range(64), 8)])
+def test_iterator_defaults_to_the_cpus_it_may_use(
+    monkeypatch, allowed_cpus, n_read_threads
+):
+    # set even where the OS has no affinity call, as on macOS
+    monkeypatch.setattr(
+        convert_ephys.os, "sched_getaffinity", lambda pid: allowed_cpus, raising=False
+    )
+    assert threaded_iterator(None).n_read_threads == n_read_threads
+
+
+@pytest.mark.parametrize("n_read_threads", [0, -1])
+def test_iterator_rejects_fewer_than_one_read_thread(n_read_threads):
+    with pytest.raises(ValueError, match=f"at least 1, got {n_read_threads}"):
+        threaded_iterator(n_read_threads)
+
+
+@pytest.mark.usefixtures("small_read_blocks")
+def test_analog_iterator_reads_with_one_thread(raw_io, read_threads):
+    channels = raw_io.header["signal_channels"]
+    iterator = RecFileDataChunkIterator(
+        [str(REC_FILES[0])],
+        nwb_hw_channel_order=channels["id"][channels["stream_id"] == "ECU_analog"],
+        stream_id="ECU_analog",
+        is_analog=True,
+        n_read_threads=8,
+    )
+
+    iterator._get_data((slice(0, 5000), slice(0, iterator.maxshape[1])))
+
+    assert read_threads == {threading.main_thread()}
+
+
+# blocks of 1000 rows, so that each buffer, analog included, is several blocks
+@pytest.mark.usefixtures("small_read_blocks")
 @pytest.mark.parametrize(
     "stream_id, conversion, chunk_shape, buffer_shape",
     [
@@ -202,7 +408,6 @@ def test_iterator_output_matches_packet_bytes_across_buffers(
     raw_io, stream_id, conversion, chunk_shape, buffer_shape
 ):
     is_analog = stream_id == "ECU_analog"
-    stream_index = raw_io.get_stream_index_from_id(stream_id)
     channels = raw_io.header["signal_channels"]
     stream_channel_ids = channels["id"][channels["stream_id"] == stream_id]
     channel_order = np.random.default_rng(3).permutation(stream_channel_ids)
@@ -225,25 +430,7 @@ def test_iterator_output_matches_packet_bytes_across_buffers(
     for chunk in iterator:
         output[chunk.selection] = chunk.data
 
-    channel_indexes = raw_io.channel_id_to_index(stream_index, channel_order)
-    expected = np.concatenate(
-        [
-            decode_channels(
-                np.asarray(io._raw_memmap),
-                io._mask_channels_bytes[stream_id],
-                channel_indexes,
-            )
-            for io in iterator.neo_io
-        ]
-    )
-    if is_analog:
-        # the multiplexed channels follow the analog ones, in header order
-        multiplexed = np.concatenate(
-            [io.get_analogsignal_multiplexed() for io in iterator.neo_io]
-        )
-        expected = np.concatenate([expected, multiplexed], axis=1)
-    expected = (expected * conversion).astype("int16")
-    np.testing.assert_array_equal(output, expected)
+    np.testing.assert_array_equal(output, scaled_packet_bytes(iterator))
 
 
 @pytest.mark.parametrize(
