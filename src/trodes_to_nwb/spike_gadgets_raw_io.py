@@ -951,19 +951,22 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
         # one column per byte that holds a requested channel
         read_columns = sorted(set(byte_columns))
+        # read the span of bytes from the first column to the last: a slice of
+        # columns, unlike a list, also indexes an InsertedMemmap that returns the
+        # rows as an index array
+        first_column = read_columns[0]
+        column_span = slice(first_column, read_columns[-1] + 1)
+        span_columns = [column - first_column for column in read_columns]
         first_bytes = None
         previous_bytes = None
         change_packets = [[] for _ in channel_ids]
         change_states = [[] for _ in channel_ids]
         n_packets = self._raw_memmap.shape[0]
         for block_start in range(0, n_packets, DIGITAL_BLOCK_PACKETS):
-            block_bytes = np.take(
-                self._raw_memmap[
-                    block_start : min(block_start + DIGITAL_BLOCK_PACKETS, n_packets)
-                ],
-                read_columns,
-                axis=1,
-            )
+            block_bytes = self._raw_memmap[
+                block_start : min(block_start + DIGITAL_BLOCK_PACKETS, n_packets),
+                column_span,
+            ][:, span_columns]
             if previous_bytes is None:
                 first_bytes = previous_bytes = block_bytes[0]
             # bits that differ from the packet before

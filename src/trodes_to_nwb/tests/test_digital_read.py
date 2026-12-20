@@ -6,6 +6,7 @@ import pytest
 from trodes_to_nwb import spike_gadgets_raw_io
 from trodes_to_nwb.convert_rec_header import read_header
 from trodes_to_nwb.spike_gadgets_raw_io import (
+    InsertedMemmap,
     SpikeGadgetsRawIO,
     SpikeGadgetsRawIOPartial,
 )
@@ -134,21 +135,25 @@ def test_partial_file_leaves_out_the_first_state(raw_io, packets):
 
 
 class CountingPackets:
-    """Packets that count how many rows are read from them."""
+    """Packets that count how many rows and bytes are read from them."""
 
     def __init__(self, packets: np.ndarray):
         self.packets = packets
         self.shape = packets.shape
         self.rows_read = 0
+        self.bytes_read = 0
 
     def __getitem__(self, index):
         rows = self.packets[index]
         self.rows_read += rows.shape[0] if rows.ndim == 2 else 1
+        self.bytes_read += rows.nbytes
         return rows
 
 
 # (byte, bit): three channels share byte 1, one is alone in byte 3
 SYNTHETIC_CHANNELS = {"a": (1, 0), "b": (1, 7), "c": (1, 3), "d": (3, 5)}
+# bytes 1 to 3 of each packet: the span that holds the channels
+SYNTHETIC_BYTES_PER_PACKET = 3
 
 
 def synthetic_io(packets) -> SpikeGadgetsRawIO:
@@ -171,10 +176,8 @@ def synthetic_io(packets) -> SpikeGadgetsRawIO:
     return io
 
 
-@pytest.mark.parametrize("block_packets", [1, 7, 64, 2**20])
-def test_synthetic_packets_match_packet_bytes(monkeypatch, block_packets):
-    # blocks smaller than the data, so that changes fall on block edges
-    monkeypatch.setattr(spike_gadgets_raw_io, "DIGITAL_BLOCK_PACKETS", block_packets)
+def synthetic_packets() -> np.ndarray:
+    """500 packets of 4 bytes, shape (500, 4), with changes in the channel bytes."""
     rng = np.random.default_rng(0)
     packets = np.zeros((500, 4), dtype=np.uint8)
     # byte 1: mostly constant with scattered changes; byte 3: changes nearly every packet
@@ -184,6 +187,14 @@ def test_synthetic_packets_match_packet_bytes(monkeypatch, block_packets):
     packets[1, 1] ^= 0x01
     packets[63:65, 1] ^= 0x80
     packets[-1, 1] ^= 0x08
+    return packets
+
+
+@pytest.mark.parametrize("block_packets", [1, 7, 64, 2**20])
+def test_synthetic_packets_match_packet_bytes(monkeypatch, block_packets):
+    # blocks smaller than the data, so that changes fall on block edges
+    monkeypatch.setattr(spike_gadgets_raw_io, "DIGITAL_BLOCK_PACKETS", block_packets)
+    packets = synthetic_packets()
     counting = CountingPackets(packets)
     io = synthetic_io(counting)
 
@@ -196,5 +207,30 @@ def test_synthetic_packets_match_packet_bytes(monkeypatch, block_packets):
         assert len(expected_packets) > 10
         np.testing.assert_array_equal(states, expected_states)
         np.testing.assert_array_equal(times, expected_packets.astype(np.float64))
-    # every channel comes from one read of the packets
+    # every channel comes from one read of the packets, of the channel bytes only
     assert counting.rows_read == 500
+    assert counting.bytes_read == 500 * SYNTHETIC_BYTES_PER_PACKET
+
+
+@pytest.mark.parametrize("block_packets", [7, 64, 2**20])
+def test_synthetic_packets_with_inserted_packets(monkeypatch, block_packets):
+    """A reader that fills in dropped packets reads only the channel bytes too."""
+    monkeypatch.setattr(spike_gadgets_raw_io, "DIGITAL_BLOCK_PACKETS", block_packets)
+    packets = synthetic_packets()
+    # inserted at packets 100 and 251, inside blocks rather than at their edges:
+    # a block that ends at an inserted packet is read short until #217 is fixed
+    inserted_index = np.array([100, 250])
+    filled = np.insert(packets, inserted_index, packets[inserted_index], axis=0)
+    counting = CountingPackets(packets)
+    io = synthetic_io(InsertedMemmap(counting, inserted_index))
+
+    signals = io.get_digitalsignals("digital", list(SYNTHETIC_CHANNELS))
+
+    for (times, states), (byte, bit) in zip(
+        signals, SYNTHETIC_CHANNELS.values(), strict=True
+    ):
+        expected_packets, expected_states = state_changes(filled, byte, bit)
+        np.testing.assert_array_equal(states, expected_states)
+        np.testing.assert_array_equal(times, expected_packets.astype(np.float64))
+    assert counting.rows_read == filled.shape[0]
+    assert counting.bytes_read == filled.shape[0] * SYNTHETIC_BYTES_PER_PACKET
