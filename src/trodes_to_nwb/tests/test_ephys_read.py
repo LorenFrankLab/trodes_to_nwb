@@ -334,6 +334,31 @@ def test_iterator_raises_when_a_block_fails(monkeypatch):
         iterator._get_data((slice(0, 20000), slice(0, 128)))
 
 
+@pytest.mark.usefixtures("small_read_blocks")
+@pytest.mark.parametrize(
+    "wrong_part",
+    [np.s_[:-1], np.s_[:, :1]],
+    # one column would otherwise be copied into every column
+    ids=["one_row_short", "one_column"],
+)
+def test_iterator_raises_when_a_block_has_the_wrong_shape(monkeypatch, wrong_part):
+    iterator = threaded_iterator(4)
+    read_chunk = SpikeGadgetsRawIO.get_analogsignal_chunk
+
+    def wrong_shape_read_chunk(self, **kwargs):
+        block = read_chunk(self, **kwargs)
+        return block[wrong_part] if kwargs["i_start"] == 3000 else block
+
+    monkeypatch.setattr(
+        SpikeGadgetsRawIO, "get_analogsignal_chunk", wrong_shape_read_chunk
+    )
+
+    with pytest.raises(
+        ValueError, match=r"sample_01_a1\.rec: rows 3000:4000 were read as shape"
+    ):
+        iterator._get_data((slice(0, 20000), slice(0, 128)))
+
+
 @pytest.mark.parametrize("allowed_cpus, n_read_threads", [({0, 1}, 2), (range(64), 8)])
 def test_iterator_defaults_to_the_cpus_it_may_use(
     monkeypatch, allowed_cpus, n_read_threads

@@ -412,14 +412,16 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 stream_index=self.stream_index,
                 channel_indexes=channel_indexes,
             )
+            out = scaled[block_start - i_start : block_stop - i_start]
+            # np.multiply would spread a single row or column over all of `out`
+            if block.shape != out.shape:
+                raise ValueError(
+                    f"{neo_io.filename}: rows {block_start}:{block_stop} were read "
+                    f"as shape {block.shape}, expected {out.shape}"
+                )
             # same values as (block * conversion).astype("int16"), written straight
             # into the result
-            np.multiply(
-                block,
-                self.conversion,
-                out=scaled[block_start - i_start : block_stop - i_start],
-                casting="unsafe",
-            )
+            np.multiply(block, self.conversion, out=out, casting="unsafe")
 
         block_starts = range(i_start, i_stop, READ_BLOCK_TIME_DIM)
         if self.n_read_threads == 1 or len(block_starts) == 1:
