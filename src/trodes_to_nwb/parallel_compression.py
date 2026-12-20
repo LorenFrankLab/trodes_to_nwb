@@ -2,13 +2,15 @@
 
 HDF5 compresses every chunk on the one thread that writes it. The functions
 here compress the chunks of each buffer in a thread pool and store the results
-with HDF5's direct chunk write, which skips the filter. Each stored chunk is a
-one-chunk Blosc2 NDim array, the container the Blosc2 HDF5 filter itself
-writes, so the datasets are read back through that filter like any other.
+with HDF5's direct chunk write, which skips the filter. Each stored chunk is in
+the container the Blosc2 HDF5 filter itself writes (a one-chunk Blosc2 NDim
+array, or a plain Blosc2 super-chunk for a 1-D dataset), so the datasets are
+read back through that filter like any other.
 """
 
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from itertools import product
 import os
 
 import blosc2
@@ -21,6 +23,9 @@ import numpy as np
 # blocks of this size
 MAX_BLOCK_BYTES = 2**19
 MAX_COMPRESSION_THREADS = 8
+# rows of an in-memory array are compressed this many bytes at a time, which
+# bounds the compressed chunks that wait to be stored
+ARRAY_BUFFER_BYTES = 2**27
 
 
 def _blosc2_cparams(dataset: h5py.Dataset) -> blosc2.CParams:
@@ -72,8 +77,10 @@ def _block_rows(chunk_shape: tuple[int, ...], itemsize: int) -> int:
     """Returns the number of rows in each Blosc2 block of a chunk.
 
     A block is a run of whole rows, so a chunk's bytes in C order are its
-    blocks one after the other. The rows are halved while they divide evenly
-    and the block is larger than ``MAX_BLOCK_BYTES``.
+    blocks one after the other. In a chunk with more than one dimension the
+    rows are halved while they divide evenly and the block is larger than
+    ``MAX_BLOCK_BYTES``. A 1-D chunk is cut every ``MAX_BLOCK_BYTES``, and its
+    last block may be shorter.
 
     Parameters
     ----------
@@ -85,8 +92,10 @@ def _block_rows(chunk_shape: tuple[int, ...], itemsize: int) -> int:
     Returns
     -------
     int
-        Rows per block; it divides ``chunk_shape[0]``.
+        Rows per block; it divides ``chunk_shape[0]`` unless the chunk is 1-D.
     """
+    if len(chunk_shape) == 1:
+        return min(chunk_shape[0], MAX_BLOCK_BYTES // itemsize)
     row_bytes = int(np.prod(chunk_shape[1:])) * itemsize
     rows = chunk_shape[0]
     while rows % 2 == 0 and rows * row_bytes > MAX_BLOCK_BYTES:
@@ -106,16 +115,22 @@ def _compress_chunk(
     cparams : blosc2.CParams
         Compression parameters, with the block size set to ``block_rows`` rows.
     block_rows : int
-        Rows per Blosc2 block; it must divide the number of rows of the chunk.
+        Rows per Blosc2 block; unless the chunk is 1-D, it must divide the
+        number of rows of the chunk.
 
     Returns
     -------
     bytes
-        A Blosc2 NDim array with one chunk, serialized.
+        A serialized container with one chunk: a Blosc2 NDim array, or for a
+        1-D chunk a plain Blosc2 super-chunk, as the filter stores them.
     """
-    # compress2 releases the GIL; filling the array's one chunk does not, but
-    # only copies the compressed bytes
+    # compress2 releases the GIL; putting the result in its container does
+    # not, but only copies the compressed bytes
     compressed = blosc2.compress2(chunk, cparams=cparams)
+    if chunk.ndim == 1:
+        schunk = blosc2.SChunk(chunksize=chunk.nbytes, cparams=cparams)
+        schunk.insert_chunk(0, compressed)
+        return schunk.to_cframe()
     array = blosc2.empty(
         chunk.shape,
         # the filter records the element type as opaque bytes
@@ -130,24 +145,26 @@ def _compress_chunk(
 
 def write_compressed_chunks(
     dataset: h5py.Dataset,
-    iterator: GenericDataChunkIterator,
+    data: GenericDataChunkIterator | np.ndarray,
     n_threads: int | None = None,
 ) -> None:
-    """Fills an empty Blosc2-compressed dataset with an iterator's data.
+    """Fills an empty Blosc2-compressed dataset with an iterator's or array's data.
 
-    The data is read a buffer of whole rows of chunks at a time. The chunks of
-    a buffer are compressed by a thread pool and stored in order, while another
-    thread reads the next buffer, so two buffers are in memory at a time. The
-    dataset reads back the same as one written through the filter.
+    The data is taken a buffer of whole chunks along the first dimension at a
+    time. The chunks of a buffer are compressed by a thread pool and stored in
+    order, while another thread reads the next buffer, so two buffers are in
+    memory at a time. The dataset reads back the same as one written through
+    the filter.
 
     Parameters
     ----------
-    dataset : h5py.Dataset, shape (n_time, n_channels)
+    dataset : h5py.Dataset
         An open, writable, chunked dataset whose only HDF5 filter is Blosc2,
         with no chunk written yet.
-    iterator : GenericDataChunkIterator
-        Source of the data. Its ``maxshape`` must be the dataset's shape, and
-        its buffer size sets how many rows are read at a time.
+    data : GenericDataChunkIterator or np.ndarray
+        The data, with the dataset's shape and dtype. An iterator's buffer size
+        sets how many rows are read at a time; an array is taken
+        ``ARRAY_BUFFER_BYTES`` at a time.
     n_threads : int, optional
         Number of threads that compress, by default the number of CPUs, at
         most ``MAX_COMPRESSION_THREADS``.
@@ -155,73 +172,87 @@ def write_compressed_chunks(
     Raises
     ------
     ValueError
-        If the dataset is not compressed with Blosc2 alone, or the iterator's
-        shape or the data it returns does not match the dataset.
+        If the dataset is not compressed with Blosc2 alone, or the shape or
+        dtype of the data does not match the dataset.
     """
     cparams = _blosc2_cparams(dataset)
-    n_time, n_channels = dataset.shape
-    if tuple(iterator.maxshape) != dataset.shape:
+    is_array = isinstance(data, np.ndarray)
+    data_shape = data.shape if is_array else tuple(data.maxshape)
+    if data_shape != dataset.shape:
         raise ValueError(
             f"{dataset.file.filename}: {dataset.name} has shape {dataset.shape}, "
-            f"but the data to write into it has shape {tuple(iterator.maxshape)}."
+            f"but the data to write into it has shape {data_shape}."
         )
     if n_threads is None:
         n_threads = min(MAX_COMPRESSION_THREADS, os.cpu_count() or 1)
 
-    chunk_rows, chunk_columns = dataset.chunks
+    n_rows, *row_shape = dataset.shape
+    chunk_shape = dataset.chunks
+    chunk_rows = chunk_shape[0]
     itemsize = dataset.dtype.itemsize
-    block_rows = _block_rows(dataset.chunks, itemsize)
-    cparams.blocksize = block_rows * chunk_columns * itemsize
-    # as many whole rows of chunks as fit in one of the iterator's buffers
-    buffer_bytes = int(np.prod(iterator.buffer_shape)) * itemsize
-    buffer_rows = chunk_rows * max(
-        1, buffer_bytes // (chunk_rows * n_channels * itemsize)
+    block_rows = _block_rows(chunk_shape, itemsize)
+    cparams.blocksize = block_rows * int(np.prod(chunk_shape[1:])) * itemsize
+    # as many whole chunks along the first dimension as fit in one buffer
+    buffer_bytes = (
+        ARRAY_BUFFER_BYTES if is_array else int(np.prod(data.buffer_shape)) * itemsize
     )
+    row_bytes = int(np.prod(row_shape)) * itemsize
+    buffer_rows = chunk_rows * max(1, buffer_bytes // (chunk_rows * row_bytes))
+    all_of_a_row = tuple(slice(0, n) for n in row_shape)
 
     def read(start: int) -> np.ndarray:
-        stop = min(start + buffer_rows, n_time)
-        data = iterator._get_data((slice(start, stop), slice(0, n_channels)))
-        if data.shape != (stop - start, n_channels):
+        stop = min(start + buffer_rows, n_rows)
+        buffer = (
+            data[start:stop]
+            if is_array
+            else data._get_data((slice(start, stop), *all_of_a_row))
+        )
+        if buffer.shape != (stop - start, *row_shape):
             raise ValueError(
                 f"{dataset.file.filename}: rows {start} to {stop} of "
-                f"{dataset.name} were read with shape {data.shape} instead "
-                f"of {(stop - start, n_channels)}."
+                f"{dataset.name} were read with shape {buffer.shape} instead "
+                f"of {(stop - start, *row_shape)}."
             )
-        if data.dtype != dataset.dtype:
+        if buffer.dtype != dataset.dtype:
             raise ValueError(
                 f"{dataset.file.filename}: {dataset.name} stores "
-                f"{dataset.dtype}, but the data to write is {data.dtype}."
+                f"{dataset.dtype}, but the data to write is {buffer.dtype}."
             )
-        return data
+        return buffer
 
-    def compress(data: np.ndarray, offset: tuple[int, int]) -> bytes:
-        row, column = offset
-        chunk = data[row : row + chunk_rows, column : column + chunk_columns]
-        if chunk.shape != dataset.chunks:
+    def compress(buffer: np.ndarray, offset: tuple[int, ...]) -> bytes:
+        chunk = buffer[
+            tuple(slice(o, o + c) for o, c in zip(offset, chunk_shape, strict=True))
+        ]
+        if chunk.shape != chunk_shape:
             # HDF5 stores the chunks on the edge of a dataset at full size
-            full_chunk = np.zeros(dataset.chunks, dtype=dataset.dtype)
-            full_chunk[: chunk.shape[0], : chunk.shape[1]] = chunk
+            full_chunk = np.zeros(chunk_shape, dtype=dataset.dtype)
+            full_chunk[tuple(slice(0, n) for n in chunk.shape)] = chunk
             chunk = full_chunk
         return _compress_chunk(np.ascontiguousarray(chunk), cparams, block_rows)
 
-    starts = range(0, n_time, buffer_rows)
+    starts = range(0, n_rows, buffer_rows)
     gil_was_released = blosc2.set_releasegil(True)
     try:
         with ThreadPoolExecutor(n_threads) as pool, ThreadPoolExecutor(1) as reader:
-            next_data = reader.submit(read, starts[0])
+            next_buffer = reader.submit(read, starts[0])
             for index, start in enumerate(starts):
-                data = next_data.result()
+                buffer = next_buffer.result()
                 if index + 1 < len(starts):
                     # read the next buffer while this one is compressed
-                    next_data = reader.submit(read, starts[index + 1])
-                offsets = [
-                    (row, column)
-                    for row in range(0, len(data), chunk_rows)
-                    for column in range(0, n_channels, chunk_columns)
-                ]
-                frames = pool.map(partial(compress, data), offsets)
+                    next_buffer = reader.submit(read, starts[index + 1])
+                offsets = list(
+                    product(
+                        range(0, len(buffer), chunk_rows),
+                        *(
+                            range(0, n, c)
+                            for n, c in zip(row_shape, chunk_shape[1:], strict=True)
+                        ),
+                    )
+                )
+                frames = pool.map(partial(compress, buffer), offsets)
                 # raises here if a chunk failed to compress
-                for (row, column), frame in zip(offsets, frames, strict=True):
-                    dataset.id.write_direct_chunk((start + row, column), frame)
+                for (row, *rest), frame in zip(offsets, frames, strict=True):
+                    dataset.id.write_direct_chunk((start + row, *rest), frame)
     finally:
         blosc2.set_releasegil(gil_was_released)
