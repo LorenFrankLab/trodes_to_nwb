@@ -18,6 +18,7 @@ from trodes_to_nwb.parallel_compression import (
     fill_deferred_writes,
     write_compressed_chunks,
 )
+from trodes_to_nwb.tests.utils import empty_blosc2_dataset
 
 # from these versions on, the chunks are byte-identical to the filter's; with
 # older ones some differ in bytes but decode the same
@@ -65,9 +66,7 @@ def write_directly(path, data, chunks, **kwargs) -> ArrayIterator:
         data, chunk_shape=chunks, buffer_shape=(chunks[0], data.shape[1])
     )
     with h5py.File(path, "w") as file:
-        dataset = file.create_dataset(
-            "d", shape=data.shape, dtype=data.dtype, chunks=chunks, **COMPRESSION
-        )
+        dataset = empty_blosc2_dataset(file, data.shape, data.dtype, chunks)
         write_compressed_chunks(dataset, iterator, **kwargs)
     return iterator
 
@@ -75,10 +74,19 @@ def write_directly(path, data, chunks, **kwargs) -> ArrayIterator:
 def write_array_directly(path, data, chunks, **kwargs) -> None:
     """Create an empty Blosc2 dataset "d" in a new file and fill it from an array."""
     with h5py.File(path, "w") as file:
-        dataset = file.create_dataset(
-            "d", shape=data.shape, dtype=data.dtype, chunks=chunks, **COMPRESSION
-        )
+        dataset = empty_blosc2_dataset(file, data.shape, data.dtype, chunks)
         write_compressed_chunks(dataset, data, **kwargs)
+
+
+def open_frame(frame: bytes, ndim: int) -> "blosc2.SChunk | blosc2.NDArray":
+    """Open a stored chunk as the filter writes it.
+
+    The filter stores 1-D chunks as a plain super-chunk, without the N-D
+    container it uses for chunks with more dimensions.
+    """
+    if ndim == 1:
+        return blosc2.schunk_from_cframe(frame)
+    return blosc2.ndarray_from_cframe(frame)
 
 
 def assert_stored_chunks_decode_to(dataset: h5py.Dataset, data: np.ndarray) -> None:
@@ -99,12 +107,13 @@ def assert_stored_chunks_decode_to(dataset: h5py.Dataset, data: np.ndarray) -> N
     for index in range(n_chunks):
         offset = dataset.id.get_chunk_info(index).chunk_offset
         _, frame = dataset.id.read_direct_chunk(offset)
+        container = open_frame(frame, data.ndim)
         if data.ndim == 1:
-            # the filter stores 1-D chunks without the N-D container
-            stored = blosc2.schunk_from_cframe(frame).decompress_chunk(0)
-            stored = np.frombuffer(stored, dtype="V" + str(data.dtype.itemsize))
+            stored = np.frombuffer(
+                container.decompress_chunk(0), dtype="V" + str(data.dtype.itemsize)
+            )
         else:
-            array = blosc2.ndarray_from_cframe(frame)
+            array = container
             recorded_block_bytes = int(np.prod(array.blocks)) * data.dtype.itemsize
             block_bytes = blosc2.get_cbuffer_sizes(array.schunk.get_chunk(0))[2]
             assert recorded_block_bytes == block_bytes
@@ -199,9 +208,7 @@ def test_array_is_compressed_a_buffer_at_a_time(tmp_path, monkeypatch):
     monkeypatch.setattr(parallel_compression, "ARRAY_BUFFER_BYTES", 2 * 1024 * 8)
     data = random_walk((6 * 1024,), "float64")
     with h5py.File(tmp_path / "direct.h5", "w") as file:
-        dataset = file.create_dataset(
-            "d", shape=data.shape, dtype=data.dtype, chunks=(1024,), **COMPRESSION
-        )
+        dataset = empty_blosc2_dataset(file, data.shape, data.dtype, (1024,))
         write_compressed_chunks(dataset, data)
 
     # the chunks of a buffer are compressed only after the buffers before it
@@ -231,11 +238,7 @@ def assert_direct_chunk_has_the_filter_layout(tmp_path, data, chunks) -> None:
         with h5py.File(tmp_path / f"{name}.h5", "r") as file:
             _, frame = file["d"].id.read_direct_chunk(offset)
         frames[name] = frame
-        if len(chunks) == 1:
-            # the filter stores 1-D chunks without the N-D container
-            stored[name] = blosc2.schunk_from_cframe(frame)
-        else:
-            stored[name] = blosc2.ndarray_from_cframe(frame)
+        stored[name] = open_frame(frame, len(chunks))
 
     direct, through_filter = stored["direct"], stored["filter"]
     if len(chunks) == 1:
@@ -312,9 +315,7 @@ def test_data_is_read_once_in_whole_rows_of_chunks(tmp_path):
     # a buffer of six chunks holds two rows of the three chunks across
     iterator = ArrayIterator(data, chunk_shape=chunks, buffer_shape=(3 * 1024, 16))
     with h5py.File(tmp_path / "direct.h5", "w") as file:
-        dataset = file.create_dataset(
-            "d", shape=data.shape, dtype=data.dtype, chunks=chunks, **COMPRESSION
-        )
+        dataset = empty_blosc2_dataset(file, data.shape, data.dtype, chunks)
         write_compressed_chunks(dataset, iterator)
 
         np.testing.assert_array_equal(dataset[:], data)
@@ -348,9 +349,7 @@ def test_next_buffer_is_read_while_the_current_one_is_compressed(tmp_path, monke
     data = random_walk((3 * 256, 4))
     iterator = SignallingIterator(data, chunk_shape=(256, 4), buffer_shape=(256, 4))
     with h5py.File(tmp_path / "direct.h5", "w") as file:
-        dataset = file.create_dataset(
-            "d", shape=data.shape, dtype=data.dtype, chunks=(256, 4), **COMPRESSION
-        )
+        dataset = empty_blosc2_dataset(file, data.shape, data.dtype, (256, 4))
         write_compressed_chunks(dataset, iterator, n_threads=1)
 
         np.testing.assert_array_equal(dataset[:], data)
@@ -377,9 +376,7 @@ def test_only_one_buffer_is_read_ahead(tmp_path, monkeypatch):
     # two chunks across, so a buffer holds two chunks
     iterator = CountingIterator(data, chunk_shape=(256, 4), buffer_shape=(256, 8))
     with h5py.File(tmp_path / "direct.h5", "w") as file:
-        iterator.dataset = file.create_dataset(
-            "d", shape=data.shape, dtype=data.dtype, chunks=(256, 4), **COMPRESSION
-        )
+        iterator.dataset = empty_blosc2_dataset(file, data.shape, data.dtype, (256, 4))
         write_compressed_chunks(iterator.dataset, iterator)
 
         np.testing.assert_array_equal(iterator.dataset[:], data)
@@ -400,9 +397,7 @@ def test_a_read_that_fails_after_the_first_buffer_raises(tmp_path):
     data = random_walk((4 * 256, 4))
     iterator = FailingIterator(data, chunk_shape=(256, 4), buffer_shape=(256, 4))
     with h5py.File(tmp_path / "direct.h5", "w") as file:
-        dataset = file.create_dataset(
-            "d", shape=data.shape, dtype=data.dtype, chunks=(256, 4), **COMPRESSION
-        )
+        dataset = empty_blosc2_dataset(file, data.shape, data.dtype, (256, 4))
 
         with pytest.raises(OSError, match="the .rec file could not be read"):
             write_compressed_chunks(dataset, iterator)
@@ -485,12 +480,12 @@ def test_filled_datasets_let_go_of_their_data(tmp_path):
         deferred_writes = [
             (
                 SimpleNamespace(
-                    dataset=file.create_dataset(
-                        f"d{index}",
-                        shape=array.shape,
-                        dtype=array.dtype,
-                        chunks=(128, *array.shape[1:]),
-                        **COMPRESSION,
+                    dataset=empty_blosc2_dataset(
+                        file,
+                        array.shape,
+                        array.dtype,
+                        (128, *array.shape[1:]),
+                        name=f"d{index}",
                     )
                 ),
                 array,
@@ -550,9 +545,7 @@ def test_iterator_with_another_shape_raises(tmp_path):
     data = random_walk((2000, 4))
     iterator = ArrayIterator(data, chunk_shape=(256, 4), buffer_shape=(256, 4))
     with h5py.File(tmp_path / "direct.h5", "w") as file:
-        dataset = file.create_dataset(
-            "d", shape=(2001, 4), dtype="int16", chunks=(256, 4), **COMPRESSION
-        )
+        dataset = empty_blosc2_dataset(file, (2001, 4), "int16", (256, 4))
 
         with pytest.raises(
             ValueError, match=r"direct.h5: /d has shape \(2001, 4\).*shape \(2000, 4\)"
@@ -588,9 +581,7 @@ def test_data_that_does_not_fit_the_dataset_raises(tmp_path, iterator_class, mes
     data = random_walk((2000, 4))
     iterator = iterator_class(data, chunk_shape=(256, 4), buffer_shape=(256, 4))
     with h5py.File(tmp_path / "direct.h5", "w") as file:
-        dataset = file.create_dataset(
-            "d", shape=data.shape, dtype=data.dtype, chunks=(256, 4), **COMPRESSION
-        )
+        dataset = empty_blosc2_dataset(file, data.shape, data.dtype, (256, 4))
 
         with pytest.raises(ValueError, match=message):
             write_compressed_chunks(dataset, iterator)
@@ -611,9 +602,7 @@ def test_data_that_does_not_fit_the_dataset_raises(tmp_path, iterator_class, mes
 )
 def test_array_that_does_not_fit_the_dataset_raises(tmp_path, data, message):
     with h5py.File(tmp_path / "direct.h5", "w") as file:
-        dataset = file.create_dataset(
-            "d", shape=(2000,), dtype="float64", chunks=(256,), **COMPRESSION
-        )
+        dataset = empty_blosc2_dataset(file, (2000,), "float64", (256,))
 
         with pytest.raises(ValueError, match=message):
             write_compressed_chunks(dataset, data)

@@ -22,7 +22,12 @@ from trodes_to_nwb.parallel_compression import (
     write_compressed_chunks,
 )
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import LARGE_DATASETS, data_path, hdf5_filters
+from trodes_to_nwb.tests.utils import (
+    LARGE_DATASETS,
+    data_path,
+    empty_blosc2_dataset,
+    hdf5_filters,
+)
 
 MICROVOLTS_PER_VOLT = 1e6
 
@@ -212,12 +217,8 @@ def test_rec_files_read_in_several_buffers_fill_the_dataset(tmp_path):
     assert rec_dci.maxshape[0] > 2 * 3 * 16384
 
     with h5py.File(tmp_path / "direct.h5", "w") as file:
-        dataset = file.create_dataset(
-            "d",
-            shape=rec_dci.maxshape,
-            dtype=rec_dci.dtype,
-            chunks=(16384, 32),
-            **COMPRESSION,
+        dataset = empty_blosc2_dataset(
+            file, rec_dci.maxshape, rec_dci.dtype, (16384, 32)
         )
         write_compressed_chunks(dataset, rec_dci)
 
