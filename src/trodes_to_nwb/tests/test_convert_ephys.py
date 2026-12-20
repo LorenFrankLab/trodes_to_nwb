@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -116,12 +117,23 @@ def _write_large_datasets(filename, compress, deferred_writes=None):
             write_compressed_chunks(data_io.dataset, data)
 
 
-def test_compression_is_lossless(tmp_path):
+@pytest.fixture(scope="module")
+def large_dataset_files(tmp_path_factory) -> dict[str, Path]:
+    """The large datasets written through the filter and written uncompressed."""
+    directory = tmp_path_factory.mktemp("large_datasets")
+    files = {
+        "through_filter": directory / "through_filter.nwb",
+        "uncompressed": directory / "uncompressed.nwb",
+    }
+    _write_large_datasets(files["through_filter"], compress=True)
+    _write_large_datasets(files["uncompressed"], compress=False)
+    return files
+
+
+def test_compression_is_lossless(large_dataset_files):
     """Every compressed dataset reads back equal to the uncompressed one."""
-    compressed = tmp_path / "compressed.nwb"
-    uncompressed = tmp_path / "uncompressed.nwb"
-    _write_large_datasets(compressed, compress=True)
-    _write_large_datasets(uncompressed, compress=False)
+    compressed = large_dataset_files["through_filter"]
+    uncompressed = large_dataset_files["uncompressed"]
 
     with h5py.File(compressed, "r") as fc, h5py.File(uncompressed, "r") as fu:
         for name in LARGE_DATASETS:
@@ -134,13 +146,14 @@ def test_compression_is_lossless(tmp_path):
             np.testing.assert_array_equal(fc[name][:], fu[name][:], err_msg=name)
 
 
-def test_deferred_compressed_write_matches_the_filter_write(tmp_path):
+def test_deferred_compressed_write_matches_the_filter_write(
+    tmp_path, large_dataset_files
+):
     """Chunks compressed by threads give the file that the HDF5 filter gives."""
     deferred = tmp_path / "deferred.nwb"
-    through_filter = tmp_path / "through_filter.nwb"
+    through_filter = large_dataset_files["through_filter"]
     deferred_writes = []
     _write_large_datasets(deferred, compress=True, deferred_writes=deferred_writes)
-    _write_large_datasets(through_filter, compress=True)
 
     # the data and the timestamps of the e-series, analog and sample count
     assert len(deferred_writes) == len(LARGE_DATASETS) == 6
@@ -158,12 +171,13 @@ def test_deferred_compressed_write_matches_the_filter_write(tmp_path):
             np.testing.assert_array_equal(fd[name][:], ff[name][:], err_msg=name)
 
 
-def test_deferred_writes_are_not_used_without_compression(tmp_path):
+def test_deferred_writes_are_not_used_without_compression(
+    tmp_path, large_dataset_files
+):
     uncompressed = tmp_path / "uncompressed.nwb"
-    plain = tmp_path / "plain.nwb"
+    plain = large_dataset_files["uncompressed"]
     deferred_writes = []
     _write_large_datasets(uncompressed, compress=False, deferred_writes=deferred_writes)
-    _write_large_datasets(plain, compress=False)
 
     assert deferred_writes == []
     with h5py.File(uncompressed, "r") as fu, h5py.File(plain, "r") as fp:

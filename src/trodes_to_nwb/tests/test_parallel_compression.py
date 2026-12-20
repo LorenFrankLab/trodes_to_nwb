@@ -411,7 +411,7 @@ def test_a_read_that_fails_after_the_first_buffer_raises(tmp_path):
 def test_chunks_are_compressed_by_the_requested_threads(tmp_path, monkeypatch):
     n_threads = 3
     compress_chunk = parallel_compression._compress_chunk
-    together = threading.Barrier(n_threads, timeout=30)
+    together = threading.Barrier(n_threads, timeout=5)
     threads = set()
     gil_released = []
 
