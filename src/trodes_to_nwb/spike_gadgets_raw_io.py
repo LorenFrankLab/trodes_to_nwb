@@ -964,6 +964,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
         first_column = read_columns[0]
         column_span = slice(first_column, read_columns[-1] + 1)
         span_columns = [column - first_column for column in read_columns]
+        # each channel's column in the bytes read
+        channel_columns = [read_columns.index(column) for column in byte_columns]
         first_bytes = None
         previous_bytes = None
         change_packets = [[] for _ in channel_ids]
@@ -981,18 +983,16 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 (previous_bytes[np.newaxis], block_bytes[:-1])
             )
             previous_bytes = block_bytes[-1]
-            for column_index, byte_column in enumerate(read_columns):
-                changed = np.flatnonzero(changed_bits[:, column_index])
-                changed_byte_bits = changed_bits[changed, column_index]
-                changed_byte_values = block_bytes[changed, column_index]
-                for j, bit in enumerate(bits):
-                    if byte_columns[j] != byte_column:
-                        continue
-                    bit_changed = ((changed_byte_bits >> bit) & 1).astype(bool)
-                    change_packets[j].append(changed[bit_changed] + block_start)
-                    change_states[j].append(
-                        (changed_byte_values[bit_changed] >> bit) & 1
-                    )
+            # the packets where each byte read changes, found once per byte
+            changed_rows = [
+                np.flatnonzero(changed_bits[:, column_index])
+                for column_index in range(len(read_columns))
+            ]
+            for j, (column_index, bit) in enumerate(zip(channel_columns, bits)):
+                changed = changed_rows[column_index]
+                rows = changed[((changed_bits[changed, column_index] >> bit) & 1) == 1]
+                change_packets[j].append(rows + block_start)
+                change_states[j].append((block_bytes[rows, column_index] >> bit) & 1)
 
         # the time of every packet; each channel takes the times of its changes
         if self.sysClock_byte:
@@ -1001,11 +1001,13 @@ class SpikeGadgetsRawIO(BaseRawIO):
             timestamps = self.get_systime_from_trodes_timestamps(i_start, i_stop)
 
         digital_signals = []
-        for j, bit in enumerate(bits):
+        for column_index, bit, channel_packets, channel_states in zip(
+            channel_columns, bits, change_packets, change_states
+        ):
             # the first timestamp with the first value, then each change
-            first_state = (first_bytes[read_columns.index(byte_columns[j])] >> bit) & 1
-            packets = np.concatenate(([0], *change_packets[j]))
-            states = np.concatenate(([first_state], *change_states[j]))
+            first_state = (first_bytes[column_index] >> bit) & 1
+            packets = np.concatenate(([0], *channel_packets))
+            states = np.concatenate(([first_state], *channel_states))
             digital_signals.append((timestamps[packets], states.astype(np.uint8)))
         return digital_signals
 
