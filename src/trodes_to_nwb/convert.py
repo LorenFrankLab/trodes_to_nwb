@@ -197,6 +197,7 @@ def create_nwbs(
     disable_ptp: bool = False,
     behavior_only: bool = False,
     compress: bool = True,
+    n_read_threads: int | None = None,
 ):
     """
     Convert SpikeGadgets data to NWB format.
@@ -235,6 +236,12 @@ def create_nwbs(
         the Blosc2 filter (``import hdf5plugin``, or ``HDF5_PLUGIN_PATH`` for
         tools outside Python); the rest of the file can be read without it.
         Set to False to write the uncompressed layout that needs no plugin.
+    n_read_threads : int, optional
+        Number of threads that read and scale each session's e-series data, at
+        least 1. By default the number of CPUs this process may run on, capped at
+        8. With ``n_workers > 1`` each worker converts up to 20 sessions at once,
+        each with its own read threads, so a smaller value keeps the total
+        number of threads near the number of CPUs.
 
     """
 
@@ -267,6 +274,7 @@ def create_nwbs(
                     disable_ptp,
                     behavior_only=behavior_only,
                     compress=compress,
+                    n_read_threads=n_read_threads,
                 )
                 return True
             except Exception as e:
@@ -298,6 +306,7 @@ def create_nwbs(
                 disable_ptp,
                 behavior_only=behavior_only,
                 compress=compress,
+                n_read_threads=n_read_threads,
             )
 
 
@@ -313,6 +322,7 @@ def _create_nwb(
     disable_ptp: bool = False,
     behavior_only: bool = False,
     compress: bool = True,
+    n_read_threads: int | None = None,
 ):
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
@@ -395,6 +405,7 @@ def _create_nwb(
             map_row_ephys_data_to_row_electrodes_table,
             metadata,
             compress=compress,
+            n_read_threads=n_read_threads,
         )
     logger.info("ADDING DIO DATA")
     add_dios(nwb_file, rec_filepaths, metadata)
