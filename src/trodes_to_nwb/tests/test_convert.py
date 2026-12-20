@@ -58,26 +58,55 @@ def test_get_included_device_metadata_paths():
     assert all(probe.exists() for probe in probes)
 
 
-@pytest.mark.parametrize("compress", [True, False])
-def test_convert_full(compress):
-    device_metadata = get_included_device_metadata_paths()
+def convert_sample_session(output_dir: Path, compress: bool = True) -> Path:
+    """Convert the sample session, writing the NWB file and videos to ``output_dir``.
 
-    video_directory = data_path / "temp_video_directory_full_convert"
-    if not os.path.exists(video_directory):
-        os.makedirs(video_directory)
-
+    Returns the path of the NWB file.
+    """
     exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
     create_nwbs(
         path=data_path,
-        device_metadata_paths=device_metadata,
-        output_dir=str(data_path),
+        device_metadata_paths=get_included_device_metadata_paths(),
+        output_dir=str(output_dir),
+        video_directory=str(output_dir),
         n_workers=1,
         query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
         fs_gui_dir=data_path,
         compress=compress,
     )
+    return output_dir / "sample20230622.nwb"
 
-    output_file_path = data_path / "sample20230622.nwb"
+
+@pytest.fixture(scope="module")
+def sample_nwb_files(tmp_path_factory) -> dict[bool, Path]:
+    """The sample session converted with (True) and without (False) compression."""
+    return {
+        compress: convert_sample_session(
+            tmp_path_factory.mktemp(f"compress_{compress}"), compress
+        )
+        for compress in (True, False)
+    }
+
+
+@pytest.mark.parametrize("compress", [True, False])
+def test_convert_full(sample_nwb_files, compress):
+    check_sample_nwb_file(sample_nwb_files[compress], compress)
+
+
+def test_compressed_conversion_stores_the_uncompressed_data(sample_nwb_files):
+    """Every large dataset, filled after the file is written, holds all its data."""
+    with (
+        h5py.File(sample_nwb_files[True], "r") as compressed,
+        h5py.File(sample_nwb_files[False], "r") as uncompressed,
+    ):
+        for name in LARGE_DATASETS:
+            np.testing.assert_array_equal(
+                compressed[name][:], uncompressed[name][:], err_msg=name
+            )
+
+
+def check_sample_nwb_file(output_file_path: Path, compress: bool) -> None:
+    """Check a conversion of the sample session against the rec_to_nwb file."""
     assert output_file_path.exists()
 
     with h5py.File(output_file_path, "r") as file:
@@ -103,13 +132,10 @@ def test_convert_full(compress):
             # run nwb comparison
             compare_nwbfiles(nwbfile, old_nwbfile)
 
-    output_report_path = data_path / "sample20230622_nwbinspector_report.txt"
+    output_report_path = (
+        output_file_path.parent / "sample20230622_nwbinspector_report.txt"
+    )
     assert os.path.isfile(output_report_path)
-
-    # cleanup
-    os.remove(output_file_path)
-    os.remove(output_report_path)
-    shutil.rmtree(video_directory)
 
 
 @pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
@@ -133,18 +159,9 @@ def test_failed_write_leaves_no_output_file(tmp_path, mocker, caplog, error):
         "trodes_to_nwb.convert.write_compressed_chunks",
         failing_write_compressed_chunks,
     )
-    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
 
     with pytest.raises(error, match="the .rec file could not be read"):
-        create_nwbs(
-            path=data_path,
-            device_metadata_paths=get_included_device_metadata_paths(),
-            output_dir=str(tmp_path),
-            video_directory=str(tmp_path),
-            n_workers=1,
-            query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
-            fs_gui_dir=data_path,
-        )
+        convert_sample_session(tmp_path)
 
     # the failure came after some datasets were filled
     assert len(filled) == 2
@@ -164,25 +181,16 @@ def test_failed_open_keeps_existing_output_file(tmp_path):
     existing = tmp_path / "sample20230622.nwb"
     existing.write_bytes(b"an earlier conversion")
     existing.chmod(0o444)
-    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
 
     with pytest.raises(PermissionError):
-        create_nwbs(
-            path=data_path,
-            device_metadata_paths=get_included_device_metadata_paths(),
-            output_dir=str(tmp_path),
-            video_directory=str(tmp_path),
-            n_workers=1,
-            query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
-            fs_gui_dir=data_path,
-        )
+        convert_sample_session(tmp_path)
 
     assert existing.read_bytes() == b"an earlier conversion"
 
 
-def test_convert_full_partial_iterators():
+def test_convert_full_partial_iterators(tmp_path):
     with patch("trodes_to_nwb.convert_ephys.MAXIMUM_ITERATOR_SIZE", new=5000):
-        test_convert_full(compress=True)
+        check_sample_nwb_file(convert_sample_session(tmp_path), compress=True)
 
 
 def test_convert_full_with_inspector_error(mocker):
