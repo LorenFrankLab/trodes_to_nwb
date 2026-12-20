@@ -91,15 +91,36 @@ def compress_1d(
         return data
     chunks = (min(len(data), DEFAULT_CHUNK_1D),)
     if deferred_writes is not None:
-        data_io = H5DataIO(
-            shape=data.shape,
-            dtype=data.dtype,
-            chunks=chunks,
-            **compression_kwargs(True),
-        )
-        deferred_writes.append((data_io, data))
-        return data_io
+        return _deferred_data_io(data, data.shape, chunks, deferred_writes)
     return H5DataIO(data, chunks=chunks, **compression_kwargs(True))
+
+
+def _deferred_data_io(
+    source, shape: tuple[int, ...], chunks: tuple[int, ...], deferred_writes: list
+) -> H5DataIO:
+    """Describes an empty compressed dataset and queues ``source`` to fill it.
+
+    Parameters
+    ----------
+    source : np.ndarray or RecFileDataChunkIterator
+        The data the dataset is filled with after the file is written.
+    shape : tuple[int, ...]
+        Shape of the dataset, the full shape of ``source``.
+    chunks : tuple[int, ...]
+        HDF5 chunk shape of the dataset.
+    deferred_writes : list
+        ``(H5DataIO, source)`` is appended to it.
+
+    Returns
+    -------
+    H5DataIO
+        The description of the empty dataset.
+    """
+    data_io = H5DataIO(
+        shape=shape, dtype=source.dtype, chunks=chunks, **compression_kwargs(True)
+    )
+    deferred_writes.append((data_io, source))
+    return data_io
 
 
 def chunked_data_io(
@@ -132,14 +153,9 @@ def chunked_data_io(
         The wrapped data, or the description of the empty dataset.
     """
     if compress and deferred_writes is not None:
-        data_io = H5DataIO(
-            shape=rec_dci.maxshape,
-            dtype=np.dtype(rec_dci.dtype),
-            chunks=chunks,
-            **compression_kwargs(True),
+        return _deferred_data_io(
+            rec_dci, tuple(rec_dci.maxshape), chunks, deferred_writes
         )
-        deferred_writes.append((data_io, rec_dci))
-        return data_io
     return H5DataIO(rec_dci, chunks=chunks, **compression_kwargs(compress))
 
 
