@@ -302,6 +302,12 @@ def test_iterator_raises_when_a_block_fails(monkeypatch):
         iterator._get_data((slice(0, 20000), slice(0, 128)))
 
 
+@pytest.mark.parametrize("n_read_threads", [0, -1])
+def test_iterator_rejects_fewer_than_one_read_thread(n_read_threads):
+    with pytest.raises(ValueError, match=f"at least 1, got {n_read_threads}"):
+        threaded_iterator(n_read_threads)
+
+
 def test_analog_iterator_reads_with_one_thread():
     iterator = RecFileDataChunkIterator(
         [str(REC_FILES[0])], stream_id="ECU_analog", is_analog=True, n_read_threads=8

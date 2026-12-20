@@ -95,6 +95,8 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         self.is_analog = is_analog
         if n_read_threads is None:
             n_read_threads = min(MAX_READ_THREADS, os.cpu_count() or 1)
+        elif n_read_threads < 1:
+            raise ValueError(f"n_read_threads must be at least 1, got {n_read_threads}")
         # The analog stream decodes a whole file's multiplexed channels on first
         # use; threads asking for it together would each repeat that work.
         self.n_read_threads = 1 if is_analog else n_read_threads
