@@ -455,6 +455,7 @@ def add_raw_ephys(
     recfile: list[str],
     electrode_row_indices: list[int],
     metadata: dict = None,
+    n_read_threads: int | None = None,
 ) -> None:
     """Adds the raw ephys data to a NWB file. Must be called after add_electrode_groups
 
@@ -468,6 +469,9 @@ def add_raw_ephys(
         which electrodes to add to table
     metadata : dict, optional
         metadata dictionary, useed only for conversion if not in rec, by default None
+    n_read_threads : int, optional
+        number of threads that read and scale the data, at least 1. By default the
+        number of CPUs this process may run on, capped at 8.
     """
 
     electrode_table_region = nwbfile.create_electrode_table_region(
@@ -495,6 +499,7 @@ def add_raw_ephys(
         conversion=conversion,
         interpolate_dropped_packets=True,
         stream_id="trodes",
+        n_read_threads=n_read_threads,
     )  # can set buffer_gb if needed
 
     # (16384, 32) chunks of dtype int16 (2 bytes) is 1 MB, which is recommended
