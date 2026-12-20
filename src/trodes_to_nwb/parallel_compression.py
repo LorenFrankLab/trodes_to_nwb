@@ -12,7 +12,6 @@ from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
-from itertools import product
 import os
 import threading
 
@@ -211,8 +210,22 @@ def write_compressed_chunks(
         dtype of the data does not match the dataset.
     """
     cparams = _blosc2_cparams(dataset)
-    is_array = isinstance(data, np.ndarray)
-    data_shape = data.shape if is_array else tuple(data.maxshape)
+    n_rows, *row_shape = dataset.shape
+    all_of_a_row = tuple(slice(0, n) for n in row_shape)
+    itemsize = dataset.dtype.itemsize
+    if isinstance(data, np.ndarray):
+        data_shape, buffer_bytes = data.shape, ARRAY_BUFFER_BYTES
+
+        def read_rows(start: int, stop: int) -> np.ndarray:
+            return data[start:stop]
+
+    else:
+        data_shape = tuple(data.maxshape)
+        buffer_bytes = int(np.prod(data.buffer_shape)) * itemsize
+
+        def read_rows(start: int, stop: int) -> np.ndarray:
+            return data._get_data((slice(start, stop), *all_of_a_row))
+
     if data_shape != dataset.shape:
         raise ValueError(
             f"{dataset.file.filename}: {dataset.name} has shape {dataset.shape}, "
@@ -221,27 +234,17 @@ def write_compressed_chunks(
     if n_threads is None:
         n_threads = min(MAX_COMPRESSION_THREADS, os.cpu_count() or 1)
 
-    n_rows, *row_shape = dataset.shape
     chunk_shape = dataset.chunks
     chunk_rows = chunk_shape[0]
-    itemsize = dataset.dtype.itemsize
     block_rows = _block_rows(chunk_shape, itemsize)
     cparams.blocksize = block_rows * int(np.prod(chunk_shape[1:])) * itemsize
     # as many whole chunks along the first dimension as fit in one buffer
-    buffer_bytes = (
-        ARRAY_BUFFER_BYTES if is_array else int(np.prod(data.buffer_shape)) * itemsize
-    )
     row_bytes = int(np.prod(row_shape)) * itemsize
     buffer_rows = chunk_rows * max(1, buffer_bytes // (chunk_rows * row_bytes))
-    all_of_a_row = tuple(slice(0, n) for n in row_shape)
 
     def read(start: int) -> np.ndarray:
         stop = min(start + buffer_rows, n_rows)
-        buffer = (
-            data[start:stop]
-            if is_array
-            else data._get_data((slice(start, stop), *all_of_a_row))
-        )
+        buffer = read_rows(start, stop)
         if buffer.shape != (stop - start, *row_shape):
             raise ValueError(
                 f"{dataset.file.filename}: rows {start} to {stop} of "
@@ -255,10 +258,9 @@ def write_compressed_chunks(
             )
         return buffer
 
-    def compress(buffer: np.ndarray, offset: tuple[int, ...]) -> bytes:
-        chunk = buffer[
-            tuple(slice(o, o + c) for o, c in zip(offset, chunk_shape, strict=True))
-        ]
+    def compress(buffer: np.ndarray, start: int, selection: tuple[slice, ...]) -> bytes:
+        rows, *rest = selection
+        chunk = buffer[(slice(rows.start - start, rows.stop - start), *rest)]
         if chunk.shape != chunk_shape:
             # HDF5 stores the chunks on the edge of a dataset at full size
             full_chunk = np.zeros(chunk_shape, dtype=dataset.dtype)
@@ -275,16 +277,14 @@ def write_compressed_chunks(
                 if index + 1 < len(starts):
                     # read the next buffer while this one is compressed
                     next_buffer = reader.submit(read, starts[index + 1])
-                offsets = list(
-                    product(
-                        range(0, len(buffer), chunk_rows),
-                        *(
-                            range(0, n, c)
-                            for n, c in zip(row_shape, chunk_shape[1:], strict=True)
-                        ),
+                # the chunks of the buffer's rows, clipped at the dataset's edge
+                selections = list(
+                    dataset.iter_chunks(
+                        (slice(start, start + len(buffer)), *all_of_a_row)
                     )
                 )
-                frames = pool.map(partial(compress, buffer), offsets)
+                frames = pool.map(partial(compress, buffer, start), selections)
                 # raises here if a chunk failed to compress
-                for (row, *rest), frame in zip(offsets, frames, strict=True):
-                    dataset.id.write_direct_chunk((start + row, *rest), frame)
+                for selection, frame in zip(selections, frames, strict=True):
+                    offset = tuple(dimension.start for dimension in selection)
+                    dataset.id.write_direct_chunk(offset, frame)
