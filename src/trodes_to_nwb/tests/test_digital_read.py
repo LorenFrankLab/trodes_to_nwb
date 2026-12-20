@@ -93,8 +93,16 @@ def test_digitalsignals_follow_the_requested_channels(raw_io):
     channel_ids = raw_io._mask_channels_ids[stream_id]
     every = raw_io.get_digitalsignals(stream_id, channel_ids)
     busiest = int(np.argmax([len(states) for _, states in every]))
+    channel_bytes = [
+        byte for byte, _ in header_digital_channels(REC_FILE)[stream_id].values()
+    ]
+    same_byte = next(
+        i
+        for i, byte in enumerate(channel_bytes)
+        if byte == channel_bytes[busiest] and i != busiest
+    )
     # out of header order, with a repeat, and channels that share a byte
-    picked = [busiest + 1, busiest, 0, busiest]
+    picked = [same_byte, busiest, 0, busiest]
 
     signals = raw_io.get_digitalsignals(stream_id, [channel_ids[i] for i in picked])
 

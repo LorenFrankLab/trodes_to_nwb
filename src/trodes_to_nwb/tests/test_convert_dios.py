@@ -5,6 +5,7 @@ import pynwb
 
 from trodes_to_nwb import convert_yaml
 from trodes_to_nwb.convert_dios import add_dios
+from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
 
@@ -151,3 +152,48 @@ def test_add_dios_without_behavioral_events():
 
     events = nwbfile.processing["behavior"]["behavioral_events"]
     assert len(events.time_series) == 0
+
+
+def test_add_dios_reads_each_file_once_and_keeps_channel_names(monkeypatch):
+    metadata_path = data_path / "20230622_sample_metadata.yml"
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    # channels with different histories, so that data under the wrong name shows
+    metadata["behavioral_events"] = [
+        {"description": "Din13", "name": "busy"},
+        {"description": "Din2", "name": "light"},
+        {"description": "Dout3", "name": "starts_high"},
+        {"description": "Din1", "name": "quiet"},
+    ]
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    recfile = data_path / "20230622_sample_01_a1.rec"
+    channel_ids = ["ECU_Din13", "ECU_Din2", "ECU_Dout3", "ECU_Din1"]
+    reader = SpikeGadgetsRawIO(filename=str(recfile))
+    reader.parse_header()
+    expected = {
+        event["name"]: reader.get_digitalsignal("ECU_digital", channel_id)
+        for event, channel_id in zip(
+            metadata["behavioral_events"], channel_ids, strict=True
+        )
+    }
+    histories = [tuple(states) for _, states in expected.values()]
+    assert len(set(histories)) == len(histories)
+
+    calls = []
+    get_digitalsignals = SpikeGadgetsRawIO.get_digitalsignals
+
+    def counting_get_digitalsignals(self, stream_id, channel_ids):
+        calls.append((stream_id, list(channel_ids)))
+        return get_digitalsignals(self, stream_id, channel_ids)
+
+    monkeypatch.setattr(
+        SpikeGadgetsRawIO, "get_digitalsignals", counting_get_digitalsignals
+    )
+
+    add_dios(nwbfile, [recfile], metadata)
+
+    # one read of the file, for all the channels
+    assert calls == [("ECU_digital", channel_ids)]
+    events = nwbfile.processing["behavior"]["behavioral_events"]
+    for name, (timestamps, states) in expected.items():
+        np.testing.assert_array_equal(events[name].data, states)
+        np.testing.assert_array_equal(events[name].timestamps, timestamps)
