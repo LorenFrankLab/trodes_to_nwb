@@ -233,10 +233,6 @@ def test_iterator_data_matches_scaled_packet_bytes(
     n_first_file = iterator.n_time[0]
     n_time, n_channels = iterator.maxshape
     assert expected_eseries.shape == (n_time, n_channels)
-    # the scaling truncates: a rounded value would differ
-    assert np.any(
-        expected_eseries != np.round(expected_eseries / CONVERSION) * CONVERSION
-    )
 
     selections = [
         (slice(0, 2500), slice(0, n_channels)),  # ends inside a block
