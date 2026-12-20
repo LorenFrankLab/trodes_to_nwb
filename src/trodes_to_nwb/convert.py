@@ -453,12 +453,13 @@ def _create_nwb(
         with io:
             io.write(nwb_file)
             for data_io, data in deferred_writes:
+                logger.info(f"FILLING {data_io.dataset.name}")
                 write_compressed_chunks(data_io.dataset, data)
     except BaseException:
         # the datasets filled after the write exist at full size from the
         # start, so a file left behind here would open as a complete NWB file
         # and read zeros where they were not filled
-        logger.error(f"The write failed; removing the incomplete {output_path}")
+        logger.exception(f"The write failed; removing the incomplete {output_path}")
         output_path.unlink(missing_ok=True)
         raise
 

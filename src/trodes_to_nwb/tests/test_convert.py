@@ -113,11 +113,12 @@ def test_convert_full(compress):
 
 
 @pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
-def test_failed_write_leaves_no_output_file(tmp_path, mocker, error):
+def test_failed_write_leaves_no_output_file(tmp_path, mocker, caplog, error):
     """A write that stops while the compressed datasets are filled removes the file.
 
     The file would otherwise open as a complete NWB file and read zeros where
-    the datasets were not filled.
+    the datasets were not filled. The log names the dataset that failed and
+    holds the traceback.
     """
     write_compressed_chunks = convert.write_compressed_chunks
     filled = []
@@ -148,6 +149,14 @@ def test_failed_write_leaves_no_output_file(tmp_path, mocker, error):
     # the failure came after some datasets were filled
     assert len(filled) == 2
     assert not (tmp_path / "sample20230622.nwb").exists()
+    messages = [record.getMessage() for record in caplog.records]
+    fills = [message for message in messages if message.startswith("FILLING")]
+    # the e-series data and timestamps, then the analog data, which failed
+    assert fills[-1] == "FILLING /processing/analog/analog/analog/data"
+    assert len(fills) == 3
+    failure = caplog.records[-1]
+    assert "The write failed" in failure.getMessage()
+    assert failure.exc_info[0] is error
 
 
 def test_failed_open_keeps_existing_output_file(tmp_path):
