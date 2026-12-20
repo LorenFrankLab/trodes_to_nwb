@@ -1,0 +1,297 @@
+"""Check chunks compressed by threads against the same data read through the filter."""
+
+import threading
+
+import blosc2
+import h5py
+from hdmf.data_utils import GenericDataChunkIterator
+import numpy as np
+import pytest
+
+from trodes_to_nwb import parallel_compression
+from trodes_to_nwb.convert_ephys import COMPRESSION
+from trodes_to_nwb.parallel_compression import write_compressed_chunks
+
+
+class ArrayIterator(GenericDataChunkIterator):
+    """Hands out an array and records which selections were read."""
+
+    def __init__(self, array: np.ndarray, **kwargs):
+        self.array = array
+        self.selections = []
+        super().__init__(**kwargs)
+
+    def _get_data(self, selection: tuple[slice, slice]) -> np.ndarray:
+        self.selections.append(selection)
+        return self.array[selection]
+
+    def _get_maxshape(self) -> tuple[int, int]:
+        return self.array.shape
+
+    def _get_dtype(self) -> np.dtype:
+        return self.array.dtype
+
+
+def random_walk(shape: tuple[int, int], dtype: str = "int16") -> np.ndarray:
+    """Compressible data with the type's limits in its first row."""
+    steps = np.random.default_rng(4).integers(-40, 41, size=shape)
+    data = np.cumsum(steps, axis=0).astype(dtype)
+    data[0, 0] = np.iinfo(dtype).min
+    data[0, -1] = np.iinfo(dtype).max
+    return data
+
+
+def write_directly(path, data, chunks, **kwargs) -> ArrayIterator:
+    """Create an empty Blosc2 dataset "d" in a new file and fill it from ``data``.
+
+    Each buffer is one row of chunks.
+    """
+    iterator = ArrayIterator(
+        data, chunk_shape=chunks, buffer_shape=(chunks[0], data.shape[1])
+    )
+    with h5py.File(path, "w") as file:
+        dataset = file.create_dataset(
+            "d", shape=data.shape, dtype=data.dtype, chunks=chunks, **COMPRESSION
+        )
+        write_compressed_chunks(dataset, iterator, **kwargs)
+    return iterator
+
+
+@pytest.mark.parametrize(
+    "shape, chunks, max_block_bytes",
+    [
+        # the e-series layout: two blocks per chunk, last rows partial
+        ((2 * 16384 + 777, 64), (16384, 32), 2**19),
+        # the analog layout: 22 channels in one column of chunks
+        ((16384 + 5, 22), (16384, 22), 2**19),
+        # many blocks per chunk; last rows and last columns partial
+        ((2500, 70), (1024, 32), 2**12),
+        # rows per block stop halving at an odd number (125)
+        ((3000, 5), (1000, 5), 2**8),
+        # one chunk, one block
+        ((100, 3), (100, 3), 2**19),
+    ],
+)
+@pytest.mark.parametrize("n_threads", [1, 4])
+def test_direct_chunks_read_back_through_the_filter(
+    tmp_path, monkeypatch, shape, chunks, max_block_bytes, n_threads
+):
+    monkeypatch.setattr(parallel_compression, "MAX_BLOCK_BYTES", max_block_bytes)
+    data = random_walk(shape)
+
+    write_directly(tmp_path / "direct.h5", data, chunks, n_threads=n_threads)
+
+    with h5py.File(tmp_path / "direct.h5", "r") as file:
+        dataset = file["d"]
+        n_chunks = -(-shape[0] // chunks[0]) * -(-shape[1] // chunks[1])
+        assert dataset.id.get_num_chunks() == n_chunks
+        # h5py decodes the chunks with the hdf5plugin filter
+        np.testing.assert_array_equal(dataset[:], data)
+        # a read that needs part of one chunk
+        np.testing.assert_array_equal(dataset[-3:, -2:], data[-3:, -2:])
+        # readers that decode the chunks themselves (PyTables, python-blosc2)
+        # go by the block layout each chunk records, which the filter ignores
+        padded = np.zeros(
+            (
+                -(-shape[0] // chunks[0]) * chunks[0],
+                -(-shape[1] // chunks[1]) * chunks[1],
+            ),
+            dtype=data.dtype,
+        )
+        padded[: shape[0], : shape[1]] = data
+        for index in range(n_chunks):
+            row, column = dataset.id.get_chunk_info(index).chunk_offset
+            _, frame = dataset.id.read_direct_chunk((row, column))
+            stored = blosc2.ndarray_from_cframe(frame)
+            assert stored.shape == chunks
+            np.testing.assert_array_equal(
+                np.ascontiguousarray(stored[:]).view(data.dtype),
+                padded[row : row + chunks[0], column : column + chunks[1]],
+            )
+
+
+@pytest.mark.parametrize("dtype", ["int16", "int32"])
+def test_direct_chunks_keep_the_dataset_dtype(tmp_path, dtype):
+    data = random_walk((5000, 6), dtype)
+
+    write_directly(tmp_path / "direct.h5", data, (2048, 6))
+
+    with h5py.File(tmp_path / "direct.h5", "r") as file:
+        assert file["d"].dtype == np.dtype(dtype)
+        np.testing.assert_array_equal(file["d"][:], data)
+
+
+@pytest.mark.parametrize("chunks", [(16384, 32), (16384, 22)])
+def test_direct_chunks_have_the_layout_the_filter_writes(tmp_path, chunks):
+    data = random_walk((chunks[0] + 100, chunks[1]))
+    write_directly(tmp_path / "direct.h5", data, chunks)
+    with h5py.File(tmp_path / "filter.h5", "w") as file:
+        file.create_dataset("d", data=data, chunks=chunks, **COMPRESSION)
+
+    stored = {}
+    for name in ("direct", "filter"):
+        with h5py.File(tmp_path / f"{name}.h5", "r") as file:
+            _, frame = file["d"].id.read_direct_chunk((chunks[0], 0))
+        stored[name] = blosc2.ndarray_from_cframe(frame)
+
+    direct, through_filter = stored["direct"], stored["filter"]
+    assert direct.shape == through_filter.shape == chunks
+    assert direct.chunks == through_filter.chunks == chunks
+    assert direct.blocks == through_filter.blocks
+    assert direct.dtype == through_filter.dtype
+    for parameter in (
+        "codec",
+        "clevel",
+        "typesize",
+        "blocksize",
+        "filters",
+        "splitmode",
+    ):
+        assert getattr(direct.schunk.cparams, parameter) == getattr(
+            through_filter.schunk.cparams, parameter
+        ), parameter
+    # the compressed chunk itself is cut into the blocks the container records
+    block_sizes = [
+        blosc2.get_cbuffer_sizes(array.schunk.get_chunk(0))[2]
+        for array in (direct, through_filter)
+    ]
+    assert block_sizes[0] == block_sizes[1] == direct.schunk.cparams.blocksize
+    # level 6, bit shuffle, zstd: what COMPRESSION asks for
+    assert direct.schunk.cparams.codec == blosc2.Codec.ZSTD
+    assert direct.schunk.cparams.clevel == 6
+    assert blosc2.Filter.BITSHUFFLE in direct.schunk.cparams.filters
+
+
+def test_data_is_read_once_in_whole_rows_of_chunks(tmp_path):
+    chunks = (1024, 8)
+    data = random_walk((5 * 1024 + 300, 20))
+    # a buffer of six chunks holds two rows of the three chunks across
+    iterator = ArrayIterator(data, chunk_shape=chunks, buffer_shape=(3 * 1024, 16))
+    with h5py.File(tmp_path / "direct.h5", "w") as file:
+        dataset = file.create_dataset(
+            "d", shape=data.shape, dtype=data.dtype, chunks=chunks, **COMPRESSION
+        )
+        write_compressed_chunks(dataset, iterator)
+
+        np.testing.assert_array_equal(dataset[:], data)
+    assert iterator.selections == [
+        (slice(0, 2048), slice(0, 20)),
+        (slice(2048, 4096), slice(0, 20)),
+        (slice(4096, 5420), slice(0, 20)),
+    ]
+
+
+def test_chunks_are_compressed_by_the_requested_threads(tmp_path, monkeypatch):
+    n_threads = 3
+    compress_chunk = parallel_compression._compress_chunk
+    together = threading.Barrier(n_threads, timeout=30)
+    threads = set()
+    gil_released = []
+
+    def waiting_compress_chunk(*args):
+        # set_releasegil returns the setting it replaces
+        gil_released.append(blosc2.set_releasegil(True))
+        if len(threads) < n_threads:
+            threads.add(threading.current_thread())
+            # passes only when n_threads threads are compressing at once
+            together.wait()
+        return compress_chunk(*args)
+
+    monkeypatch.setattr(parallel_compression, "_compress_chunk", waiting_compress_chunk)
+    # three chunks across, so each buffer gives every thread a chunk
+    data = random_walk((4 * 256, 12))
+
+    write_directly(tmp_path / "direct.h5", data, (256, 4), n_threads=n_threads)
+
+    assert len(threads) == n_threads
+    assert threading.main_thread() not in threads
+    # without this the threads would compress one at a time
+    assert gil_released == [True] * 12
+    with h5py.File(tmp_path / "direct.h5", "r") as file:
+        np.testing.assert_array_equal(file["d"][:], data)
+
+
+def test_a_chunk_that_fails_to_compress_raises(tmp_path, monkeypatch):
+    compress_chunk = parallel_compression._compress_chunk
+    n_calls = 0
+
+    def failing_compress_chunk(*args):
+        nonlocal n_calls
+        n_calls += 1
+        if n_calls == 3:
+            raise RuntimeError("chunk could not be compressed")
+        return compress_chunk(*args)
+
+    monkeypatch.setattr(parallel_compression, "_compress_chunk", failing_compress_chunk)
+    gil_was_released = blosc2.set_releasegil(False)
+
+    with pytest.raises(RuntimeError, match="chunk could not be compressed"):
+        write_directly(tmp_path / "direct.h5", random_walk((2000, 12)), (256, 4))
+
+    # the setting the caller had is put back, also after an error
+    assert blosc2.set_releasegil(gil_was_released) is False
+
+
+@pytest.mark.parametrize(
+    "filter_kwargs", [{}, {"compression": "gzip"}], ids=["no filter", "gzip"]
+)
+def test_dataset_without_the_blosc2_filter_raises(tmp_path, filter_kwargs):
+    data = random_walk((2000, 4))
+    iterator = ArrayIterator(data, chunk_shape=(256, 4), buffer_shape=(256, 4))
+    with h5py.File(tmp_path / "other.h5", "w") as file:
+        dataset = file.create_dataset(
+            "d", shape=data.shape, dtype=data.dtype, chunks=(256, 4), **filter_kwargs
+        )
+
+        with pytest.raises(ValueError, match="other.h5.*/d must have the Blosc2"):
+            write_compressed_chunks(dataset, iterator)
+
+        assert iterator.selections == []
+        assert dataset.id.get_num_chunks() == 0
+
+
+def test_iterator_with_another_shape_raises(tmp_path):
+    data = random_walk((2000, 4))
+    iterator = ArrayIterator(data, chunk_shape=(256, 4), buffer_shape=(256, 4))
+    with h5py.File(tmp_path / "direct.h5", "w") as file:
+        dataset = file.create_dataset(
+            "d", shape=(2001, 4), dtype="int16", chunks=(256, 4), **COMPRESSION
+        )
+
+        with pytest.raises(ValueError, match=r"shape \(2001, 4\).*shape \(2000, 4\)"):
+            write_compressed_chunks(dataset, iterator)
+
+
+class ShortIterator(ArrayIterator):
+    """Returns one row too few, as a read that stops early would."""
+
+    def _get_data(self, selection: tuple[slice, slice]) -> np.ndarray:
+        return super()._get_data(selection)[:-1]
+
+
+class FloatIterator(ArrayIterator):
+    """Returns the data unscaled, as float64."""
+
+    def _get_data(self, selection: tuple[slice, slice]) -> np.ndarray:
+        return super()._get_data(selection).astype("float64")
+
+
+@pytest.mark.parametrize(
+    "iterator_class, message",
+    [
+        (ShortIterator, r"rows 0 to 256 of /d were read with shape \(255, 4\)"),
+        (FloatIterator, "/d stores int16, but the data to write is float64"),
+    ],
+)
+def test_data_that_does_not_fit_the_dataset_raises(tmp_path, iterator_class, message):
+    data = random_walk((2000, 4))
+    iterator = iterator_class(data, chunk_shape=(256, 4), buffer_shape=(256, 4))
+    with h5py.File(tmp_path / "direct.h5", "w") as file:
+        dataset = file.create_dataset(
+            "d", shape=data.shape, dtype=data.dtype, chunks=(256, 4), **COMPRESSION
+        )
+
+        with pytest.raises(ValueError, match=message):
+            write_compressed_chunks(dataset, iterator)
+
+        assert dataset.id.get_num_chunks() == 0
