@@ -150,6 +150,27 @@ def test_failed_write_leaves_no_output_file(tmp_path, mocker, error):
     assert not (tmp_path / "sample20230622.nwb").exists()
 
 
+def test_failed_open_keeps_existing_output_file(tmp_path):
+    """A file the conversion cannot open for writing is left as it was."""
+    existing = tmp_path / "sample20230622.nwb"
+    existing.write_bytes(b"an earlier conversion")
+    existing.chmod(0o444)
+    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
+
+    with pytest.raises(PermissionError):
+        create_nwbs(
+            path=data_path,
+            device_metadata_paths=get_included_device_metadata_paths(),
+            output_dir=str(tmp_path),
+            video_directory=str(tmp_path),
+            n_workers=1,
+            query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
+            fs_gui_dir=data_path,
+        )
+
+    assert existing.read_bytes() == b"an earlier conversion"
+
+
 def test_convert_full_partial_iterators():
     with patch("trodes_to_nwb.convert_ephys.MAXIMUM_ITERATOR_SIZE", new=5000):
         test_convert_full(compress=True)

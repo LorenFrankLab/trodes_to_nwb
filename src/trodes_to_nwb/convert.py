@@ -446,8 +446,11 @@ def _create_nwb(
     # write file
     output_path = Path(f"{output_dir}/{session[1]}{session[0]}.nwb")
     logger.info(f"WRITING: {output_path}")
+    # opened outside the try: a file that cannot be opened was not written by
+    # this call and must not be removed
+    io = NWBHDF5IO(output_path, "w")
     try:
-        with NWBHDF5IO(output_path, "w") as io:
+        with io:
             io.write(nwb_file)
             for data_io, data in deferred_writes:
                 write_compressed_chunks(data_io.dataset, data)
