@@ -880,26 +880,28 @@ class SpikeGadgetsRawIO(BaseRawIO):
         return analog_multiplexed_data[padding:]
 
     def get_digitalsignal(
-        self, stream_id: int, channel_id: int
+        self, stream_id: str, channel_id: str
     ) -> tuple[np.ndarray, np.ndarray]:
         """
-        Retrieves the digital signal changes for a given stream and channel.
+        Retrieves the digital signal changes for one channel of a stream.
 
-        This method returns the timestamps and the change direction (0 to 1 or 1 to 0) for the specified channel in the stream.
+        The same as `get_digitalsignals` with one channel.
 
         Parameters
         ----------
-        stream_id : int
+        stream_id : str
             The ID of the stream to retrieve the signal from.
-        channel_id : int
+        channel_id : str
             The ID of the channel within the stream.
 
         Returns
         -------
         tuple of np.ndarray
-            A tuple containing:
-            - An array of timestamps when the signal changed.
-            - An array of the change direction (0 or 1) for each timestamp.
+            - An array of timestamps when the signal changed, shape (n_changes + 1,).
+              The first is the time of the first packet.
+            - An array of the state after each change (0 or 1), shape
+              (n_changes + 1,). The first is the state in the first packet.
+            A `SpikeGadgetsRawIOPartial` leaves out the first entry of both.
         """
         return self.get_digitalsignals(stream_id, [channel_id])[0]
 
@@ -954,9 +956,11 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
         # one column per byte that holds a requested channel
         read_columns = sorted(set(byte_columns))
-        # read the span of bytes from the first column to the last: a slice of
-        # columns, unlike a list, also indexes an InsertedMemmap that returns the
-        # rows as an index array
+        # read the span of bytes from the first column to the last, which may
+        # include bytes with no requested channel, then keep the requested columns.
+        # A list of columns would fail on an InsertedMemmap: for rows that hold an
+        # inserted packet it indexes with an array of rows, which numpy pairs
+        # element by element with a list of columns.
         first_column = read_columns[0]
         column_span = slice(first_column, read_columns[-1] + 1)
         span_columns = [column - first_column for column in read_columns]
@@ -990,7 +994,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
                         (changed_byte_values[bit_changed] >> bit) & 1
                     )
 
-        # track the timestamps when there is a change from 0 to 1 or 1 to 0
+        # the time of every packet; each channel takes the times of its changes
         if self.sysClock_byte:
             timestamps = self.get_regressed_systime(i_start, i_stop)
         else:
@@ -1359,8 +1363,10 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         """
         Retrieves the digital signal changes for several channels of a stream.
 
-        Unlike the superclass, the state in the first packet is left out: a
-        partial file does not begin the recording.
+        Unlike the superclass, the first entry of each channel, the state in this
+        part's first packet, is left out, also for a part that starts at packet 0.
+        A change at the part's first packet is not reported: that packet is not
+        compared with the packet before it.
 
         Parameters
         ----------

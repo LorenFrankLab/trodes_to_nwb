@@ -221,14 +221,14 @@ def test_synthetic_packets_match_packet_bytes(monkeypatch, block_packets):
         assert len(expected_packets) > 10
         np.testing.assert_array_equal(states, expected_states)
         np.testing.assert_array_equal(times, expected_packets.astype(np.float64))
-    # every channel comes from one read of the packets, of the channel bytes only
+    # every channel comes from one read of the packets, of the span of channel bytes
     assert counting.rows_read == 500
     assert counting.bytes_read == 500 * SYNTHETIC_BYTES_PER_PACKET
 
 
 @pytest.mark.parametrize("block_packets", [7, 64, 2**20])
 def test_synthetic_packets_with_inserted_packets(monkeypatch, block_packets):
-    """A reader that fills in dropped packets reads only the channel bytes too."""
+    """A reader that fills in dropped packets also reads only the channel byte span."""
     monkeypatch.setattr(spike_gadgets_raw_io, "DIGITAL_BLOCK_PACKETS", block_packets)
     packets = synthetic_packets()
     # inserted at packets 100 and 251, inside blocks rather than at their edges:
