@@ -205,7 +205,7 @@ def scaled_packet_bytes(iterator: RecFileDataChunkIterator) -> np.ndarray:
 
 
 def threaded_iterator(
-    n_read_threads: int, conversion: float = CONVERSION, rec_files=REC_FILES
+    n_read_threads: int | None, conversion: float = CONVERSION, rec_files=REC_FILES
 ) -> RecFileDataChunkIterator:
     """An e-series iterator over the files with the channels out of file order."""
     order = np.random.default_rng(3).permutation(128)
@@ -332,6 +332,17 @@ def test_iterator_raises_when_a_block_fails(monkeypatch):
 
     with pytest.raises(OSError, match="block could not be read"):
         iterator._get_data((slice(0, 20000), slice(0, 128)))
+
+
+@pytest.mark.parametrize("allowed_cpus, n_read_threads", [({0, 1}, 2), (range(64), 8)])
+def test_iterator_defaults_to_the_cpus_it_may_use(
+    monkeypatch, allowed_cpus, n_read_threads
+):
+    # set even where the OS has no affinity call, as on macOS
+    monkeypatch.setattr(
+        convert_ephys.os, "sched_getaffinity", lambda pid: allowed_cpus, raising=False
+    )
+    assert threaded_iterator(None).n_read_threads == n_read_threads
 
 
 @pytest.mark.parametrize("n_read_threads", [0, -1])

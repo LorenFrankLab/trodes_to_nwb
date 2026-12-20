@@ -80,8 +80,8 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             indicate if file contains only behavior data (no e-phys), by default False
         n_read_threads : int, optional
             number of threads that read and scale the data, at least 1. By
-            default ``os.cpu_count()``, capped at 8. With ``is_analog``, one
-            thread is always used.
+            default the number of CPUs this process may run on, capped at 8.
+            With ``is_analog``, one thread is always used.
         kwargs : dict
             additional arguments to pass to GenericDataChunkIterator. Unless
             `chunk_mb` or `chunk_shape` is given, `chunk_shape` defaults to
@@ -95,7 +95,13 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         self.conversion = conversion
         self.is_analog = is_analog
         if n_read_threads is None:
-            n_read_threads = min(MAX_READ_THREADS, os.cpu_count() or 1)
+            # the CPUs this process may run on (taskset, SLURM), where the OS
+            # reports them
+            if hasattr(os, "sched_getaffinity"):
+                n_cpus = len(os.sched_getaffinity(0))
+            else:
+                n_cpus = os.cpu_count() or 1
+            n_read_threads = min(MAX_READ_THREADS, n_cpus)
         elif n_read_threads < 1:
             raise ValueError(f"n_read_threads must be at least 1, got {n_read_threads}")
         # The analog stream decodes a whole file's multiplexed channels on first
