@@ -223,12 +223,31 @@ def expected_eseries() -> np.ndarray:
     return scaled_packet_bytes(threaded_iterator(1))
 
 
-@pytest.mark.parametrize("n_read_threads", [1, 3, 8])
-def test_iterator_data_matches_scaled_packet_bytes(
-    monkeypatch, expected_eseries, n_read_threads
-):
-    # small blocks, so that each read is many blocks
+@pytest.fixture
+def small_read_blocks(monkeypatch):
+    """Read 1000 rows per block, so that each read is many blocks."""
     monkeypatch.setattr(convert_ephys, "READ_BLOCK_TIME_DIM", 1000)
+
+
+@pytest.fixture
+def read_threads(monkeypatch) -> set:
+    """The threads that call get_analogsignal_chunk, added as they call it."""
+    threads = set()
+    read_chunk = SpikeGadgetsRawIO.get_analogsignal_chunk
+
+    def recording_read_chunk(self, **kwargs):
+        threads.add(threading.current_thread())
+        return read_chunk(self, **kwargs)
+
+    monkeypatch.setattr(
+        SpikeGadgetsRawIO, "get_analogsignal_chunk", recording_read_chunk
+    )
+    return threads
+
+
+@pytest.mark.usefixtures("small_read_blocks")
+@pytest.mark.parametrize("n_read_threads", [1, 3, 8])
+def test_iterator_data_matches_scaled_packet_bytes(expected_eseries, n_read_threads):
     iterator = threaded_iterator(n_read_threads)
     n_first_file = iterator.n_time[0]
     n_time, n_channels = iterator.maxshape
@@ -247,11 +266,9 @@ def test_iterator_data_matches_scaled_packet_bytes(
         np.testing.assert_array_equal(data, expected_eseries[selection])
 
 
+@pytest.mark.usefixtures("small_read_blocks")
 @pytest.mark.parametrize("n_read_threads", [1, 8])
-def test_iterator_scaling_overflows_like_the_whole_array_expression(
-    monkeypatch, n_read_threads
-):
-    monkeypatch.setattr(convert_ephys, "READ_BLOCK_TIME_DIM", 1000)
+def test_iterator_scaling_overflows_like_the_whole_array_expression(n_read_threads):
     selection = (slice(0, 5000), slice(0, 128))
     raw = threaded_iterator(1, conversion=1.0)._get_data(selection)
     conversion = 40.0
@@ -262,28 +279,18 @@ def test_iterator_scaling_overflows_like_the_whole_array_expression(
     np.testing.assert_array_equal(data, (raw * conversion).astype("int16"))
 
 
+@pytest.mark.usefixtures("small_read_blocks")
 @pytest.mark.parametrize("n_read_threads", [1, 4])
-def test_iterator_reads_blocks_in_the_requested_threads(monkeypatch, n_read_threads):
-    monkeypatch.setattr(convert_ephys, "READ_BLOCK_TIME_DIM", 500)
+def test_iterator_reads_blocks_in_the_requested_threads(read_threads, n_read_threads):
     iterator = threaded_iterator(n_read_threads)
-    threads = set()
-    read_chunk = SpikeGadgetsRawIO.get_analogsignal_chunk
-
-    def recording_read_chunk(self, **kwargs):
-        threads.add(threading.current_thread())
-        return read_chunk(self, **kwargs)
-
-    monkeypatch.setattr(
-        SpikeGadgetsRawIO, "get_analogsignal_chunk", recording_read_chunk
-    )
 
     iterator._get_data((slice(0, 20000), slice(0, 128)))
 
     if n_read_threads == 1:
-        assert threads == {threading.main_thread()}
+        assert read_threads == {threading.main_thread()}
     else:
-        assert threading.main_thread() not in threads
-        assert 1 < len(threads) <= n_read_threads
+        assert threading.main_thread() not in read_threads
+        assert 1 < len(read_threads) <= n_read_threads
 
 
 @pytest.mark.xfail(
@@ -292,9 +299,9 @@ def test_iterator_reads_blocks_in_the_requested_threads(monkeypatch, n_read_thre
     reason="#217: a slice of an InsertedMemmap that stops at an inserted row "
     "comes back one row short",
 )
+@pytest.mark.usefixtures("small_read_blocks")
 @pytest.mark.parametrize("n_read_threads", [1, 4])
-def test_iterator_reads_inserted_rows_at_block_edges(monkeypatch, n_read_threads):
-    monkeypatch.setattr(convert_ephys, "READ_BLOCK_TIME_DIM", 1000)
+def test_iterator_reads_inserted_rows_at_block_edges(n_read_threads):
     iterator = threaded_iterator(n_read_threads, rec_files=REC_FILES[:1])
     expected = scaled_packet_bytes(iterator)
     neo_io = iterator.neo_io[0]
@@ -311,8 +318,8 @@ def test_iterator_reads_inserted_rows_at_block_edges(monkeypatch, n_read_threads
     )
 
 
+@pytest.mark.usefixtures("small_read_blocks")
 def test_iterator_raises_when_a_block_fails(monkeypatch):
-    monkeypatch.setattr(convert_ephys, "READ_BLOCK_TIME_DIM", 500)
     iterator = threaded_iterator(4)
     read_chunk = SpikeGadgetsRawIO.get_analogsignal_chunk
 
@@ -333,11 +340,20 @@ def test_iterator_rejects_fewer_than_one_read_thread(n_read_threads):
         threaded_iterator(n_read_threads)
 
 
-def test_analog_iterator_reads_with_one_thread():
+@pytest.mark.usefixtures("small_read_blocks")
+def test_analog_iterator_reads_with_one_thread(raw_io, read_threads):
+    channels = raw_io.header["signal_channels"]
     iterator = RecFileDataChunkIterator(
-        [str(REC_FILES[0])], stream_id="ECU_analog", is_analog=True, n_read_threads=8
+        [str(REC_FILES[0])],
+        nwb_hw_channel_order=channels["id"][channels["stream_id"] == "ECU_analog"],
+        stream_id="ECU_analog",
+        is_analog=True,
+        n_read_threads=8,
     )
-    assert iterator.n_read_threads == 1
+
+    iterator._get_data((slice(0, 5000), slice(0, iterator.maxshape[1])))
+
+    assert read_threads == {threading.main_thread()}
 
 
 @pytest.mark.parametrize(
