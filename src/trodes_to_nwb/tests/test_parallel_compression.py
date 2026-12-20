@@ -421,6 +421,42 @@ def test_chunks_are_compressed_by_the_requested_threads(tmp_path, monkeypatch):
         np.testing.assert_array_equal(file["d"][:], data)
 
 
+def test_gil_stays_released_until_the_last_of_two_writes_ends(tmp_path, monkeypatch):
+    """Two conversions in one process, as under Dask, share the blosc2 setting."""
+    compress_chunk = parallel_compression._compress_chunk
+    other_write_done = threading.Event()
+    released_after_other_write = []
+
+    def waiting_compress_chunk(chunk, *args):
+        # the long write's chunks have 256 rows, the short write's 128
+        if len(chunk) == 256 and not released_after_other_write:
+            assert other_write_done.wait(timeout=10)
+            released_after_other_write.append(blosc2.set_releasegil(True))
+        return compress_chunk(chunk, *args)
+
+    monkeypatch.setattr(parallel_compression, "_compress_chunk", waiting_compress_chunk)
+    gil_was_released = blosc2.set_releasegil(False)
+    long_data, short_data = random_walk((512, 4)), random_walk((256, 4))
+    long_write = threading.Thread(
+        target=write_array_directly,
+        args=(tmp_path / "long.h5", long_data, (256, 4)),
+        # one thread, so only the first chunk waits
+        kwargs={"n_threads": 1},
+    )
+    long_write.start()
+    try:
+        write_array_directly(tmp_path / "short.h5", short_data, (128, 4))
+    finally:
+        other_write_done.set()
+        long_write.join()
+
+    assert released_after_other_write == [True]
+    # the setting the caller had is put back once both have ended
+    assert blosc2.set_releasegil(gil_was_released) is False
+    with h5py.File(tmp_path / "long.h5", "r") as file:
+        np.testing.assert_array_equal(file["d"][:], long_data)
+
+
 def test_a_chunk_that_fails_to_compress_raises(tmp_path, monkeypatch):
     compress_chunk = parallel_compression._compress_chunk
     n_calls = 0

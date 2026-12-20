@@ -8,10 +8,13 @@ array, or a plain Blosc2 super-chunk for a 1-D dataset), so the datasets are
 read back through that filter like any other.
 """
 
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 from itertools import product
 import os
+import threading
 
 import blosc2
 import h5py
@@ -26,6 +29,30 @@ MAX_COMPRESSION_THREADS = 8
 # rows of an in-memory array are compressed this many bytes at a time, which
 # bounds the compressed chunks that wait to be stored
 ARRAY_BUFFER_BYTES = 2**27
+
+# blosc2's setting to release the GIL is process-wide, and conversions under
+# Dask write in several threads of one process: it is put back only when the
+# last write that changed it ends
+_releasegil_lock = threading.Lock()
+_n_writes_releasing_gil = 0
+_gil_was_released = False
+
+
+@contextmanager
+def _releasing_gil() -> Generator[None, None, None]:
+    """Lets blosc2 compress without the GIL while any write is running."""
+    global _n_writes_releasing_gil, _gil_was_released
+    with _releasegil_lock:
+        if _n_writes_releasing_gil == 0:
+            _gil_was_released = blosc2.set_releasegil(True)
+        _n_writes_releasing_gil += 1
+    try:
+        yield
+    finally:
+        with _releasegil_lock:
+            _n_writes_releasing_gil -= 1
+            if _n_writes_releasing_gil == 0:
+                blosc2.set_releasegil(_gil_was_released)
 
 
 def _blosc2_cparams(dataset: h5py.Dataset) -> blosc2.CParams:
@@ -232,8 +259,7 @@ def write_compressed_chunks(
         return _compress_chunk(np.ascontiguousarray(chunk), cparams, block_rows)
 
     starts = range(0, n_rows, buffer_rows)
-    gil_was_released = blosc2.set_releasegil(True)
-    try:
+    with _releasing_gil():
         with ThreadPoolExecutor(n_threads) as pool, ThreadPoolExecutor(1) as reader:
             next_buffer = reader.submit(read, starts[0])
             for index, start in enumerate(starts):
@@ -254,5 +280,3 @@ def write_compressed_chunks(
                 # raises here if a chunk failed to compress
                 for (row, *rest), frame in zip(offsets, frames, strict=True):
                     dataset.id.write_direct_chunk((start + row, *rest), frame)
-    finally:
-        blosc2.set_releasegil(gil_was_released)
