@@ -296,6 +296,9 @@ def fill_deferred_writes(
 ) -> None:
     """Fills the datasets that were created empty with their data.
 
+    Each pair is taken off the list before its dataset is filled, so the list
+    keeps no source alive once it is written; it is empty at the end.
+
     Parameters
     ----------
     deferred_writes : list
@@ -305,7 +308,10 @@ def fill_deferred_writes(
     logger : logging.Logger, optional
         Logs the name of each dataset before it is filled.
     """
-    for data_io, data in deferred_writes:
+    # first in, first out: the order the datasets were added to the file
+    deferred_writes.reverse()
+    while deferred_writes:
+        data_io, data = deferred_writes.pop()
         if logger is not None:
             logger.info(f"FILLING {data_io.dataset.name}")
         write_compressed_chunks(data_io.dataset, data)

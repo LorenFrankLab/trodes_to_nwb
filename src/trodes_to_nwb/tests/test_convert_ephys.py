@@ -78,11 +78,12 @@ def test_compress_1d_does_not_defer_what_is_not_compressed(data, compress):
     assert deferred_writes == []
 
 
-def _write_large_datasets(filename, compress, deferred_writes=None):
+def _write_large_datasets(filename, compress, deferred_writes=None) -> int:
     """Writes the e-series, analog and sample count of one .rec file.
 
     With a list for ``deferred_writes``, their data and timestamps are written
     as ``_create_nwb`` writes them: after the file, in compressed chunks.
+    Returns the number of datasets written that way.
     """
     metadata, probe_metadata = convert_yaml.load_metadata(
         data_path / "20230622_sample_metadata.yml", [data_path / "tetrode_12.5.yml"]
@@ -114,9 +115,11 @@ def _write_large_datasets(filename, compress, deferred_writes=None):
         compress=compress,
         deferred_writes=deferred_writes,
     )
+    n_deferred = len(deferred_writes or [])
     with pynwb.NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
         fill_deferred_writes(deferred_writes or [])
+    return n_deferred
 
 
 @pytest.fixture(scope="module")
@@ -155,10 +158,12 @@ def test_deferred_compressed_write_matches_the_filter_write(
     deferred = tmp_path / "deferred.nwb"
     through_filter = large_dataset_files["through_filter"]
     deferred_writes = []
-    _write_large_datasets(deferred, compress=True, deferred_writes=deferred_writes)
+    n_deferred = _write_large_datasets(
+        deferred, compress=True, deferred_writes=deferred_writes
+    )
 
     # the data and the timestamps of the e-series, analog and sample count
-    assert len(deferred_writes) == len(LARGE_DATASETS) == 6
+    assert n_deferred == len(LARGE_DATASETS) == 6
     with h5py.File(deferred, "r") as fd, h5py.File(through_filter, "r") as ff:
         for name in LARGE_DATASETS:
             assert fd[name].shape == ff[name].shape, name

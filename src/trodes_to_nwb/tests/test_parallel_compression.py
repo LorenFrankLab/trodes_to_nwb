@@ -2,6 +2,7 @@
 
 import threading
 import time
+from types import SimpleNamespace
 
 import blosc2
 import h5py
@@ -13,7 +14,10 @@ import pytest
 
 from trodes_to_nwb import parallel_compression
 from trodes_to_nwb.convert_ephys import COMPRESSION
-from trodes_to_nwb.parallel_compression import write_compressed_chunks
+from trodes_to_nwb.parallel_compression import (
+    fill_deferred_writes,
+    write_compressed_chunks,
+)
 
 # from these versions on, the chunks are byte-identical to the filter's; with
 # older ones some differ in bytes but decode the same
@@ -472,6 +476,33 @@ def test_gil_stays_released_until_the_last_of_two_writes_ends(tmp_path, monkeypa
     assert blosc2.set_releasegil(gil_was_released) is False
     with h5py.File(tmp_path / "long.h5", "r") as file:
         np.testing.assert_array_equal(file["d"][:], long_data)
+
+
+def test_filled_datasets_let_go_of_their_data(tmp_path):
+    """The list does not keep the sources alive once they are written."""
+    data = [random_walk((300,), "float64"), random_walk((200, 4))]
+    with h5py.File(tmp_path / "direct.h5", "w") as file:
+        deferred_writes = [
+            (
+                SimpleNamespace(
+                    dataset=file.create_dataset(
+                        f"d{index}",
+                        shape=array.shape,
+                        dtype=array.dtype,
+                        chunks=(128, *array.shape[1:]),
+                        **COMPRESSION,
+                    )
+                ),
+                array,
+            )
+            for index, array in enumerate(data)
+        ]
+
+        fill_deferred_writes(deferred_writes)
+
+        assert deferred_writes == []
+        for index, array in enumerate(data):
+            np.testing.assert_array_equal(file[f"d{index}"][:], array)
 
 
 def test_a_chunk_that_fails_to_compress_raises(tmp_path, monkeypatch):
