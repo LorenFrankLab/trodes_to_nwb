@@ -183,18 +183,12 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                             previous_multiplex_state=previous_multiplex_state,
                         )
                     )
-                    if self.n_multiplexed_channel > 0:
-                        partial_size = sub_iterators[-1]._raw_memmap.shape[0]
+                    j += MAXIMUM_ITERATOR_SIZE
+                    # the last piece's state is not needed; finding it reads the piece
+                    if self.n_multiplexed_channel > 0 and j < size:
                         previous_multiplex_state = sub_iterators[
                             -1
-                        ].get_analogsignal_multiplexed_partial(
-                            i_start=partial_size - 10,
-                            i_stop=partial_size,
-                            padding=30000,
-                        )[
-                            -1
-                        ]
-                    j += MAXIMUM_ITERATOR_SIZE
+                        ].get_last_multiplex_state()
                 self.neo_io.pop(iterator_loc)
                 self.neo_io[iterator_loc:iterator_loc] = sub_iterators
         logger.info(f"# iterators: {len(self.neo_io)}")

@@ -1,8 +1,11 @@
+from unittest.mock import patch
 from xml.etree import ElementTree
 
 import numpy as np
 import pytest
 
+from trodes_to_nwb.convert_analog import _get_ecu_analog_channel_ids
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.spike_gadgets_raw_io import (
     InsertedMemmap,
     SpikeGadgetsRawIO,
@@ -362,6 +365,88 @@ def test_partial_multiplex_boundary_preserves_first_packet_update():
     np.testing.assert_array_equal(
         partial_io.get_analogsignal_multiplexed(),
         full_multiplexed[start:stop],
+    )
+
+
+def _hold_sent_values(packets, io, channel_names):
+    """Reference decode of multiplexed channels, independent of the reader.
+
+    Each channel starts at zero and takes the value of every packet whose ID bit
+    is set for it.
+
+    Returns
+    -------
+    np.ndarray, shape (n_packets, n_channels)
+    """
+    held = np.zeros((packets.shape[0], len(channel_names)), dtype=np.int16)
+    for j, name in enumerate(channel_names):
+        ch_xml = io.multiplexed_channel_xml[name]
+        start_byte = io._multiplexed_byte_start + int(ch_xml.attrib["startByte"])
+        id_byte = io._multiplexed_byte_start + int(
+            ch_xml.attrib["interleavedDataIDByte"]
+        )
+        id_bit = int(ch_xml.attrib["interleavedDataIDBit"])
+        sent = np.flatnonzero((packets[:, id_byte] >> id_bit) & 1)
+        for k, packet in enumerate(sent):
+            stop = sent[k + 1] if k + 1 < sent.size else packets.shape[0]
+            held[packet:stop, j] = int.from_bytes(
+                packets[packet, start_byte : start_byte + 2].tobytes(),
+                "little",
+                signed=True,
+            )
+    return held
+
+
+def test_split_iterator_carries_multiplex_value_through_long_silence(tmp_path):
+    """A split recording reads the same multiplexed values as one decode of it.
+
+    The channels sent with the first channel's ID bit (the three accelerometer
+    axes in the sample file) are made silent for longer than a piece, starting
+    5,000 packets into the second piece. Their held values must be carried to the
+    end of that piece and through the next one, until they are sent again.
+    """
+    rec_file = data_path / "20230622_sample_01_a1.rec"
+    if not rec_file.exists():
+        pytest.skip(f"Test data file not found: {rec_file}")
+    full_io = SpikeGadgetsRawIO(filename=str(rec_file))
+    full_io._parse_header()
+    channel_names = list(full_io.multiplexed_channel_xml)
+
+    piece_size, silent_start, silent_stop, n_packets = 40_000, 45_000, 150_000, 160_000
+    packets = np.array(full_io._raw_memmap[:n_packets])
+    ch_xml = full_io.multiplexed_channel_xml[channel_names[0]]
+    id_byte = full_io._multiplexed_byte_start + int(
+        ch_xml.attrib["interleavedDataIDByte"]
+    )
+    id_bit = int(ch_xml.attrib["interleavedDataIDBit"])
+    sent = (packets[:, id_byte] >> id_bit) & 1
+    assert sent[piece_size:silent_start].any() and sent[silent_stop:].any()
+    packets[silent_start:silent_stop, id_byte] &= np.uint8(~(1 << id_bit) & 0xFF)
+
+    with open(rec_file, "rb") as f:
+        while b"</Configuration>" not in f.readline():
+            pass
+        header_size = f.tell()
+        f.seek(0)
+        header = f.read(header_size)
+    silent_file = tmp_path / "silent_channel.rec"
+    silent_file.write_bytes(header + packets.tobytes())
+
+    with patch("trodes_to_nwb.convert_ephys.MAXIMUM_ITERATOR_SIZE", new=piece_size):
+        iterator = RecFileDataChunkIterator(
+            [str(silent_file)],
+            nwb_hw_channel_order=_get_ecu_analog_channel_ids(str(silent_file)),
+            stream_id="ECU_analog",
+            is_analog=True,
+            timestamps=np.zeros(1),
+        )
+    assert len(iterator.neo_io) == n_packets // piece_size
+    n_time, n_columns = iterator._get_maxshape()
+    data = iterator._get_data((slice(0, n_time), slice(0, n_columns)))
+
+    np.testing.assert_array_equal(
+        data[:, -len(channel_names) :],
+        _hold_sent_values(packets, full_io, channel_names),
     )
 
 

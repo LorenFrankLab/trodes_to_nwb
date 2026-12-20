@@ -1285,6 +1285,45 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
             initial_state=initial_state,
         )
 
+    def get_last_multiplex_state(self) -> np.ndarray:
+        """Returns the value each multiplexed channel holds in this piece's last packet.
+
+        This is the last row of `get_analogsignal_multiplexed()`, without decoding
+        every packet: a channel holds the value from the last packet of this piece
+        that sends it, or, if no packet of the piece sends it, the previous state
+        (zero in the first piece).
+
+        Returns
+        -------
+        np.ndarray, shape (n_multiplexed_channels,)
+            int16, in the order of `multiplexed_channel_xml`.
+        """
+        channel_xmls = list(self.multiplexed_channel_xml.values())
+        if self.previous_multiplex_state is None:
+            state = np.zeros(len(channel_xmls), dtype=np.int16)
+        else:
+            state = np.array(self.previous_multiplex_state, dtype=np.int16)
+        # read each ID byte column once; channels usually share one
+        id_bytes, id_column = np.unique(
+            [
+                self._multiplexed_byte_start
+                + int(ch_xml.attrib["interleavedDataIDByte"])
+                for ch_xml in channel_xmls
+            ],
+            return_inverse=True,
+        )
+        id_byte_values = self._raw_memmap[:, id_bytes]
+        for j, ch_xml in enumerate(channel_xmls):
+            start_byte = self._multiplexed_byte_start + int(ch_xml.attrib["startByte"])
+            id_bit = int(ch_xml.attrib["interleavedDataIDBit"])
+            sent = np.flatnonzero((id_byte_values[:, id_column[j]] >> id_bit) & 1)
+            if sent.size:
+                value_bytes = self._raw_memmap[
+                    int(sent[-1]), start_byte : start_byte + EPHYS_SAMPLE_SIZE_BYTES
+                ]
+                state[j] = np.asarray(value_bytes, dtype=np.uint8).view("<i2")[0]
+        return state
+
     def get_digitalsignal(
         self, stream_id: int, channel_id: int
     ) -> tuple[np.ndarray, np.ndarray]:
