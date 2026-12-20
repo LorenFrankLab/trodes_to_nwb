@@ -14,7 +14,7 @@
 - Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
 - Compress the raw ephys, analog and sample count data and their timestamps with Blosc2 (zstd level 6, bit shuffle) by default (see Release Notes); adds the `hdf5plugin` dependency (#21) #296
 - Compress the raw ephys, analog and sample count data and their timestamps with several threads (8 at most) while the next part of the recording is read, so that a compressed conversion takes about as long as an uncompressed one; the data reads back identical to data written through the filter. A write that fails now removes the incomplete output file. Adds the `blosc2` dependency #303
-- Remove the single-threaded way of compressing the large datasets: compressed data is always written in chunks compressed by threads after the file, and the `add_*` functions raise if asked to compress without a `deferred_writes` list (see Release Notes)
+- Remove the single-threaded way of compressing the large datasets: compressed data is always written in chunks compressed by threads after the file, and the `add_*` functions raise if asked to compress without a `deferred_writes` list (see Release Notes) #304
 
 ### Optogenetics
 
