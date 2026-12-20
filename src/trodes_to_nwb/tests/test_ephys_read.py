@@ -256,6 +256,8 @@ def test_iterator_data_matches_scaled_packet_bytes(expected_eseries, n_read_thre
     selections = [
         (slice(0, 2500), slice(0, n_channels)),  # ends inside a block
         (slice(10, 20), slice(0, n_channels)),  # less than one block
+        (slice(0, 3000), slice(0, n_channels)),  # whole blocks
+        (slice(n_first_file - 3000, n_first_file), slice(0, n_channels)),
         (slice(n_first_file - 1500, n_first_file + 1700), slice(0, n_channels)),
         (slice(n_first_file - 1000, n_first_file), slice(0, n_channels)),
         (slice(n_time - 4321, n_time), slice(3, 40)),
@@ -392,6 +394,8 @@ def test_analog_iterator_reads_with_one_thread(raw_io, read_threads):
     assert read_threads == {threading.main_thread()}
 
 
+# blocks of 1000 rows, so that each buffer, analog included, is several blocks
+@pytest.mark.usefixtures("small_read_blocks")
 @pytest.mark.parametrize(
     "stream_id, conversion, chunk_shape, buffer_shape",
     [
