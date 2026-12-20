@@ -79,8 +79,9 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         behavior_only : bool, optional
             indicate if file contains only behavior data (no e-phys), by default False
         n_read_threads : int, optional
-            number of threads that read and scale the data, by default the number
-            of CPUs, at most 8. The analog stream is always read by one thread.
+            number of threads that read and scale the data, at least 1. By
+            default ``os.cpu_count()``, capped at 8. With ``is_analog``, one
+            thread is always used.
         kwargs : dict
             additional arguments to pass to GenericDataChunkIterator. Unless
             `chunk_mb` or `chunk_shape` is given, `chunk_shape` defaults to
