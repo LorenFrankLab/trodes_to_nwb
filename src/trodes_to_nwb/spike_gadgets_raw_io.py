@@ -941,15 +941,16 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 channel_id in stream_channel_ids
             ), f"channel_id {channel_id} not found in stream {stream_id}"
             channel_index = stream_channel_ids.index(channel_id)
-            byte_columns.append(
-                int(np.argmax(self._mask_channels_bytes[stream_id][channel_index]))
-            )
+            byte_mask = self._mask_channels_bytes[stream_id][channel_index]
+            bit_mask = self._mask_channels_bits[stream_id][channel_index]
+            if byte_mask.sum() != 1 or bit_mask.sum() != 1:
+                raise ValueError(
+                    f"Channel {channel_id} of stream {stream_id} in {self.filename} "
+                    "is not one bit of one byte, so it is not a digital channel."
+                )
+            byte_columns.append(int(np.argmax(byte_mask)))
             # the bit mask is stored most significant bit first
-            bits.append(
-                BITS_PER_BYTE
-                - 1
-                - int(np.argmax(self._mask_channels_bits[stream_id][channel_index]))
-            )
+            bits.append(BITS_PER_BYTE - 1 - int(np.argmax(bit_mask)))
 
         # one column per byte that holds a requested channel
         read_columns = sorted(set(byte_columns))

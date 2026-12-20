@@ -111,6 +111,12 @@ def test_unknown_digital_channel_raises(raw_io):
         raw_io.get_digitalsignals("ECU_digital", ["ECU_Din1", "not_a_channel"])
 
 
+def test_analog_channel_raises(raw_io):
+    # an analog channel has no single bit to read
+    with pytest.raises(ValueError, match="ECU_Ain1 .*20230622_sample_01_a1.rec"):
+        raw_io.get_digitalsignals("ECU_analog", ["ECU_Ain1"])
+
+
 def test_partial_file_leaves_out_the_first_state(raw_io, packets):
     start, stop = 50_000, 250_000
     stream_id = "ECU_digital"
