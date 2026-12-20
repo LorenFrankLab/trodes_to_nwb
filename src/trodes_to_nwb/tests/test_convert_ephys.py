@@ -14,6 +14,7 @@ from trodes_to_nwb.convert_ephys import (
     DEFAULT_CHUNK_1D,
     RecFileDataChunkIterator,
     add_raw_ephys,
+    chunked_data_io,
     compress_1d,
 )
 from trodes_to_nwb.convert_intervals import add_sample_count
@@ -183,19 +184,18 @@ def test_deferred_compressed_write_matches_the_filter_write(
             np.testing.assert_array_equal(fd[name][:], ff[name][:], err_msg=name)
 
 
-def test_deferred_writes_are_not_used_without_compression(
-    tmp_path, large_dataset_files
-):
-    uncompressed = tmp_path / "uncompressed.nwb"
-    plain = large_dataset_files["uncompressed"]
+def test_chunked_data_io_does_not_defer_what_is_not_compressed():
+    data = np.zeros((10, 4), dtype=np.int16)
     deferred_writes = []
-    _write_large_datasets(uncompressed, compress=False, deferred_writes=deferred_writes)
 
+    data_io = chunked_data_io(
+        data, chunks=(5, 4), compress=False, deferred_writes=deferred_writes
+    )
+
+    # written with the rest of the file, chunked and unfiltered
+    assert data_io.data is data
+    assert data_io.io_settings == {"chunks": (5, 4)}
     assert deferred_writes == []
-    with h5py.File(uncompressed, "r") as fu, h5py.File(plain, "r") as fp:
-        for name in LARGE_DATASETS:
-            assert hdf5_filters(fu[name]) == {}, name
-            np.testing.assert_array_equal(fu[name][:], fp[name][:], err_msg=name)
 
 
 def test_rec_files_read_in_several_buffers_fill_the_dataset(tmp_path):
