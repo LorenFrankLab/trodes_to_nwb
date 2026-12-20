@@ -931,11 +931,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """
         if not channel_ids:
             return []
-        # for now, allow only reading the entire dataset
-        i_start = 0
-        i_stop = None
-
-        stream_channel_ids = list(self._mask_channels_ids[stream_id])
+        stream_channel_ids = self._mask_channels_ids[stream_id]
         byte_columns = []
         bits = []
         for channel_id in channel_ids:
@@ -954,19 +950,17 @@ class SpikeGadgetsRawIO(BaseRawIO):
             # the bit mask is stored most significant bit first
             bits.append(BITS_PER_BYTE - 1 - int(np.argmax(bit_mask)))
 
-        # one column per byte that holds a requested channel
-        read_columns = sorted(set(byte_columns))
+        # one column per byte that holds a requested channel, and each channel's
+        # column among them
+        read_columns, channel_columns = np.unique(byte_columns, return_inverse=True)
         # read the span of bytes from the first column to the last, which may
         # include bytes with no requested channel, then keep the requested columns.
-        # A list of columns would fail on an InsertedMemmap: for rows that hold an
+        # A list of columns would fail on an InsertedMemmap (a reader that fills in
+        # dropped packets; add_dios reads without one): for rows that hold an
         # inserted packet it indexes with an array of rows, which numpy pairs
         # element by element with a list of columns.
-        first_column = read_columns[0]
-        column_span = slice(first_column, read_columns[-1] + 1)
-        span_columns = [column - first_column for column in read_columns]
-        # each channel's column in the bytes read
-        channel_columns = [read_columns.index(column) for column in byte_columns]
-        first_bytes = None
+        column_span = slice(read_columns[0], read_columns[-1] + 1)
+        span_columns = read_columns - read_columns[0]
         previous_bytes = None
         change_packets = [[] for _ in channel_ids]
         change_states = [[] for _ in channel_ids]
@@ -977,7 +971,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 column_span,
             ][:, span_columns]
             if previous_bytes is None:
-                first_bytes = previous_bytes = block_bytes[0]
+                # every bit differs from its complement, so the first packet
+                # gives each channel its first entry
+                previous_bytes = ~block_bytes[0]
             # bits that differ from the packet before
             changed_bits = block_bytes ^ np.concatenate(
                 (previous_bytes[np.newaxis], block_bytes[:-1])
@@ -996,20 +992,16 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
         # the time of every packet; each channel takes the times of its changes
         if self.sysClock_byte:
-            timestamps = self.get_regressed_systime(i_start, i_stop)
+            timestamps = self.get_regressed_systime(0, None)
         else:
-            timestamps = self.get_systime_from_trodes_timestamps(i_start, i_stop)
-
-        digital_signals = []
-        for column_index, bit, channel_packets, channel_states in zip(
-            channel_columns, bits, change_packets, change_states
-        ):
-            # the first timestamp with the first value, then each change
-            first_state = (first_bytes[column_index] >> bit) & 1
-            packets = np.concatenate(([0], *channel_packets))
-            states = np.concatenate(([first_state], *channel_states))
-            digital_signals.append((timestamps[packets], states.astype(np.uint8)))
-        return digital_signals
+            timestamps = self.get_systime_from_trodes_timestamps(0, None)
+        return [
+            (
+                timestamps[np.concatenate(packets)],
+                np.concatenate(states).astype(np.uint8),
+            )
+            for packets, states in zip(change_packets, change_states)
+        ]
 
     @functools.lru_cache(maxsize=1)
     def get_regressed_systime(
