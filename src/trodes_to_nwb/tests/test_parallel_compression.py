@@ -1,6 +1,7 @@
 """Check chunks compressed by threads against the same data read through the filter."""
 
 import threading
+import time
 
 import blosc2
 import h5py
@@ -179,6 +180,93 @@ def test_data_is_read_once_in_whole_rows_of_chunks(tmp_path):
         (slice(2048, 4096), slice(0, 20)),
         (slice(4096, 5420), slice(0, 20)),
     ]
+
+
+def test_next_buffer_is_read_while_the_current_one_is_compressed(tmp_path, monkeypatch):
+    second_read_started = threading.Event()
+    waits = []
+
+    class SignallingIterator(ArrayIterator):
+        def _get_data(self, selection: tuple[slice, slice]) -> np.ndarray:
+            if selection[0].start == 256:
+                second_read_started.set()
+            return super()._get_data(selection)
+
+    compress_chunk = parallel_compression._compress_chunk
+
+    def waiting_compress_chunk(*args):
+        if not waits:
+            # the first buffer's only chunk: times out unless the second
+            # buffer is being read by now
+            waits.append(second_read_started.wait(timeout=10))
+        return compress_chunk(*args)
+
+    monkeypatch.setattr(parallel_compression, "_compress_chunk", waiting_compress_chunk)
+    data = random_walk((3 * 256, 4))
+    iterator = SignallingIterator(data, chunk_shape=(256, 4), buffer_shape=(256, 4))
+    with h5py.File(tmp_path / "direct.h5", "w") as file:
+        dataset = file.create_dataset(
+            "d", shape=data.shape, dtype=data.dtype, chunks=(256, 4), **COMPRESSION
+        )
+        write_compressed_chunks(dataset, iterator, n_threads=1)
+
+        np.testing.assert_array_equal(dataset[:], data)
+    assert waits == [True]
+
+
+def test_only_one_buffer_is_read_ahead(tmp_path, monkeypatch):
+    chunks_stored_at_read = []
+
+    class CountingIterator(ArrayIterator):
+        def _get_data(self, selection: tuple[slice, slice]) -> np.ndarray:
+            chunks_stored_at_read.append(self.dataset.id.get_num_chunks())
+            return super()._get_data(selection)
+
+    compress_chunk = parallel_compression._compress_chunk
+
+    def slow_compress_chunk(*args):
+        # far longer than a read, so reads would run ahead if nothing held them
+        time.sleep(0.05)
+        return compress_chunk(*args)
+
+    monkeypatch.setattr(parallel_compression, "_compress_chunk", slow_compress_chunk)
+    data = random_walk((6 * 256, 8))
+    # two chunks across, so a buffer holds two chunks
+    iterator = CountingIterator(data, chunk_shape=(256, 4), buffer_shape=(256, 8))
+    with h5py.File(tmp_path / "direct.h5", "w") as file:
+        iterator.dataset = file.create_dataset(
+            "d", shape=data.shape, dtype=data.dtype, chunks=(256, 4), **COMPRESSION
+        )
+        write_compressed_chunks(iterator.dataset, iterator)
+
+        np.testing.assert_array_equal(iterator.dataset[:], data)
+    assert len(chunks_stored_at_read) == 6
+    # a buffer is read only once the buffer two before it is stored, so at most
+    # two are in memory
+    for buffer_index, n_stored in enumerate(chunks_stored_at_read[2:], start=2):
+        assert n_stored >= 2 * (buffer_index - 1), chunks_stored_at_read
+
+
+def test_a_read_that_fails_after_the_first_buffer_raises(tmp_path):
+    class FailingIterator(ArrayIterator):
+        def _get_data(self, selection: tuple[slice, slice]) -> np.ndarray:
+            if selection[0].start == 512:
+                raise OSError("the .rec file could not be read")
+            return super()._get_data(selection)
+
+    data = random_walk((4 * 256, 4))
+    iterator = FailingIterator(data, chunk_shape=(256, 4), buffer_shape=(256, 4))
+    with h5py.File(tmp_path / "direct.h5", "w") as file:
+        dataset = file.create_dataset(
+            "d", shape=data.shape, dtype=data.dtype, chunks=(256, 4), **COMPRESSION
+        )
+
+        with pytest.raises(OSError, match="the .rec file could not be read"):
+            write_compressed_chunks(dataset, iterator)
+
+        # the buffers before the failed read are stored, nothing after it
+        assert dataset.id.get_num_chunks() == 2
+        np.testing.assert_array_equal(dataset[:512], data[:512])
 
 
 def test_chunks_are_compressed_by_the_requested_threads(tmp_path, monkeypatch):

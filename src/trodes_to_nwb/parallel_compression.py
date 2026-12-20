@@ -8,6 +8,7 @@ writes, so the datasets are read back through that filter like any other.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import os
 
 import blosc2
@@ -135,8 +136,9 @@ def write_compressed_chunks(
     """Fills an empty Blosc2-compressed dataset with an iterator's data.
 
     The data is read a buffer of whole rows of chunks at a time. The chunks of
-    a buffer are compressed by a thread pool and stored in order. The dataset
-    reads back the same as one written through the filter.
+    a buffer are compressed by a thread pool and stored in order, while another
+    thread reads the next buffer, so two buffers are in memory at a time. The
+    dataset reads back the same as one written through the filter.
 
     Parameters
     ----------
@@ -176,7 +178,23 @@ def write_compressed_chunks(
         1, buffer_bytes // (chunk_rows * n_channels * itemsize)
     )
 
-    def compress(offset: tuple[int, int]) -> bytes:
+    def read(start: int) -> np.ndarray:
+        stop = min(start + buffer_rows, n_time)
+        data = iterator._get_data((slice(start, stop), slice(0, n_channels)))
+        if data.shape != (stop - start, n_channels):
+            raise ValueError(
+                f"{dataset.file.filename}: rows {start} to {stop} of "
+                f"{dataset.name} were read with shape {data.shape} instead "
+                f"of {(stop - start, n_channels)}."
+            )
+        if data.dtype != dataset.dtype:
+            raise ValueError(
+                f"{dataset.file.filename}: {dataset.name} stores "
+                f"{dataset.dtype}, but the data to write is {data.dtype}."
+            )
+        return data
+
+    def compress(data: np.ndarray, offset: tuple[int, int]) -> bytes:
         row, column = offset
         chunk = data[row : row + chunk_rows, column : column + chunk_columns]
         if chunk.shape != dataset.chunks:
@@ -186,29 +204,22 @@ def write_compressed_chunks(
             chunk = full_chunk
         return _compress_chunk(np.ascontiguousarray(chunk), cparams, block_rows)
 
+    starts = range(0, n_time, buffer_rows)
     gil_was_released = blosc2.set_releasegil(True)
     try:
-        with ThreadPoolExecutor(n_threads) as pool:
-            for start in range(0, n_time, buffer_rows):
-                stop = min(start + buffer_rows, n_time)
-                data = iterator._get_data((slice(start, stop), slice(0, n_channels)))
-                if data.shape != (stop - start, n_channels):
-                    raise ValueError(
-                        f"{dataset.file.filename}: rows {start} to {stop} of "
-                        f"{dataset.name} were read with shape {data.shape} instead "
-                        f"of {(stop - start, n_channels)}."
-                    )
-                if data.dtype != dataset.dtype:
-                    raise ValueError(
-                        f"{dataset.file.filename}: {dataset.name} stores "
-                        f"{dataset.dtype}, but the data to write is {data.dtype}."
-                    )
+        with ThreadPoolExecutor(n_threads) as pool, ThreadPoolExecutor(1) as reader:
+            next_data = reader.submit(read, starts[0])
+            for index, start in enumerate(starts):
+                data = next_data.result()
+                if index + 1 < len(starts):
+                    # read the next buffer while this one is compressed
+                    next_data = reader.submit(read, starts[index + 1])
                 offsets = [
                     (row, column)
-                    for row in range(0, stop - start, chunk_rows)
+                    for row in range(0, len(data), chunk_rows)
                     for column in range(0, n_channels, chunk_columns)
                 ]
-                frames = pool.map(compress, offsets)
+                frames = pool.map(partial(compress, data), offsets)
                 # raises here if a chunk failed to compress
                 for (row, column), frame in zip(offsets, frames, strict=True):
                     dataset.id.write_direct_chunk((start + row, column), frame)
