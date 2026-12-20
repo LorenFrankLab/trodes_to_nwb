@@ -119,10 +119,10 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
     all_state_changes = [[] for _ in channel_name_map]
     # Loop through io objects and get timestamps and state changes for each channel
     for io in neo_io:
-        for i, channel_name in enumerate(channel_name_map):
-            timestamps, state_changes = io.get_digitalsignal(
-                stream_name, prefix + channel_name
-            )
+        digital_signals = io.get_digitalsignals(
+            stream_name, [prefix + channel_name for channel_name in channel_name_map]
+        )
+        for i, (timestamps, state_changes) in enumerate(digital_signals):
             all_timestamps[i].append(timestamps)
             all_state_changes[i].append(state_changes)
     for channel_name, state_changes, timestamps in zip(
@@ -138,7 +138,7 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
         full_channel_id = prefix + channel_name
         input_flag = channel_input_map.get(full_channel_id)
         if input_flag is None:
-            # The channel resolved for data extraction (get_digitalsignal above
+            # The channel resolved for data extraction (get_digitalsignals above
             # would have raised otherwise) but the header carries no `input`
             # attribute, so we can't state the direction -- keep the id and warn
             # rather than silently omitting it.
