@@ -446,10 +446,18 @@ def _create_nwb(
     # write file
     output_path = Path(f"{output_dir}/{session[1]}{session[0]}.nwb")
     logger.info(f"WRITING: {output_path}")
-    with NWBHDF5IO(output_path, "w") as io:
-        io.write(nwb_file)
-        for data_io, data in deferred_writes:
-            write_compressed_chunks(data_io.dataset, data)
+    try:
+        with NWBHDF5IO(output_path, "w") as io:
+            io.write(nwb_file)
+            for data_io, data in deferred_writes:
+                write_compressed_chunks(data_io.dataset, data)
+    except BaseException:
+        # the datasets filled after the write exist at full size from the
+        # start, so a file left behind here would open as a complete NWB file
+        # and read zeros where they were not filled
+        logger.error(f"The write failed; removing the incomplete {output_path}")
+        output_path.unlink(missing_ok=True)
+        raise
 
     # run NWB Inspector to validate file for best practices before upload to DANDI
     logger.info("RUNNING NWB INSPECTOR")

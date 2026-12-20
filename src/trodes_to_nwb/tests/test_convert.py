@@ -11,6 +11,7 @@ from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
 
+from trodes_to_nwb import convert
 from trodes_to_nwb.convert import (
     check_file_timing,
     create_nwbs,
@@ -109,6 +110,44 @@ def test_convert_full(compress):
     os.remove(output_file_path)
     os.remove(output_report_path)
     shutil.rmtree(video_directory)
+
+
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+def test_failed_write_leaves_no_output_file(tmp_path, mocker, error):
+    """A write that stops while the compressed datasets are filled removes the file.
+
+    The file would otherwise open as a complete NWB file and read zeros where
+    the datasets were not filled.
+    """
+    write_compressed_chunks = convert.write_compressed_chunks
+    filled = []
+
+    def failing_write_compressed_chunks(dataset, data):
+        if len(filled) == 2:
+            raise error("the .rec file could not be read")
+        write_compressed_chunks(dataset, data)
+        filled.append(dataset.name)
+
+    mocker.patch(
+        "trodes_to_nwb.convert.write_compressed_chunks",
+        failing_write_compressed_chunks,
+    )
+    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
+
+    with pytest.raises(error, match="the .rec file could not be read"):
+        create_nwbs(
+            path=data_path,
+            device_metadata_paths=get_included_device_metadata_paths(),
+            output_dir=str(tmp_path),
+            video_directory=str(tmp_path),
+            n_workers=1,
+            query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
+            fs_gui_dir=data_path,
+        )
+
+    # the failure came after some datasets were filled
+    assert len(filled) == 2
+    assert not (tmp_path / "sample20230622.nwb").exists()
 
 
 def test_convert_full_partial_iterators():
