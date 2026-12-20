@@ -87,6 +87,47 @@ def compress_1d(data: np.ndarray, compress: bool) -> np.ndarray | H5DataIO:
     )
 
 
+def chunked_data_io(
+    rec_dci: "RecFileDataChunkIterator",
+    chunks: tuple[int, int],
+    compress: bool,
+    deferred_writes: list | None = None,
+) -> H5DataIO:
+    """Wraps an iterator's data so that it is written chunked.
+
+    Parameters
+    ----------
+    rec_dci : RecFileDataChunkIterator
+        Source of the data, shape (n_time, n_channels).
+    chunks : tuple[int, int]
+        HDF5 chunk shape of the dataset.
+    compress : bool
+        Whether the dataset is to be compressed.
+    deferred_writes : list, optional
+        If given and ``compress``, the dataset is created empty and
+        ``(H5DataIO, rec_dci)`` is appended to this list. After the file is
+        written, the caller must fill the dataset with
+        ``parallel_compression.write_compressed_chunks(data_io.dataset, rec_dci)``
+        while the file is still open. By default None: the data is written
+        with the rest of the file, compressed on one thread.
+
+    Returns
+    -------
+    H5DataIO
+        The wrapped data, or the description of the empty dataset.
+    """
+    if compress and deferred_writes is not None:
+        data_io = H5DataIO(
+            shape=rec_dci.maxshape,
+            dtype=np.dtype(rec_dci.dtype),
+            chunks=chunks,
+            **compression_kwargs(True),
+        )
+        deferred_writes.append((data_io, rec_dci))
+        return data_io
+    return H5DataIO(rec_dci, chunks=chunks, **compression_kwargs(compress))
+
+
 class RecFileDataChunkIterator(GenericDataChunkIterator):
     """Data chunk iterator for SpikeGadgets rec files."""
 
@@ -404,6 +445,7 @@ def add_raw_ephys(
     electrode_row_indices: list[int],
     metadata: dict = None,
     compress: bool = True,
+    deferred_writes: list | None = None,
 ) -> None:
     """Adds the raw ephys data to a NWB file. Must be called after add_electrode_groups
 
@@ -420,6 +462,9 @@ def add_raw_ephys(
     compress : bool, optional
         Whether to compress the data and timestamps with ``COMPRESSION``, by
         default True.
+    deferred_writes : list, optional
+        If given and ``compress``, the data is not written with the rest of the
+        file; see ``chunked_data_io``. By default None.
     """
 
     electrode_table_region = nwbfile.create_electrode_table_region(
@@ -451,13 +496,14 @@ def add_raw_ephys(
 
     # (16384, 32) chunks of dtype int16 (2 bytes) is 1 MB, which is recommended
     # by studies by the NWB team.
-    data_data_io = H5DataIO(
+    data_data_io = chunked_data_io(
         rec_dci,
         chunks=(
             DEFAULT_CHUNK_TIME_DIM,
             min(rec_dci.n_channel, DEFAULT_CHUNK_MAX_CHANNEL_DIM),
         ),
-        **compression_kwargs(compress),
+        compress=compress,
+        deferred_writes=deferred_writes,
     )
 
     # do we want to pull the timestamps from the rec file? or is there another source?

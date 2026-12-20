@@ -15,6 +15,7 @@ from trodes_to_nwb.convert_ephys import (
     compress_1d,
 )
 from trodes_to_nwb.convert_intervals import add_sample_count
+from trodes_to_nwb.parallel_compression import write_compressed_chunks
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import LARGE_DATASETS, data_path, hdf5_filters
 
@@ -44,8 +45,12 @@ def test_compress_1d_writes_empty_array(tmp_path):
             assert hdf5_filters(dataset) == {}
 
 
-def _write_large_datasets(filename, compress):
-    """Writes the e-series, analog and sample count of one .rec file."""
+def _write_large_datasets(filename, compress, deferred_writes=None):
+    """Writes the e-series, analog and sample count of one .rec file.
+
+    With a list for ``deferred_writes``, the e-series and analog data are
+    written as ``_create_nwb`` writes them: after the file, in compressed chunks.
+    """
     metadata, probe_metadata = convert_yaml.load_metadata(
         data_path / "20230622_sample_metadata.yml", [data_path / "tetrode_12.5.yml"]
     )
@@ -61,9 +66,15 @@ def _write_large_datasets(filename, compress):
         convert_rec_header.make_ref_electrode_map(metadata, spike_config),
     )
     add_raw_ephys(
-        nwbfile, recfile, list(range(len(nwbfile.electrodes))), compress=compress
+        nwbfile,
+        recfile,
+        list(range(len(nwbfile.electrodes))),
+        compress=compress,
+        deferred_writes=deferred_writes,
     )
-    add_analog_data(nwbfile, recfile, compress=compress)
+    add_analog_data(
+        nwbfile, recfile, compress=compress, deferred_writes=deferred_writes
+    )
     add_sample_count(
         nwbfile,
         RecFileDataChunkIterator(recfile, stream_id="trodes"),
@@ -71,6 +82,8 @@ def _write_large_datasets(filename, compress):
     )
     with pynwb.NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
+        for data_io, iterator in deferred_writes or []:
+            write_compressed_chunks(data_io.dataset, iterator)
 
 
 def test_compression_is_lossless(tmp_path):
@@ -89,6 +102,44 @@ def test_compression_is_lossless(tmp_path):
                 assert fc[name].chunks == (min(len(fc[name]), DEFAULT_CHUNK_1D),), name
                 assert fu[name].chunks is None, name
             np.testing.assert_array_equal(fc[name][:], fu[name][:], err_msg=name)
+
+
+def test_deferred_compressed_write_matches_the_filter_write(tmp_path):
+    """Chunks compressed by threads give the file that the HDF5 filter gives."""
+    deferred = tmp_path / "deferred.nwb"
+    through_filter = tmp_path / "through_filter.nwb"
+    deferred_writes = []
+    _write_large_datasets(deferred, compress=True, deferred_writes=deferred_writes)
+    _write_large_datasets(through_filter, compress=True)
+
+    # the e-series and the analog data
+    assert len(deferred_writes) == 2
+    with h5py.File(deferred, "r") as fd, h5py.File(through_filter, "r") as ff:
+        for name in LARGE_DATASETS:
+            assert fd[name].shape == ff[name].shape, name
+            assert fd[name].dtype == ff[name].dtype, name
+            assert fd[name].chunks == ff[name].chunks, name
+            assert fd[name].maxshape == ff[name].maxshape, name
+            assert hdf5_filters(fd[name]) == hdf5_filters(ff[name]), name
+            assert fd[name].id.get_num_chunks() == ff[name].id.get_num_chunks(), name
+            assert set(fd[name].attrs) == set(ff[name].attrs), name
+            for attribute in set(fd[name].attrs) - {"object_id"}:
+                assert fd[name].attrs[attribute] == ff[name].attrs[attribute], name
+            np.testing.assert_array_equal(fd[name][:], ff[name][:], err_msg=name)
+
+
+def test_deferred_writes_are_not_used_without_compression(tmp_path):
+    uncompressed = tmp_path / "uncompressed.nwb"
+    plain = tmp_path / "plain.nwb"
+    deferred_writes = []
+    _write_large_datasets(uncompressed, compress=False, deferred_writes=deferred_writes)
+    _write_large_datasets(plain, compress=False)
+
+    assert deferred_writes == []
+    with h5py.File(uncompressed, "r") as fu, h5py.File(plain, "r") as fp:
+        for name in LARGE_DATASETS:
+            assert hdf5_filters(fu[name]) == {}, name
+            np.testing.assert_array_equal(fu[name][:], fp[name][:], err_msg=name)
 
 
 def test_add_raw_ephys_single_rec():

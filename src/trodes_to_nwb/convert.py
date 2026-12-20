@@ -39,6 +39,7 @@ from trodes_to_nwb.convert_yaml import (
     load_metadata,
 )
 from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.parallel_compression import write_compressed_chunks
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 NANOSECONDS_PER_SECOND = 1e9
@@ -380,6 +381,9 @@ def _create_nwb(
     )
     add_optogenetics(nwb_file, metadata, device_metadata)
 
+    # the compressed e-series and analog data: written after the rest of the
+    # file, with their chunks compressed by several threads
+    deferred_writes = []
     if not behavior_only:
         add_electrode_groups(
             nwb_file, metadata, device_metadata, hw_channel_map, ref_electrode_map
@@ -395,6 +399,7 @@ def _create_nwb(
             map_row_ephys_data_to_row_electrodes_table,
             metadata,
             compress=compress,
+            deferred_writes=deferred_writes,
         )
     logger.info("ADDING DIO DATA")
     add_dios(nwb_file, rec_filepaths, metadata)
@@ -405,6 +410,7 @@ def _create_nwb(
         timestamps=rec_dci_timestamps,
         behavior_only=behavior_only,
         compress=compress,
+        deferred_writes=deferred_writes,
     )
     logger.info("ADDING SAMPLE COUNTS")
     trodes_sample = add_sample_count(nwb_file, rec_dci, compress=compress)
@@ -439,6 +445,8 @@ def _create_nwb(
     logger.info(f"WRITING: {output_path}")
     with NWBHDF5IO(output_path, "w") as io:
         io.write(nwb_file)
+        for data_io, iterator in deferred_writes:
+            write_compressed_chunks(data_io.dataset, iterator)
 
     # run NWB Inspector to validate file for best practices before upload to DANDI
     logger.info("RUNNING NWB INSPECTOR")
