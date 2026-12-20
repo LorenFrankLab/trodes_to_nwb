@@ -59,8 +59,9 @@ def add_analog_data(
         Whether to compress the data and timestamps with
         ``convert_ephys.COMPRESSION``, by default True.
     deferred_writes : list, optional
-        If given and ``compress``, the data is not written with the rest of the
-        file; see ``convert_ephys.chunked_data_io``. By default None.
+        If given and ``compress``, the data and the timestamps are not written
+        with the rest of the file; an ``(H5DataIO, source)`` pair for each is
+        appended. See ``convert_ephys.chunked_data_io``. By default None.
     **kwargs
         Additional keyword arguments.
     """

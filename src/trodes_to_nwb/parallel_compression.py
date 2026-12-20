@@ -109,6 +109,11 @@ def _block_rows(chunk_shape: tuple[int, ...], itemsize: int) -> int:
     ``MAX_BLOCK_BYTES``. A 1-D chunk is cut every ``MAX_BLOCK_BYTES``, and its
     last block may be shorter.
 
+    These are the blocks the filter picks when the number of rows is a power
+    of two, as in every chunk ``create_nwbs`` makes. For other numbers of rows
+    the filter picks other blocks; the chunk then reads back the same, but its
+    bytes differ from the filter's.
+
     Parameters
     ----------
     chunk_shape : tuple[int, ...]
@@ -151,8 +156,9 @@ def _compress_chunk(
         A serialized container with one chunk: a Blosc2 NDim array, or for a
         1-D chunk a plain Blosc2 super-chunk, as the filter stores them.
     """
-    # compress2 releases the GIL; putting the result in its container does
-    # not, but only copies the compressed bytes
+    # compress2 releases the GIL while blosc2's releasegil setting is on, as
+    # write_compressed_chunks sets it; putting the result in its container
+    # does not, but only copies the compressed bytes
     compressed = blosc2.compress2(chunk, cparams=cparams)
     if chunk.ndim == 1:
         schunk = blosc2.SChunk(chunksize=chunk.nbytes, cparams=cparams)
@@ -179,9 +185,10 @@ def write_compressed_chunks(
 
     The data is taken a buffer of whole chunks along the first dimension at a
     time. The chunks of a buffer are compressed by a thread pool and stored in
-    order, while another thread reads the next buffer, so two buffers are in
-    memory at a time. The dataset reads back the same as one written through
-    the filter.
+    order, while another thread reads the next buffer. Two buffers are in
+    memory at a time, and the compressed chunks of the current one wait there
+    until they are stored. The dataset reads back the same as one written
+    through the filter.
 
     Parameters
     ----------
@@ -189,9 +196,10 @@ def write_compressed_chunks(
         An open, writable, chunked dataset whose only HDF5 filter is Blosc2,
         with no chunk written yet.
     data : GenericDataChunkIterator or np.ndarray
-        The data, with the dataset's shape and dtype. An iterator's buffer size
-        sets how many rows are read at a time; an array is taken
-        ``ARRAY_BUFFER_BYTES`` at a time.
+        The data, with the dataset's shape and dtype. It is read in whole
+        rows, every column at once: as many whole chunks along the first
+        dimension as fit in the iterator's buffer size in bytes (for an array,
+        ``ARRAY_BUFFER_BYTES``), and at least one.
     n_threads : int, optional
         Number of threads that compress, by default the number of CPUs, at
         most ``MAX_COMPRESSION_THREADS``.

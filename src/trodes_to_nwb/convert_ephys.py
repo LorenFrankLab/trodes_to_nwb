@@ -64,7 +64,7 @@ def compression_kwargs(compress: bool) -> dict:
 def compress_1d(
     data: np.ndarray, compress: bool, deferred_writes: list | None = None
 ) -> np.ndarray | H5DataIO:
-    """Wraps a 1-D array so that it is written chunked and compressed.
+    """Wraps a 1-D array so that it is written chunked and compressed, or defers it.
 
     Parameters
     ----------
@@ -81,9 +81,11 @@ def compress_1d(
     Returns
     -------
     np.ndarray or H5DataIO
-        ``data`` wrapped for a compressed write if ``compress``, otherwise
-        ``data`` unchanged, which is written as one contiguous block. An
-        empty ``data`` is returned unchanged, because HDF5 cannot chunk it.
+        ``data`` wrapped for a compressed write if ``compress``; with
+        ``deferred_writes``, the description of the empty compressed dataset,
+        without ``data``. Otherwise ``data`` unchanged, which is written as one
+        contiguous block. An empty ``data`` is returned unchanged, because
+        HDF5 cannot chunk it.
     """
     if not compress or len(data) == 0:
         return data
@@ -476,8 +478,9 @@ def add_raw_ephys(
         Whether to compress the data and timestamps with ``COMPRESSION``, by
         default True.
     deferred_writes : list, optional
-        If given and ``compress``, the data is not written with the rest of the
-        file; see ``chunked_data_io``. By default None.
+        If given and ``compress``, the data and the timestamps are not written
+        with the rest of the file; an ``(H5DataIO, source)`` pair for each is
+        appended. See ``chunked_data_io``. By default None.
     """
 
     electrode_table_region = nwbfile.create_electrode_table_region(

@@ -148,7 +148,8 @@ def test_array_chunks_read_back_through_the_filter(
     tmp_path, monkeypatch, shape, chunks, dtype, max_block_bytes, chunks_per_buffer
 ):
     monkeypatch.setattr(parallel_compression, "MAX_BLOCK_BYTES", max_block_bytes)
-    # with 3, the array takes several buffers
+    # a buffer of as many bytes as this many chunks; with 3, every array but
+    # the timestamps one takes several buffers
     monkeypatch.setattr(
         parallel_compression,
         "ARRAY_BUFFER_BYTES",
