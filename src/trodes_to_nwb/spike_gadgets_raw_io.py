@@ -837,7 +837,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         if not (
             0 <= start_byte <= packet_size - EPHYS_SAMPLE_SIZE_BYTES
             and 0 <= id_byte < packet_size
-            and 0 <= id_bit < 8
+            and 0 <= id_bit < BITS_PER_BYTE
         ):
             raise ValueError(
                 f"{self.filename}: multiplexed channel '{channel_name}' has value "
@@ -887,8 +887,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
             return self._multiplexed_update_cache
         channel_names = list(self.multiplexed_channel_xml.keys())
         offsets = [self._multiplexed_byte_offsets(name) for name in channel_names]
-        id_bytes = sorted({id_byte for _, id_byte, _ in offsets})
-        id_columns = [id_bytes.index(id_byte) for _, id_byte, _ in offsets]
+        # channels often share an ID bit (an accelerometer's three axes do)
+        id_bits = {(id_byte, id_bit) for _, id_byte, id_bit in offsets}
+        first_id_byte = min((id_byte for id_byte, _ in id_bits), default=0)
+        stop_id_byte = max((id_byte + 1 for id_byte, _ in id_bits), default=0)
         update_packets = [[] for _ in channel_names]
         update_values = [[] for _ in channel_names]
         n_packets = self._raw_memmap.shape[0]
@@ -898,11 +900,15 @@ class SpikeGadgetsRawIO(BaseRawIO):
             ]
             # one pass over the block for the ID bytes; the values are then read
             # only from the packets that carry one
-            id_byte_values = np.take(block, id_bytes, axis=1)
-            for j, (start_byte, _, id_bit) in enumerate(offsets):
-                updated = np.flatnonzero(
-                    (id_byte_values[:, id_columns[j]] >> id_bit) & 1
+            id_byte_values = np.ascontiguousarray(block[:, first_id_byte:stop_id_byte])
+            updated_by_bit = {
+                (id_byte, id_bit): np.flatnonzero(
+                    (id_byte_values[:, id_byte - first_id_byte] >> id_bit) & 1
                 )
+                for id_byte, id_bit in id_bits
+            }
+            for j, (start_byte, id_byte, id_bit) in enumerate(offsets):
+                updated = updated_by_bit[id_byte, id_bit]
                 value_bytes = block[
                     updated, start_byte : start_byte + EPHYS_SAMPLE_SIZE_BYTES
                 ]
