@@ -76,12 +76,12 @@ def _blosc2_cparams(dataset: h5py.Dataset) -> blosc2.CParams:
     """
     plist = dataset.id.get_create_plist()
     filters = [plist.get_filter(i) for i in range(plist.get_nfilters())]
-    if [filter_id for filter_id, *_ in filters] != [hdf5plugin.Blosc2.filter_id]:
+    filter_ids = [filter_id for filter_id, *_ in filters]
+    if filter_ids != [hdf5plugin.Blosc2.filter_id]:
         raise ValueError(
             f"{dataset.file.filename}: {dataset.name} must have the Blosc2 filter "
             f"({hdf5plugin.Blosc2.filter_id}) as its only HDF5 filter to be written "
-            f"in compressed chunks, but its filters are "
-            f"{[filter_id for filter_id, *_ in filters]}."
+            f"in compressed chunks, but its filters are {filter_ids}."
         )
     # filter options: version, block size, type size, chunk size, level,
     # shuffle, codec, then the chunk's rank and shape
