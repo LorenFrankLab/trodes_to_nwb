@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import shutil
 
+from trodes_to_nwb.convert_ephys import COMPRESSION
+
 yaml_path = Path(__file__).resolve().parent / "test_data"
 
 data_path = os.environ.get("DOWNLOAD_DIR", None)
@@ -38,3 +40,10 @@ def hdf5_filters(dataset) -> dict[int, tuple]:
     plist = dataset.id.get_create_plist()
     filters = [plist.get_filter(i) for i in range(plist.get_nfilters())]
     return {filter_id: options for filter_id, _, options, _ in filters}
+
+
+def empty_blosc2_dataset(file, shape, dtype, chunks, name: str = "d"):
+    """Create a dataset compressed with ``convert_ephys.COMPRESSION``, no chunk written."""
+    return file.create_dataset(
+        name, shape=shape, dtype=dtype, chunks=chunks, **COMPRESSION
+    )

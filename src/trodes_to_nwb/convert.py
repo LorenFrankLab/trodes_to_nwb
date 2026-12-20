@@ -39,6 +39,7 @@ from trodes_to_nwb.convert_yaml import (
     load_metadata,
 )
 from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.parallel_compression import fill_deferred_writes
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 NANOSECONDS_PER_SECOND = 1e9
@@ -390,6 +391,10 @@ def _create_nwb(
     )
     add_optogenetics(nwb_file, metadata, device_metadata)
 
+    # the compressed e-series, analog and sample count data and timestamps:
+    # written after the rest of the file, with their chunks compressed by
+    # several threads
+    deferred_writes = []
     if not behavior_only:
         add_electrode_groups(
             nwb_file, metadata, device_metadata, hw_channel_map, ref_electrode_map
@@ -406,6 +411,7 @@ def _create_nwb(
             metadata,
             compress=compress,
             n_read_threads=n_read_threads,
+            deferred_writes=deferred_writes,
         )
     logger.info("ADDING DIO DATA")
     add_dios(nwb_file, rec_filepaths, metadata)
@@ -416,9 +422,12 @@ def _create_nwb(
         timestamps=rec_dci_timestamps,
         behavior_only=behavior_only,
         compress=compress,
+        deferred_writes=deferred_writes,
     )
     logger.info("ADDING SAMPLE COUNTS")
-    trodes_sample = add_sample_count(nwb_file, rec_dci, compress=compress)
+    trodes_sample = add_sample_count(
+        nwb_file, rec_dci, compress=compress, deferred_writes=deferred_writes
+    )
     logger.info("ADDING EPOCHS")
     add_epochs(
         nwbfile=nwb_file,
@@ -448,8 +457,20 @@ def _create_nwb(
     # write file
     output_path = Path(f"{output_dir}/{session[1]}{session[0]}.nwb")
     logger.info(f"WRITING: {output_path}")
-    with NWBHDF5IO(output_path, "w") as io:
-        io.write(nwb_file)
+    # opened outside the try: a file that cannot be opened was not written by
+    # this call and must not be removed
+    io = NWBHDF5IO(output_path, "w")
+    try:
+        with io:
+            io.write(nwb_file)
+            fill_deferred_writes(deferred_writes, logger)
+    except BaseException:
+        # the datasets filled after the write exist at full size from the
+        # start, so a file left behind here would open as a complete NWB file
+        # and read zeros where they were not filled
+        logger.exception(f"The write failed; removing the incomplete {output_path}")
+        output_path.unlink(missing_ok=True)
+        raise
 
     # run NWB Inspector to validate file for best practices before upload to DANDI
     logger.info("RUNNING NWB INSPECTOR")

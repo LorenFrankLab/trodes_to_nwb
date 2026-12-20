@@ -63,8 +63,10 @@ def compression_kwargs(compress: bool) -> dict:
     return {**COMPRESSION, "allow_plugin_filters": True}
 
 
-def compress_1d(data: np.ndarray, compress: bool) -> np.ndarray | H5DataIO:
-    """Wraps a 1-D array so that it is written chunked and compressed.
+def compress_1d(
+    data: np.ndarray, compress: bool, deferred_writes: list | None = None
+) -> np.ndarray | H5DataIO:
+    """Wraps a 1-D array so that it is written chunked and compressed, or defers it.
 
     Parameters
     ----------
@@ -72,21 +74,93 @@ def compress_1d(data: np.ndarray, compress: bool) -> np.ndarray | H5DataIO:
         Timestamps or sample counts.
     compress : bool
         Whether the dataset is to be compressed.
+    deferred_writes : list, optional
+        If given and the array is compressed, the dataset is created empty and
+        ``(H5DataIO, data)`` is appended to this list, for the caller to fill
+        as described in ``chunked_data_io``. By default None: the data is
+        written with the rest of the file, compressed on one thread.
 
     Returns
     -------
     np.ndarray or H5DataIO
-        ``data`` wrapped for a compressed write if ``compress``, otherwise
-        ``data`` unchanged, which is written as one contiguous block. An
-        empty ``data`` is returned unchanged, because HDF5 cannot chunk it.
+        ``data`` wrapped for a compressed write if ``compress``; with
+        ``deferred_writes``, the description of the empty compressed dataset,
+        without ``data``. Otherwise ``data`` unchanged, which is written as one
+        contiguous block. An empty ``data`` is returned unchanged, because
+        HDF5 cannot chunk it.
     """
     if not compress or len(data) == 0:
         return data
-    return H5DataIO(
-        data,
-        chunks=(min(len(data), DEFAULT_CHUNK_1D),),
-        **compression_kwargs(True),
+    chunks = (min(len(data), DEFAULT_CHUNK_1D),)
+    if deferred_writes is not None:
+        return _deferred_data_io(data, data.shape, chunks, deferred_writes)
+    return H5DataIO(data, chunks=chunks, **compression_kwargs(True))
+
+
+def _deferred_data_io(
+    source, shape: tuple[int, ...], chunks: tuple[int, ...], deferred_writes: list
+) -> H5DataIO:
+    """Describes an empty compressed dataset and queues ``source`` to fill it.
+
+    Parameters
+    ----------
+    source : np.ndarray or RecFileDataChunkIterator
+        The data the dataset is filled with after the file is written.
+    shape : tuple[int, ...]
+        Shape of the dataset, the full shape of ``source``.
+    chunks : tuple[int, ...]
+        HDF5 chunk shape of the dataset.
+    deferred_writes : list
+        ``(H5DataIO, source)`` is appended to it.
+
+    Returns
+    -------
+    H5DataIO
+        The description of the empty dataset.
+    """
+    data_io = H5DataIO(
+        shape=shape, dtype=source.dtype, chunks=chunks, **compression_kwargs(True)
     )
+    deferred_writes.append((data_io, source))
+    return data_io
+
+
+def chunked_data_io(
+    rec_dci: "RecFileDataChunkIterator",
+    chunks: tuple[int, int],
+    compress: bool,
+    deferred_writes: list | None = None,
+) -> H5DataIO:
+    """Wraps an iterator's data so that it is written chunked.
+
+    Parameters
+    ----------
+    rec_dci : RecFileDataChunkIterator
+        Source of the data, shape (n_time, n_channels).
+    chunks : tuple[int, int]
+        HDF5 chunk shape of the dataset.
+    compress : bool
+        Whether the dataset is to be compressed.
+    deferred_writes : list, optional
+        If given and ``compress``, the dataset is created empty and
+        ``(H5DataIO, rec_dci)`` is appended to this list. After the file is
+        written, the caller must fill the dataset with
+        ``parallel_compression.write_compressed_chunks(data_io.dataset, rec_dci)``
+        while the file is still open. By default None: the data is written
+        with the rest of the file, compressed on one thread.
+
+    Returns
+    -------
+    H5DataIO
+        The wrapped data, or the description of the empty dataset.
+    """
+    if compress and deferred_writes is not None:
+        return _deferred_data_io(
+            rec_dci, tuple(rec_dci.maxshape), chunks, deferred_writes
+        )
+    return H5DataIO(rec_dci, chunks=chunks, **compression_kwargs(compress))
+
+
 # rows each thread reads and scales at a time
 READ_BLOCK_TIME_DIM = 4 * DEFAULT_CHUNK_TIME_DIM
 # measured on a 64-core machine, 128 channels read from the page cache: 16 and
@@ -511,6 +585,7 @@ def add_raw_ephys(
     metadata: dict = None,
     compress: bool = True,
     n_read_threads: int | None = None,
+    deferred_writes: list | None = None,
 ) -> None:
     """Adds the raw ephys data to a NWB file. Must be called after add_electrode_groups
 
@@ -530,6 +605,10 @@ def add_raw_ephys(
     n_read_threads : int, optional
         number of threads that read and scale the data, at least 1. By default the
         number of CPUs this process may run on, capped at 8.
+    deferred_writes : list, optional
+        If given and ``compress``, the data and the timestamps are not written
+        with the rest of the file; an ``(H5DataIO, source)`` pair for each is
+        appended. See ``chunked_data_io``. By default None.
     """
 
     electrode_table_region = nwbfile.create_electrode_table_region(
@@ -562,20 +641,21 @@ def add_raw_ephys(
 
     # (16384, 32) chunks of dtype int16 (2 bytes) is 1 MB, which is recommended
     # by studies by the NWB team.
-    data_data_io = H5DataIO(
+    data_data_io = chunked_data_io(
         rec_dci,
         chunks=(
             DEFAULT_CHUNK_TIME_DIM,
             min(rec_dci.n_channel, DEFAULT_CHUNK_MAX_CHANNEL_DIM),
         ),
-        **compression_kwargs(compress),
+        compress=compress,
+        deferred_writes=deferred_writes,
     )
 
     # do we want to pull the timestamps from the rec file? or is there another source?
     eseries = ElectricalSeries(
         name="e-series",
         data=data_data_io,
-        timestamps=compress_1d(rec_dci.timestamps, compress),
+        timestamps=compress_1d(rec_dci.timestamps, compress, deferred_writes),
         electrodes=electrode_table_region,  # TODO
         conversion=VOLTS_PER_MICROVOLT,
         offset=0.0,  # TODO

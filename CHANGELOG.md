@@ -25,6 +25,7 @@
 - Fix a piece of a split `.rec` asked for some of its multiplexed channels starting each channel from another channel's previous state; the conversion asks for all channels and is not affected #244
 - Fix reads with `interpolate_dropped_packets=True` that came back one packet short when the read ended on a filled-in packet, and open-ended reads that raised `TypeError` #217
 - Read all DIO channels in one pass over each `.rec` instead of one pass per channel, with identical output #247
+- Compress the raw ephys, analog and sample count data and their timestamps with several threads (8 at most) while the next part of the recording is read, so that a compressed conversion takes about as long as an uncompressed one; the data reads back identical to data written through the filter. A write that fails now removes the incomplete output file. Adds the `blosc2` dependency #303
 
 ### Optogenetics
 

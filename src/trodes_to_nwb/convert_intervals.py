@@ -122,6 +122,7 @@ def add_sample_count(
     nwbfile: NWBFile,
     rec_dci: RecFileDataChunkIterator,
     compress: bool = True,
+    deferred_writes: list | None = None,
 ) -> np.ndarray:
     """add sample counts to nwbfile
     nwbfile : NWBFile
@@ -131,6 +132,9 @@ def add_sample_count(
     compress : bool, optional
         Whether to compress the sample counts and timestamps with
         ``convert_ephys.COMPRESSION``, by default True.
+    deferred_writes : list, optional
+        Collects the compressed datasets to fill after the file is written;
+        see ``convert_ephys.chunked_data_io``. By default None.
 
     Returns
     -------
@@ -164,8 +168,8 @@ def add_sample_count(
         TimeSeries(
             name="sample_count",
             description="acquisition system sample count",
-            data=compress_1d(trodes_sample, compress),
-            timestamps=compress_1d(systime, compress),
+            data=compress_1d(trodes_sample, compress, deferred_writes),
+            timestamps=compress_1d(systime, compress, deferred_writes),
             unit="int64",
         )
     )

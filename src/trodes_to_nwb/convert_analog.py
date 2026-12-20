@@ -5,14 +5,13 @@ from xml.etree import ElementTree
 import h5py
 import numpy as np
 import pynwb
-from hdmf.backends.hdf5 import H5DataIO
 from pynwb import NWBFile
 
 from trodes_to_nwb import convert_rec_header
 from trodes_to_nwb.convert_ephys import (
     RecFileDataChunkIterator,
+    chunked_data_io,
     compress_1d,
-    compression_kwargs,
 )
 
 DEFAULT_CHUNK_TIME_DIM = 16384
@@ -41,6 +40,7 @@ def add_analog_data(
     timestamps: np.ndarray = None,
     behavior_only: bool = False,
     compress: bool = True,
+    deferred_writes: list | None = None,
     **kwargs,
 ) -> None:
     """Adds analog streams to the nwb file.
@@ -58,6 +58,10 @@ def add_analog_data(
     compress : bool, optional
         Whether to compress the data and timestamps with
         ``convert_ephys.COMPRESSION``, by default True.
+    deferred_writes : list, optional
+        If given and ``compress``, the data and the timestamps are not written
+        with the rest of the file; an ``(H5DataIO, source)`` pair for each is
+        appended. See ``convert_ephys.chunked_data_io``. By default None.
     **kwargs
         Additional keyword arguments.
     """
@@ -82,13 +86,14 @@ def add_analog_data(
 
     # (16384, 32) chunks of dtype int16 (2 bytes) is 1 MB, which is recommended
     # by studies by the NWB team.
-    data_data_io = H5DataIO(
+    data_data_io = chunked_data_io(
         rec_dci,
         chunks=(
             DEFAULT_CHUNK_TIME_DIM,
             min(len(analog_channel_ids), DEFAULT_CHUNK_MAX_CHANNEL_DIM),
         ),
-        **compression_kwargs(compress),
+        compress=compress,
+        deferred_writes=deferred_writes,
     )
 
     # make the objects to add to the nwb file
@@ -103,7 +108,7 @@ def add_analog_data(
                 analog_channel_ids
             ),  # NOTE: matches rec_to_nwb system
             data=data_data_io,
-            timestamps=compress_1d(rec_dci.timestamps, compress),
+            timestamps=compress_1d(rec_dci.timestamps, compress, deferred_writes),
             unit="-1",
         )
     )
