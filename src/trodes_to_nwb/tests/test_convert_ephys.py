@@ -172,6 +172,37 @@ def test_deferred_writes_are_not_used_without_compression(tmp_path):
             np.testing.assert_array_equal(fu[name][:], fp[name][:], err_msg=name)
 
 
+def test_rec_files_read_in_several_buffers_fill_the_dataset(tmp_path):
+    """Reads ahead of the compression cross the boundary between two .rec files."""
+    recfiles = [
+        data_path / "20230622_sample_01_a1.rec",
+        data_path / "20230622_sample_02_a1.rec",
+    ]
+    kwargs = {"stream_id": "trodes", "interpolate_dropped_packets": True}
+    whole = RecFileDataChunkIterator(recfiles, **kwargs)
+    expected = whole._get_data(tuple(slice(0, n) for n in whole.maxshape))
+    # three chunks of rows per buffer
+    rec_dci = RecFileDataChunkIterator(
+        recfiles, chunk_shape=(16384, 32), buffer_shape=(3 * 16384, 128), **kwargs
+    )
+    first_file_rows = rec_dci.n_time[0]
+    # the boundary is inside a buffer, not at its edge
+    assert first_file_rows % (3 * 16384) not in (0, 1)
+    assert rec_dci.maxshape[0] > 2 * 3 * 16384
+
+    with h5py.File(tmp_path / "direct.h5", "w") as file:
+        dataset = file.create_dataset(
+            "d",
+            shape=rec_dci.maxshape,
+            dtype=rec_dci.dtype,
+            chunks=(16384, 32),
+            **COMPRESSION,
+        )
+        write_compressed_chunks(dataset, rec_dci)
+
+        np.testing.assert_array_equal(dataset[:], expected)
+
+
 def test_add_raw_ephys_single_rec():
     # load metadata yml and make nwb file
     metadata_path = data_path / "20230622_sample_metadata.yml"

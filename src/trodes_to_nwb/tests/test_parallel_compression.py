@@ -5,13 +5,21 @@ import time
 
 import blosc2
 import h5py
+import hdf5plugin
 from hdmf.data_utils import GenericDataChunkIterator
 import numpy as np
+from packaging.version import Version
 import pytest
 
 from trodes_to_nwb import parallel_compression
 from trodes_to_nwb.convert_ephys import COMPRESSION
 from trodes_to_nwb.parallel_compression import write_compressed_chunks
+
+# from these versions on, the chunks are byte-identical to the filter's; with
+# older ones some differ in bytes but decode the same
+BYTES_MATCH_THE_FILTER = Version(blosc2.__version__) >= Version("4.0.0") and Version(
+    hdf5plugin.version
+) >= Version("6.0.0")
 
 
 class ArrayIterator(GenericDataChunkIterator):
@@ -73,7 +81,8 @@ def assert_stored_chunks_decode_to(dataset: h5py.Dataset, data: np.ndarray) -> N
     """Decode every stored chunk without the filter and compare it with ``data``.
 
     Readers that decode the chunks themselves (PyTables, python-blosc2) go by
-    the block layout each chunk records, which the filter ignores.
+    the block layout each chunk records, which the filter ignores, so the
+    recorded blocks must be the ones the chunk is cut into.
     """
     chunks = dataset.chunks
     padded = np.zeros(
@@ -91,7 +100,11 @@ def assert_stored_chunks_decode_to(dataset: h5py.Dataset, data: np.ndarray) -> N
             stored = blosc2.schunk_from_cframe(frame).decompress_chunk(0)
             stored = np.frombuffer(stored, dtype="V" + str(data.dtype.itemsize))
         else:
-            stored = blosc2.ndarray_from_cframe(frame)[:]
+            array = blosc2.ndarray_from_cframe(frame)
+            recorded_block_bytes = int(np.prod(array.blocks)) * data.dtype.itemsize
+            block_bytes = blosc2.get_cbuffer_sizes(array.schunk.get_chunk(0))[2]
+            assert recorded_block_bytes == block_bytes
+            stored = array[:]
         assert stored.shape == chunks
         np.testing.assert_array_equal(
             np.ascontiguousarray(stored).view(data.dtype),
@@ -209,10 +222,11 @@ def assert_direct_chunk_has_the_filter_layout(tmp_path, data, chunks) -> None:
         file.create_dataset("d", data=data, chunks=chunks, **COMPRESSION)
 
     offset = (chunks[0], *[0] * (len(chunks) - 1))
-    stored = {}
+    stored, frames = {}, {}
     for name in ("direct", "filter"):
         with h5py.File(tmp_path / f"{name}.h5", "r") as file:
             _, frame = file["d"].id.read_direct_chunk(offset)
+        frames[name] = frame
         if len(chunks) == 1:
             # the filter stores 1-D chunks without the N-D container
             stored[name] = blosc2.schunk_from_cframe(frame)
@@ -252,6 +266,8 @@ def assert_direct_chunk_has_the_filter_layout(tmp_path, data, chunks) -> None:
     assert cparams.codec == blosc2.Codec.ZSTD
     assert cparams.clevel == 6
     assert blosc2.Filter.BITSHUFFLE in cparams.filters
+    if BYTES_MATCH_THE_FILTER:
+        assert frames["direct"] == frames["filter"]
 
 
 @pytest.mark.parametrize(
@@ -480,7 +496,9 @@ def test_a_chunk_that_fails_to_compress_raises(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "filter_kwargs", [{}, {"compression": "gzip"}], ids=["no filter", "gzip"]
+    "filter_kwargs",
+    [{}, {"compression": "gzip"}, {**COMPRESSION, "fletcher32": True}],
+    ids=["no filter", "gzip", "Blosc2 and another"],
 )
 def test_dataset_without_the_blosc2_filter_raises(tmp_path, filter_kwargs):
     data = random_walk((2000, 4))
@@ -505,7 +523,9 @@ def test_iterator_with_another_shape_raises(tmp_path):
             "d", shape=(2001, 4), dtype="int16", chunks=(256, 4), **COMPRESSION
         )
 
-        with pytest.raises(ValueError, match=r"shape \(2001, 4\).*shape \(2000, 4\)"):
+        with pytest.raises(
+            ValueError, match=r"direct.h5: /d has shape \(2001, 4\).*shape \(2000, 4\)"
+        ):
             write_compressed_chunks(dataset, iterator)
 
 
@@ -526,8 +546,11 @@ class FloatIterator(ArrayIterator):
 @pytest.mark.parametrize(
     "iterator_class, message",
     [
-        (ShortIterator, r"rows 0 to 256 of /d were read with shape \(255, 4\)"),
-        (FloatIterator, "/d stores int16, but the data to write is float64"),
+        (
+            ShortIterator,
+            r"direct.h5: rows 0 to 256 of /d were read with shape \(255, 4\)",
+        ),
+        (FloatIterator, "direct.h5: /d stores int16, but the data to write is float64"),
     ],
 )
 def test_data_that_does_not_fit_the_dataset_raises(tmp_path, iterator_class, message):
@@ -547,8 +570,11 @@ def test_data_that_does_not_fit_the_dataset_raises(tmp_path, iterator_class, mes
 @pytest.mark.parametrize(
     "data, message",
     [
-        (np.zeros(2001), r"shape \(2000,\).*shape \(2001,\)"),
-        (np.zeros(2000, dtype="int64"), "/d stores float64, but the data.*is int64"),
+        (np.zeros(2001), r"direct.h5: /d has shape \(2000,\).*shape \(2001,\)"),
+        (
+            np.zeros(2000, dtype="int64"),
+            "direct.h5: /d stores float64, but the data.*is int64",
+        ),
     ],
     ids=["shape", "dtype"],
 )
