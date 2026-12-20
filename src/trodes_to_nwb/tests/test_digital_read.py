@@ -53,6 +53,41 @@ def state_changes(
     return changed, state[changed]
 
 
+def assert_signals_match_packets(
+    signals, channels, packets: np.ndarray, timestamps: np.ndarray, first: int = 0
+) -> list[int]:
+    """Check each channel's times and states against its bit in the packets.
+
+    Parameters
+    ----------
+    signals : list of tuple of np.ndarray
+        (times, states) of each channel, as `get_digitalsignals` returns them.
+    channels : iterable of tuple of int
+        (byte, bit) of each channel, in the order of `signals`.
+    packets : np.ndarray, shape (n_packets, n_bytes)
+    timestamps : np.ndarray, shape (n_packets,)
+        Time of each packet.
+    first : int
+        Number of leading entries the reader leaves out: 1 for a partial reader.
+
+    Returns
+    -------
+    list of int
+        Number of entries for each channel, counting the first packet.
+    """
+    channels = list(channels)
+    assert len(signals) == len(channels)
+    lengths = []
+    for (times, states), (byte, bit) in zip(signals, channels, strict=True):
+        expected_packets, expected_states = state_changes(packets, byte, bit)
+        np.testing.assert_array_equal(states, expected_states[first:])
+        np.testing.assert_array_equal(times, timestamps[expected_packets[first:]])
+        assert states.dtype == np.uint8
+        assert times.dtype == np.float64
+        lengths.append(len(expected_packets))
+    return lengths
+
+
 @pytest.fixture(scope="module")
 def raw_io() -> SpikeGadgetsRawIO:
     io = SpikeGadgetsRawIO(filename=str(REC_FILE))
@@ -73,19 +108,13 @@ def test_digitalsignals_match_packet_bytes(raw_io, packets, stream_id):
 
     signals = raw_io.get_digitalsignals(stream_id, list(channels))
 
-    assert len(signals) == len(channels)
-    n_changes = 0
-    for (times, states), (byte, bit) in zip(signals, channels.values(), strict=True):
-        expected_packets, expected_states = state_changes(packets, byte, bit)
-        np.testing.assert_array_equal(states, expected_states)
-        np.testing.assert_array_equal(times, timestamps[expected_packets])
-        assert states.dtype == np.uint8
-        assert times.dtype == np.float64
-        n_changes += len(expected_packets) - 1
+    lengths = assert_signals_match_packets(
+        signals, channels.values(), packets, timestamps
+    )
     if stream_id == "ECU_digital":
         # the sample file has channels that change and channels that never do
-        assert n_changes > 500
-        assert min(len(states) for _, states in signals) == 1
+        assert sum(lengths) - len(lengths) > 500
+        assert min(lengths) == 1
 
 
 def test_digitalsignals_follow_the_requested_channels(raw_io):
@@ -135,15 +164,10 @@ def test_partial_file_leaves_out_the_first_state(raw_io, packets):
 
     signals = part.get_digitalsignals(stream_id, list(channels))
 
-    n_changes = 0
-    for (times, states), (byte, bit) in zip(signals, channels.values(), strict=True):
-        expected_packets, expected_states = state_changes(
-            packets[start:stop], byte, bit
-        )
-        np.testing.assert_array_equal(states, expected_states[1:])
-        np.testing.assert_array_equal(times, timestamps[expected_packets[1:]])
-        n_changes += len(states)
-    assert n_changes > 100
+    lengths = assert_signals_match_packets(
+        signals, channels.values(), packets[start:stop], timestamps, first=1
+    )
+    assert sum(lengths) - len(lengths) > 100
     times, states = part.get_digitalsignal(stream_id, list(channels)[0])
     np.testing.assert_array_equal(states, signals[0][1])
 
@@ -214,13 +238,10 @@ def test_synthetic_packets_match_packet_bytes(monkeypatch, block_packets):
 
     signals = io.get_digitalsignals("digital", list(SYNTHETIC_CHANNELS))
 
-    for (times, states), (byte, bit) in zip(
-        signals, SYNTHETIC_CHANNELS.values(), strict=True
-    ):
-        expected_packets, expected_states = state_changes(packets, byte, bit)
-        assert len(expected_packets) > 10
-        np.testing.assert_array_equal(states, expected_states)
-        np.testing.assert_array_equal(times, expected_packets.astype(np.float64))
+    lengths = assert_signals_match_packets(
+        signals, SYNTHETIC_CHANNELS.values(), packets, np.arange(500, dtype=float)
+    )
+    assert min(lengths) > 10
     # every channel comes from one read of the packets, of the span of channel bytes
     assert counting.rows_read == 500
     assert counting.bytes_read == 500 * SYNTHETIC_BYTES_PER_PACKET
@@ -240,12 +261,12 @@ def test_synthetic_packets_with_inserted_packets(monkeypatch, block_packets):
 
     signals = io.get_digitalsignals("digital", list(SYNTHETIC_CHANNELS))
 
-    for (times, states), (byte, bit) in zip(
-        signals, SYNTHETIC_CHANNELS.values(), strict=True
-    ):
-        expected_packets, expected_states = state_changes(filled, byte, bit)
-        np.testing.assert_array_equal(states, expected_states)
-        np.testing.assert_array_equal(times, expected_packets.astype(np.float64))
+    assert_signals_match_packets(
+        signals,
+        SYNTHETIC_CHANNELS.values(),
+        filled,
+        np.arange(filled.shape[0], dtype=float),
+    )
     assert counting.rows_read == filled.shape[0]
     assert counting.bytes_read == filled.shape[0] * SYNTHETIC_BYTES_PER_PACKET
 
