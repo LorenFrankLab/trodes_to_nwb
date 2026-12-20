@@ -205,12 +205,12 @@ def scaled_packet_bytes(iterator: RecFileDataChunkIterator) -> np.ndarray:
 
 
 def threaded_iterator(
-    n_read_threads: int, conversion: float = CONVERSION
+    n_read_threads: int, conversion: float = CONVERSION, rec_files=REC_FILES
 ) -> RecFileDataChunkIterator:
-    """An e-series iterator over both files with the channels out of file order."""
+    """An e-series iterator over the files with the channels out of file order."""
     order = np.random.default_rng(3).permutation(128)
     return RecFileDataChunkIterator(
-        [str(path) for path in REC_FILES],
+        [str(path) for path in rec_files],
         nwb_hw_channel_order=order,
         conversion=conversion,
         stream_id="trodes",
@@ -284,6 +284,31 @@ def test_iterator_reads_blocks_in_the_requested_threads(monkeypatch, n_read_thre
     else:
         assert threading.main_thread() not in threads
         assert 1 < len(threads) <= n_read_threads
+
+
+@pytest.mark.xfail(
+    raises=ValueError,
+    strict=True,
+    reason="#217: a slice of an InsertedMemmap that stops at an inserted row "
+    "comes back one row short",
+)
+@pytest.mark.parametrize("n_read_threads", [1, 4])
+def test_iterator_reads_inserted_rows_at_block_edges(monkeypatch, n_read_threads):
+    monkeypatch.setattr(convert_ephys, "READ_BLOCK_TIME_DIM", 1000)
+    iterator = threaded_iterator(n_read_threads, rec_files=REC_FILES[:1])
+    expected = scaled_packet_bytes(iterator)
+    neo_io = iterator.neo_io[0]
+    # pretend packets were dropped, so that inserted rows fall where blocks
+    # start and stop
+    neo_io._raw_memmap = InsertedMemmap(neo_io._raw_memmap, np.array([1000, 1999]))
+    np.testing.assert_array_equal(neo_io._raw_memmap.inserted_locations, [1000, 2000])
+    iterator.n_time[0] = neo_io._raw_memmap.shape[0]
+
+    data = iterator._get_data((slice(0, 4500), slice(0, 128)))
+
+    np.testing.assert_array_equal(
+        data, expected[neo_io._raw_memmap.mapped_index[:4500]]
+    )
 
 
 def test_iterator_raises_when_a_block_fails(monkeypatch):
