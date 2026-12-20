@@ -77,8 +77,21 @@ def channel_positions(io: SpikeGadgetsRawIO, names: list[str]) -> list:
     ]
 
 
+# value bytes at 2-3 are shared by two channels, as in real headers
+SYNTHETIC_CHANNELS = {
+    "shared_a": (2, 0, 0),
+    "shared_b": (2, 0, 1),
+    "second_id_byte": (4, 1, 7),
+    "never_sent": (6, 1, 0),
+    "always_sent": (8, 1, 3),
+}
+SYNTHETIC_NAMES = list(SYNTHETIC_CHANNELS)
+SYNTHETIC_POSITIONS = list(SYNTHETIC_CHANNELS.values())
+
+
 def synthetic_io(
-    packets: np.ndarray, channels: dict[str, tuple[int, int, int]]
+    packets: np.ndarray,
+    channels: dict[str, tuple[int, int, int]] = SYNTHETIC_CHANNELS,
 ) -> SpikeGadgetsRawIO:
     """A reader over in-memory packets with the given multiplexed channels."""
     io = SpikeGadgetsRawIO(filename="synthetic.rec")
@@ -94,16 +107,6 @@ def synthetic_io(
         for name, (start_byte, id_byte, id_bit) in channels.items()
     }
     return io
-
-
-# value bytes at 2-3 are shared by two channels, as in real headers
-SYNTHETIC_CHANNELS = {
-    "shared_a": (2, 0, 0),
-    "shared_b": (2, 0, 1),
-    "second_id_byte": (4, 1, 7),
-    "never_sent": (6, 1, 0),
-    "always_sent": (8, 1, 3),
-}
 
 
 def synthetic_packets(n_packets: int, seed: int) -> np.ndarray:
@@ -230,14 +233,12 @@ def test_synthetic_packets_match_packet_decode(monkeypatch, block_packets, seed)
         spike_gadgets_raw_io, "MULTIPLEXED_BLOCK_PACKETS", block_packets
     )
     packets = synthetic_packets(500, seed)
-    channels = list(SYNTHETIC_CHANNELS.values())
-    io = synthetic_io(packets, SYNTHETIC_CHANNELS)
-    expected = hold_last_sent_value(packets, channels)
+    io = synthetic_io(packets)
+    expected = hold_last_sent_value(packets, SYNTHETIC_POSITIONS)
     # the cases the synthetic packets are built to hold
-    names = list(SYNTHETIC_CHANNELS)
-    assert np.all(np.diff(expected[:, names.index("never_sent")]) == 0)
-    assert len(np.unique(expected[:, names.index("always_sent")])) > 400
-    assert len(np.unique(expected[:, names.index("shared_a")])) > 10
+    assert np.all(np.diff(expected[:, SYNTHETIC_NAMES.index("never_sent")]) == 0)
+    assert len(np.unique(expected[:, SYNTHETIC_NAMES.index("always_sent")])) > 400
+    assert len(np.unique(expected[:, SYNTHETIC_NAMES.index("shared_a")])) > 10
 
     np.testing.assert_array_equal(io.get_analogsignal_multiplexed(), expected)
     for i_start, i_stop in [(0, 0), (0, 1), (3, 4), (17, 333), (499, 500), (250, 9999)]:
@@ -256,11 +257,10 @@ def test_synthetic_interpolated_packets_match_packet_decode(monkeypatch):
     boundaries = np.arange(64, 500, 64)
     assert set(boundaries) < set(inserted.inserted_locations)
     packets = raw[inserted.mapped_index]
-    channels = list(SYNTHETIC_CHANNELS.values())
-    io = synthetic_io(inserted, SYNTHETIC_CHANNELS)
-    expected = hold_last_sent_value(packets, channels)
+    io = synthetic_io(inserted)
+    expected = hold_last_sent_value(packets, SYNTHETIC_POSITIONS)
     # the packet before each boundary carries a new value for this channel
-    always_sent = list(SYNTHETIC_CHANNELS).index("always_sent")
+    always_sent = SYNTHETIC_NAMES.index("always_sent")
     assert np.all(
         expected[boundaries - 1, always_sent] != expected[boundaries - 2, always_sent]
     )
@@ -269,11 +269,10 @@ def test_synthetic_interpolated_packets_match_packet_decode(monkeypatch):
 
 def test_decode_after_dropped_packets_are_filled_in():
     raw = synthetic_packets(500, seed=6)
-    channels = list(SYNTHETIC_CHANNELS.values())
-    io = synthetic_io(raw, SYNTHETIC_CHANNELS)
+    io = synthetic_io(raw)
     np.testing.assert_array_equal(
         io.get_analogsignal_multiplexed(),
-        hold_last_sent_value(raw, channels),
+        hold_last_sent_value(raw, SYNTHETIC_POSITIONS),
     )
     # reading timestamps with interpolation on fills in dropped packets after
     # the first decode; the next decode follows the filled-in packets
@@ -282,21 +281,22 @@ def test_decode_after_dropped_packets_are_filled_in():
     packets = raw[io._raw_memmap.mapped_index]
     np.testing.assert_array_equal(
         io.get_analogsignal_multiplexed(),
-        hold_last_sent_value(packets, channels),
+        hold_last_sent_value(packets, SYNTHETIC_POSITIONS),
     )
 
 
 def test_synthetic_partial_starts_from_the_first_padding_packet():
     packets = synthetic_packets(500, seed=3)
-    channels = list(SYNTHETIC_CHANNELS.values())
-    io = synthetic_io(packets, SYNTHETIC_CHANNELS)
-    never_sent = list(SYNTHETIC_CHANNELS).index("never_sent")
+    io = synthetic_io(packets)
+    never_sent = SYNTHETIC_NAMES.index("never_sent")
     # the channel that is never sent reads as the bytes of packet 250, not packet 0
-    assert packet_values(packets[250], channels)[never_sent] != (
-        packet_values(packets[0], channels)[never_sent]
+    assert packet_values(packets[250], SYNTHETIC_POSITIONS)[never_sent] != (
+        packet_values(packets[0], SYNTHETIC_POSITIONS)[never_sent]
     )
     expected = hold_last_sent_value(
-        packets[250:400], channels, packet_values(packets[250], channels)
+        packets[250:400],
+        SYNTHETIC_POSITIONS,
+        packet_values(packets[250], SYNTHETIC_POSITIONS),
     )[50:]
     np.testing.assert_array_equal(
         io.get_analogsignal_multiplexed_partial(300, 400, padding=50), expected
@@ -304,7 +304,7 @@ def test_synthetic_partial_starts_from_the_first_padding_packet():
 
 
 def test_negative_padding_raises():
-    io = synthetic_io(synthetic_packets(50, seed=7), SYNTHETIC_CHANNELS)
+    io = synthetic_io(synthetic_packets(50, seed=7))
     with pytest.raises(ValueError, match="padding"):
         io.get_analogsignal_multiplexed_partial(20, 30, padding=-1)
 
@@ -349,9 +349,8 @@ class CountingPackets:
 
 def test_packets_are_scanned_once_for_any_number_of_reads():
     packets = synthetic_packets(3000, seed=2)
-    io = synthetic_io(CountingPackets(packets), SYNTHETIC_CHANNELS)
-    channels = list(SYNTHETIC_CHANNELS.values())
-    expected = hold_last_sent_value(packets, channels)
+    io = synthetic_io(CountingPackets(packets))
+    expected = hold_last_sent_value(packets, SYNTHETIC_POSITIONS)
     # 30 reads of different ranges
     for i_start in range(0, 3000, 100):
         np.testing.assert_array_equal(
@@ -382,8 +381,8 @@ def test_readers_scan_their_files_at_the_same_time():
     packets = synthetic_packets(500, seed=5)
     other_done = threading.Event()
     waiting_packets = WaitingPackets(packets, release=other_done)
-    waiting = synthetic_io(waiting_packets, SYNTHETIC_CHANNELS)
-    other = synthetic_io(packets.copy(), SYNTHETIC_CHANNELS)
+    waiting = synthetic_io(waiting_packets)
+    other = synthetic_io(packets.copy())
     results = {}
 
     def read(name, io, done=None):
