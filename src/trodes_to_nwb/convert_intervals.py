@@ -66,6 +66,58 @@ def add_epochs(
         nwbfile.add_epoch(start_time, end_time, tag)
 
 
+def get_epoch_row(nwbfile: NWBFile, epoch: int, source: str) -> pd.Series:
+    """Get the row of the epochs table for an epoch number.
+
+    ``add_epochs`` tags each epoch ``"{epoch:02d}_{tag}"`` and skips epochs
+    without a .rec file, so rows are matched on the epoch number at the start
+    of the tag, not on their position in the table.
+
+    Parameters
+    ----------
+    nwbfile : NWBFile
+        NWB file whose epochs table was made by ``add_epochs``.
+    epoch : int
+        Epoch number, as in the session's file names.
+    source : str
+        Where the epoch number came from (e.g. a file), named in the error.
+
+    Returns
+    -------
+    pd.Series
+        The epoch's row, with ``start_time``, ``stop_time`` and ``tags``.
+
+    Raises
+    ------
+    ValueError
+        If no row, or more than one row, has this epoch number.
+    """
+    if nwbfile.epochs is None:
+        epoch_df = pd.DataFrame(columns=["start_time", "stop_time", "tags"])
+    else:
+        epoch_df = nwbfile.epochs.to_dataframe()
+    tags = [row_tags[0] for row_tags in epoch_df.tags]
+    rows = epoch_df[[int(tag.split("_", 1)[0]) == epoch for tag in tags]]
+    if len(rows) == 0:
+        raise ValueError(
+            f"Epoch {epoch} (from {source}) has no row in the epochs table, "
+            f"whose tags are {tags}. add_epochs adds one row per epoch with a "
+            f".rec file, tagged with the epoch number. Add the .rec file for "
+            f"epoch {epoch}, or rename it if its file name has the wrong epoch "
+            f"number. If epoch {epoch} has no recording, remove {epoch} from "
+            "the `epochs` list of the metadata's `fs_gui_yamls` entry, or move "
+            "the position tracking file out of the data folder, whichever "
+            "named it."
+        )
+    if len(rows) > 1:
+        raise ValueError(
+            f"Epoch {epoch} (from {source}) matches {len(rows)} rows of the "
+            f"epochs table, whose tags are {tags}. add_epochs adds one row per "
+            "epoch with a .rec file, tagged with the epoch number."
+        )
+    return rows.iloc[0]
+
+
 def add_sample_count(
     nwbfile: NWBFile,
     rec_dci: RecFileDataChunkIterator,
