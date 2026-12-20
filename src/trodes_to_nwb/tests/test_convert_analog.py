@@ -13,6 +13,7 @@ from trodes_to_nwb.convert_analog import (
     update_analog_data,
 )
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
+from trodes_to_nwb.parallel_compression import fill_deferred_writes
 from trodes_to_nwb.tests.utils import data_path, hdf5_filters
 
 
@@ -26,11 +27,13 @@ def test_add_analog_data():
     # make file with data
     nwbfile = convert_yaml.initialize_nwb(metadata, rec_header)
     get_analog_channel_names(rec_header)
-    add_analog_data(nwbfile, [rec_file])
+    deferred_writes = []
+    add_analog_data(nwbfile, [rec_file], deferred_writes=deferred_writes)
     # save file
     filename = "test_add_analog.nwb"
     with pynwb.NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
+        fill_deferred_writes(deferred_writes)
     # read new and rec_to_nwb_file. Compare.
     with pynwb.NWBHDF5IO(filename, "r", load_namespaces=True) as io:
         read_nwbfile = io.read()
@@ -94,12 +97,16 @@ def test_update_analog_data(compress):
     # make file with data
     nwbfile = convert_yaml.initialize_nwb(metadata, rec_header)
     get_analog_channel_names(rec_header)
-    add_analog_data(nwbfile, rec_files, compress=compress)
+    deferred_writes = []
+    add_analog_data(
+        nwbfile, rec_files, compress=compress, deferred_writes=deferred_writes
+    )
 
     # save file
     ref_filename = "correctly_added_analog.nwb"
     with pynwb.NWBHDF5IO(ref_filename, "w") as io:
         io.write(nwbfile)
+        fill_deferred_writes(deferred_writes)
 
     # Copy the reference NWB file so we don't modify the original
     buggy_filename = "test_update_analog_buggy.nwb"

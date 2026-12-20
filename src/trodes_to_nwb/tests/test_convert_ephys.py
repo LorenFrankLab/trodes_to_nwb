@@ -1,13 +1,15 @@
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import h5py
+from hdmf.backends.hdf5 import H5DataIO
 import numpy as np
 import pynwb
 import pynwb.testing.mock.file
 import pytest
 
-from trodes_to_nwb import convert_rec_header, convert_yaml
+from trodes_to_nwb import convert_ephys, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_analog import add_analog_data
 from trodes_to_nwb.convert_ephys import (
     COMPRESSION,
@@ -84,13 +86,13 @@ def test_compress_1d_does_not_defer_what_is_not_compressed(data, compress):
     assert deferred_writes == []
 
 
-def _write_large_datasets(filename, compress, deferred_writes=None) -> int:
+def _write_large_datasets(filename, compress) -> None:
     """Writes the e-series, analog and sample count of one .rec file.
 
-    With a list for ``deferred_writes``, their data and timestamps are written
-    as ``_create_nwb`` writes them: after the file, in compressed chunks.
-    Returns the number of datasets written that way.
+    Compressed, their data and timestamps are written as ``_create_nwb`` writes
+    them: after the file, in compressed chunks.
     """
+    deferred_writes = []
     metadata, probe_metadata = convert_yaml.load_metadata(
         data_path / "20230622_sample_metadata.yml", [data_path / "tetrode_12.5.yml"]
     )
@@ -121,29 +123,39 @@ def _write_large_datasets(filename, compress, deferred_writes=None) -> int:
         compress=compress,
         deferred_writes=deferred_writes,
     )
-    n_deferred = len(deferred_writes or [])
     with pynwb.NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
-        fill_deferred_writes(deferred_writes or [])
-    return n_deferred
+        fill_deferred_writes(deferred_writes)
+
+
+def _through_the_filter(source, shape, chunks, deferred_writes) -> H5DataIO:
+    """Hands ``source`` to HDF5's Blosc2 filter instead of deferring it.
+
+    The reference that the deferred writes must match: HDF5 compresses each
+    chunk as it writes the file.
+    """
+    return H5DataIO(source, chunks=chunks, allow_plugin_filters=True, **COMPRESSION)
 
 
 @pytest.fixture(scope="module")
 def large_dataset_files(tmp_path_factory) -> dict[str, Path]:
-    """The large datasets written through the filter and written uncompressed."""
+    """The large datasets written deferred, through the filter and uncompressed."""
     directory = tmp_path_factory.mktemp("large_datasets")
     files = {
-        "through_filter": directory / "through_filter.nwb",
-        "uncompressed": directory / "uncompressed.nwb",
+        name: directory / f"{name}.nwb"
+        for name in ("deferred", "through_filter", "uncompressed")
     }
-    _write_large_datasets(files["through_filter"], compress=True)
+    _write_large_datasets(files["deferred"], compress=True)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(convert_ephys, "_deferred_data_io", _through_the_filter)
+        _write_large_datasets(files["through_filter"], compress=True)
     _write_large_datasets(files["uncompressed"], compress=False)
     return files
 
 
 def test_compression_is_lossless(large_dataset_files):
     """Every compressed dataset reads back equal to the uncompressed one."""
-    compressed = large_dataset_files["through_filter"]
+    compressed = large_dataset_files["deferred"]
     uncompressed = large_dataset_files["uncompressed"]
 
     with h5py.File(compressed, "r") as fc, h5py.File(uncompressed, "r") as fu:
@@ -157,19 +169,11 @@ def test_compression_is_lossless(large_dataset_files):
             np.testing.assert_array_equal(fc[name][:], fu[name][:], err_msg=name)
 
 
-def test_deferred_compressed_write_matches_the_filter_write(
-    tmp_path, large_dataset_files
-):
+def test_deferred_compressed_write_matches_the_filter_write(large_dataset_files):
     """Chunks compressed by threads give the file that the HDF5 filter gives."""
-    deferred = tmp_path / "deferred.nwb"
+    deferred = large_dataset_files["deferred"]
     through_filter = large_dataset_files["through_filter"]
-    deferred_writes = []
-    n_deferred = _write_large_datasets(
-        deferred, compress=True, deferred_writes=deferred_writes
-    )
 
-    # the data and the timestamps of the e-series, analog and sample count
-    assert n_deferred == len(LARGE_DATASETS) == 6
     with h5py.File(deferred, "r") as fd, h5py.File(through_filter, "r") as ff:
         for name in LARGE_DATASETS:
             assert fd[name].shape == ff[name].shape, name
@@ -182,6 +186,24 @@ def test_deferred_compressed_write_matches_the_filter_write(
             for attribute in set(fd[name].attrs) - {"object_id"}:
                 assert fd[name].attrs[attribute] == ff[name].attrs[attribute], name
             np.testing.assert_array_equal(fd[name][:], ff[name][:], err_msg=name)
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda: compress_1d(np.arange(10.0), compress=True),
+        lambda: chunked_data_io(
+            SimpleNamespace(maxshape=(10, 4), dtype=np.dtype("int16")),
+            chunks=(5, 4),
+            compress=True,
+        ),
+    ],
+    ids=["compress_1d", "chunked_data_io"],
+)
+def test_compressing_without_deferred_writes_raises(wrap):
+    """Compressed data is only written in deferred chunks, never by the filter."""
+    with pytest.raises(ValueError, match="pass a list as deferred_writes"):
+        wrap()
 
 
 def test_chunked_data_io_does_not_defer_what_is_not_compressed():
@@ -253,15 +275,18 @@ def test_add_raw_ephys_single_rec():
 
     map_row_ephys_data_to_row_electrodes_table = list(range(len(nwbfile.electrodes)))
 
+    deferred_writes = []
     add_raw_ephys(
         nwbfile,
         recfile,
         map_row_ephys_data_to_row_electrodes_table,
+        deferred_writes=deferred_writes,
     )
 
     filename = "test_add_raw_ephys_single_rec.nwb"
     with pynwb.NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
+        fill_deferred_writes(deferred_writes)
 
     with pynwb.NWBHDF5IO(filename, "r", load_namespaces=True) as io:
         read_nwbfile = io.read()
@@ -332,15 +357,18 @@ def test_add_raw_ephys_single_rec_probe_configuration():
 
     map_row_ephys_data_to_row_electrodes_table = list(range(len(nwbfile.electrodes)))
 
+    deferred_writes = []
     add_raw_ephys(
         nwbfile,
         recfile,
         map_row_ephys_data_to_row_electrodes_table,
+        deferred_writes=deferred_writes,
     )
 
     filename = "test_add_raw_ephys_single_rec.nwb"
     with pynwb.NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
+        fill_deferred_writes(deferred_writes)
 
     with pynwb.NWBHDF5IO(filename, "r", load_namespaces=True) as io:
         read_nwbfile = io.read()
@@ -412,15 +440,18 @@ def test_add_raw_ephys_two_epoch():
 
     map_row_ephys_data_to_row_electrodes_table = list(range(len(nwbfile.electrodes)))
 
+    deferred_writes = []
     add_raw_ephys(
         nwbfile,
         recfile,
         map_row_ephys_data_to_row_electrodes_table,
+        deferred_writes=deferred_writes,
     )
 
     filename = "test_add_raw_ephys_single_rec.nwb"
     with pynwb.NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
+        fill_deferred_writes(deferred_writes)
 
     with pynwb.NWBHDF5IO(filename, "r", load_namespaces=True) as io:
         read_nwbfile = io.read()

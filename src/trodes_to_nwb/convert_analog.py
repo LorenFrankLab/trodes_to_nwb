@@ -59,11 +59,18 @@ def add_analog_data(
         Whether to compress the data and timestamps with
         ``convert_ephys.COMPRESSION``, by default True.
     deferred_writes : list, optional
-        If given and ``compress``, the data and the timestamps are not written
-        with the rest of the file; an ``(H5DataIO, source)`` pair for each is
-        appended. See ``convert_ephys.chunked_data_io``. By default None.
+        Required if ``compress``: the data and the timestamps are created
+        empty and an ``(H5DataIO, source)`` pair for each is appended, to be
+        filled after the file is written with
+        ``parallel_compression.fill_deferred_writes``. See
+        ``convert_ephys.chunked_data_io``. By default None.
     **kwargs
         Additional keyword arguments.
+
+    Raises
+    ------
+    ValueError
+        If ``compress`` and ``deferred_writes`` is None.
     """
     # TODO: ADD HEADSTAGE DATA
 
