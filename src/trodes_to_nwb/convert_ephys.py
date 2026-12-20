@@ -35,7 +35,8 @@ DEFAULT_CHUNK_TIME_DIM = 16384
 DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
 # rows each thread reads and scales at a time
 READ_BLOCK_TIME_DIM = 4 * DEFAULT_CHUNK_TIME_DIM
-# measured on a 64-core machine: 16 and 32 threads were no faster than 8
+# measured on a 64-core machine, 128 channels read from the page cache: 16 and
+# 32 threads were no faster than 8
 MAX_READ_THREADS = 8
 
 
@@ -371,9 +372,9 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
     ) -> np.ndarray:
         """Read rows of one file, scaled and truncated to int16.
 
-        The rows are read and scaled a block at a time, by several threads when
-        there is more than one block. The values equal
-        ``(raw * conversion).astype("int16")`` for the whole range.
+        The rows are read and scaled a block at a time, by up to
+        `self.n_read_threads` threads when there is more than one block. The
+        values equal ``(raw * conversion).astype("int16")`` for the whole range.
 
         Parameters
         ----------
@@ -389,9 +390,10 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
 
         Returns
         -------
-        np.ndarray, shape (n_time, n_channels)
-            The scaled data as int16. The analog stream has its multiplexed
-            channels after the requested ones.
+        np.ndarray, shape (n_rows, len(channel_ids) + n_multiplexed_channel)
+            The scaled data as int16, with n_rows = min(i_stop, rows in the
+            file) - i_start. With `is_analog`, the multiplexed channels follow
+            the requested ones and are scaled too.
         """
         neo_io = self.neo_io[io_stream]
         i_stop = min(i_stop, self.n_time[io_stream])
