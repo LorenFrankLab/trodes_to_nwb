@@ -927,6 +927,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
             - An array of the state after each change (0 or 1), shape
               (n_changes + 1,). The first is the state in the first packet.
         """
+        if not channel_ids:
+            return []
         # for now, allow only reading the entire dataset
         i_start = 0
         i_stop = None

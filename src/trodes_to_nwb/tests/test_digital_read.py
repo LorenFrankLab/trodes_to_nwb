@@ -234,3 +234,11 @@ def test_synthetic_packets_with_inserted_packets(monkeypatch, block_packets):
         np.testing.assert_array_equal(times, expected_packets.astype(np.float64))
     assert counting.rows_read == filled.shape[0]
     assert counting.bytes_read == filled.shape[0] * SYNTHETIC_BYTES_PER_PACKET
+
+
+def test_no_channels_read_nothing():
+    counting = CountingPackets(synthetic_packets())
+    io = synthetic_io(counting)
+
+    assert io.get_digitalsignals("digital", []) == []
+    assert counting.rows_read == 0

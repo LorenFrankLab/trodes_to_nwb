@@ -138,3 +138,16 @@ def test_add_dios_description_and_unit():
     # "no comments" when the field is absent (the common case in real metadata)
     assert events["Light_1"].comments == "Indicator for reward delivery"
     assert events["Light_2"].comments == "no comments"
+
+
+def test_add_dios_without_behavioral_events():
+    # the schema allows a session with no DIO events
+    metadata_path = data_path / "20230622_sample_metadata.yml"
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata["behavioral_events"] = []
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+
+    add_dios(nwbfile, [data_path / "20230622_sample_01_a1.rec"], metadata)
+
+    events = nwbfile.processing["behavior"]["behavioral_events"]
+    assert len(events.time_series) == 0
