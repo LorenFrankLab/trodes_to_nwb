@@ -12,6 +12,7 @@ from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
+import logging
 import os
 import threading
 
@@ -288,3 +289,23 @@ def write_compressed_chunks(
                 for selection, frame in zip(selections, frames, strict=True):
                     offset = tuple(dimension.start for dimension in selection)
                     dataset.id.write_direct_chunk(offset, frame)
+
+
+def fill_deferred_writes(
+    deferred_writes: list, logger: logging.Logger | None = None
+) -> None:
+    """Fills the datasets that were created empty with their data.
+
+    Parameters
+    ----------
+    deferred_writes : list
+        ``(H5DataIO, source)`` pairs, as ``convert_ephys.chunked_data_io`` and
+        ``convert_ephys.compress_1d`` collect them. The file holding the
+        datasets must be written and still open.
+    logger : logging.Logger, optional
+        Logs the name of each dataset before it is filled.
+    """
+    for data_io, data in deferred_writes:
+        if logger is not None:
+            logger.info(f"FILLING {data_io.dataset.name}")
+        write_compressed_chunks(data_io.dataset, data)

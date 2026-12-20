@@ -17,7 +17,10 @@ from trodes_to_nwb.convert_ephys import (
     compress_1d,
 )
 from trodes_to_nwb.convert_intervals import add_sample_count
-from trodes_to_nwb.parallel_compression import write_compressed_chunks
+from trodes_to_nwb.parallel_compression import (
+    fill_deferred_writes,
+    write_compressed_chunks,
+)
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import LARGE_DATASETS, data_path, hdf5_filters
 
@@ -113,8 +116,7 @@ def _write_large_datasets(filename, compress, deferred_writes=None):
     )
     with pynwb.NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
-        for data_io, data in deferred_writes or []:
-            write_compressed_chunks(data_io.dataset, data)
+        fill_deferred_writes(deferred_writes or [])
 
 
 @pytest.fixture(scope="module")

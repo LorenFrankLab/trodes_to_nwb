@@ -39,7 +39,7 @@ from trodes_to_nwb.convert_yaml import (
     load_metadata,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.parallel_compression import write_compressed_chunks
+from trodes_to_nwb.parallel_compression import fill_deferred_writes
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 NANOSECONDS_PER_SECOND = 1e9
@@ -452,9 +452,7 @@ def _create_nwb(
     try:
         with io:
             io.write(nwb_file)
-            for data_io, data in deferred_writes:
-                logger.info(f"FILLING {data_io.dataset.name}")
-                write_compressed_chunks(data_io.dataset, data)
+            fill_deferred_writes(deferred_writes, logger)
     except BaseException:
         # the datasets filled after the write exist at full size from the
         # start, so a file left behind here would open as a complete NWB file

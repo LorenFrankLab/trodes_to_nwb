@@ -11,7 +11,7 @@ from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
 
-from trodes_to_nwb import convert
+from trodes_to_nwb import parallel_compression
 from trodes_to_nwb.convert import (
     check_file_timing,
     create_nwbs,
@@ -146,7 +146,7 @@ def test_failed_write_leaves_no_output_file(tmp_path, mocker, caplog, error):
     the datasets were not filled. The log names the dataset that failed and
     holds the traceback.
     """
-    write_compressed_chunks = convert.write_compressed_chunks
+    write_compressed_chunks = parallel_compression.write_compressed_chunks
     filled = []
 
     def failing_write_compressed_chunks(dataset, data):
@@ -156,7 +156,7 @@ def test_failed_write_leaves_no_output_file(tmp_path, mocker, caplog, error):
         filled.append(dataset.name)
 
     mocker.patch(
-        "trodes_to_nwb.convert.write_compressed_chunks",
+        "trodes_to_nwb.parallel_compression.write_compressed_chunks",
         failing_write_compressed_chunks,
     )
 
