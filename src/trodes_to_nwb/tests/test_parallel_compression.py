@@ -426,6 +426,8 @@ def test_chunks_are_compressed_by_the_requested_threads(tmp_path, monkeypatch):
     monkeypatch.setattr(parallel_compression, "_compress_chunk", waiting_compress_chunk)
     # three chunks across, so each buffer gives every thread a chunk
     data = random_walk((4 * 256, 12))
+    # off before the write, so that only the write can have turned it on
+    gil_was_released = blosc2.set_releasegil(False)
 
     write_directly(tmp_path / "direct.h5", data, (256, 4), n_threads=n_threads)
 
@@ -433,6 +435,7 @@ def test_chunks_are_compressed_by_the_requested_threads(tmp_path, monkeypatch):
     assert threading.main_thread() not in threads
     # without this the threads would compress one at a time
     assert gil_released == [True] * 12
+    assert blosc2.set_releasegil(gil_was_released) is False
     with h5py.File(tmp_path / "direct.h5", "r") as file:
         np.testing.assert_array_equal(file["d"][:], data)
 
