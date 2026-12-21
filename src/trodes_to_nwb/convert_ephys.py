@@ -360,7 +360,9 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 )
                 requested_multiplex = requested_multiplex[multiplex_slice]
                 return_indices = np.append(return_indices, requested_multiplex)
-            data = data[:, return_indices]
+            # a write asks for every column in order: no copy is needed then
+            if not np.array_equal(return_indices, np.arange(data.shape[1])):
+                data = data[:, return_indices]
 
         return data
 

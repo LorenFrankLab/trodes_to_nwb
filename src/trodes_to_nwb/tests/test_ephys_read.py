@@ -454,6 +454,19 @@ def test_analog_iterator_reads_the_first_block_before_the_threads_start(
     assert len(events) == 2 * 17
 
 
+def test_analog_iterator_returns_all_channels_without_copying_them(raw_io, monkeypatch):
+    iterator = analog_iterator(raw_io, 1, rec_files=REC_FILES[:1])
+    n_channels = iterator.maxshape[1]
+    read = np.arange(100 * n_channels, dtype="int16").reshape(100, n_channels)
+    monkeypatch.setattr(iterator, "_read_scaled", lambda *args, **kwargs: read)
+
+    assert iterator._get_data((slice(0, 100), slice(0, n_channels))) is read
+    # some of the multiplexed channels: still the requested columns
+    np.testing.assert_array_equal(
+        iterator._get_data((slice(0, 100), slice(0, n_channels - 3))), read[:, :-3]
+    )
+
+
 # blocks of 1000 rows, so that each buffer, analog included, is several blocks
 @pytest.mark.usefixtures("small_read_blocks")
 @pytest.mark.parametrize(
