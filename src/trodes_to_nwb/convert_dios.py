@@ -137,7 +137,7 @@ def add_dios(
     # read as a whole computes: an iterator reads a long file in parts and
     # starts every part again at the file's creation time.
     file_timestamps = [None] * len(neo_io)
-    if timestamps is not None and all(io.sysClock_byte for io in neo_io):
+    if timestamps is not None:
         file_stops = np.cumsum([io._raw_memmap.shape[0] for io in neo_io])
         if len(timestamps) != file_stops[-1]:
             raise ValueError(
@@ -145,7 +145,8 @@ def add_dios(
                 f"{len(timestamps)} timestamps were given for them: "
                 f"{[str(file) for file in recfile]}"
             )
-        file_timestamps = np.split(timestamps, file_stops[:-1])
+        if all(io.sysClock_byte for io in neo_io):
+            file_timestamps = np.split(timestamps, file_stops[:-1])
 
     channel_ids = [prefix + channel_name for channel_name in channel_name_map]
 

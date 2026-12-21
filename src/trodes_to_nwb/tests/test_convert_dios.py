@@ -291,13 +291,21 @@ def test_add_dios_gives_each_file_its_part_of_the_timestamps():
         assert positions[in_second_file][0] == counts[0]
 
 
-def test_add_dios_refuses_timestamps_of_the_wrong_length():
+@pytest.mark.parametrize("has_system_clock", [True, False])
+@pytest.mark.parametrize("length_change", [-1, 1])
+def test_add_dios_refuses_timestamps_of_the_wrong_length(
+    monkeypatch, has_system_clock, length_change
+):
+    """Also without the system clock column, where the given times are not used."""
+    if not has_system_clock:
+        remove_system_clock(monkeypatch)
     counts = packet_counts(SAMPLE_REC_FILES)
+    n_given = sum(counts) + length_change
 
     with pytest.raises(
-        ValueError, match=rf"{sum(counts)} packets, but {sum(counts) - 1} timestamps"
+        ValueError, match=rf"{sum(counts)} packets, but {n_given} timestamps"
     ):
-        dio_series(SAMPLE_REC_FILES, timestamps=np.zeros(sum(counts) - 1))
+        dio_series(SAMPLE_REC_FILES, timestamps=np.zeros(n_given))
 
 
 def test_add_dios_ignores_timestamps_without_a_system_clock(monkeypatch):
