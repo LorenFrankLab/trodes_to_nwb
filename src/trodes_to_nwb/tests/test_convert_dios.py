@@ -325,8 +325,10 @@ def test_add_dios_refuses_timestamps_of_the_wrong_length(
 def test_add_dios_ignores_timestamps_without_a_system_clock(monkeypatch):
     """Without the system clock column, each file's own times are used.
 
-    The session's times are then not the ones the DIO read computes: a long
-    file read in parts starts every part again at the file's creation time.
+    The session's times are then not the ones the DIO read computes: the
+    session's iterator times each part of a file longer than
+    MAXIMUM_ITERATOR_SIZE from the file's creation time (the defect #200
+    fixes).
     """
     remove_system_clock(monkeypatch)
     expected = dio_series(SAMPLE_REC_FILES)

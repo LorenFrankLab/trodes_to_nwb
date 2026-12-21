@@ -12,7 +12,7 @@ from pynwb.behavior import BehavioralEvents
 from .convert_rec_header import read_header
 from .spike_gadgets_raw_io import SpikeGadgetsRawIO
 
-# .rec files read at the same time
+# most .rec files add_dios reads at the same time, one per thread
 MAX_READ_THREADS = 8
 
 
@@ -83,6 +83,7 @@ def add_dios(
     """Adds DIO event information and data to nwb file.
 
     The rec files are read at the same time, by up to `MAX_READ_THREADS` threads.
+    When the packet times are computed here, one file computes them at a time.
 
     Parameters
     ----------
@@ -95,10 +96,17 @@ def add_dios(
     timestamps : np.ndarray, shape (n_packets,), optional
         The time of every packet of every rec file, in the order of `recfile`,
         as `RecFileDataChunkIterator.timestamps` gives them for an iterator
-        that does not interpolate dropped packets. If given, and the files have
-        a system clock column, the DIO times are taken from it and no file is
-        fitted to the system clock again. By default each file's packet times
-        are computed here.
+        that does not interpolate dropped packets. If given and every file has
+        a system clock column, the DIO times are taken from `timestamps` and no
+        file is fitted to the system clock again. Otherwise `timestamps` is
+        only checked for its length, and each file's packet times are computed
+        from that file.
+
+    Raises
+    ------
+    ValueError
+        If `timestamps` is given and its length is not the total number of
+        packets of the files in `recfile`.
     """
 
     # TODO remove redundancy with convert_ephys.py
@@ -133,9 +141,6 @@ def add_dios(
             prefix = "ECU_"
             break
 
-    # Without the system clock column the given times are not the ones a file
-    # read as a whole computes: an iterator reads a long file in parts and
-    # starts every part again at the file's creation time.
     file_timestamps = [None] * len(neo_io)
     if timestamps is not None:
         file_stops = np.cumsum([io._raw_memmap.shape[0] for io in neo_io])
@@ -145,6 +150,11 @@ def add_dios(
                 f"{len(timestamps)} timestamps were given for them: "
                 f"{[str(file) for file in recfile]}"
             )
+        # Without the system clock column, RecFileDataChunkIterator times each
+        # part of a file longer than MAXIMUM_ITERATOR_SIZE from the file's
+        # creation time (the defect #200 fixes), so its times differ from a
+        # whole-file read. Use the given times only when every file has the
+        # column.
         if all(io.sysClock_byte for io in neo_io):
             file_timestamps = np.split(timestamps, file_stops[:-1])
 

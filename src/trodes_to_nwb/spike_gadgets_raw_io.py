@@ -31,7 +31,8 @@ EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
 # packets read at a time when looking for digital state changes
 DIGITAL_BLOCK_PACKETS = 2**20
 # Held while a DIO read computes the time of every packet of its file, so that
-# threads reading several files hold one such array at a time, not one each.
+# threads reading several files need no more memory for those times than
+# reading the files one after another, instead of one array per thread.
 _OWN_PACKET_TIMES_LOCK = threading.Lock()
 
 
@@ -928,7 +929,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
             The IDs of the channels within the stream.
         timestamps : np.ndarray, shape (n_packets,), optional
             The time of every packet of the file. By default the times are
-            computed from the file, which reads it once more.
+            computed from the file, which reads its clock columns once more and
+            holds an array of 8 bytes per packet.
 
         Returns
         -------
@@ -1392,7 +1394,8 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
             The IDs of the channels within the stream.
         timestamps : np.ndarray, shape (n_packets,), optional
             The time of every packet of this part. By default the times are
-            computed from the file.
+            computed for this part; without a system clock column, the part's
+            first packet is put at the file's creation time.
 
         Returns
         -------
