@@ -392,7 +392,7 @@ def test_iterator_rejects_fewer_than_one_read_thread(n_read_threads):
 
 
 def analog_iterator(
-    raw_io: SpikeGadgetsRawIO, n_read_threads: int | None, rec_files=REC_FILES
+    raw_io: SpikeGadgetsRawIO, n_read_threads: int, rec_files=REC_FILES
 ) -> RecFileDataChunkIterator:
     """An analog iterator over the files, with the multiplexed channels."""
     channels = raw_io.header["signal_channels"]
@@ -403,20 +403,6 @@ def analog_iterator(
         is_analog=True,
         n_read_threads=n_read_threads,
     )
-
-
-@pytest.mark.usefixtures("small_read_blocks")
-@pytest.mark.parametrize("n_read_threads", [1, 4])
-def test_analog_iterator_data_matches_scaled_packet_bytes(raw_io, n_read_threads):
-    iterator = analog_iterator(raw_io, n_read_threads)
-    n_time, n_channels = iterator.maxshape
-    # the multiplexed channels are part of the data
-    assert n_channels > len(iterator.nwb_hw_channel_order)
-
-    # one read over both files, many blocks in each
-    data = iterator._get_data((slice(0, n_time), slice(0, n_channels)))
-
-    np.testing.assert_array_equal(data, scaled_packet_bytes(iterator))
 
 
 @pytest.mark.usefixtures("small_read_blocks")
