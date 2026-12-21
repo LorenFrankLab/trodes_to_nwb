@@ -2,6 +2,7 @@
 from Trodes .rec files into NWB TimeSeries within a BehavioralEvents container.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 
 import numpy as np
@@ -10,6 +11,9 @@ from pynwb.behavior import BehavioralEvents
 
 from .convert_rec_header import read_header
 from .spike_gadgets_raw_io import SpikeGadgetsRawIO
+
+# .rec files read at the same time
+MAX_READ_THREADS = 8
 
 
 def _get_digital_channel_input_map(recfile: str) -> dict[str, str | None]:
@@ -77,6 +81,8 @@ def add_dios(
     timestamps: np.ndarray | None = None,
 ) -> None:
     """Adds DIO event information and data to nwb file.
+
+    The rec files are read at the same time, by up to `MAX_READ_THREADS` threads.
 
     Parameters
     ----------
@@ -154,7 +160,9 @@ def add_dios(
     all_timestamps = [[] for _ in channel_name_map]
     all_state_changes = [[] for _ in channel_name_map]
     # Get timestamps and state changes for each channel from every io object
-    for digital_signals in map(read_file, range(len(neo_io))):
+    with ThreadPoolExecutor(min(len(neo_io), MAX_READ_THREADS)) as pool:
+        files_digital_signals = list(pool.map(read_file, range(len(neo_io))))
+    for digital_signals in files_digital_signals:
         for i, (change_times, state_changes) in enumerate(digital_signals):
             all_timestamps[i].append(change_times)
             all_state_changes[i].append(state_changes)

@@ -1,4 +1,5 @@
 import os
+import threading
 
 import numpy as np
 import pynwb
@@ -308,3 +309,21 @@ def test_add_dios_ignores_timestamps_without_a_system_clock(monkeypatch):
 
     assert_same_series(actual, expected)
 
+
+def test_add_dios_reads_the_files_at_the_same_time(monkeypatch):
+    expected = dio_series(SAMPLE_REC_FILES)
+    # passes only when both files are being read at once
+    both_reading = threading.Barrier(len(SAMPLE_REC_FILES), timeout=5)
+    get_digitalsignals = SpikeGadgetsRawIO.get_digitalsignals
+
+    def waiting_get_digitalsignals(self, *args, **kwargs):
+        both_reading.wait()
+        return get_digitalsignals(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        SpikeGadgetsRawIO, "get_digitalsignals", waiting_get_digitalsignals
+    )
+
+    actual = dio_series(SAMPLE_REC_FILES)
+
+    assert_same_series(actual, expected)
