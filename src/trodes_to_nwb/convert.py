@@ -385,7 +385,7 @@ def _create_nwb(
             metadata,
         )
     logger.info("ADDING DIO DATA")
-    add_dios(nwb_file, rec_filepaths, metadata)
+    add_dios(nwb_file, rec_filepaths, metadata, timestamps=rec_dci_timestamps)
     logger.info("ADDING ANALOG DATA")
     add_analog_data(
         nwb_file,
