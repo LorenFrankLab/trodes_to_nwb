@@ -105,6 +105,8 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         elif n_read_threads < 1:
             raise ValueError(f"n_read_threads must be at least 1, got {n_read_threads}")
         self.n_read_threads = n_read_threads
+        # indexes into self.neo_io of the files read from at least once
+        self._files_read = set()
         self.neo_io = [
             SpikeGadgetsRawIO(
                 filename=file, interpolate_dropped_packets=interpolate_dropped_packets
@@ -374,7 +376,8 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
 
         The rows are read and scaled a block at a time, by up to
         `self.n_read_threads` threads when there is more than one block (with
-        `is_analog`, the first block is read first, alone). The values equal
+        `is_analog`, on the first read of a file, the first block is read first,
+        alone). The values equal
         ``(raw * conversion).astype("int16")`` for the whole range.
 
         Parameters
@@ -429,7 +432,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             for block_start in block_starts:
                 read_block(block_start)
         else:
-            if self.is_analog:
+            if self.is_analog and io_stream not in self._files_read:
                 # The first read from a reader goes through the whole file for
                 # its multiplexed channels and keeps the result. Read one block
                 # before starting the threads, so that they do not each do that.
@@ -438,6 +441,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             with ThreadPoolExecutor(self.n_read_threads) as pool:
                 # list() raises here if a block failed
                 list(pool.map(read_block, block_starts))
+        self._files_read.add(io_stream)
         return scaled
 
     def _get_maxshape(self) -> tuple[int, int]:
