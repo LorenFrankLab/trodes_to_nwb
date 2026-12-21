@@ -4,8 +4,9 @@ import shutil
 import h5py
 import numpy as np
 import pynwb
+import pytest
 
-from trodes_to_nwb import convert_rec_header, convert_yaml
+from trodes_to_nwb import convert_analog, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_analog import (
     add_analog_data,
     get_analog_channel_names,
@@ -170,3 +171,22 @@ def test_selection_of_multiplexed_data():
             )
         )
         assert data.shape[1] == expected
+
+
+def test_add_analog_data_passes_n_read_threads_to_its_iterator(monkeypatch):
+    real_iterator_class = convert_analog.RecFileDataChunkIterator
+
+    class StopAfterIterator(Exception):
+        pass
+
+    def build_then_stop(*args, **kwargs):
+        raise StopAfterIterator(real_iterator_class(*args, **kwargs).n_read_threads)
+
+    monkeypatch.setattr(convert_analog, "RecFileDataChunkIterator", build_then_stop)
+
+    with pytest.raises(StopAfterIterator) as stopped:
+        convert_analog.add_analog_data(
+            None, [data_path / "20230622_sample_01_a1.rec"], n_read_threads=3
+        )
+
+    assert stopped.value.args == (3,)
