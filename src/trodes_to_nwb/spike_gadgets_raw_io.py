@@ -1009,7 +1009,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
         return self.get_digitalsignals(stream_id, [channel_id])[0]
 
     def get_digitalsignals(
-        self, stream_id: str, channel_ids: list[str]
+        self,
+        stream_id: str,
+        channel_ids: list[str],
+        timestamps: np.ndarray | None = None,
     ) -> list[tuple[np.ndarray, np.ndarray]]:
         """
         Retrieves the digital signal changes for several channels of a stream.
@@ -1022,6 +1025,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
             The ID of the stream to retrieve the signals from.
         channel_ids : list of str
             The IDs of the channels within the stream.
+        timestamps : np.ndarray, shape (n_packets,), optional
+            The time of every packet of the file. By default the times are
+            computed from the file, which reads it once more.
 
         Returns
         -------
@@ -1034,6 +1040,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """
         if not channel_ids:
             return []
+        n_packets = self._raw_memmap.shape[0]
+        if timestamps is not None and len(timestamps) != n_packets:
+            raise ValueError(
+                f"{self.filename} has {n_packets} packets, but {len(timestamps)} "
+                "timestamps were given for them"
+            )
         stream_channel_ids = self._mask_channels_ids[stream_id]
         byte_columns = []
         bits = []
@@ -1067,7 +1079,6 @@ class SpikeGadgetsRawIO(BaseRawIO):
         previous_bytes = None
         change_packets = [[] for _ in channel_ids]
         change_states = [[] for _ in channel_ids]
-        n_packets = self._raw_memmap.shape[0]
         for block_start in range(0, n_packets, DIGITAL_BLOCK_PACKETS):
             block_bytes = self._raw_memmap[
                 block_start : min(block_start + DIGITAL_BLOCK_PACKETS, n_packets),
@@ -1094,10 +1105,11 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 change_states[j].append((block_bytes[rows, column_index] >> bit) & 1)
 
         # the time of every packet; each channel takes the times of its changes
-        if self.sysClock_byte:
-            timestamps = self.get_regressed_systime(0, None)
-        else:
-            timestamps = self.get_systime_from_trodes_timestamps(0, None)
+        if timestamps is None:
+            if self.sysClock_byte:
+                timestamps = self.get_regressed_systime(0, None)
+            else:
+                timestamps = self.get_systime_from_trodes_timestamps(0, None)
         return [
             (
                 timestamps[np.concatenate(packets)],
@@ -1390,7 +1402,10 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         ]
 
     def get_digitalsignals(
-        self, stream_id: str, channel_ids: list[str]
+        self,
+        stream_id: str,
+        channel_ids: list[str],
+        timestamps: np.ndarray | None = None,
     ) -> list[tuple[np.ndarray, np.ndarray]]:
         """
         Retrieves the digital signal changes for several channels of a stream.
@@ -1406,6 +1421,9 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
             The ID of the stream to retrieve the signals from.
         channel_ids : list of str
             The IDs of the channels within the stream.
+        timestamps : np.ndarray, shape (n_packets,), optional
+            The time of every packet of this part. By default the times are
+            computed from the file.
 
         Returns
         -------
@@ -1418,6 +1436,6 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         return [
             (dio_change_times[1:], change_dir_trim[1:])
             for dio_change_times, change_dir_trim in super().get_digitalsignals(
-                stream_id, channel_ids
+                stream_id, channel_ids, timestamps
             )
         ]
