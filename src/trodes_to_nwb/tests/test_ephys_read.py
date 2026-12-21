@@ -343,10 +343,25 @@ WRONG_SHAPE = r"sample_01_a1\.rec: rows 3000:4000 were read as shape"
     ],
     ids=["read_error", "one_row_short", "one_column"],
 )
+@pytest.mark.parametrize(
+    "is_analog, read_start",
+    [
+        (False, 0),
+        # the bad block is read by the pool
+        (True, 0),
+        # the bad block is the first one, read before the pool
+        (True, 3000),
+    ],
+    ids=["eseries", "analog_in_pool", "analog_first_block"],
+)
 def test_iterator_raises_when_a_block_goes_wrong(
-    monkeypatch, change_block, error, message
+    raw_io, monkeypatch, change_block, error, message, is_analog, read_start
 ):
-    iterator = threaded_iterator(4)
+    iterator = (
+        analog_iterator(raw_io, 4, rec_files=REC_FILES[:1])
+        if is_analog
+        else threaded_iterator(4)
+    )
     read_chunk = SpikeGadgetsRawIO.get_analogsignal_chunk
 
     def changed_read_chunk(self, **kwargs):
@@ -356,7 +371,7 @@ def test_iterator_raises_when_a_block_goes_wrong(
     monkeypatch.setattr(SpikeGadgetsRawIO, "get_analogsignal_chunk", changed_read_chunk)
 
     with pytest.raises(error, match=message):
-        iterator._get_data((slice(0, 20000), slice(0, 128)))
+        iterator._get_data((slice(read_start, 20000), slice(0, iterator.maxshape[1])))
 
 
 @pytest.mark.parametrize("allowed_cpus, n_read_threads", [({0, 1}, 2), (range(64), 8)])
