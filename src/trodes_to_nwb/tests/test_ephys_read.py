@@ -416,7 +416,7 @@ def test_analog_iterator_reads_blocks_in_the_requested_threads(
     if n_read_threads == 1:
         assert read_threads == {threading.main_thread()}
     else:
-        # the first block is read here, the others by the threads
+        # the first block is read in the calling thread, the others by the pool
         other_threads = read_threads - {threading.main_thread()}
         assert 1 < len(other_threads) <= n_read_threads
 

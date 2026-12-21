@@ -52,8 +52,8 @@ def add_analog_data(
     behavior_only : bool, optional
         Whether to process only behavior data, by default False.
     n_read_threads : int, optional
-        number of threads that read and scale the data, at least 1. By default the
-        number of CPUs this process may run on, capped at 8.
+        Number of threads that read and scale the data, at least 1. By default
+        the number of CPUs this process may run on, capped at 8.
     **kwargs
         Additional keyword arguments.
     """

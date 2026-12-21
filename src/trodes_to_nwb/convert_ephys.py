@@ -373,7 +373,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
 
         The rows are read and scaled a block at a time, by up to
         `self.n_read_threads` threads when there is more than one block (with
-        `is_analog`, after the first block). The values equal
+        `is_analog`, the first block is read first, alone). The values equal
         ``(raw * conversion).astype("int16")`` for the whole range.
 
         Parameters
@@ -429,8 +429,9 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 read_block(block_start)
         else:
             if self.is_analog:
-                # The first read of a file decodes its multiplexed channels.
-                # It is done here, so that the threads do not each repeat it.
+                # The first read from a reader goes through the whole file for
+                # its multiplexed channels and keeps the result. Read one block
+                # before starting the threads, so that they do not each do that.
                 read_block(block_starts[0])
                 block_starts = block_starts[1:]
             with ThreadPoolExecutor(self.n_read_threads) as pool:
