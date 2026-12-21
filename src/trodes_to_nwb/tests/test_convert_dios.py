@@ -1,7 +1,9 @@
+import copy
+import functools
 import os
-from pathlib import Path
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pynwb
@@ -210,11 +212,18 @@ SAMPLE_REC_FILES = [
 ]
 
 
-def dio_series(recfile, **kwargs) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """Times and states of each DIO series that add_dios makes for the sample metadata."""
+@functools.cache
+def sample_metadata() -> dict:
+    """The sample metadata, loaded once: validating it against the schema is slow."""
     metadata, _ = convert_yaml.load_metadata(
         data_path / "20230622_sample_metadata.yml", []
     )
+    return metadata
+
+
+def dio_series(recfile, **kwargs) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Times and states of each DIO series add_dios makes for the sample metadata."""
+    metadata = copy.deepcopy(sample_metadata())
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     add_dios(nwbfile, recfile, metadata, **kwargs)
     events = nwbfile.processing["behavior"]["behavioral_events"]
@@ -322,29 +331,19 @@ def test_add_dios_refuses_timestamps_of_the_wrong_length(
         dio_series(SAMPLE_REC_FILES, timestamps=np.zeros(n_given))
 
 
-def test_add_dios_ignores_timestamps_without_a_system_clock(monkeypatch):
-    """Without the system clock column, each file's own times are used.
+@pytest.mark.parametrize(
+    "file_without_clock", [None, *(f.name for f in SAMPLE_REC_FILES)]
+)
+def test_add_dios_ignores_timestamps_unless_every_file_has_a_system_clock(
+    monkeypatch, file_without_clock
+):
+    """Without the system clock column in every file, each file's own times are used.
 
     The session's times are then not the ones the DIO read computes: the
     session's iterator times each part of a file longer than
     MAXIMUM_ITERATOR_SIZE from the file's creation time (the defect #200
-    fixes).
+    fixes). `file_without_clock` None removes the column from every file.
     """
-    remove_system_clock(monkeypatch)
-    expected = dio_series(SAMPLE_REC_FILES)
-
-    actual = dio_series(
-        SAMPLE_REC_FILES, timestamps=np.zeros(sum(packet_counts(SAMPLE_REC_FILES)))
-    )
-
-    assert_same_series(actual, expected)
-
-
-@pytest.mark.parametrize("file_without_clock", [f.name for f in SAMPLE_REC_FILES])
-def test_add_dios_ignores_timestamps_unless_every_file_has_a_system_clock(
-    monkeypatch, file_without_clock
-):
-    """One file without the system clock column: each file uses its own times."""
     remove_system_clock(monkeypatch, file_without_clock)
     expected = dio_series(SAMPLE_REC_FILES)
 
