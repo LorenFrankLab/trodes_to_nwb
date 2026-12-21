@@ -145,23 +145,20 @@ def add_dios(
                 f"{len(timestamps)} timestamps were given for them: "
                 f"{[str(file) for file in recfile]}"
             )
-        file_timestamps = [
-            timestamps[start:stop]
-            for start, stop in zip([0, *file_stops[:-1]], file_stops, strict=True)
-        ]
+        file_timestamps = np.split(timestamps, file_stops[:-1])
 
-    def read_file(file_index: int) -> list[tuple[np.ndarray, np.ndarray]]:
-        return neo_io[file_index].get_digitalsignals(
-            stream_name,
-            [prefix + channel_name for channel_name in channel_name_map],
-            file_timestamps[file_index],
-        )
+    channel_ids = [prefix + channel_name for channel_name in channel_name_map]
+
+    def read_file(
+        io: SpikeGadgetsRawIO, file_times: np.ndarray | None
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        return io.get_digitalsignals(stream_name, channel_ids, file_times)
 
     all_timestamps = [[] for _ in channel_name_map]
     all_state_changes = [[] for _ in channel_name_map]
     # Get timestamps and state changes for each channel from every io object
     with ThreadPoolExecutor(min(len(neo_io), MAX_READ_THREADS)) as pool:
-        files_digital_signals = list(pool.map(read_file, range(len(neo_io))))
+        files_digital_signals = list(pool.map(read_file, neo_io, file_timestamps))
     for digital_signals in files_digital_signals:
         for i, (change_times, state_changes) in enumerate(digital_signals):
             all_timestamps[i].append(change_times)

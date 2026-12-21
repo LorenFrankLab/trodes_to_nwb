@@ -244,6 +244,19 @@ def packet_counts(recfile) -> list[int]:
     return counts
 
 
+def remove_system_clock(monkeypatch) -> None:
+    """Read every rec file as if it had no system clock column."""
+    parse_header = SpikeGadgetsRawIO._parse_header
+
+    def parse_header_without_system_clock(self):
+        parse_header(self)
+        self.sysClock_byte = False
+
+    monkeypatch.setattr(
+        SpikeGadgetsRawIO, "_parse_header", parse_header_without_system_clock
+    )
+
+
 def test_add_dios_with_session_timestamps_equals_its_own_times(monkeypatch):
     """The times the conversion already has give the same DIO times, with no new fit."""
     expected = dio_series(SAMPLE_REC_FILES)
@@ -293,15 +306,7 @@ def test_add_dios_ignores_timestamps_without_a_system_clock(monkeypatch):
     The session's times are then not the ones the DIO read computes: a long
     file read in parts starts every part again at the file's creation time.
     """
-    parse_header = SpikeGadgetsRawIO._parse_header
-
-    def parse_header_without_system_clock(self):
-        parse_header(self)
-        self.sysClock_byte = False
-
-    monkeypatch.setattr(
-        SpikeGadgetsRawIO, "_parse_header", parse_header_without_system_clock
-    )
+    remove_system_clock(monkeypatch)
     expected = dio_series(SAMPLE_REC_FILES)
 
     actual = dio_series(
@@ -343,15 +348,7 @@ def test_add_dios_computes_one_files_own_times_at_a_time(
     file would hold one each.
     """
     if not has_system_clock:
-        parse_header = SpikeGadgetsRawIO._parse_header
-
-        def parse_header_without_system_clock(self):
-            parse_header(self)
-            self.sysClock_byte = False
-
-        monkeypatch.setattr(
-            SpikeGadgetsRawIO, "_parse_header", parse_header_without_system_clock
-        )
+        remove_system_clock(monkeypatch)
     expected = dio_series(SAMPLE_REC_FILES)
     compute_times = getattr(SpikeGadgetsRawIO, times_method)
     computing = []
