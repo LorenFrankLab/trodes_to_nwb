@@ -2,6 +2,7 @@
 
 import re
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -376,20 +377,94 @@ def test_iterator_rejects_fewer_than_one_read_thread(n_read_threads):
         threaded_iterator(n_read_threads)
 
 
-@pytest.mark.usefixtures("small_read_blocks")
-def test_analog_iterator_reads_with_one_thread(raw_io, read_threads):
+def analog_iterator(
+    raw_io: SpikeGadgetsRawIO, n_read_threads: int | None, rec_files=REC_FILES
+) -> RecFileDataChunkIterator:
+    """An analog iterator over the files, with the multiplexed channels."""
     channels = raw_io.header["signal_channels"]
-    iterator = RecFileDataChunkIterator(
-        [str(REC_FILES[0])],
+    return RecFileDataChunkIterator(
+        [str(path) for path in rec_files],
         nwb_hw_channel_order=channels["id"][channels["stream_id"] == "ECU_analog"],
         stream_id="ECU_analog",
         is_analog=True,
-        n_read_threads=8,
+        n_read_threads=n_read_threads,
     )
 
-    iterator._get_data((slice(0, 5000), slice(0, iterator.maxshape[1])))
 
-    assert read_threads == {threading.main_thread()}
+@pytest.mark.usefixtures("small_read_blocks")
+@pytest.mark.parametrize("n_read_threads", [1, 4])
+def test_analog_iterator_data_matches_scaled_packet_bytes(raw_io, n_read_threads):
+    iterator = analog_iterator(raw_io, n_read_threads)
+    n_time, n_channels = iterator.maxshape
+    # the multiplexed channels are part of the data
+    assert n_channels > len(iterator.nwb_hw_channel_order)
+
+    # one read over both files, many blocks in each
+    data = iterator._get_data((slice(0, n_time), slice(0, n_channels)))
+
+    np.testing.assert_array_equal(data, scaled_packet_bytes(iterator))
+
+
+@pytest.mark.usefixtures("small_read_blocks")
+@pytest.mark.parametrize("n_read_threads", [1, 4])
+def test_analog_iterator_reads_blocks_in_the_requested_threads(
+    raw_io, read_threads, n_read_threads
+):
+    iterator = analog_iterator(raw_io, n_read_threads, rec_files=REC_FILES[:1])
+
+    iterator._get_data((slice(0, 20000), slice(0, iterator.maxshape[1])))
+
+    if n_read_threads == 1:
+        assert read_threads == {threading.main_thread()}
+    else:
+        # the first block is read here, the others by the threads
+        other_threads = read_threads - {threading.main_thread()}
+        assert 1 < len(other_threads) <= n_read_threads
+
+
+@pytest.mark.usefixtures("small_read_blocks")
+def test_analog_iterator_reads_the_first_block_before_the_threads_start(
+    raw_io, monkeypatch
+):
+    """The first block of a read is finished before any thread reads another.
+
+    The first read of a file decodes its multiplexed channels, which threads
+    starting together would each do again.
+    """
+    events = []
+    read_chunk = SpikeGadgetsRawIO.get_analogsignal_chunk
+
+    def recording_read_chunk(self, **kwargs):
+        events.append(("start", kwargs["i_start"]))
+        if kwargs["i_start"] == 3000:
+            # long enough for another thread to start, if one were running
+            time.sleep(0.2)
+        block = read_chunk(self, **kwargs)
+        events.append(("end", kwargs["i_start"]))
+        return block
+
+    monkeypatch.setattr(
+        SpikeGadgetsRawIO, "get_analogsignal_chunk", recording_read_chunk
+    )
+    iterator = analog_iterator(raw_io, 4, rec_files=REC_FILES[:1])
+
+    iterator._get_data((slice(3000, 20000), slice(0, iterator.maxshape[1])))
+
+    assert events[:2] == [("start", 3000), ("end", 3000)]
+    assert len(events) == 2 * 17
+
+
+def test_analog_iterator_returns_all_channels_without_copying_them(raw_io, monkeypatch):
+    iterator = analog_iterator(raw_io, 1, rec_files=REC_FILES[:1])
+    n_channels = iterator.maxshape[1]
+    read = np.arange(100 * n_channels, dtype="int16").reshape(100, n_channels)
+    monkeypatch.setattr(iterator, "_read_scaled", lambda *args, **kwargs: read)
+
+    assert iterator._get_data((slice(0, 100), slice(0, n_channels))) is read
+    # some of the multiplexed channels: still the requested columns
+    np.testing.assert_array_equal(
+        iterator._get_data((slice(0, 100), slice(0, n_channels - 3))), read[:, :-3]
+    )
 
 
 # blocks of 1000 rows, so that each buffer, analog included, is several blocks

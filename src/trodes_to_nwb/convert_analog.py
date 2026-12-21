@@ -41,6 +41,7 @@ def add_analog_data(
     behavior_only: bool = False,
     compress: bool = True,
     deferred_writes: list | None = None,
+    n_read_threads: int | None = None,
     **kwargs,
 ) -> None:
     """Adds analog streams to the nwb file.
@@ -62,6 +63,9 @@ def add_analog_data(
         If given and ``compress``, the data and the timestamps are not written
         with the rest of the file; an ``(H5DataIO, source)`` pair for each is
         appended. See ``convert_ephys.chunked_data_io``. By default None.
+    n_read_threads : int, optional
+        number of threads that read and scale the data, at least 1. By default the
+        number of CPUs this process may run on, capped at 8.
     **kwargs
         Additional keyword arguments.
     """
@@ -79,6 +83,7 @@ def add_analog_data(
         is_analog=True,
         timestamps=timestamps,
         behavior_only=behavior_only,
+        n_read_threads=n_read_threads,
     )
 
     # add headstage channel IDs to the list of analog channel IDs
