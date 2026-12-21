@@ -9,6 +9,7 @@ Intended as a temporary solution until official support is available in Neo.
 # see https://github.com/NeuralEnsemble/python-neo/pull/1303
 
 import functools
+import threading
 from xml.etree import ElementTree
 
 import numpy as np
@@ -29,6 +30,9 @@ EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
 # packets read at a time when looking for digital state changes
 DIGITAL_BLOCK_PACKETS = 2**20
+# Held while a DIO read computes the time of every packet of its file, so that
+# threads reading several files hold one such array at a time, not one each.
+_OWN_PACKET_TIMES_LOCK = threading.Lock()
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -1002,18 +1006,21 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 change_states[j].append((block_bytes[rows, column_index] >> bit) & 1)
 
         # the time of every packet; each channel takes the times of its changes
-        if timestamps is None:
+        def changes_at(packet_times: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+            return [
+                (
+                    packet_times[np.concatenate(packets)],
+                    np.concatenate(states).astype(np.uint8),
+                )
+                for packets, states in zip(change_packets, change_states)
+            ]
+
+        if timestamps is not None:
+            return changes_at(timestamps)
+        with _OWN_PACKET_TIMES_LOCK:
             if self.sysClock_byte:
-                timestamps = self.get_regressed_systime(0, None)
-            else:
-                timestamps = self.get_systime_from_trodes_timestamps(0, None)
-        return [
-            (
-                timestamps[np.concatenate(packets)],
-                np.concatenate(states).astype(np.uint8),
-            )
-            for packets, states in zip(change_packets, change_states)
-        ]
+                return changes_at(self.get_regressed_systime(0, None))
+            return changes_at(self.get_systime_from_trodes_timestamps(0, None))
 
     @functools.lru_cache(maxsize=1)
     def get_regressed_systime(

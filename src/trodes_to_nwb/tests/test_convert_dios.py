@@ -1,5 +1,6 @@
 import os
 import threading
+import time
 
 import numpy as np
 import pynwb
@@ -326,4 +327,48 @@ def test_add_dios_reads_the_files_at_the_same_time(monkeypatch):
 
     actual = dio_series(SAMPLE_REC_FILES)
 
+    assert_same_series(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "has_system_clock, times_method",
+    [(True, "get_regressed_systime"), (False, "get_systime_from_trodes_timestamps")],
+)
+def test_add_dios_computes_one_files_own_times_at_a_time(
+    monkeypatch, has_system_clock, times_method
+):
+    """Without given times, the threads do not each hold a file's packet times.
+
+    The times of every packet of a file are a large array, and one thread per
+    file would hold one each.
+    """
+    if not has_system_clock:
+        parse_header = SpikeGadgetsRawIO._parse_header
+
+        def parse_header_without_system_clock(self):
+            parse_header(self)
+            self.sysClock_byte = False
+
+        monkeypatch.setattr(
+            SpikeGadgetsRawIO, "_parse_header", parse_header_without_system_clock
+        )
+    expected = dio_series(SAMPLE_REC_FILES)
+    compute_times = getattr(SpikeGadgetsRawIO, times_method)
+    computing = []
+    most_computing = []
+
+    def recording_compute_times(self, *args):
+        computing.append(self.filename)
+        most_computing.append(len(computing))
+        # long enough for the other file's thread to get here, if it can
+        time.sleep(0.2)
+        times = compute_times(self, *args)
+        computing.remove(self.filename)
+        return times
+
+    monkeypatch.setattr(SpikeGadgetsRawIO, times_method, recording_compute_times)
+
+    actual = dio_series(SAMPLE_REC_FILES)
+
+    assert most_computing == [1, 1]
     assert_same_series(actual, expected)
