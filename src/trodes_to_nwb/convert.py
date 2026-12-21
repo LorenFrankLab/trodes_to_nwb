@@ -229,11 +229,11 @@ def create_nwbs(
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
     n_read_threads : int, optional
-        Number of threads that read and scale each session's e-series data, at
-        least 1. By default the number of CPUs this process may run on, capped at
-        8. With ``n_workers > 1`` each worker converts up to 20 sessions at once,
-        each with its own read threads, so a smaller value keeps the total
-        number of threads near the number of CPUs.
+        Number of threads, at least 1, that read and scale each session's
+        e-series data and then its analog data. By default the number of CPUs
+        this process may run on, capped at 8. With ``n_workers > 1`` each worker
+        converts up to 20 sessions at once, each with its own read threads, so a
+        smaller value keeps the total number of threads near the number of CPUs.
 
     """
 
@@ -403,6 +403,7 @@ def _create_nwb(
         rec_filepaths,
         timestamps=rec_dci_timestamps,
         behavior_only=behavior_only,
+        n_read_threads=n_read_threads,
     )
     logger.info("ADDING SAMPLE COUNTS")
     add_sample_count(nwb_file, rec_dci)
