@@ -2,7 +2,6 @@
 
 import re
 import threading
-import time
 
 import numpy as np
 import pytest
@@ -423,35 +422,47 @@ def test_analog_iterator_reads_blocks_in_the_requested_threads(
 
 
 @pytest.mark.usefixtures("small_read_blocks")
-def test_analog_iterator_reads_the_first_block_before_the_threads_start(
+def test_analog_iterator_reads_each_files_first_block_before_the_threads(
     raw_io, monkeypatch
 ):
-    """The first block of a read is finished before any thread reads another.
+    """In each file, the calling thread reads the first block, the pool the rest.
 
-    The first read of a file decodes its multiplexed channels, which threads
-    starting together would each do again.
+    The first read from a reader goes through the whole file for its
+    multiplexed channels, which threads starting together would each do again.
     """
-    events = []
+    reads = []
     read_chunk = SpikeGadgetsRawIO.get_analogsignal_chunk
 
     def recording_read_chunk(self, **kwargs):
-        events.append(("start", kwargs["i_start"]))
-        if kwargs["i_start"] == 3000:
-            # long enough for another thread to start, if one were running
-            time.sleep(0.2)
-        block = read_chunk(self, **kwargs)
-        events.append(("end", kwargs["i_start"]))
-        return block
+        reads.append((self.filename, kwargs["i_start"], threading.current_thread()))
+        return read_chunk(self, **kwargs)
 
     monkeypatch.setattr(
         SpikeGadgetsRawIO, "get_analogsignal_chunk", recording_read_chunk
     )
-    iterator = analog_iterator(raw_io, 4, rec_files=REC_FILES[:1])
+    iterator = analog_iterator(raw_io, 4)
+    # a read that starts inside the first file and ends inside the second
+    start = iterator.n_time[0] - 5500
+    stop = iterator.n_time[0] + 5500
 
-    iterator._get_data((slice(3000, 20000), slice(0, iterator.maxshape[1])))
+    iterator._get_data((slice(start, stop), slice(0, iterator.maxshape[1])))
 
-    assert events[:2] == [("start", 3000), ("end", 3000)]
-    assert len(events) == 2 * 17
+    for neo_io, first_row in zip(iterator.neo_io, [start, 0], strict=True):
+        file_reads = [
+            (i_start, thread)
+            for filename, i_start, thread in reads
+            if filename == neo_io.filename
+        ]
+        i_starts = [i_start for i_start, _ in file_reads]
+        # every block once
+        assert sorted(i_starts) == list(range(first_row, first_row + 5000 + 1, 1000))
+        main_reads = [
+            i_start
+            for i_start, thread in file_reads
+            if thread is threading.main_thread()
+        ]
+        assert main_reads == [first_row]
+        assert i_starts[0] == first_row
 
 
 def test_analog_iterator_returns_all_channels_without_copying_them(raw_io, monkeypatch):
