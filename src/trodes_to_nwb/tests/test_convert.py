@@ -98,6 +98,10 @@ def test_convert_full_partial_iterators():
         test_convert_full()
 
 
+# above the default's cap, so that it cannot be the default on any machine
+NOT_THE_DEFAULT_THREADS = convert_ephys.MAX_READ_THREADS + 1
+
+
 @pytest.mark.parametrize("module", [convert_ephys, convert_analog])
 def test_create_nwbs_passes_n_read_threads_to_the_data_iterators(
     tmp_path, monkeypatch, module
@@ -129,9 +133,9 @@ def test_create_nwbs_passes_n_read_threads_to_the_data_iterators(
             query_expression=(
                 f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
             ),
-            n_read_threads=3,
+            n_read_threads=NOT_THE_DEFAULT_THREADS,
         )
-    assert stopped.value.args == (3,)
+    assert stopped.value.args == (NOT_THE_DEFAULT_THREADS,)
 
 
 def test_convert_full_with_inspector_error(mocker):
