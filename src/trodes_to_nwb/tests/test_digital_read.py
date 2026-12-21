@@ -277,3 +277,53 @@ def test_no_channels_read_nothing():
 
     assert io.get_digitalsignals("digital", []) == []
     assert counting.rows_read == 0
+
+
+def test_given_timestamps_replace_the_files_own():
+    packets = synthetic_packets()
+    io = synthetic_io(packets)
+
+    def own_times(i_start, i_stop):
+        raise AssertionError("the file's own packet times were computed")
+
+    io.get_systime_from_trodes_timestamps = own_times
+    # not the packet index, which is what the reader's own times would be
+    given = np.linspace(1000.0, 2000.0, packets.shape[0])
+
+    signals = io.get_digitalsignals(
+        "digital", list(SYNTHETIC_CHANNELS), timestamps=given
+    )
+
+    lengths = assert_signals_match_packets(
+        signals, SYNTHETIC_CHANNELS.values(), packets, given
+    )
+    assert min(lengths) > 10
+
+
+def test_given_timestamps_of_the_wrong_length_raise():
+    counting = CountingPackets(synthetic_packets())
+    io = synthetic_io(counting)
+
+    with pytest.raises(
+        ValueError, match=r"synthetic\.rec has 500 packets, but 499 timestamps"
+    ):
+        io.get_digitalsignals(
+            "digital", list(SYNTHETIC_CHANNELS), timestamps=np.zeros(499)
+        )
+    # refused before the file is read
+    assert counting.rows_read == 0
+
+
+def test_partial_file_takes_given_timestamps(raw_io, packets):
+    start, stop = 50_000, 250_000
+    stream_id = "ECU_digital"
+    channels = header_digital_channels(REC_FILE)[stream_id]
+    part = SpikeGadgetsRawIOPartial(raw_io, start_index=start, stop_index=stop)
+    given = np.linspace(1000.0, 2000.0, stop - start)
+
+    signals = part.get_digitalsignals(stream_id, list(channels), timestamps=given)
+
+    lengths = assert_signals_match_packets(
+        signals, channels.values(), packets[start:stop], given, first=1
+    )
+    assert sum(lengths) - len(lengths) > 100

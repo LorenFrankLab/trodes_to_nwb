@@ -3,6 +3,7 @@ from Trodes .rec files into NWB TimeSeries within a BehavioralEvents container.
 """
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from pynwb import NWBFile, TimeSeries
@@ -10,6 +11,9 @@ from pynwb.behavior import BehavioralEvents
 
 from .convert_rec_header import read_header
 from .spike_gadgets_raw_io import SpikeGadgetsRawIO
+
+# most .rec files add_dios reads at the same time, one per thread
+MAX_READ_THREADS = 8
 
 
 def _get_digital_channel_input_map(recfile: str) -> dict[str, str | None]:
@@ -70,8 +74,16 @@ def _get_channel_name_map(metadata: dict) -> dict[str, dict]:
     return channel_name_map
 
 
-def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
+def add_dios(
+    nwbfile: NWBFile,
+    recfile: list[str],
+    metadata: dict,
+    timestamps: np.ndarray | None = None,
+) -> None:
     """Adds DIO event information and data to nwb file.
+
+    The rec files are read at the same time, by up to `MAX_READ_THREADS` threads.
+    When the packet times are computed here, one file computes them at a time.
 
     Parameters
     ----------
@@ -81,6 +93,20 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
         List of paths to rec files.
     metadata : dict
         Metadata from the yaml generator.
+    timestamps : np.ndarray, shape (n_packets,), optional
+        The time of every packet of every rec file, in the order of `recfile`,
+        as `RecFileDataChunkIterator.timestamps` gives them for an iterator
+        that does not interpolate dropped packets. If given and every file has
+        a system clock column, the DIO times are taken from `timestamps` and no
+        file is fitted to the system clock again. Otherwise `timestamps` is
+        only checked for its length, and each file's packet times are computed
+        from that file.
+
+    Raises
+    ------
+    ValueError
+        If `timestamps` is given and its length is not the total number of
+        packets of the files in `recfile`.
     """
 
     # TODO remove redundancy with convert_ephys.py
@@ -115,23 +141,41 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
             prefix = "ECU_"
             break
 
-    all_timestamps = [[] for _ in channel_name_map]
-    all_state_changes = [[] for _ in channel_name_map]
-    # Loop through io objects and get timestamps and state changes for each channel
-    for io in neo_io:
-        digital_signals = io.get_digitalsignals(
-            stream_name, [prefix + channel_name for channel_name in channel_name_map]
-        )
-        for i, (timestamps, state_changes) in enumerate(digital_signals):
-            all_timestamps[i].append(timestamps)
-            all_state_changes[i].append(state_changes)
-    for channel_name, state_changes, timestamps in zip(
-        channel_name_map, all_state_changes, all_timestamps, strict=True
+    file_timestamps = [None] * len(neo_io)
+    if timestamps is not None:
+        file_stops = np.cumsum([io._raw_memmap.shape[0] for io in neo_io])
+        if len(timestamps) != file_stops[-1]:
+            raise ValueError(
+                f"The rec files have {file_stops[-1]} packets, but "
+                f"{len(timestamps)} timestamps were given for them: "
+                f"{[str(file) for file in recfile]}"
+            )
+        # Without the system clock column, RecFileDataChunkIterator times each
+        # part of a file longer than MAXIMUM_ITERATOR_SIZE from the file's
+        # creation time (the defect #200 fixes), so its times differ from a
+        # whole-file read. Use the given times only when every file has the
+        # column.
+        if all(io.sysClock_byte for io in neo_io):
+            file_timestamps = np.split(timestamps, file_stops[:-1])
+
+    channel_ids = [prefix + channel_name for channel_name in channel_name_map]
+
+    def read_file(
+        io: SpikeGadgetsRawIO, file_times: np.ndarray | None
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        return io.get_digitalsignals(stream_name, channel_ids, file_times)
+
+    # Get timestamps and state changes for each channel from every io object
+    with ThreadPoolExecutor(MAX_READ_THREADS) as pool:
+        files_digital_signals = list(pool.map(read_file, neo_io, file_timestamps))
+    # each channel's (times, states) from every file, in file order
+    for channel_name, channel_signals in zip(
+        channel_name_map, zip(*files_digital_signals), strict=True
     ):
-        timestamps = np.concatenate(timestamps)
-        state_changes = np.concatenate(state_changes)
-        assert isinstance(timestamps[0], np.float64)
-        assert isinstance(timestamps, np.ndarray)
+        change_times = np.concatenate([times for times, _ in channel_signals])
+        state_changes = np.concatenate([states for _, states in channel_signals])
+        assert isinstance(change_times[0], np.float64)
+        assert isinstance(change_times, np.ndarray)
         # Describe the channel by its specific hardware id (#116) and its
         # direction from the header `input` flag -- 1 = digital input, 0 = digital
         # output -- giving both the verbatim attribute and a human gloss (#117).
@@ -157,7 +201,7 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
             description=description,
             data=state_changes,
             unit="N/A",
-            timestamps=timestamps,  # TODO adjust timestamps
+            timestamps=change_times,  # TODO adjust timestamps
         )
         beh_events.add_timeseries(ts)
 
