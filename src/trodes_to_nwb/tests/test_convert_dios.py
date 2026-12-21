@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import threading
 import time
 
@@ -6,7 +7,7 @@ import numpy as np
 import pynwb
 import pytest
 
-from trodes_to_nwb import convert_yaml
+from trodes_to_nwb import convert_ephys, convert_yaml
 from trodes_to_nwb.convert_dios import add_dios
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
@@ -244,25 +245,38 @@ def packet_counts(recfile) -> list[int]:
     return counts
 
 
-def remove_system_clock(monkeypatch) -> None:
-    """Read every rec file as if it had no system clock column."""
+def remove_system_clock(monkeypatch, file_name: str | None = None) -> None:
+    """Read `file_name`, or every rec file, as if it had no system clock column."""
     parse_header = SpikeGadgetsRawIO._parse_header
 
     def parse_header_without_system_clock(self):
         parse_header(self)
-        self.sysClock_byte = False
+        if file_name is None or Path(self.filename).name == file_name:
+            self.sysClock_byte = False
 
     monkeypatch.setattr(
         SpikeGadgetsRawIO, "_parse_header", parse_header_without_system_clock
     )
 
 
-def test_add_dios_with_session_timestamps_equals_its_own_times(monkeypatch):
-    """The times the conversion already has give the same DIO times, with no new fit."""
+@pytest.mark.parametrize("part_packets", [None, 5000])
+def test_add_dios_with_session_timestamps_equals_its_own_times(
+    monkeypatch, part_packets
+):
+    """The times the conversion already has give the same DIO times, with no new fit.
+
+    Also when the session's iterator reads each file in parts, as it does for a
+    file longer than `MAXIMUM_ITERATOR_SIZE`.
+    """
     expected = dio_series(SAMPLE_REC_FILES)
-    session_timestamps = RecFileDataChunkIterator(
+    if part_packets is not None:
+        monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", part_packets)
+    session = RecFileDataChunkIterator(
         SAMPLE_REC_FILES, interpolate_dropped_packets=False, stream_id="trodes"
-    ).timestamps
+    )
+    if part_packets is not None:
+        assert len(session.neo_io) > 2 * len(SAMPLE_REC_FILES)
+    session_timestamps = session.timestamps
 
     def fit_again(self, i_start, i_stop=None):
         raise AssertionError(f"{self.filename} was fitted to the system clock again")
@@ -315,6 +329,21 @@ def test_add_dios_ignores_timestamps_without_a_system_clock(monkeypatch):
     file read in parts starts every part again at the file's creation time.
     """
     remove_system_clock(monkeypatch)
+    expected = dio_series(SAMPLE_REC_FILES)
+
+    actual = dio_series(
+        SAMPLE_REC_FILES, timestamps=np.zeros(sum(packet_counts(SAMPLE_REC_FILES)))
+    )
+
+    assert_same_series(actual, expected)
+
+
+@pytest.mark.parametrize("file_without_clock", [f.name for f in SAMPLE_REC_FILES])
+def test_add_dios_ignores_timestamps_unless_every_file_has_a_system_clock(
+    monkeypatch, file_without_clock
+):
+    """One file without the system clock column: each file uses its own times."""
+    remove_system_clock(monkeypatch, file_without_clock)
     expected = dio_series(SAMPLE_REC_FILES)
 
     actual = dio_series(
