@@ -490,8 +490,9 @@ def test_analog_iterator_returns_all_channels_without_copying_them(raw_io, monke
         ("ECU_analog", 1.0, (1000, 8), (7000, 16)),
     ],
 )
+@pytest.mark.parametrize("n_read_threads", [1, 4])
 def test_iterator_output_matches_packet_bytes_across_buffers(
-    raw_io, stream_id, conversion, chunk_shape, buffer_shape
+    raw_io, stream_id, conversion, chunk_shape, buffer_shape, n_read_threads
 ):
     is_analog = stream_id == "ECU_analog"
     channels = raw_io.header["signal_channels"]
@@ -506,6 +507,7 @@ def test_iterator_output_matches_packet_bytes_across_buffers(
         is_analog=is_analog,
         chunk_shape=chunk_shape,
         buffer_shape=buffer_shape,
+        n_read_threads=n_read_threads,
     )
     n_time, n_channels = iterator.maxshape
     # buffers cross the file boundary, and the last one in time is partial
