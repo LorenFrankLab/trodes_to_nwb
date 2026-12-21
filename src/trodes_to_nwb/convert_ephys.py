@@ -360,8 +360,9 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 )
                 requested_multiplex = requested_multiplex[multiplex_slice]
                 return_indices = np.append(return_indices, requested_multiplex)
-            # a write asks for every column in order: no copy is needed then
-            if not np.array_equal(return_indices, np.arange(data.shape[1])):
+            # The indices increase, so as many as there are columns means every
+            # column in order, as hdmf's default buffers ask for: no copy then.
+            if len(return_indices) != data.shape[1]:
                 data = data[:, return_indices]
 
         return data
