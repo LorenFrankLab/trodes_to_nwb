@@ -17,7 +17,12 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import (
+    NOT_THE_DEFAULT_THREADS,
+    StopAfterIterator,
+    data_path,
+    stop_after_iterator,
+)
 
 MICROVOLTS_PER_VOLT = 1e6
 
@@ -98,26 +103,12 @@ def test_convert_full_partial_iterators():
         test_convert_full()
 
 
-# above the default's cap, so that it cannot be the default on any machine
-NOT_THE_DEFAULT_THREADS = convert_ephys.MAX_READ_THREADS + 1
-
-
 @pytest.mark.parametrize("module", [convert_ephys, convert_analog])
 def test_create_nwbs_passes_n_read_threads_to_the_data_iterators(
     tmp_path, monkeypatch, module
 ):
     """The e-series and analog iterators get the thread count given to create_nwbs."""
-
-    real_iterator_class = module.RecFileDataChunkIterator
-
-    class StopAfterIterator(Exception):
-        pass
-
-    def build_then_stop(*args, **kwargs):
-        iterator = real_iterator_class(*args, **kwargs)
-        raise StopAfterIterator(iterator.n_read_threads)
-
-    monkeypatch.setattr(module, "RecFileDataChunkIterator", build_then_stop)
+    stop_after_iterator(monkeypatch, module)
     # the conversion log is written to the working directory
     monkeypatch.chdir(tmp_path)
 

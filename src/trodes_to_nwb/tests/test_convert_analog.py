@@ -12,8 +12,13 @@ from trodes_to_nwb.convert_analog import (
     get_analog_channel_names,
     update_analog_data,
 )
-from trodes_to_nwb.convert_ephys import MAX_READ_THREADS, RecFileDataChunkIterator
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
+from trodes_to_nwb.tests.utils import (
+    NOT_THE_DEFAULT_THREADS,
+    StopAfterIterator,
+    data_path,
+    stop_after_iterator,
+)
 
 
 def test_add_analog_data():
@@ -174,17 +179,7 @@ def test_selection_of_multiplexed_data():
 
 
 def test_update_analog_data_passes_n_read_threads_to_its_iterator(monkeypatch):
-    real_iterator_class = convert_analog.RecFileDataChunkIterator
-
-    class StopAfterIterator(Exception):
-        pass
-
-    def build_then_stop(*args, **kwargs):
-        raise StopAfterIterator(real_iterator_class(*args, **kwargs).n_read_threads)
-
-    monkeypatch.setattr(convert_analog, "RecFileDataChunkIterator", build_then_stop)
-    # above the default's cap, so that it cannot be the default on any machine
-    n_read_threads = MAX_READ_THREADS + 1
+    stop_after_iterator(monkeypatch, convert_analog)
 
     with pytest.raises(StopAfterIterator) as stopped:
         # with timestamps given, the NWB file is not opened before the iterator
@@ -192,7 +187,7 @@ def test_update_analog_data_passes_n_read_threads_to_its_iterator(monkeypatch):
             "not_opened.nwb",
             [str(data_path / "20230622_sample_01_a1.rec")],
             timestamps=np.arange(2.0),
-            n_read_threads=n_read_threads,
+            n_read_threads=NOT_THE_DEFAULT_THREADS,
         )
 
-    assert stopped.value.args == (n_read_threads,)
+    assert stopped.value.args == (NOT_THE_DEFAULT_THREADS,)
