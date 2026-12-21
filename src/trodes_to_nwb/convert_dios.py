@@ -2,8 +2,8 @@
 from Trodes .rec files into NWB TimeSeries within a BehavioralEvents container.
 """
 
-from concurrent.futures import ThreadPoolExecutor
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from pynwb import NWBFile, TimeSeries
@@ -165,20 +165,15 @@ def add_dios(
     ) -> list[tuple[np.ndarray, np.ndarray]]:
         return io.get_digitalsignals(stream_name, channel_ids, file_times)
 
-    all_timestamps = [[] for _ in channel_name_map]
-    all_state_changes = [[] for _ in channel_name_map]
     # Get timestamps and state changes for each channel from every io object
-    with ThreadPoolExecutor(min(len(neo_io), MAX_READ_THREADS)) as pool:
+    with ThreadPoolExecutor(MAX_READ_THREADS) as pool:
         files_digital_signals = list(pool.map(read_file, neo_io, file_timestamps))
-    for digital_signals in files_digital_signals:
-        for i, (change_times, state_changes) in enumerate(digital_signals):
-            all_timestamps[i].append(change_times)
-            all_state_changes[i].append(state_changes)
-    for channel_name, state_changes, change_times in zip(
-        channel_name_map, all_state_changes, all_timestamps, strict=True
+    # each channel's (times, states) from every file, in file order
+    for channel_name, channel_signals in zip(
+        channel_name_map, zip(*files_digital_signals), strict=True
     ):
-        change_times = np.concatenate(change_times)
-        state_changes = np.concatenate(state_changes)
+        change_times = np.concatenate([times for times, _ in channel_signals])
+        state_changes = np.concatenate([states for _, states in channel_signals])
         assert isinstance(change_times[0], np.float64)
         assert isinstance(change_times, np.ndarray)
         # Describe the channel by its specific hardware id (#116) and its

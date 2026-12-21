@@ -8,6 +8,7 @@ Intended as a temporary solution until official support is available in Neo.
 # TODO use neo.rawio.SpikeGadgetsRawIO instead of this file when it is available in neo
 # see https://github.com/NeuralEnsemble/python-neo/pull/1303
 
+import contextlib
 import functools
 import threading
 from xml.etree import ElementTree
@@ -1008,21 +1009,20 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 change_states[j].append((block_bytes[rows, column_index] >> bit) & 1)
 
         # the time of every packet; each channel takes the times of its changes
-        def changes_at(packet_times: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+        computes_own_times = timestamps is None
+        with _OWN_PACKET_TIMES_LOCK if computes_own_times else contextlib.nullcontext():
+            if computes_own_times:
+                if self.sysClock_byte:
+                    timestamps = self.get_regressed_systime(0, None)
+                else:
+                    timestamps = self.get_systime_from_trodes_timestamps(0, None)
             return [
                 (
-                    packet_times[np.concatenate(packets)],
+                    timestamps[np.concatenate(packets)],
                     np.concatenate(states).astype(np.uint8),
                 )
                 for packets, states in zip(change_packets, change_states)
             ]
-
-        if timestamps is not None:
-            return changes_at(timestamps)
-        with _OWN_PACKET_TIMES_LOCK:
-            if self.sysClock_byte:
-                return changes_at(self.get_regressed_systime(0, None))
-            return changes_at(self.get_systime_from_trodes_timestamps(0, None))
 
     @functools.lru_cache(maxsize=1)
     def get_regressed_systime(
