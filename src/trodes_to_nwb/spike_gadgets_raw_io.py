@@ -222,6 +222,8 @@ class PacketClock:
         dict[str, float]
             The "slope" and "intercept" of the fit, in ns.
         """
+        if len(self.counter) == 0:
+            raise ValueError("The file has no packets")
         sums = self._filled_sums if fill_dropped else self._sums
         if sums is None:
             raise ValueError("sysClock not available")
@@ -1451,9 +1453,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """
         if not self.regressed_systime_parameters:
             clock = self._packet_clock or self.load_packet_clock()
-            self.regressed_systime_parameters = clock.fit(
-                fill_dropped=self.interpolate_dropped_packets
-            )
+            try:
+                self.regressed_systime_parameters = clock.fit(
+                    fill_dropped=self.interpolate_dropped_packets
+                )
+            except ValueError as error:
+                raise ValueError(f"{self.filename}: {error}") from error
 
     def get_systime_from_trodes_timestamps(
         self, i_start: int, i_stop: int | None = None
@@ -1628,7 +1633,6 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self._multiplexed_byte_start = full_io._multiplexed_byte_start
         self.selected_streams = full_io.selected_streams
         self._generate_minimal_annotations()
-        self.regressed_systime_parameters = full_io.regressed_systime_parameters
 
         # crop key information to range of interest
         header_size = None
@@ -1658,6 +1662,9 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         if full_io._packet_clock is None:
             full_io.load_packet_clock()
         self.load_packet_clock(full_io._packet_clock.part(start_index, stop_index))
+        if full_io.sysClock_byte:
+            full_io.fit_regressed_systime()
+        self.regressed_systime_parameters = full_io.regressed_systime_parameters
         # fill in the dropped packets now, as that changes the length
         if self.interpolate_dropped_packets:
             self._prepare_counter()

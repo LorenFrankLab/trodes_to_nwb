@@ -143,6 +143,17 @@ def test_digitalsignals_follow_the_requested_channels(raw_io):
     np.testing.assert_array_equal(states, every[busiest][1])
 
 
+def test_part_of_a_reader_that_is_not_fitted(raw_io):
+    """The part gets the fit of the whole file."""
+    io = SpikeGadgetsRawIO(filename=str(REC_FILE))
+    io.parse_header()
+    part = SpikeGadgetsRawIOPartial(io, start_index=50_000, stop_index=60_000)
+    np.testing.assert_array_equal(
+        part.get_regressed_systime(0, None),
+        raw_io.get_regressed_systime(50_000, 60_000),
+    )
+
+
 def test_unknown_digital_channel_raises(raw_io):
     with pytest.raises(AssertionError, match="not_a_channel not found"):
         raw_io.get_digitalsignals("ECU_digital", ["ECU_Din1", "not_a_channel"])
