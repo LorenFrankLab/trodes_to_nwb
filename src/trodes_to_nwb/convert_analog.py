@@ -10,6 +10,7 @@ from pynwb import NWBFile
 
 from trodes_to_nwb import convert_rec_header
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
+from trodes_to_nwb.spike_gadgets_raw_io import PacketClock
 
 DEFAULT_CHUNK_TIME_DIM = 16384
 DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
@@ -36,6 +37,7 @@ def add_analog_data(
     rec_file_path: list[str],
     timestamps: np.ndarray = None,
     behavior_only: bool = False,
+    packet_clocks: list[PacketClock] | None = None,
     **kwargs,
 ) -> None:
     """Adds analog streams to the nwb file.
@@ -50,6 +52,9 @@ def add_analog_data(
         Array of timestamps for the analog data.
     behavior_only : bool, optional
         Whether to process only behavior data, by default False.
+    packet_clocks : list[PacketClock], optional
+        `packet_clocks` of another iterator over the same files, so that their
+        system clock is not read from the files again.
     **kwargs
         Additional keyword arguments.
     """
@@ -67,6 +72,7 @@ def add_analog_data(
         is_analog=True,
         timestamps=timestamps,
         behavior_only=behavior_only,
+        packet_clocks=packet_clocks,
     )
 
     # add headstage channel IDs to the list of analog channel IDs

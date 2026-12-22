@@ -9,7 +9,7 @@ from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
 
-from trodes_to_nwb import convert, convert_ephys
+from trodes_to_nwb import convert, convert_ephys, spike_gadgets_raw_io
 from trodes_to_nwb.convert import (
     check_file_timing,
     create_nwbs,
@@ -452,3 +452,42 @@ def test_check_file_timing_parses_header():
         MockRawIO.return_value = mock_io
         check_file_timing(["file.rec"], logger=setup_logger("test", "test.log"))
         mock_io.parse_header.assert_called_once()
+
+
+@pytest.mark.parametrize("max_iterator_size", [5000, 10**9])
+def test_conversion_reads_each_clock_once(tmp_path, monkeypatch, max_iterator_size):
+    """Apart from the DIO data, a conversion goes through each .rec's clock once."""
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+    monkeypatch.chdir(tmp_path)
+    copy_columns = spike_gadgets_raw_io._copy_columns
+    add_dios = convert.add_dios
+    packets_read = []
+
+    def recording_copy_columns(columns, n_threads):
+        packets_read.append(len(columns[0]))
+        return copy_columns(columns, n_threads)
+
+    def add_dios_unrecorded(*args, **kwargs):
+        n_before = len(packets_read)
+        add_dios(*args, **kwargs)
+        del packets_read[n_before:]
+
+    monkeypatch.setattr(spike_gadgets_raw_io, "_copy_columns", recording_copy_columns)
+    monkeypatch.setattr(convert, "add_dios", add_dios_unrecorded)
+    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
+    create_nwbs(
+        path=data_path,
+        device_metadata_paths=get_included_device_metadata_paths(),
+        output_dir=str(tmp_path),
+        video_directory=str(tmp_path),
+        fs_gui_dir=data_path,
+        n_workers=1,
+        query_expression=(
+            f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
+        ),
+    )
+
+    with NWBHDF5IO(tmp_path / "sample20230622.nwb") as io:
+        n_packets = len(io.read().processing["sample_count"]["sample_count"].data)
+    # the checks of the start and end of each epoch read single packets
+    assert sum(n for n in packets_read if n > 1) == n_packets

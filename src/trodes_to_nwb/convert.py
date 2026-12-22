@@ -395,6 +395,7 @@ def _create_nwb(
             map_row_ephys_data_to_row_electrodes_table,
             metadata,
             n_read_threads=n_read_threads,
+            packet_clocks=rec_dci.packet_clocks,
         )
     logger.info("ADDING DIO DATA")
     add_dios(nwb_file, rec_filepaths, metadata)
@@ -404,6 +405,7 @@ def _create_nwb(
         rec_filepaths,
         timestamps=rec_dci_timestamps,
         behavior_only=behavior_only,
+        packet_clocks=rec_dci.packet_clocks,
     )
     logger.info("ADDING SAMPLE COUNTS")
     add_sample_count(nwb_file, rec_dci)

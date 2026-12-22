@@ -15,7 +15,11 @@ from pynwb.ecephys import ElectricalSeries
 
 from trodes_to_nwb import convert_rec_header
 
-from .spike_gadgets_raw_io import SpikeGadgetsRawIO, SpikeGadgetsRawIOPartial
+from .spike_gadgets_raw_io import (
+    PacketClock,
+    SpikeGadgetsRawIO,
+    SpikeGadgetsRawIOPartial,
+)
 
 MICROVOLTS_PER_VOLT = 1e6
 VOLTS_PER_MICROVOLT = 1e-6
@@ -55,6 +59,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         timestamps=None,  # Use this if you already have timestamps from intializing another rec iterator on the same files
         behavior_only: bool = False,
         n_read_threads: int | None = None,
+        packet_clocks: list[PacketClock] | None = None,
         **kwargs,
     ):
         """
@@ -84,6 +89,10 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             packet timestamps and system clock of each file, at least 1. By
             default the number of CPUs this process may run on, capped at 8.
             With ``is_analog``, one thread is always used.
+        packet_clocks : list[PacketClock], optional
+            `packet_clocks` of another iterator over the same files, so that the
+            timestamps and system clock are not read from the files again. By
+            default they are read, unless `timestamps` is given.
         kwargs : dict
             additional arguments to pass to GenericDataChunkIterator. Unless
             `chunk_mb` or `chunk_shape` is given, `chunk_shape` defaults to
@@ -121,6 +130,19 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         [neo_io.parse_header() for neo_io in self.neo_io]
         # TODO see what else spikeinterface does and whether it is necessary
         logger.info("Parsing header COMPLETE")
+        # Read the clock of each file once, for this iterator and for others given
+        # its packet_clocks. Fitting a file before reading the next frees most of
+        # its system clock.
+        if packet_clocks is None and timestamps is None:
+            packet_clocks = []
+            for neo_io in self.neo_io:
+                packet_clocks.append(neo_io.load_packet_clock())
+                if neo_io.sysClock_byte:
+                    neo_io.fit_regressed_systime()
+        elif packet_clocks is not None:
+            for neo_io, clock in zip(self.neo_io, packet_clocks, strict=True):
+                neo_io.load_packet_clock(clock)
+        self.packet_clocks = packet_clocks
         # for now, make sure that there is only one block, one segment, and four streams:
         # Controller_DIO_digital
         # ECU_digital
@@ -205,7 +227,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 iterator_loc = len(iterator_size) - i - 1
                 # calculate systime regression on full epoch, parameters stored and inherited by partial iterators
                 if self.neo_io[iterator_loc].sysClock_byte:
-                    self.neo_io[iterator_loc].get_regressed_systime(0, None)
+                    self.neo_io[iterator_loc].fit_regressed_systime()
                 while j < size:
                     sub_iterators.append(
                         SpikeGadgetsRawIOPartial(
@@ -459,6 +481,7 @@ def add_raw_ephys(
     electrode_row_indices: list[int],
     metadata: dict = None,
     n_read_threads: int | None = None,
+    packet_clocks: list[PacketClock] | None = None,
 ) -> None:
     """Adds the raw ephys data to a NWB file. Must be called after add_electrode_groups
 
@@ -475,6 +498,9 @@ def add_raw_ephys(
     n_read_threads : int, optional
         number of threads that read and scale the data, at least 1. By default the
         number of CPUs this process may run on, capped at 8.
+    packet_clocks : list[PacketClock], optional
+        `packet_clocks` of another iterator over the same files. By default the
+        timestamps and system clock are read from the files.
     """
 
     electrode_table_region = nwbfile.create_electrode_table_region(
@@ -503,6 +529,7 @@ def add_raw_ephys(
         interpolate_dropped_packets=True,
         stream_id="trodes",
         n_read_threads=n_read_threads,
+        packet_clocks=packet_clocks,
     )  # can set buffer_gb if needed
 
     # (16384, 32) chunks of dtype int16 (2 bytes) is 1 MB, which is recommended

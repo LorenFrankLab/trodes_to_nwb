@@ -4,7 +4,11 @@ import numpy as np
 import pytest
 
 from trodes_to_nwb import spike_gadgets_raw_io
-from trodes_to_nwb.spike_gadgets_raw_io import InsertedMemmap, SpikeGadgetsRawIO
+from trodes_to_nwb.spike_gadgets_raw_io import (
+    InsertedMemmap,
+    PacketClock,
+    SpikeGadgetsRawIO,
+)
 from trodes_to_nwb.tests.utils import data_path
 
 # --- Fixture for SpikeGadgetsRawIO instance ---
@@ -596,3 +600,77 @@ def test_dropped_packets_found_across_blocks(clock_columns):
     np.testing.assert_array_equal(
         timestamps, np.arange(counter[0], counter[-1] + 1, dtype=np.uint32)
     )
+
+
+# --- Keeping the clock columns in memory ---
+
+
+def forbid_file_reads(monkeypatch):
+    """Make any further read of a clock column from a file fail."""
+
+    def fail(*args, **kwargs):
+        raise AssertionError("read the clock columns from the file again")
+
+    monkeypatch.setattr(spike_gadgets_raw_io, "_copy_columns", fail)
+
+
+@pytest.mark.parametrize("n_read_threads", [1, 4])
+def test_packet_clock_holds_both_columns(clock_columns, n_read_threads):
+    make_reader, counter, sys_clock = clock_columns
+
+    clock = make_reader(n_read_threads=n_read_threads).load_packet_clock()
+
+    np.testing.assert_array_equal(clock.timestamps, counter)
+    np.testing.assert_array_equal(clock.sys_clock, sys_clock)
+    np.testing.assert_array_equal(clock.dropped_after, DROPPED_AFTER)
+
+
+@pytest.mark.parametrize("fill_dropped", [False, True])
+def test_reader_with_packet_clock_gives_the_same_times(
+    clock_columns, monkeypatch, fill_dropped
+):
+    """Times taken from the columns in memory equal the ones read from the file."""
+    make_reader, counter, _ = clock_columns
+    ranges = [(0, None), (0, 1), (37, 899), (99, 103), (101, 102), (642, 700)]
+    from_file = make_reader(fill_dropped)
+    expected_times = from_file.get_regressed_systime(0, None)
+    expected = [from_file.get_analogsignal_timestamps(*r) for r in ranges]
+    clock = make_reader().load_packet_clock()
+    io = make_reader(fill_dropped)
+    forbid_file_reads(monkeypatch)
+
+    io.load_packet_clock(clock)
+    times = io.get_regressed_systime(0, None)
+
+    assert io.regressed_systime_parameters == from_file.regressed_systime_parameters
+    np.testing.assert_array_equal(times, expected_times)
+    for (start, stop), values in zip(ranges, expected, strict=True):
+        np.testing.assert_array_equal(
+            io.get_analogsignal_timestamps(start, stop), values
+        )
+    # filling the drops did not change the columns that other readers share
+    np.testing.assert_array_equal(clock.timestamps, counter)
+
+
+def test_packet_clock_drops_sys_clock_after_the_last_fit(clock_columns):
+    """The system clock is kept only while a fit can still need it."""
+    make_reader, counter, sys_clock = clock_columns
+
+    with_drops = PacketClock(counter, sys_clock)
+    with_drops.fit(fill_dropped=False)
+    assert with_drops.sys_clock is not None
+    filled = with_drops.fit(fill_dropped=True)
+    assert with_drops.sys_clock is None
+    assert with_drops.fit(fill_dropped=True) == filled
+
+    no_drops = PacketClock(counter[101:641], sys_clock[101:641])
+    unfilled = no_drops.fit(fill_dropped=False)
+    assert no_drops.sys_clock is None
+    assert no_drops.fit(fill_dropped=True) == unfilled
+
+
+def test_packet_clock_of_another_file_raises(clock_columns):
+    make_reader, counter, sys_clock = clock_columns
+
+    with pytest.raises(ValueError, match="1003 packets.*1002"):
+        make_reader().load_packet_clock(PacketClock(counter[1:], sys_clock[1:]))
