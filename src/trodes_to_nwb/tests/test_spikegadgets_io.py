@@ -546,6 +546,7 @@ def clock_columns(tmp_path, monkeypatch):
         io._raw_memmap = np.memmap(path, mode="r", dtype="<u1").reshape(N_PACKETS, 31)
         io._timestamp_byte = TIMESTAMP_BYTE
         io.sysClock_byte = SYSCLOCK_BYTE
+        io._sampling_rate = 30_000.0
         io.interpolate_index = None
         io.regressed_systime_parameters = {}
         return io

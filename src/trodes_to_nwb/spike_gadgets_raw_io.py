@@ -962,6 +962,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
                     if self.sysClock_byte
                     else None
                 ),
+                ns_per_count=NANOSECONDS_PER_SECOND / self._sampling_rate,
             )
             if keep_headers:
                 for start in range(0, len(packets), header_packets):

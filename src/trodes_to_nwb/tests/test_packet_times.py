@@ -11,6 +11,8 @@ from trodes_to_nwb.packet_times import (
 )
 
 N_PACKETS = 5000
+NS_PER_COUNT = 1e9 / 30_000
+COUNTS_PER_HOUR = 30_000 * 3600
 
 
 def make_clock(case: str) -> tuple[np.ndarray, np.ndarray]:
@@ -52,13 +54,14 @@ CASES = [
 ]
 
 
-def join(counter, sys_clock=None, block_packets=700):
+def join(counter, sys_clock=None, block_packets=700, ns_per_count=NS_PER_COUNT):
     timestamps = counter.astype(np.uint32)
     return join_clock_blocks(
         [
             ClockBlock(
                 timestamps[i : i + block_packets],
                 None if sys_clock is None else sys_clock[i : i + block_packets],
+                ns_per_count,
             )
             for i in range(0, len(timestamps), block_packets)
         ]
@@ -148,6 +151,100 @@ def test_several_wraps_with_steps_back_over_one():
     )
     # past 2**32 at row 5, before it again for rows 10 and 11, past 2**33 at row 20
     np.testing.assert_array_equal(counter.wraps(), [12, 20])
+
+
+# packet after which the recording pauses: hours
+PAUSES = {
+    "over half the range": {2000: 25},
+    "at a block edge": {1400: 25},
+    "just after a block edge": {1403: 25},
+    "just before a block edge": {1397: 25},
+    "over the whole range": {2000: 60},
+    "before most packets": {300: 25},
+    "short ones that add up": {1000: 15, 2000: 15, 2010: 15},
+    "long and short": {1000: 25, 1200: 1, 4000: 30},
+}
+
+
+def make_pauses(
+    pauses: dict[int, float], first: int = 1000, n_packets: int = N_PACKETS
+) -> tuple[np.ndarray, np.ndarray]:
+    """The counter and the system clock, which both go on during the pauses."""
+    counter = np.arange(n_packets, dtype=np.int64) + first
+    for packet, hours in pauses.items():
+        counter[packet:] += int(hours * COUNTS_PER_HOUR)
+    sys_clock = 1_700_000_000 * 10**9 + (counter * NS_PER_COUNT).astype(np.int64)
+    sys_clock += np.random.default_rng(0).integers(-50_000, 50_000, n_packets)
+    return counter, sys_clock
+
+
+def assert_same_but_for_wraps(counter, expected):
+    """Equal, but for a number of wraps added to all, which changes no time."""
+    added = np.unique(counter[:] - expected)
+    assert len(added) == 1 and added[0] % 2**32 == 0
+
+
+@pytest.mark.parametrize("block_packets", [1, 700, N_PACKETS])
+@pytest.mark.parametrize("first", [1000, 2**32 - 1500], ids=["", "wrap"])
+@pytest.mark.parametrize("pauses", PAUSES.values(), ids=PAUSES)
+def test_long_pauses_are_measured_with_the_system_clock(pauses, first, block_packets):
+    expected, sys_clock = make_pauses(pauses, first)
+
+    counter, sums, _ = join(expected, sys_clock, block_packets)
+
+    assert_same_but_for_wraps(counter, expected)
+    slope, _ = sums.line()
+    counts = counter[:] - int(counter[0:1][0])
+    residual = slope * counts - (sys_clock - sys_clock[0])
+    assert np.ptp(residual) < 1e6  # ns; the clock has 0.1 ms of noise
+
+    # at some pauses the packet before has the system clock from after it
+    for packet in pauses:
+        sys_clock[packet - 1] = sys_clock[packet]
+    counter, _, _ = join(expected, sys_clock, block_packets)
+    if block_packets == 1:  # a block's only packet cannot be told to be early
+        is_early = np.isin(np.arange(N_PACKETS), np.array(list(pauses)) - 1)
+        np.testing.assert_array_equal(
+            counter[:][is_early] % 2**32, expected[is_early] % 2**32
+        )
+        added = np.unique((counter[:] - expected)[~is_early])
+        assert len(added) == 1 and added[0] % 2**32 == 0
+    else:
+        assert_same_but_for_wraps(counter, expected)
+
+
+@pytest.mark.parametrize("block_packets", [1, 700, N_PACKETS])
+@pytest.mark.parametrize("hours", [27.4, -27.4, 1e6], ids=str)
+def test_a_jump_of_the_system_clock_alone_moves_no_packet(hours, block_packets):
+    """As in 20230915_SC1000_12_h1.rec, where it jumps by 27.4 h."""
+    expected, _ = make_clock("drops")
+    sys_clock = 1_700_000_000 * 10**9 + (expected * NS_PER_COUNT).astype(np.int64)
+    sys_clock[2500:] += int(hours * 3600 * 1e9)
+
+    counter, _, _ = join(expected, sys_clock, block_packets)
+
+    np.testing.assert_array_equal(counter[:], expected)
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("block_packets", [1, 700, N_PACKETS])
+def test_a_stuck_system_clock_moves_no_packet(block_packets):
+    expected, _ = make_clock("drops")
+    sys_clock = np.zeros(N_PACKETS, dtype=np.int64)
+    counter, _, _ = join(expected, sys_clock, block_packets)
+    np.testing.assert_array_equal(counter[:], expected)
+
+
+@pytest.mark.parametrize("block_packets", [50_000, 100_000])
+@pytest.mark.parametrize("factor", [1.5, 1 / 1.5])
+def test_wrong_sampling_rate_does_not_change_a_pause(factor, block_packets):
+    """The sampling rate of some headers is 1.5 times too high (#237)."""
+    # 120 h would be a wrap more
+    expected, sys_clock = make_pauses({60_000: 80}, n_packets=100_000)
+
+    counter, _, _ = join(expected, sys_clock, block_packets, NS_PER_COUNT * factor)
+
+    assert_same_but_for_wraps(counter, expected)
 
 
 @pytest.mark.parametrize("case", CASES)
