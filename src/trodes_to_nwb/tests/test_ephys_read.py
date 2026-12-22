@@ -7,12 +7,17 @@ import numpy as np
 import pytest
 
 from trodes_to_nwb import convert_ephys, spike_gadgets_raw_io
+from trodes_to_nwb.convert_analog import _get_ecu_analog_channel_ids
 from trodes_to_nwb.convert_ephys import (
     DEFAULT_CHUNK_MAX_CHANNEL_DIM,
     DEFAULT_CHUNK_TIME_DIM,
     RecFileDataChunkIterator,
 )
-from trodes_to_nwb.spike_gadgets_raw_io import InsertedMemmap, SpikeGadgetsRawIO
+from trodes_to_nwb.spike_gadgets_raw_io import (
+    InsertedMemmap,
+    PacketHeaders,
+    SpikeGadgetsRawIO,
+)
 from trodes_to_nwb.tests.utils import data_path
 
 REC_FILES = [
@@ -571,3 +576,33 @@ def test_iterators_share_packet_clocks(monkeypatch, max_iterator_size):
     assert [io.regressed_systime_parameters for io in shared.neo_io] == [
         io.regressed_systime_parameters for io in alone.neo_io
     ]
+
+
+@pytest.mark.parametrize("max_iterator_size", [100_000, 10**9])
+def test_analog_from_packet_headers(monkeypatch, max_iterator_size):
+    """The analog data and sensors read from memory equal those read from the files."""
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+    files = [str(path) for path in REC_FILES]
+    session = RecFileDataChunkIterator(
+        files, stream_id="trodes", keep_packet_headers=True
+    )
+    options = {
+        "stream_id": "ECU_analog",
+        "is_analog": True,
+        "nwb_hw_channel_order": _get_ecu_analog_channel_ids(files[0]),
+        "timestamps": session.timestamps,
+    }
+    from_files = RecFileDataChunkIterator(files, **options)
+    in_memory = RecFileDataChunkIterator(
+        files, packet_clocks=session.packet_clocks, **options
+    )
+
+    assert all(isinstance(io._raw_memmap, PacketHeaders) for io in in_memory.neo_io)
+    n_time, n_channels = from_files.maxshape
+    assert in_memory.maxshape == (n_time, n_channels)
+    # across the edge between the two files, and most of the first
+    for rows in [slice(0, 300_000), slice(int(n_time) - 200_000, int(n_time))]:
+        selection = (rows, slice(0, int(n_channels)))
+        expected = from_files._get_data(selection)
+        assert np.any(expected)
+        np.testing.assert_array_equal(in_memory._get_data(selection), expected)

@@ -407,3 +407,37 @@ def test_add_dios_computes_one_files_own_times_at_a_time(
 
     assert most_computing == [1, 1]
     assert_same_series(actual, expected)
+
+
+def test_add_dios_from_packet_headers():
+    """The DIO data taken from headers in memory equal those read from the files."""
+    recfile = [
+        data_path / "20230622_sample_01_a1.rec",
+        data_path / "20230622_sample_02_a1.rec",
+    ]
+    session = RecFileDataChunkIterator(
+        [str(path) for path in recfile], stream_id="trodes", keep_packet_headers=True
+    )
+    metadata, _ = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml", [data_path / "tetrode_12.5.yml"]
+    )
+    series = []
+    for packet_clocks in [None, session.packet_clocks]:
+        nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+        add_dios(
+            nwbfile,
+            recfile,
+            metadata,
+            timestamps=session.timestamps,
+            packet_clocks=packet_clocks,
+        )
+        events = nwbfile.processing["behavior"]["behavioral_events"]
+        series.append(events.time_series)
+
+    from_files, in_memory = series
+    assert from_files.keys() == in_memory.keys()
+    for name in from_files:
+        np.testing.assert_array_equal(in_memory[name].data, from_files[name].data)
+        np.testing.assert_array_equal(
+            in_memory[name].timestamps, from_files[name].timestamps
+        )

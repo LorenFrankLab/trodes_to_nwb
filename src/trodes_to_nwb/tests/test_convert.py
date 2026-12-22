@@ -22,6 +22,7 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.spike_gadgets_raw_io import PacketHeaders, SpikeGadgetsRawIO
 from trodes_to_nwb.tests.utils import (
     NOT_THE_DEFAULT_THREADS,
     StopAfterIterator,
@@ -455,25 +456,29 @@ def test_check_file_timing_parses_header():
 
 
 @pytest.mark.parametrize("max_iterator_size", [5000, 10**9])
-def test_conversion_reads_each_clock_once(tmp_path, monkeypatch, max_iterator_size):
-    """Apart from the DIO data, a conversion goes through each .rec's clock once."""
+def test_conversion_reads_packet_headers_once(tmp_path, monkeypatch, max_iterator_size):
+    """Apart from the e-series data, a conversion goes through each .rec once."""
     monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
     monkeypatch.chdir(tmp_path)
-    copy_columns = spike_gadgets_raw_io._copy_columns
-    add_dios = convert.add_dios
+    for_each_block = spike_gadgets_raw_io._for_each_block
     packets_read = []
 
-    def recording_copy_columns(columns, n_threads):
-        packets_read.append(len(columns[0]))
-        return copy_columns(columns, n_threads)
+    def recording_for_each_block(read_block, n_packets, n_threads):
+        packets_read.append(n_packets)
+        for_each_block(read_block, n_packets, n_threads)
 
-    def add_dios_unrecorded(*args, **kwargs):
-        n_before = len(packets_read)
-        add_dios(*args, **kwargs)
-        del packets_read[n_before:]
+    monkeypatch.setattr(
+        spike_gadgets_raw_io, "_for_each_block", recording_for_each_block
+    )
+    sources = {"get_digitalsignals": set(), "_multiplexed_updates": set()}
+    for name, seen in sources.items():
+        method = getattr(SpikeGadgetsRawIO, name)
 
-    monkeypatch.setattr(spike_gadgets_raw_io, "_copy_columns", recording_copy_columns)
-    monkeypatch.setattr(convert, "add_dios", add_dios_unrecorded)
+        def recording_method(self, *args, _method=method, _seen=seen, **kwargs):
+            _seen.add(type(self._raw_memmap))
+            return _method(self, *args, **kwargs)
+
+        monkeypatch.setattr(SpikeGadgetsRawIO, name, recording_method)
     exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
     create_nwbs(
         path=data_path,
@@ -491,3 +496,4 @@ def test_conversion_reads_each_clock_once(tmp_path, monkeypatch, max_iterator_si
         n_packets = len(io.read().processing["sample_count"]["sample_count"].data)
     # the checks of the start and end of each epoch read single packets
     assert sum(n for n in packets_read if n > 1) == n_packets
+    assert sources == {name: {PacketHeaders} for name in sources}
