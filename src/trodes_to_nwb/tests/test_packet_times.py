@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 from scipy.stats import linregress
 
+from trodes_to_nwb import packet_times
 from trodes_to_nwb.packet_times import (
     ClockBlock,
     CounterRuns,
@@ -331,6 +332,26 @@ def make_lazy() -> tuple[LazyConcatenation, np.ndarray]:
         np.float64,
     )
     return lazy, np.concatenate([counter[:] / 2 for counter in counters])
+
+
+def test_lazy_concatenation_computes_a_slice_in_pieces(monkeypatch):
+    monkeypatch.setattr(packet_times, "COMPUTED_ROWS", 700)
+    lazy, array = make_lazy()
+    computed = []
+
+    def recording(read):
+        def read_part(rows):
+            computed.append(rows.stop - rows.start)
+            return read(rows)
+
+        return read_part
+
+    lazy._read_parts = [recording(read) for read in lazy._read_parts]
+
+    np.testing.assert_array_equal(lazy[4990:9000], array[4990:9000])
+
+    assert sum(computed) == 9000 - 4990
+    assert max(computed) == 700
 
 
 def test_lazy_concatenation_indexes_like_an_array():
