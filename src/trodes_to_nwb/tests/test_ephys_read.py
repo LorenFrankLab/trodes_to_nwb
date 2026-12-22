@@ -6,7 +6,7 @@ import threading
 import numpy as np
 import pytest
 
-from trodes_to_nwb import convert_ephys
+from trodes_to_nwb import convert_ephys, spike_gadgets_raw_io
 from trodes_to_nwb.convert_ephys import (
     DEFAULT_CHUNK_MAX_CHANNEL_DIM,
     DEFAULT_CHUNK_TIME_DIM,
@@ -547,3 +547,27 @@ def test_iterator_readers_use_its_read_threads(monkeypatch):
 
     assert len(split.neo_io) > len(whole.neo_io)
     assert {io.n_read_threads for io in whole.neo_io + split.neo_io} == {3}
+
+
+@pytest.mark.parametrize("max_iterator_size", [100_000, 10**9])
+def test_iterators_share_packet_clocks(monkeypatch, max_iterator_size):
+    """An iterator given another's clocks does not read them, and is the same."""
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+    files = [str(path) for path in REC_FILES]
+    first = RecFileDataChunkIterator(files, stream_id="trodes")
+    options = {"stream_id": "trodes", "interpolate_dropped_packets": True}
+    alone = RecFileDataChunkIterator(files, **options)
+
+    def fail(*args):
+        raise AssertionError("read the clock from the file again")
+
+    monkeypatch.setattr(spike_gadgets_raw_io, "_copy_columns", fail)
+    shared = RecFileDataChunkIterator(
+        files, packet_clocks=first.packet_clocks, **options
+    )
+
+    np.testing.assert_array_equal(shared.timestamps, alone.timestamps)
+    assert shared.n_time == alone.n_time
+    assert [io.regressed_systime_parameters for io in shared.neo_io] == [
+        io.regressed_systime_parameters for io in alone.neo_io
+    ]

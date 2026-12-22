@@ -413,6 +413,7 @@ def _create_nwb(
             compress=compress,
             n_read_threads=n_read_threads,
             deferred_writes=deferred_writes,
+            packet_clocks=rec_dci.packet_clocks,
         )
     logger.info("ADDING DIO DATA")
     add_dios(nwb_file, rec_filepaths, metadata, timestamps=rec_dci_timestamps)
@@ -425,6 +426,7 @@ def _create_nwb(
         compress=compress,
         deferred_writes=deferred_writes,
         n_read_threads=n_read_threads,
+        packet_clocks=rec_dci.packet_clocks,
     )
     logger.info("ADDING SAMPLE COUNTS")
     trodes_sample = add_sample_count(
