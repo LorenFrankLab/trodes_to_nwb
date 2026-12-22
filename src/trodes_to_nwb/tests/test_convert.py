@@ -9,7 +9,7 @@ from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
 
-from trodes_to_nwb import convert_ephys
+from trodes_to_nwb import convert, convert_ephys
 from trodes_to_nwb.convert import (
     check_file_timing,
     create_nwbs,
@@ -98,26 +98,27 @@ def test_convert_full_partial_iterators():
         test_convert_full()
 
 
-def test_create_nwbs_passes_n_read_threads_to_the_eseries_iterator(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("module", [convert, convert_ephys])
+def test_create_nwbs_passes_n_read_threads_to_the_iterators(
+    tmp_path, monkeypatch, module
 ):
-    """The e-series iterator is built with the thread count given to create_nwbs."""
+    """The session and e-series iterators get the thread count given to create_nwbs."""
 
     real_iterator_class = convert_ephys.RecFileDataChunkIterator
 
-    class StopAfterEseriesIterator(Exception):
+    class StopAfterIterator(Exception):
         pass
 
     def build_then_stop(*args, **kwargs):
         iterator = real_iterator_class(*args, **kwargs)
-        raise StopAfterEseriesIterator(iterator.n_read_threads)
+        raise StopAfterIterator(iterator.n_read_threads)
 
-    monkeypatch.setattr(convert_ephys, "RecFileDataChunkIterator", build_then_stop)
+    monkeypatch.setattr(module, "RecFileDataChunkIterator", build_then_stop)
     # the conversion log is written to the working directory
     monkeypatch.chdir(tmp_path)
 
     exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
-    with pytest.raises(StopAfterEseriesIterator) as stopped:
+    with pytest.raises(StopAfterIterator) as stopped:
         create_nwbs(
             path=data_path,
             device_metadata_paths=get_included_device_metadata_paths(),

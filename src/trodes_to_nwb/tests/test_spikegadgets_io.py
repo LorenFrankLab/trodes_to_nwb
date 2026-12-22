@@ -510,10 +510,11 @@ def clock_columns(tmp_path, monkeypatch):
     path = tmp_path / "packets.rec"
     packets.tofile(path)
 
-    def make_reader(interpolate_dropped_packets=False):
+    def make_reader(interpolate_dropped_packets=False, n_read_threads=4):
         io = SpikeGadgetsRawIO(
             filename=str(path),
             interpolate_dropped_packets=interpolate_dropped_packets,
+            n_read_threads=n_read_threads,
         )
         io._raw_memmap = np.memmap(path, mode="r", dtype="<u1").reshape(N_PACKETS, 31)
         io._timestamp_byte = TIMESTAMP_BYTE
@@ -561,9 +562,14 @@ def test_interpolated_timestamps_are_read_once(clock_columns):
     assert not np.shares_memory(timestamps, packets)
 
 
-@pytest.mark.parametrize("n_packets, n_threads", [(100, None), (250, 3), (1003, 8)])
-def test_clock_columns_threads(clock_columns, monkeypatch, n_packets, n_threads):
-    """One thread per block up to the limit, and none for a single block."""
+@pytest.mark.parametrize(
+    "n_packets, n_read_threads, n_started",
+    [(100, 8, None), (250, 8, 3), (1003, 8, 8), (1003, 2, 2), (1003, 1, None)],
+)
+def test_clock_columns_threads(
+    clock_columns, monkeypatch, n_packets, n_read_threads, n_started
+):
+    """One thread per block up to the number asked for, and no pool for one."""
     pool_sizes = []
 
     class RecordingPool(ThreadPoolExecutor):
@@ -574,9 +580,9 @@ def test_clock_columns_threads(clock_columns, monkeypatch, n_packets, n_threads)
     monkeypatch.setattr(spike_gadgets_raw_io, "ThreadPoolExecutor", RecordingPool)
     make_reader, _, _ = clock_columns
 
-    make_reader().get_sys_clock(0, n_packets)
+    make_reader(n_read_threads=n_read_threads).get_sys_clock(0, n_packets)
 
-    assert pool_sizes == ([] if n_threads is None else [n_threads])
+    assert pool_sizes == ([] if n_started is None else [n_started])
 
 
 def test_dropped_packets_found_across_blocks(clock_columns):
