@@ -19,7 +19,11 @@ from trodes_to_nwb.convert_dios import add_dios
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
 from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_optogenetics import add_optogenetic_epochs, add_optogenetics
-from trodes_to_nwb.convert_position import add_associated_video_files, add_position
+from trodes_to_nwb.convert_position import (
+    VideoCopies,
+    add_associated_video_files,
+    add_position,
+)
 from trodes_to_nwb.convert_rec_header import (
     add_header_device,
     detect_ptp_from_header,
@@ -311,7 +315,13 @@ def create_nwbs(
             )
 
 
-def _create_nwb(
+def _create_nwb(*args, **kwargs) -> Path:
+    """Converts a session, see `_convert_session` for the parameters."""
+    with VideoCopies() as video_copies:
+        return _convert_session(*args, video_copies=video_copies, **kwargs)
+
+
+def _convert_session(
     session: tuple[str, str, str],
     session_df: pd.DataFrame,
     header_reconfig_path: Path | None = None,
@@ -324,7 +334,9 @@ def _create_nwb(
     behavior_only: bool = False,
     compress: bool = True,
     n_read_threads: int | None = None,
-):
+    *,
+    video_copies: VideoCopies,
+) -> Path:
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
 
@@ -390,7 +402,13 @@ def _create_nwb(
     add_associated_files(nwb_file, metadata)
     add_header_device(nwb_file, rec_header)
     add_associated_video_files(
-        nwb_file, metadata, session_df, video_directory, convert_video
+        nwb_file,
+        metadata,
+        session_df,
+        video_directory,
+        convert_video,
+        # copied while the rest of the session is read
+        video_copies=video_copies,
     )
     add_optogenetics(nwb_file, metadata, device_metadata)
 
@@ -465,6 +483,7 @@ def _create_nwb(
             sample_count=trodes_sample,
         )
 
+    video_copies.raise_if_failed()  # before the long part of the conversion
     # write file
     output_path = Path(f"{output_dir}/{session[1]}{session[0]}.nwb")
     logger.info(f"WRITING: {output_path}")
@@ -475,6 +494,8 @@ def _create_nwb(
         with io:
             io.write(nwb_file)
             fill_deferred_writes(deferred_writes, logger)
+        logger.info("WAITING FOR VIDEO COPIES")
+        video_copies.wait()
     except BaseException:
         # the datasets filled after the write exist at full size from the
         # start, so a file left behind here would open as a complete NWB file
