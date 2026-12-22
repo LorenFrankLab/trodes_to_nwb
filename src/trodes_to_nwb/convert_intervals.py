@@ -3,6 +3,7 @@ sample count information (mapping Trodes timestamps to system time) to the NWB f
 """
 
 import logging
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -123,15 +124,50 @@ def get_epoch_row(nwbfile: NWBFile, epoch: int, source: str) -> pd.Series:
     return rows.iloc[0]
 
 
+def _describe_counter_wraps(rec_dci: RecFileDataChunkIterator) -> str:
+    """Says where the uint32 Trodes timestamps started again from 0 (#169).
+
+    Returns
+    -------
+    str
+        One sentence for each file with wraps, each on a new line, or "".
+    """
+    logger = logging.getLogger("convert")
+    # a file read in parts has several readers in a row
+    filenames = dict.fromkeys(neo_io.filename for neo_io in rec_dci.neo_io)
+    first_packet = 0
+    sentences = []
+    for filename, clock in zip(filenames, rec_dci.packet_clocks, strict=True):
+        packets = clock.counter.wraps()
+        if len(packets) > 0:
+            times = ", ".join(
+                f"{time:.6f}" for time in rec_dci.timestamps[first_packet + packets]
+            )
+            sentence = (
+                f"{Path(filename).name}: the uint32 Trodes timestamp counter wrapped "
+                f"{len(packets)} time(s) and was unwrapped (2**32 added) to compute "
+                f"the times, at packet(s) {packets.tolist()} (time(s) [{times}] s)"
+            )
+            logger.warning(sentence)
+            sentences.append(f"\n{sentence}.")
+        first_packet += len(clock.counter)
+    return "".join(sentences)
+
+
 def add_sample_count(
     nwbfile: NWBFile,
     rec_dci: RecFileDataChunkIterator,
 ) -> LazyConcatenation:
     """add sample counts to nwbfile
+
+    The stored sample counts are the counter as recorded, a uint32. If it wrapped,
+    the description of the series says at which packets and times.
+
     nwbfile : NWBFile
         nwbfle to add sample counts to
     rec_dci: RecFileDataChunkIterator
-        rec file iterator with all the rec files for the session already in it
+        rec file iterator with all the rec files for the session already in it,
+        which read their clock and does not fill in dropped packets
 
     Returns
     -------
@@ -161,7 +197,8 @@ def add_sample_count(
     nwbfile.processing["sample_count"].add(
         TimeSeries(
             name="sample_count",
-            description="acquisition system sample count",
+            description="acquisition system sample count"
+            + _describe_counter_wraps(rec_dci),
             data=written_in_blocks(trodes_sample),
             timestamps=written_in_blocks(rec_dci.timestamps),
             unit="int64",

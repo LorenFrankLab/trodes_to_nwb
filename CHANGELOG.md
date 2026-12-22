@@ -26,6 +26,7 @@
 - Read the analog data with several threads too (`n_read_threads` now sets both, and `update_analog_data` takes it as well) and without one extra copy of each buffer, with identical output #306
 - Read the packet timestamps and system clock of the `.rec` files with the same threads (`create_nwbs(n_read_threads=...)`), with identical output #307
 - No longer hold the time, sample count and system clock of every packet in memory. The packet counter goes up by one per packet almost everywhere, so only the packets where it does not are kept, and times and sample counts are computed for the packets that are read or written. The fit to the system clock is now exact, which moves timestamps by less than a microsecond. With `compress=False` the timestamps and sample counts are stored in chunks instead of one block. `RecFileDataChunkIterator.timestamps` and the result of `add_sample_count` are indexed like arrays, but computed when read #47
+- Unwrap the uint32 Trodes timestamp counter, so that timestamps stay correct past its wrap after 39.8 h, also for a `.rec` read in parts and for one without a system clock. Each wrap is recorded in the description of the `sample_count` series, with the file, packet and time, and in a warning. Corrupt counter values are not taken for wraps #169
 
 ### Optogenetics
 
