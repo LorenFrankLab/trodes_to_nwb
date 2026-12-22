@@ -76,6 +76,35 @@ def test_times_do_not_depend_on_a_wrap(
 
 @pytest.mark.parametrize("max_iterator_size", [PART_PACKETS, 10**9])
 @pytest.mark.parametrize("packet", WRAPS.values(), ids=WRAPS)
+def test_times_go_on_during_a_long_pause(monkeypatch, max_iterator_size, packet):
+    """Of 25 h, more than half the time in which the counter wraps."""
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+    reader = SpikeGadgetsRawIO(filename=REC_FILES[0])
+    reader.parse_header()
+    expected = reader.get_sys_clock(0, None) / 1e9
+    expected[packet:] += 25 * 3600
+    start = int(reader.get_analogsignal_timestamps(packet, packet + 1)[0])
+    packet_values = spike_gadgets_raw_io._packet_values
+
+    def paused_packet_values(packets, byte, dtype):
+        counter = packet_values(packets, reader._timestamp_byte, np.uint32)
+        is_after = counter >= start
+        values = packet_values(packets, byte, dtype)
+        if dtype is np.uint32:
+            return values + np.uint32(25 * 3600 * 30_000) * is_after
+        return values + int(25 * 3600 * 1e9) * is_after
+
+    monkeypatch.setattr(spike_gadgets_raw_io, "_packet_values", paused_packet_values)
+
+    times = RecFileDataChunkIterator(REC_FILES[:1], stream_id="trodes").timestamps[:]
+
+    # the counter runs at 30 kHz only to a few ppm, some 0.1 s in 25 h
+    np.testing.assert_allclose(times, expected, rtol=0, atol=1)
+    assert np.all(np.diff(times) > 0)
+
+
+@pytest.mark.parametrize("max_iterator_size", [PART_PACKETS, 10**9])
+@pytest.mark.parametrize("packet", WRAPS.values(), ids=WRAPS)
 def test_sample_count_records_the_wrap(monkeypatch, caplog, max_iterator_size, packet):
     monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
     wrap_counter(monkeypatch, packet)
