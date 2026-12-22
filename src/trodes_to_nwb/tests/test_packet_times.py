@@ -14,7 +14,7 @@ N_PACKETS = 5000
 
 
 def make_clock(case: str) -> tuple[np.ndarray, np.ndarray]:
-    """Trodes timestamps (uint32) and system clock (int64 ns) of a recording."""
+    """The counter before it is cut to 32 bits, and the system clock in ns, int64."""
     rng = np.random.default_rng(0)
     counter = np.arange(N_PACKETS, dtype=np.int64) + 123_456
     if case == "drops":
@@ -27,15 +27,33 @@ def make_clock(case: str) -> tuple[np.ndarray, np.ndarray]:
         counter[2000:] -= 1
     elif case == "last packet":
         counter[-1] += 1
+    elif case == "wrap":
+        counter += 2**32 - counter[1400]  # at a block edge
+    elif case == "wrap at a drop":
+        counter[1000:] += 1
+        counter += 2**32 - counter[1000]
+    elif case == "wrap at a gap":
+        counter[1000:] += 5000
+        counter += 2**32 + 40 - counter[1000]
     sys_clock = (1_700_000_000 * 10**9 + counter * 1e9 / 30_000).astype(np.int64)
     sys_clock += rng.integers(-50_000, 50_000, N_PACKETS)
-    return counter.astype(np.uint32), sys_clock
+    return counter, sys_clock
 
 
-CASES = ["regular", "drops", "backwards", "repeated", "last packet"]
+CASES = [
+    "regular",
+    "drops",
+    "backwards",
+    "repeated",
+    "last packet",
+    "wrap",
+    "wrap at a drop",
+    "wrap at a gap",
+]
 
 
-def join(timestamps, sys_clock=None, block_packets=700):
+def join(counter, sys_clock=None, block_packets=700):
+    timestamps = counter.astype(np.uint32)
     return join_clock_blocks(
         [
             ClockBlock(
@@ -49,9 +67,9 @@ def join(timestamps, sys_clock=None, block_packets=700):
 
 @pytest.mark.parametrize("block_packets", [1, 700, N_PACKETS])
 @pytest.mark.parametrize("case", CASES)
-def test_counter_runs_give_back_every_timestamp(case, block_packets):
-    timestamps, _ = make_clock(case)
-    counter, _, _ = join(timestamps, block_packets=block_packets)
+def test_counter_runs_give_back_every_value(case, block_packets):
+    expected, _ = make_clock(case)
+    counter, _, _ = join(expected, block_packets=block_packets)
 
     assert len(counter) == N_PACKETS
     assert len(counter.starts) <= 6  # not one per block
@@ -66,7 +84,70 @@ def test_counter_runs_give_back_every_timestamp(case, block_packets):
         np.array([4999, 0, 2000, 1, 1999, 0]),
         np.array([], dtype=int),
     ]:
-        np.testing.assert_array_equal(counter[rows].astype(np.uint32), timestamps[rows])
+        np.testing.assert_array_equal(counter[rows], expected[rows])
+
+
+CORRUPT_PACKETS = {
+    "one": [2000],
+    "first": [0],
+    "last": [N_PACKETS - 1],
+    "adjacent": [2000, 2001],
+    "at a block edge": [1399, 1400, 1401],
+    "a whole block": range(1400, 2100),
+    "tail": range(N_PACKETS - 200, N_PACKETS),
+    "every third": range(0, N_PACKETS, 3),
+}
+
+
+@pytest.mark.parametrize("block_packets", [1, 700, N_PACKETS])
+@pytest.mark.parametrize("packets", CORRUPT_PACKETS.values(), ids=CORRUPT_PACKETS)
+@pytest.mark.parametrize("case", ["regular", "wrap"])
+def test_corrupt_values_change_no_other_packet(case, packets, block_packets):
+    """However many there are, they do not count as wraps."""
+    good, _ = make_clock(case)
+    packets = np.array(packets)
+    is_good = ~np.isin(np.arange(N_PACKETS), packets)
+    for seed in range(4):
+        corrupt = good.copy()
+        corrupt[packets] = np.random.default_rng(seed).integers(0, 2**32, len(packets))
+        counter, _, _ = join(corrupt, block_packets=block_packets)
+
+        np.testing.assert_array_equal(
+            counter[:].astype(np.uint32), corrupt.astype(np.uint32)
+        )
+        # the same as without the corrupt values, but for a number of wraps added
+        # to all of them, which changes no time
+        added = np.unique(counter[:][is_good] - good[is_good])
+        assert len(added) == 1 and added[0] % 2**32 == 0
+        if case == "regular":
+            assert added[0] == 0
+            assert len(counter.wraps()) == 0
+
+
+@pytest.mark.parametrize(
+    "case, packets",
+    [
+        ("regular", []),
+        ("backwards", []),
+        ("wrap", [1400]),
+        ("wrap at a drop", [1000]),
+        ("wrap at a gap", [1000]),
+    ],
+)
+def test_wraps(case, packets):
+    expected, _ = make_clock(case)
+    counter, _, _ = join(expected)
+    np.testing.assert_array_equal(counter.wraps(), packets)
+
+
+def test_several_wraps_with_steps_back_over_one():
+    counter = CounterRuns(
+        np.array([0, 10, 12, 20]),
+        np.array([2**32 - 5, 2**32 - 13, 2**32 - 5, 2**33 - 20]),
+        30,
+    )
+    # past 2**32 at row 5, before it again for rows 10 and 11, past 2**33 at row 20
+    np.testing.assert_array_equal(counter.wraps(), [12, 20])
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -75,7 +156,7 @@ def test_part_of_counter_runs(case):
     counter, _, _ = join(timestamps)
     for start, stop in [(0, 700), (2, 2001), (2000, 9999), (4999, 5000), (30, 30)]:
         part = counter.part(start, stop)
-        np.testing.assert_array_equal(part[:].astype(np.uint32), timestamps[start:stop])
+        np.testing.assert_array_equal(part[:], timestamps[start:stop])
         if stop > start:
             assert part.starts[0] == 0
 
@@ -90,7 +171,7 @@ def test_filled_counter_runs(case):
     filled = counter.filled()
     expected = np.insert(timestamps, after + 1, timestamps[after] + 1)
     assert len(filled) == len(expected)
-    np.testing.assert_array_equal(filled[:].astype(np.uint32), expected)
+    np.testing.assert_array_equal(filled[:], expected)
     assert len(filled.dropped_after) == 0
 
 

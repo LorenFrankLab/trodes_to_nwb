@@ -23,7 +23,6 @@ from neo.rawio.baserawio import (  # TODO the import location was updated for th
 )
 
 from .packet_times import (
-    UINT32_MASK,
     ClockBlock,
     CounterRuns,
     FitSums,
@@ -1408,7 +1407,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
     def fitted_times(self, rows: slice | np.ndarray) -> np.ndarray:
         """The time of some packets from the fit to the system clock, in seconds."""
         self.fit_regressed_systime()
-        times = self.trodes_timestamps(rows).astype(np.float64)
+        times = self.counter[rows].astype(np.float64)
         times *= self.regressed_systime_parameters["slope"]
         times += self.regressed_systime_parameters["intercept"]
         times /= NANOSECONDS_PER_SECOND
@@ -1416,11 +1415,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
     def times_from_creation(self, rows: slice | np.ndarray) -> np.ndarray:
         """The time of some packets, counted from the file's creation, in seconds."""
-        return self._seconds_since_creation(self.counter[rows])
-
-    def _seconds_since_creation(self, trodes_timestamps: np.ndarray) -> np.ndarray:
-        first = int(self.get_analogsignal_timestamps(0, 1)[0])
-        n_samples = (trodes_timestamps.astype(np.int64) - first) & UINT32_MASK
+        n_samples = self.counter[rows] - self.counter[:1]
         return (
             n_samples * (1.0 / self._sampling_rate)
             + int(self.system_time_at_creation) / MILLISECONDS_PER_SECOND
@@ -1481,9 +1476,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         np.ndarray
             A NumPy array containing the computed system time values.
         """
-        return self._seconds_since_creation(
-            self.get_analogsignal_timestamps(i_start, i_stop)
-        )
+        return self.times_from_creation(slice(i_start, i_stop))
 
     def _interpolate_raw_memmap(
         self,
@@ -1661,8 +1654,10 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
             self._raw_memmap = self._raw_memmap[start_index:stop_index]
         self._packet_clock = None
         self._counter = None
-        if full_io._packet_clock is not None:
-            self.load_packet_clock(full_io._packet_clock.part(start_index, stop_index))
+        # from the whole file, so that the counter goes on from the parts before
+        if full_io._packet_clock is None:
+            full_io.load_packet_clock()
+        self.load_packet_clock(full_io._packet_clock.part(start_index, stop_index))
         # fill in the dropped packets now, as that changes the length
         if self.interpolate_dropped_packets:
             self._prepare_counter()

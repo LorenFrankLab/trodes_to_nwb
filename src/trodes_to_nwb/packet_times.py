@@ -11,7 +11,7 @@ from fractions import Fraction
 
 import numpy as np
 
-UINT32_MASK = 2**32 - 1
+UINT32_WRAP = 2**32
 # the counter goes up by this much over a single dropped packet
 STEP_OVER_DROP = 2
 
@@ -20,7 +20,8 @@ class CounterRuns:
     """A counter that goes up by one per row, except at a few rows.
 
     Only the rows where it does something else are stored. Reading rows gives
-    int64 values; the Trodes timestamp is their lowest 32 bits.
+    int64 values, which go on past 2**32 where the uint32 Trodes timestamp starts
+    again from 0 (after 39.8 h at 30 kHz). The timestamp is their lowest 32 bits.
 
     Parameters
     ----------
@@ -35,7 +36,7 @@ class CounterRuns:
 
     def __init__(self, starts: np.ndarray, offsets: np.ndarray, n_rows: int) -> None:
         self.starts = starts
-        self._offsets = offsets
+        self.offsets = offsets
         self._n_rows = n_rows
 
     def __len__(self) -> int:
@@ -44,7 +45,7 @@ class CounterRuns:
     def __getitem__(self, rows: slice | np.ndarray) -> np.ndarray:
         """The counter at a slice of rows, or at an array of rows from 0 on."""
         if not isinstance(rows, slice):
-            return rows + self._offsets[np.searchsorted(self.starts, rows, "right") - 1]
+            return rows + self.offsets[np.searchsorted(self.starts, rows, "right") - 1]
         start, stop, step = rows.indices(self._n_rows)
         if step != 1:
             raise IndexError("A counter is read by slices of consecutive rows")
@@ -52,7 +53,7 @@ class CounterRuns:
         if len(values):
             runs = self._runs(start, stop)
             edges = np.append(np.maximum(self.starts[runs], start), stop)
-            values += np.repeat(self._offsets[runs], np.diff(edges))
+            values += np.repeat(self.offsets[runs], np.diff(edges))
         return values
 
     def _runs(self, start: int, stop: int) -> slice:
@@ -66,18 +67,36 @@ class CounterRuns:
         """Rows `start` to `stop`, counted from 0."""
         start, stop, _ = slice(start, stop).indices(self._n_rows)
         if stop <= start:
-            return CounterRuns(self.starts[:0], self._offsets[:0], 0)
+            return CounterRuns(self.starts[:0], self.offsets[:0], 0)
         runs = self._runs(start, stop)
         return CounterRuns(
             np.maximum(self.starts[runs] - start, 0),
-            self._offsets[runs] + start,
+            self.offsets[runs] + start,
             stop - start,
         )
 
     def _skips_one(self) -> np.ndarray:
         """Whether one value is missing before each run, shape (n_runs,)."""
-        skipped = np.diff(self._offsets, prepend=self._offsets[:1])
-        return (skipped & UINT32_MASK) == 1
+        return np.diff(self.offsets, prepend=self.offsets[:1]) == 1
+
+    def wraps(self) -> np.ndarray:
+        """The rows from which the counter stays past each multiple of 2**32.
+
+        Runs of one row are left out: a corrupt value is one.
+        """
+        lengths = np.diff(self.starts, append=self._n_rows)
+        is_long = lengths > 1
+        starts, lengths = self.starts[is_long], lengths[is_long]
+        if len(starts) == 0:
+            return starts
+        values = starts + self.offsets[is_long]
+        rows = []
+        next_wrap = (int(values[0]) // UINT32_WRAP + 1) * UINT32_WRAP
+        last_value = int(values[-1] + lengths[-1] - 1)
+        for wrap in range(next_wrap, last_value + 1, UINT32_WRAP):
+            run = np.flatnonzero(values < wrap)[-1]
+            rows.append(starts[run] + min(wrap - values[run], lengths[run]))
+        return np.array(rows, dtype=np.int64)
 
     @property
     def dropped_after(self) -> np.ndarray:
@@ -90,7 +109,7 @@ class CounterRuns:
         n_added = np.cumsum(skips_one)
         return CounterRuns(
             (self.starts + n_added)[~skips_one],
-            (self._offsets - n_added)[~skips_one],
+            (self.offsets - n_added)[~skips_one],
             self._n_rows + int(np.count_nonzero(skips_one)),
         )
 
@@ -184,6 +203,19 @@ class FitSums:
         return slope, intercept
 
 
+def _nearest(offsets: np.ndarray, reference: int) -> np.ndarray:
+    """Adds to each offset the multiple of 2**32 that brings it nearest to another.
+
+    A run of a uint32 counter belongs to one of many: the counter may have wrapped
+    any number of times before it. Dropped packets change the offset (counter minus
+    row) by far less than 2**31, 19.9 h at 30 kHz, so the nearest is the right one.
+    It does not depend on the runs between the two, which may be corrupt values.
+    """
+    return (offsets - reference + UINT32_WRAP // 2) % UINT32_WRAP + (
+        reference - UINT32_WRAP // 2
+    )
+
+
 class ClockBlock:
     """The counter runs and the fit sums of consecutive packets.
 
@@ -196,17 +228,19 @@ class ClockBlock:
     """
 
     def __init__(self, timestamps: np.ndarray, sys_clock: np.ndarray | None) -> None:
-        self.n_packets = len(timestamps)
-        steps = np.diff(timestamps)  # of uint32: 1 at a wrap too
-        starts = np.append(0, np.flatnonzero(steps != 1) + 1)
-        self.starts = starts
-        self.values = timestamps[starts].astype(np.int64)
-        self.last_value = int(timestamps[-1])
+        n_packets = len(timestamps)
+        # the difference of uint32 is 1 where the counter wraps too
+        starts = np.append(0, np.flatnonzero(np.diff(timestamps) != 1) + 1)
+        offsets = timestamps[starts].astype(np.int64) - starts
+        longest = np.argmax(np.diff(starts, append=n_packets))
+        self.reference = int(offsets[longest])
+        self.counter = CounterRuns(starts, _nearest(offsets, self.reference), n_packets)
+        counter = self.counter[:]
+        self.first, self.last = int(counter[0]), int(counter[-1])
         self.sums = self.filled_sums = None
         if sys_clock is not None:
-            counter = timestamps.astype(np.int64)
             self.sums = FitSums.of(counter, sys_clock)
-            after = np.flatnonzero(steps == STEP_OVER_DROP)
+            after = self.counter.dropped_after
             self.filled_sums = FitSums.of(counter[after] + 1, sys_clock[after])
             self.last_clock = int(sys_clock[-1])
 
@@ -219,40 +253,46 @@ def join_clock_blocks(
     Returns
     -------
     counter : CounterRuns
-        The Trodes timestamp of every packet.
+        The Trodes timestamp of every packet, going on past 2**32.
     sums : FitSums or None
         For the fit of the system clock to the timestamps, if there is one.
     filled_sums : FitSums or None
         The same with a point added for each single dropped packet: its
         timestamp, and the system clock of the packet before it.
     """
-    starts = [np.empty(0, dtype=np.int64)]
-    offsets = [np.empty(0, dtype=np.int64)]
-    sums = filled_sums = None
-    if blocks and blocks[0].sums is not None:
-        sums = filled_sums = FitSums()
-    n_rows = 0
-    previous = None
-    for block in blocks:
-        step = None
-        if previous is not None:
-            step = (int(block.values[0]) - previous.last_value) & UINT32_MASK
-        # the first row of a block starts a run only if the counter jumps there
-        runs = slice(1 if step == 1 else 0, None)
-        block_starts = block.starts + n_rows
-        starts.append(block_starts[runs])
-        offsets.append((block.values - block_starts)[runs])
-        if sums is not None:
-            sums += block.sums
-            filled_sums += block.filled_sums
-            if step == STEP_OVER_DROP:
-                filled_sums += FitSums.of(
-                    np.array([previous.last_value + 1]), np.array([previous.last_clock])
-                )
-        n_rows += block.n_packets
-        previous = block
-    counter = CounterRuns(np.concatenate(starts), np.concatenate(offsets), n_rows)
-    return counter, sums, None if sums is None else sums + filled_sums
+    if not blocks:
+        no_runs = np.empty(0, dtype=np.int64)
+        return CounterRuns(no_runs, no_runs, 0), None, None
+    *first_rows, n_rows = np.cumsum([0] + [len(block.counter) for block in blocks])
+    first_rows = np.array(first_rows)
+    n_runs = [len(block.counter.starts) for block in blocks]
+    starts = np.concatenate([block.counter.starts for block in blocks])
+    starts += np.repeat(first_rows, n_runs)
+    offsets = np.concatenate([block.counter.offsets for block in blocks])
+    offsets -= np.repeat(first_rows, n_runs)
+
+    # Count the wraps from the longest run of the file, which holds good values.
+    # Its offset is about the counter at the first row, so from 0 to 2**32.
+    goes_on = np.diff(offsets % UINT32_WRAP, prepend=-1) == 0
+    longest = np.argmax(np.diff(starts[~goes_on], append=n_rows))
+    reference = int(offsets[~goes_on][longest]) % UINT32_WRAP
+    block_references = np.array([block.reference for block in blocks]) - first_rows
+    shifts = _nearest(block_references, reference) - block_references
+    offsets += np.repeat(shifts, n_runs)
+
+    is_start = np.diff(offsets, prepend=offsets[0] - 1) != 0
+    counter = CounterRuns(starts[is_start], offsets[is_start], int(n_rows))
+    if blocks[0].sums is None:
+        return counter, None, None
+    sums = filled_sums = FitSums()
+    last = last_clock = None  # counter and system clock of the packet before
+    for block, shift in zip(blocks, shifts.tolist(), strict=True):
+        sums += block.sums.shifted(shift, 0)
+        filled_sums += block.filled_sums.shifted(shift, 0)
+        if last is not None and block.first + shift - last == STEP_OVER_DROP:
+            filled_sums += FitSums.of(np.array([last + 1]), np.array([last_clock]))
+        last, last_clock = block.last + shift, block.last_clock
+    return counter, sums, sums + filled_sums
 
 
 class LazyConcatenation:
