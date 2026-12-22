@@ -13,6 +13,7 @@ from trodes_to_nwb.convert_analog import (
     update_analog_data,
 )
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
+from trodes_to_nwb.parallel_compression import fill_deferred_writes
 from trodes_to_nwb.tests.utils import data_path, hdf5_filters
 
 
@@ -77,6 +78,33 @@ def test_add_analog_data():
             ).all()
     # cleanup
     # os.remove(filename)
+
+
+def test_deferred_timestamps_are_stored_as_float64(tmp_path):
+    """Timestamps written later keep the float64 type the NWB schema gives them."""
+    metadata, _ = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml", []
+    )
+    rec_file = data_path / "20230622_sample_01_a1.rec"
+    nwbfile = convert_yaml.initialize_nwb(
+        metadata, convert_rec_header.read_header(rec_file)
+    )
+    timestamps = RecFileDataChunkIterator(
+        [rec_file], stream_id="ECU_analog", is_analog=True
+    ).timestamps.astype(np.float32)
+    deferred_writes = []
+    add_analog_data(
+        nwbfile, [rec_file], timestamps=timestamps, deferred_writes=deferred_writes
+    )
+    filename = tmp_path / "deferred_timestamps.nwb"
+    with pynwb.NWBHDF5IO(filename, "w") as io:
+        io.write(nwbfile)
+        fill_deferred_writes(deferred_writes)
+
+    with h5py.File(filename, "r") as file:
+        stored = file["processing/analog/analog/analog/timestamps"]
+        assert stored.dtype == np.float64
+        np.testing.assert_array_equal(stored[:], timestamps)
 
 
 @pytest.mark.parametrize("compress", [True, False])

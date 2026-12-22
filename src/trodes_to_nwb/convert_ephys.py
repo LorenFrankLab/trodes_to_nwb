@@ -203,8 +203,8 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             whether this is an analog stream, by default False
         interpolate_dropped_packets : bool, optional
             whether to interpolate single dropped packets, by default False
-        timestamps : [type], optional
-            timestamps to use. Can provide efficiency improvements by skipping recalculating timestamps from rec files, by default None
+        timestamps : np.ndarray, shape (n_samples,), optional
+            timestamps to use, in seconds; stored as float64. Can provide efficiency improvements by skipping recalculating timestamps from rec files, by default None
         behavior_only : bool, optional
             indicate if file contains only behavior data (no e-phys), by default False
         n_read_threads : int, optional
@@ -354,7 +354,9 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         logger.info(f"# iterators: {len(self.neo_io)}")
         # NOTE: this will read all the timestamps from the rec file, which can be slow
         if timestamps is not None:
-            self.timestamps = timestamps
+            # float64 seconds, as computed below and required by NWB; a
+            # compressed dataset written later is created with this type
+            self.timestamps = np.asarray(timestamps, dtype=np.float64)
 
         elif self.neo_io[0].sysClock_byte:  # use this if have sysClock
             self.timestamps = np.concatenate(
