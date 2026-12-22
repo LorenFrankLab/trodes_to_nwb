@@ -311,9 +311,6 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 j = 0
                 previous_multiplex_state = None
                 iterator_loc = len(iterator_size) - i - 1
-                # calculate systime regression on full epoch, parameters stored and inherited by partial iterators
-                if self.neo_io[iterator_loc].sysClock_byte:
-                    self.neo_io[iterator_loc].fit_regressed_systime()
                 while j < size:
                     sub_iterators.append(
                         SpikeGadgetsRawIOPartial(

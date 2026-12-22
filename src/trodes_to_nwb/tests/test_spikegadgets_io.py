@@ -702,6 +702,30 @@ def test_reader_with_packet_clock_gives_the_same_times(
     np.testing.assert_array_equal(clock.counter[:], counter)
 
 
+@pytest.mark.parametrize("fill_dropped", [False, True])
+def test_reader_uses_the_fit_of_the_packets_it_has(clock_columns, fill_dropped):
+    """The fit with the dropped packets filled in is another one than without."""
+    make_reader, _, _ = clock_columns
+    clock = make_reader().load_packet_clock()
+    io = make_reader(fill_dropped)
+
+    io.fit_regressed_systime()
+
+    assert io.regressed_systime_parameters == clock.fit(fill_dropped)
+    assert clock.fit(True) != clock.fit(False)
+
+
+@pytest.mark.parametrize(
+    "n_packets, message", [(0, "has no packets"), (1, "two different timestamps")]
+)
+def test_fit_that_is_not_possible_names_the_file(clock_columns, n_packets, message):
+    make_reader, _, _ = clock_columns
+    io = make_reader()
+    io._raw_memmap = io._raw_memmap[:n_packets]
+    with pytest.raises(ValueError, match=rf"packets\.rec: .*{message}"):
+        io.fit_regressed_systime()
+
+
 def test_packet_clock_of_another_file_raises(clock_columns):
     make_reader, _, _ = clock_columns
     clock = make_reader().load_packet_clock()

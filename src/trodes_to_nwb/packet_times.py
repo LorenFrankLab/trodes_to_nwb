@@ -161,6 +161,8 @@ class FitSums:
             raise ValueError(f"At most {MAX_SUMMED_VALUES} points, got {len(x)}")
         # sums of small numbers need fewer limbs
         x_0, y_0 = int(x[0]), int(y[0])
+        if int(y.max()) - int(y.min()) >= 2**63:  # y - y_0 could overflow
+            y_0 = 0
         x_limbs, y_limbs = _limbs(x - x_0), _limbs(y - y_0)
         ones = [np.ones(len(x), dtype=np.int64)]
         return cls(

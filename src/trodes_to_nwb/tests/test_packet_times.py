@@ -200,10 +200,11 @@ def test_fit_sums_match_a_fit_to_all_points(case):
     assert join(timestamps, sys_clock, N_PACKETS)[1:] == (sums, filled_sums)
 
 
-def test_fit_sums_are_exact_for_extreme_values():
+@pytest.mark.parametrize("largest_clock", [2**61, 2**63 - 1])
+def test_fit_sums_are_exact_for_extreme_values(largest_clock):
     rng = np.random.default_rng(1)
     x = rng.integers(0, 2**32, 1000)
-    y = rng.integers(-(2**61), 2**61, 1000)
+    y = rng.integers(-largest_clock, largest_clock, 1000)
     x_ints, y_ints = x.tolist(), y.tolist()
     assert FitSums.of(x, y) == FitSums(
         1000,

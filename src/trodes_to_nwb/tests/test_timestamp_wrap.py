@@ -29,13 +29,12 @@ def session(**kwargs) -> RecFileDataChunkIterator:
     return RecFileDataChunkIterator(REC_FILES, stream_id="trodes", **kwargs)
 
 
-def wrap_counter(monkeypatch, packet: int) -> None:
-    """Reads the files as if the counter of the first one wrapped at `packet`.
+def wrap_counter(monkeypatch, packet: int, file: str = REC_FILES[0]) -> None:
+    """Reads the files as if the counter of one wrapped at `packet`.
 
-    Both files get the same number added, so the first timestamp of the second is
-    past the wrap.
+    Both files get the same number added.
     """
-    reader = SpikeGadgetsRawIO(filename=REC_FILES[0])
+    reader = SpikeGadgetsRawIO(filename=file)
     reader.parse_header()
     added = 2**32 - int(reader.get_analogsignal_timestamps(packet, packet + 1)[0])
     packet_values = spike_gadgets_raw_io._packet_values
@@ -97,6 +96,38 @@ def test_sample_count_records_the_wrap(monkeypatch, caplog, max_iterator_size, p
         f"[{rec_dci.timestamps[packet]:.6f}] s)."
     )
     assert "20230622_sample_01_a1.rec" in caplog.text
+
+
+def test_sample_count_records_a_wrap_in_the_second_file(monkeypatch):
+    """Its packet is counted in the file, and its time is that of the packet."""
+    reader = SpikeGadgetsRawIO(filename=REC_FILES[0])
+    reader.parse_header()
+    n_first = reader._raw_memmap.shape[0]
+    wrap_counter(monkeypatch, 5000, file=REC_FILES[1])
+    rec_dci = session()
+    nwbfile = NWBFile("test", "test", datetime(2023, 6, 22, tzinfo=timezone.utc))
+
+    add_sample_count(nwbfile, rec_dci)
+
+    description = nwbfile.processing["sample_count"]["sample_count"].description
+    assert "20230622_sample_02_a1.rec" in description
+    assert "20230622_sample_01_a1.rec" not in description
+    time = rec_dci.timestamps[n_first + 5000]
+    assert f"at packet(s) [5000] (time(s) [{time:.6f}] s)" in description
+
+
+def test_repeated_times_warn(monkeypatch):
+    packet_values = spike_gadgets_raw_io._packet_values
+
+    def repeating_packet_values(packets, byte, dtype):
+        values = packet_values(packets, byte, dtype)
+        if dtype is np.uint32:
+            values[100] = values[99]
+        return values
+
+    monkeypatch.setattr(spike_gadgets_raw_io, "_packet_values", repeating_packet_values)
+    with pytest.warns(UserWarning, match="Timestamps are not sequential"):
+        session()
 
 
 def test_sample_count_without_a_wrap_says_nothing():
