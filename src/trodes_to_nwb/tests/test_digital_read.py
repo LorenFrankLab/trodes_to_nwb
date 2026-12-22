@@ -199,9 +199,7 @@ def synthetic_io(packets) -> SpikeGadgetsRawIO:
     io = SpikeGadgetsRawIO(filename="synthetic.rec")
     io._raw_memmap = packets
     io.sysClock_byte = False
-    io.get_systime_from_trodes_timestamps = lambda i_start, i_stop: np.arange(
-        packets.shape[0], dtype=np.float64
-    )
+    io.packet_times = lambda rows: rows.astype(np.float64)
     io._mask_channels_ids = {"digital": list(SYNTHETIC_CHANNELS)}
     io._mask_channels_bytes = {"digital": []}
     io._mask_channels_bits = {"digital": []}
@@ -252,8 +250,7 @@ def test_synthetic_packets_with_inserted_packets(monkeypatch, block_packets):
     """A reader that fills in dropped packets also reads only the channel byte span."""
     monkeypatch.setattr(spike_gadgets_raw_io, "DIGITAL_BLOCK_PACKETS", block_packets)
     packets = synthetic_packets()
-    # inserted at packets 100 and 251, inside blocks rather than at their edges:
-    # a block that ends at an inserted packet is read short until #217 is fixed
+    # inserted at packets 100 and 251, inside blocks
     inserted_index = np.array([100, 250])
     filled = np.insert(packets, inserted_index, packets[inserted_index], axis=0)
     counting = CountingPackets(packets)
@@ -279,51 +276,20 @@ def test_no_channels_read_nothing():
     assert counting.rows_read == 0
 
 
-def test_given_timestamps_replace_the_files_own():
-    packets = synthetic_packets()
-    io = synthetic_io(packets)
+def test_only_the_times_of_changes_are_computed(raw_io):
+    """Not those of every packet, which would take 8 bytes for each."""
+    channel_ids = raw_io._mask_channels_ids["ECU_digital"]
+    n_computed = []
+    packet_times = raw_io.packet_times
 
-    def own_times(i_start, i_stop):
-        raise AssertionError("the file's own packet times were computed")
+    def recording_packet_times(rows):
+        n_computed.append(len(rows))
+        return packet_times(rows)
 
-    io.get_systime_from_trodes_timestamps = own_times
-    # not the packet index, which is what the reader's own times would be
-    given = np.linspace(1000.0, 2000.0, packets.shape[0])
+    raw_io.packet_times = recording_packet_times
+    try:
+        signals = raw_io.get_digitalsignals("ECU_digital", channel_ids)
+    finally:
+        del raw_io.packet_times
 
-    signals = io.get_digitalsignals(
-        "digital", list(SYNTHETIC_CHANNELS), timestamps=given
-    )
-
-    lengths = assert_signals_match_packets(
-        signals, SYNTHETIC_CHANNELS.values(), packets, given
-    )
-    assert min(lengths) > 10
-
-
-def test_given_timestamps_of_the_wrong_length_raise():
-    counting = CountingPackets(synthetic_packets())
-    io = synthetic_io(counting)
-
-    with pytest.raises(
-        ValueError, match=r"synthetic\.rec has 500 packets, but 499 timestamps"
-    ):
-        io.get_digitalsignals(
-            "digital", list(SYNTHETIC_CHANNELS), timestamps=np.zeros(499)
-        )
-    # refused before the file is read
-    assert counting.rows_read == 0
-
-
-def test_partial_file_takes_given_timestamps(raw_io, packets):
-    start, stop = 50_000, 250_000
-    stream_id = "ECU_digital"
-    channels = header_digital_channels(REC_FILE)[stream_id]
-    part = SpikeGadgetsRawIOPartial(raw_io, start_index=start, stop_index=stop)
-    given = np.linspace(1000.0, 2000.0, stop - start)
-
-    signals = part.get_digitalsignals(stream_id, list(channels), timestamps=given)
-
-    lengths = assert_signals_match_packets(
-        signals, channels.values(), packets[start:stop], given, first=1
-    )
-    assert sum(lengths) - len(lengths) > 100
+    assert n_computed == [len(times) for times, _ in signals]

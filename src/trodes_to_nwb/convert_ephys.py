@@ -4,6 +4,7 @@ into an NWB ElectricalSeries object. Includes a DataChunkIterator for efficient 
 
 import logging
 import os
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from warnings import warn
 
@@ -16,6 +17,8 @@ from pynwb.ecephys import ElectricalSeries
 
 from trodes_to_nwb import convert_rec_header
 
+from .packet_times import LazyConcatenation, distinct_steps
+from .parallel_compression import ARRAY_BUFFER_BYTES
 from .spike_gadgets_raw_io import (
     PacketClock,
     SpikeGadgetsRawIO,
@@ -68,14 +71,16 @@ def compression_kwargs(compress: bool) -> dict:
 
 
 def compress_1d(
-    data: np.ndarray, compress: bool, deferred_writes: list | None = None
-) -> np.ndarray | H5DataIO:
+    data: np.ndarray | LazyConcatenation,
+    compress: bool,
+    deferred_writes: list | None = None,
+) -> np.ndarray | GenericDataChunkIterator | H5DataIO:
     """Wraps a 1-D array so that it is written chunked and compressed, or defers it.
 
     Parameters
     ----------
-    data : np.ndarray, shape (n_samples,)
-        Timestamps or sample counts.
+    data : np.ndarray or LazyConcatenation, shape (n_samples,)
+        Timestamps or sample counts. A lazy array is never computed as a whole.
     compress : bool
         Whether the dataset is to be compressed.
     deferred_writes : list, optional
@@ -86,19 +91,44 @@ def compress_1d(
 
     Returns
     -------
-    np.ndarray or H5DataIO
+    np.ndarray, GenericDataChunkIterator or H5DataIO
         ``data`` wrapped for a compressed write if ``compress``; with
         ``deferred_writes``, the description of the empty compressed dataset,
-        without ``data``. Otherwise ``data`` unchanged, which is written as one
-        contiguous block. An empty ``data`` is returned unchanged, because
-        HDF5 cannot chunk it.
+        without ``data``. Otherwise an array unchanged, which is written as one
+        contiguous block, or an iterator over a lazy array, which is written
+        chunked. An empty ``data`` is returned as an array, because HDF5 cannot
+        chunk it.
     """
-    if not compress or len(data) == 0:
-        return data
+    if len(data) == 0:
+        return np.asarray(data)
     chunks = (min(len(data), DEFAULT_CHUNK_1D),)
-    if deferred_writes is not None:
+    if compress and deferred_writes is not None:
         return _deferred_data_io(data, data.shape, chunks, deferred_writes)
+    if isinstance(data, LazyConcatenation):
+        # pynwb would write it as one array, computing every value at once
+        data = _BlockIterator(
+            data, chunk_shape=chunks, buffer_gb=ARRAY_BUFFER_BYTES / 1e9
+        )
+    if not compress:
+        return data
     return H5DataIO(data, chunks=chunks, **compression_kwargs(True))
+
+
+class _BlockIterator(GenericDataChunkIterator):
+    """Gives a 1-D array to HDF5 a block at a time."""
+
+    def __init__(self, data: np.ndarray | LazyConcatenation, **kwargs) -> None:
+        self._data = data
+        super().__init__(**kwargs)
+
+    def _get_data(self, selection: tuple[slice]) -> np.ndarray:
+        return self._data[selection[0]]
+
+    def _get_maxshape(self) -> tuple[int]:
+        return self._data.shape
+
+    def _get_dtype(self) -> np.dtype:
+        return self._data.dtype
 
 
 def _deferred_data_io(
@@ -108,7 +138,7 @@ def _deferred_data_io(
 
     Parameters
     ----------
-    source : np.ndarray or RecFileDataChunkIterator
+    source : np.ndarray, LazyConcatenation or RecFileDataChunkIterator
         The data the dataset is filled with after the file is written.
     shape : tuple[int, ...]
         Shape of the dataset, the full shape of ``source``.
@@ -172,6 +202,32 @@ READ_BLOCK_TIME_DIM = 4 * DEFAULT_CHUNK_TIME_DIM
 MAX_READ_THREADS = 8
 
 
+def join_packets(
+    neo_io: list[SpikeGadgetsRawIO],
+    read_packets: list[Callable[[slice | np.ndarray], np.ndarray]],
+    dtype: type,
+) -> LazyConcatenation:
+    """A value of every packet of several readers, computed when it is read.
+
+    Parameters
+    ----------
+    neo_io : list[SpikeGadgetsRawIO]
+        The readers, in order.
+    read_packets : list[Callable]
+        For each reader, its method that gives the value of some packets, e.g.
+        `packet_times` or `trodes_timestamps`.
+    dtype : type
+        Type of the values.
+    """
+    counters = [io.counter for io in neo_io]
+    return LazyConcatenation(
+        read_packets,
+        [counter.starts for counter in counters],
+        [len(counter) for counter in counters],
+        dtype,
+    )
+
+
 class RecFileDataChunkIterator(GenericDataChunkIterator):
     """Data chunk iterator for SpikeGadgets rec files."""
 
@@ -209,7 +265,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             whether this is an analog stream, by default False
         interpolate_dropped_packets : bool, optional
             whether to interpolate single dropped packets, by default False
-        timestamps : np.ndarray, shape (n_samples,), optional
+        timestamps : np.ndarray or LazyConcatenation, shape (n_samples,), optional
             timestamps to use, in seconds; stored as float64. Can provide efficiency improvements by skipping recalculating timestamps from rec files, by default None
         behavior_only : bool, optional
             indicate if file contains only behavior data (no e-phys), by default False
@@ -263,16 +319,12 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         # TODO see what else spikeinterface does and whether it is necessary
         logger.info("Parsing header COMPLETE")
         # Read the clock of each file once, for this iterator and for others given
-        # its packet_clocks. Fitting a file before reading the next frees most of
-        # its system clock.
+        # its packet_clocks.
         if packet_clocks is None and timestamps is None:
-            packet_clocks = []
-            for neo_io in self.neo_io:
-                packet_clocks.append(
-                    neo_io.load_packet_clock(keep_headers=keep_packet_headers)
-                )
-                if neo_io.sysClock_byte:
-                    neo_io.fit_regressed_systime()
+            packet_clocks = [
+                neo_io.load_packet_clock(keep_headers=keep_packet_headers)
+                for neo_io in self.neo_io
+            ]
         elif packet_clocks is not None:
             for neo_io, clock in zip(self.neo_io, packet_clocks, strict=True):
                 neo_io.load_packet_clock(clock)
@@ -390,27 +442,25 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 self.neo_io.pop(iterator_loc)
                 self.neo_io[iterator_loc:iterator_loc] = sub_iterators
         logger.info(f"# iterators: {len(self.neo_io)}")
-        # NOTE: this will read all the timestamps from the rec file, which can be slow
-        if timestamps is not None:
+        if isinstance(timestamps, LazyConcatenation):
+            self.timestamps = timestamps
+        elif timestamps is not None:
             # float64 seconds, as computed below and required by NWB; a
             # compressed dataset written later is created with this type
             self.timestamps = np.asarray(timestamps, dtype=np.float64)
-
         elif self.neo_io[0].sysClock_byte:  # use this if have sysClock
-            self.timestamps = np.concatenate(
-                [neo_io.get_regressed_systime(0, None) for neo_io in self.neo_io]
+            for neo_io in self.neo_io:
+                neo_io.fit_regressed_systime()
+            self.timestamps = join_packets(
+                self.neo_io, [io.fitted_times for io in self.neo_io], np.float64
             )
-
         else:  # use this to convert Trodes timestamps into systime based on sampling rate
-            self.timestamps = np.concatenate(
-                [
-                    neo_io.get_systime_from_trodes_timestamps(0, None)
-                    for neo_io in self.neo_io
-                ]
+            self.timestamps = join_packets(
+                self.neo_io, [io.times_from_creation for io in self.neo_io], np.float64
             )
 
         logger.info("Reading timestamps COMPLETE")
-        is_timestamps_sequential = np.all(np.diff(self.timestamps))
+        is_timestamps_sequential = np.all(distinct_steps(self.timestamps))
         if not is_timestamps_sequential:
             warn(
                 "Timestamps are not sequential. This may cause problems with some software or data analysis.",

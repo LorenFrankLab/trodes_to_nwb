@@ -422,7 +422,6 @@ def _create_nwb(
         nwb_file,
         rec_filepaths,
         metadata,
-        timestamps=rec_dci_timestamps,
         packet_clocks=rec_dci.packet_clocks,
     )
     logger.info("ADDING ANALOG DATA")

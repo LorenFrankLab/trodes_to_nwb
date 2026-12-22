@@ -60,8 +60,9 @@ def test_add_sample_count():
 
     # add sample counts
     trodes_sample = add_sample_count(nwbfile, rec_dci)
-    # returned as a plain array, not the H5DataIO it is wrapped in for writing
-    assert type(trodes_sample) is np.ndarray
+    # returned as an array, not the H5DataIO it is wrapped in for writing
+    assert trodes_sample.dtype == np.uint32
+    assert trodes_sample.shape == rec_dci.timestamps.shape
 
     assert "sample_count" in nwbfile.processing
 

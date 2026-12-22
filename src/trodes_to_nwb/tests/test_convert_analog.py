@@ -97,7 +97,8 @@ def test_deferred_timestamps_are_stored_as_float64(tmp_path):
     )
     timestamps = RecFileDataChunkIterator(
         [rec_file], stream_id="ECU_analog", is_analog=True
-    ).timestamps.astype(np.float32)
+    ).timestamps[:]
+    timestamps = timestamps.astype(np.float32)
     deferred_writes = []
     add_analog_data(
         nwbfile, [rec_file], timestamps=timestamps, deferred_writes=deferred_writes

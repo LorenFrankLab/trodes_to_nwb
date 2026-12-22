@@ -22,6 +22,8 @@ import hdf5plugin
 from hdmf.data_utils import GenericDataChunkIterator
 import numpy as np
 
+from .packet_times import LazyConcatenation
+
 # largest block of a chunk in bytes; the filter lays out a 1 MB chunk as two
 # blocks of this size
 MAX_BLOCK_BYTES = 2**19
@@ -178,7 +180,7 @@ def _compress_chunk(
 
 def write_compressed_chunks(
     dataset: h5py.Dataset,
-    data: GenericDataChunkIterator | np.ndarray,
+    data: GenericDataChunkIterator | np.ndarray | LazyConcatenation,
     n_threads: int | None = None,
 ) -> None:
     """Fills an empty Blosc2-compressed dataset with an iterator's or array's data.
@@ -195,7 +197,7 @@ def write_compressed_chunks(
     dataset : h5py.Dataset
         An open, writable, chunked dataset whose only HDF5 filter is Blosc2,
         with no chunk written yet.
-    data : GenericDataChunkIterator or np.ndarray
+    data : GenericDataChunkIterator, np.ndarray or LazyConcatenation
         The data, with the dataset's shape and dtype. It is read in whole
         rows, every column at once: as many whole chunks along the first
         dimension as fit in the iterator's buffer size in bytes (for an array,
@@ -214,18 +216,18 @@ def write_compressed_chunks(
     n_rows, *row_shape = dataset.shape
     all_of_a_row = tuple(slice(0, n) for n in row_shape)
     itemsize = dataset.dtype.itemsize
-    if isinstance(data, np.ndarray):
-        data_shape, buffer_bytes = data.shape, ARRAY_BUFFER_BYTES
-
-        def read_rows(start: int, stop: int) -> np.ndarray:
-            return data[start:stop]
-
-    else:
+    if isinstance(data, GenericDataChunkIterator):
         data_shape = tuple(data.maxshape)
         buffer_bytes = int(np.prod(data.buffer_shape)) * itemsize
 
         def read_rows(start: int, stop: int) -> np.ndarray:
             return data._get_data((slice(start, stop), *all_of_a_row))
+
+    else:
+        data_shape, buffer_bytes = data.shape, ARRAY_BUFFER_BYTES
+
+        def read_rows(start: int, stop: int) -> np.ndarray:
+            return data[start:stop]
 
     if data_shape != dataset.shape:
         raise ValueError(

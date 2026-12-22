@@ -78,13 +78,11 @@ def add_dios(
     nwbfile: NWBFile,
     recfile: list[str],
     metadata: dict,
-    timestamps: np.ndarray | None = None,
     packet_clocks: list[PacketClock] | None = None,
 ) -> None:
     """Adds DIO event information and data to nwb file.
 
     The rec files are read at the same time, by up to `MAX_READ_THREADS` threads.
-    When the packet times are computed here, one file computes them at a time.
 
     Parameters
     ----------
@@ -94,23 +92,10 @@ def add_dios(
         List of paths to rec files.
     metadata : dict
         Metadata from the yaml generator.
-    timestamps : np.ndarray, shape (n_packets,), optional
-        The time of every packet of every rec file, in the order of `recfile`,
-        as `RecFileDataChunkIterator.timestamps` gives them for an iterator
-        that does not interpolate dropped packets. If given and every file has
-        a system clock column, the DIO times are taken from `timestamps` and no
-        file is fitted to the system clock again. Otherwise `timestamps` is
-        only checked for its length, and each file's packet times are computed
-        from that file.
     packet_clocks : list[PacketClock], optional
-        `RecFileDataChunkIterator.packet_clocks` for the files in `recfile`. If
-        they hold the packet headers, the files themselves are not read.
-
-    Raises
-    ------
-    ValueError
-        If `timestamps` is given and its length is not the total number of
-        packets of the files in `recfile`.
+        `RecFileDataChunkIterator.packet_clocks` for the files in `recfile`, so
+        that their clock is not read again. If they hold the packet headers, the
+        files themselves are not read.
     """
 
     # TODO remove redundancy with convert_ephys.py
@@ -150,33 +135,14 @@ def add_dios(
             prefix = "ECU_"
             break
 
-    file_timestamps = [None] * len(neo_io)
-    if timestamps is not None:
-        file_stops = np.cumsum([io._raw_memmap.shape[0] for io in neo_io])
-        if len(timestamps) != file_stops[-1]:
-            raise ValueError(
-                f"The rec files have {file_stops[-1]} packets, but "
-                f"{len(timestamps)} timestamps were given for them: "
-                f"{[str(file) for file in recfile]}"
-            )
-        # Without the system clock column, RecFileDataChunkIterator times each
-        # part of a file longer than MAXIMUM_ITERATOR_SIZE from the file's
-        # creation time (the defect #200 fixes), so its times differ from a
-        # whole-file read. Use the given times only when every file has the
-        # column.
-        if all(io.sysClock_byte for io in neo_io):
-            file_timestamps = np.split(timestamps, file_stops[:-1])
-
     channel_ids = [prefix + channel_name for channel_name in channel_name_map]
 
-    def read_file(
-        io: SpikeGadgetsRawIO, file_times: np.ndarray | None
-    ) -> list[tuple[np.ndarray, np.ndarray]]:
-        return io.get_digitalsignals(stream_name, channel_ids, file_times)
+    def read_file(io: SpikeGadgetsRawIO) -> list[tuple[np.ndarray, np.ndarray]]:
+        return io.get_digitalsignals(stream_name, channel_ids)
 
     # Get timestamps and state changes for each channel from every io object
     with ThreadPoolExecutor(MAX_READ_THREADS) as pool:
-        files_digital_signals = list(pool.map(read_file, neo_io, file_timestamps))
+        files_digital_signals = list(pool.map(read_file, neo_io))
     # each channel's (times, states) from every file, in file order
     for channel_name, channel_signals in zip(
         channel_name_map, zip(*files_digital_signals), strict=True

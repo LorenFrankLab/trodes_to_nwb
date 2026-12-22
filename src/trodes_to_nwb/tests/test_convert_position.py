@@ -25,6 +25,7 @@ from trodes_to_nwb.convert_position import (
     wrapped_digitize,
 )
 from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.packet_times import LazyConcatenation
 from trodes_to_nwb.tests.utils import data_path
 
 
@@ -454,6 +455,52 @@ def test_add_position_non_ptp_matches_epoch_by_number(
                 series.timestamps[:], expected_series.timestamps[:]
             )
             np.testing.assert_array_equal(series.data[:], expected_series.data[:])
+
+
+def test_add_position_non_ptp_reads_one_epoch_at_a_time(non_ptp_prep, non_ptp_position):
+    """Lazy session arrays give the same position, read an epoch at most at once."""
+    n_read = []
+
+    def lazy(array):
+        def read(rows):
+            values = array[rows]
+            n_read.append(len(values))
+            return values
+
+        # every row may be followed by a different step
+        return LazyConcatenation(
+            [read], [np.arange(len(array))], [len(array)], array.dtype
+        )
+
+    times = non_ptp_prep["rec_dci_timestamps"]
+    lazy_times = lazy(times)
+    # its check of the steps reads all the rows given as starts, here every one
+    lazy_times.distinct_steps = lambda: np.diff(times)
+    prep = {
+        **non_ptp_prep,
+        "rec_dci_timestamps": lazy_times,
+        "sample_count": lazy(non_ptp_prep["sample_count"]),
+    }
+
+    position = add_position_non_ptp_renumbered(prep, {1: 1, 2: 2})
+
+    for name, expected in non_ptp_position.spatial_series.items():
+        np.testing.assert_array_equal(position[name].timestamps, expected.timestamps)
+        np.testing.assert_array_equal(position[name].data, expected.data)
+    epochs = non_ptp_prep["epochs"]
+    in_epoch = [
+        np.count_nonzero((times >= start) & (times <= stop))
+        for start, stop in zip(epochs.start_time, epochs.stop_time)
+    ]
+    assert max(n_read) <= max(in_epoch) < len(times)
+
+
+def test_add_position_non_ptp_raises_if_times_go_backwards(non_ptp_prep):
+    times = non_ptp_prep["rec_dci_timestamps"].copy()
+    times[1000:] -= 1
+    prep = {**non_ptp_prep, "rec_dci_timestamps": times}
+    with pytest.raises(ValueError, match="go backwards"):
+        add_position_non_ptp_renumbered(prep, {1: 1, 2: 2})
 
 
 def test_add_position_non_ptp_epoch_missing_from_epochs_table_raises(non_ptp_prep):

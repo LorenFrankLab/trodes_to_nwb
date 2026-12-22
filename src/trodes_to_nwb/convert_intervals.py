@@ -8,7 +8,12 @@ import numpy as np
 import pandas as pd
 from pynwb import NWBFile, TimeSeries
 
-from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, compress_1d
+from trodes_to_nwb.convert_ephys import (
+    RecFileDataChunkIterator,
+    compress_1d,
+    join_packets,
+)
+from trodes_to_nwb.packet_times import LazyConcatenation
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 MILLISECONDS_PER_SECOND = 1e3
@@ -123,7 +128,7 @@ def add_sample_count(
     rec_dci: RecFileDataChunkIterator,
     compress: bool = True,
     deferred_writes: list | None = None,
-) -> np.ndarray:
+) -> LazyConcatenation:
     """add sample counts to nwbfile
     nwbfile : NWBFile
         nwbfle to add sample counts to
@@ -138,9 +143,8 @@ def add_sample_count(
 
     Returns
     -------
-    np.ndarray, shape (n_samples,)
-        The acquisition system sample counts, unwrapped even when they are
-        written compressed.
+    LazyConcatenation, shape (n_samples,)
+        The acquisition system sample counts, computed when they are read.
     """
     if "sample_count" in nwbfile.processing:
         try:
@@ -156,11 +160,9 @@ def add_sample_count(
         description="corespondence between sample count and timestamps",
     )
 
-    # get the systime information
-    systime = np.array(rec_dci.timestamps)
     # get the sample count information
-    trodes_sample = np.concatenate(
-        [neo_io.get_analogsignal_timestamps(0, None) for neo_io in rec_dci.neo_io]
+    trodes_sample = join_packets(
+        rec_dci.neo_io, [io.trodes_timestamps for io in rec_dci.neo_io], np.uint32
     )
 
     # insert into nwbfile
@@ -169,7 +171,7 @@ def add_sample_count(
             name="sample_count",
             description="acquisition system sample count",
             data=compress_1d(trodes_sample, compress, deferred_writes),
-            timestamps=compress_1d(systime, compress, deferred_writes),
+            timestamps=compress_1d(rec_dci.timestamps, compress, deferred_writes),
             unit="int64",
         )
     )

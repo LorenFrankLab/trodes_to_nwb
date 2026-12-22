@@ -172,7 +172,8 @@ def test_get_analogsignal_chunk_repeats_interpolated_packets():
 
     chunk = io._get_analogsignal_chunk(0, 0, 900, 2100, stream_index, channels)
 
-    source_rows = io._raw_memmap.mapped_index[900:2100]
+    source_rows = np.insert(np.arange(3000), [1000, 2000, 2001], [1000, 2000, 2001])
+    source_rows = source_rows[900:2100]
     assert len(np.unique(source_rows)) < len(source_rows)
     expected = decode_channels(
         packets[source_rows], io._mask_channels_bytes["trodes"], channels
@@ -305,12 +306,6 @@ def test_iterator_reads_blocks_in_the_requested_threads(read_threads, n_read_thr
         assert 1 < len(read_threads) <= n_read_threads
 
 
-@pytest.mark.xfail(
-    raises=ValueError,
-    strict=True,
-    reason="#217: a slice of an InsertedMemmap that stops at an inserted row "
-    "comes back one row short",
-)
 @pytest.mark.usefixtures("small_read_blocks")
 @pytest.mark.parametrize("n_read_threads", [1, 4])
 def test_iterator_reads_inserted_rows_at_block_edges(expected_eseries, n_read_threads):
@@ -325,9 +320,8 @@ def test_iterator_reads_inserted_rows_at_block_edges(expected_eseries, n_read_th
 
     data = iterator._get_data((slice(0, 4500), slice(0, 128)))
 
-    np.testing.assert_array_equal(
-        data, expected[neo_io._raw_memmap.mapped_index[:4500]]
-    )
+    source_rows = np.insert(np.arange(4500), [1000, 1999], [1000, 1999])[:4500]
+    np.testing.assert_array_equal(data, expected[source_rows])
 
 
 def fail_to_read(block: np.ndarray) -> np.ndarray:
@@ -566,7 +560,7 @@ def test_iterators_share_packet_clocks(monkeypatch, max_iterator_size):
     def fail(*args):
         raise AssertionError("read the clock from the file again")
 
-    monkeypatch.setattr(spike_gadgets_raw_io, "_copy_columns", fail)
+    monkeypatch.setattr(spike_gadgets_raw_io, "_for_each_block", fail)
     shared = RecFileDataChunkIterator(
         files, packet_clocks=first.packet_clocks, **options
     )

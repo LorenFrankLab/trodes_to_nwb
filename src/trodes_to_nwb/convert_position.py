@@ -7,6 +7,7 @@ import datetime
 import logging
 import re
 import subprocess
+from bisect import bisect_right
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from scipy.ndimage import label
 from scipy.stats import linregress
 
 from trodes_to_nwb.convert_intervals import get_epoch_row
+from trodes_to_nwb.packet_times import LazyConcatenation, distinct_steps
 
 NANOSECONDS_PER_SECOND = 1e9
 DEFAULT_MIN_PTP_PAUSE_S = (
@@ -670,11 +672,11 @@ def _get_position_timestamps_ptp(
 
 
 def _get_position_timestamps_no_ptp(
-    rec_dci_timestamps: np.ndarray,
+    rec_dci_timestamps: np.ndarray | LazyConcatenation,
     video_timestamps: pd.DataFrame,
     logger: logging.Logger,
     dio_camera_timestamps: np.ndarray,
-    sample_count: np.ndarray,
+    sample_count: np.ndarray | LazyConcatenation,
     epoch_interval: list[float],
     non_repeat_timestamp_labels_id: np.ndarray,
 ) -> pd.DataFrame:
@@ -730,16 +732,21 @@ def _get_position_timestamps_no_ptp(
 
     frame_count = np.asarray(video_timestamps.HWframeCount)
 
-    epoch_start_ind = np.digitize(epoch_interval[0], rec_dci_timestamps)
-    epoch_end_ind = np.digitize(epoch_interval[1], rec_dci_timestamps)
-    is_valid_camera_time = np.isin(
-        video_timestamps.index, sample_count[epoch_start_ind:epoch_end_ind]
-    )
+    if np.any(distinct_steps(rec_dci_timestamps) < 0):
+        raise ValueError(
+            "The times of the .rec packets go backwards, so the packets of the epoch "
+            f"{epoch_interval[0]} to {epoch_interval[1]} s cannot be found."
+        )
+    # bisect reads a few times, not all of them
+    epoch_start_ind = bisect_right(rec_dci_timestamps, epoch_interval[0])
+    epoch_end_ind = bisect_right(rec_dci_timestamps, epoch_interval[1])
+    epoch_sample_count = sample_count[epoch_start_ind:epoch_end_ind]
+    is_valid_camera_time = np.isin(video_timestamps.index, epoch_sample_count)
 
     camera_systime = rec_dci_timestamps[
         wrapped_digitize(
             video_timestamps.index[is_valid_camera_time],
-            sample_count[epoch_start_ind:epoch_end_ind],
+            epoch_sample_count,
         )
         + epoch_start_ind
     ]

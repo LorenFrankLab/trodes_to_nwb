@@ -152,8 +152,8 @@ def test_compression_is_lossless(large_dataset_files):
             assert hdf5_filters(fu[name]) == {}, name
             assert fc[name].dtype == fu[name].dtype, name
             if fc[name].ndim == 1:
-                assert fc[name].chunks == (min(len(fc[name]), DEFAULT_CHUNK_1D),), name
-                assert fu[name].chunks is None, name
+                chunks = (min(len(fc[name]), DEFAULT_CHUNK_1D),)
+                assert fc[name].chunks == fu[name].chunks == chunks, name
             np.testing.assert_array_equal(fc[name][:], fu[name][:], err_msg=name)
 
 
