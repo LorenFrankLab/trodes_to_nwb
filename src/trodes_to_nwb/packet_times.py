@@ -27,6 +27,18 @@ MIN_RATE_PACKETS = 2**15
 # The sampling rate in the header is right to some parts per million, or 1.5 times
 # too high (#237). It is taken to be wrong if the measured rate differs by this much.
 MAX_RATE_DIFFERENCE = 0.1
+# Largest distance in seconds of the system clock from the line fitted to it, as the
+# median over each CLOCK_CHECK_PACKETS packets. Where the clocks of a lab recording
+# agree it is some milliseconds; where they do not, it is mostly seconds or more
+# (#260). The median leaves out single packets: at some pauses the packet before has
+# the system clock from after it.
+MAX_CLOCK_FIT_ERROR_S = 1.0
+CLOCK_CHECK_PACKETS = 2**12
+# To find the packet where the clocks part ways, the medians of this many packets on
+# each side are compared. A clock that advances less than MIN_CLOCK_JUMP_S over them
+# goes on without a jump.
+CLOCK_STEP_PACKETS = 16
+MIN_CLOCK_JUMP_S = 0.1
 
 
 class CounterRuns:
@@ -269,6 +281,102 @@ class ClockPoint:
         return np.where(is_possible & agrees, unwrapped, nearest)
 
 
+def median_packets(
+    counter: np.ndarray, sys_clock: np.ndarray, ns_per_count: float
+) -> np.ndarray:
+    """The packet with the median distance between the clocks, of each stretch.
+
+    That packet stands for its stretch of CLOCK_CHECK_PACKETS packets when the line
+    is known: a line with another slope moves all of the 0.1 s by nearly the same. That
+    is not so if there is a long pause in the stretch.
+
+    Parameters
+    ----------
+    counter, sys_clock : np.ndarray of int64, shape (n_packets,)
+        The clocks of consecutive packets, the system clock in ns.
+    ns_per_count : float
+        Time in which the counter goes up by one.
+
+    Returns
+    -------
+    np.ndarray of int64, shape (n_stretches,)
+        The packets. Packets left over after the last whole stretch are one more
+        stretch if they are at least half as many.
+    """
+    distance = sys_clock.astype(np.float64) - float(sys_clock[0])
+    distance -= (counter - counter[0]) * ns_per_count
+    n_whole = len(distance) // CLOCK_CHECK_PACKETS
+    whole, left_over = np.split(distance, [n_whole * CLOCK_CHECK_PACKETS])
+    middle = CLOCK_CHECK_PACKETS // 2
+    whole = whole.reshape(n_whole, CLOCK_CHECK_PACKETS)
+    packets = np.argpartition(whole, middle, axis=1)[:, middle]
+    if len(left_over) >= middle:
+        packets = np.append(packets, np.argsort(left_over)[len(left_over) // 2])
+    return packets + np.arange(len(packets)) * CLOCK_CHECK_PACKETS
+
+
+def describe_disagreement(
+    counter: np.ndarray,
+    sys_clock: np.ndarray,
+    first_packet: int,
+    ns_per_count: float,
+    min_step_s: float,
+) -> str:
+    """Says which clock jumps, where the two part ways.
+
+    Parameters
+    ----------
+    counter, sys_clock : np.ndarray of int64, shape (n_packets,)
+        The clocks of the packets around that place, the system clock in ns.
+    first_packet : int
+        Number of the first of them in the file.
+    ns_per_count : float
+        Time in which the counter goes up by one, from the sampling rate.
+    min_step_s : float
+        If the distance between the clocks changes by less than this at every packet,
+        it changes little by little.
+    """
+    counter_s = (counter - counter[0]) * ns_per_count / 1e9
+    sys_clock_s = (sys_clock.astype(np.float64) - float(sys_clock[0])) / 1e9
+    sides = np.lib.stride_tricks.sliding_window_view(
+        sys_clock_s - counter_s, CLOCK_STEP_PACKETS
+    )
+    medians = np.median(sides, axis=1)
+    steps = np.abs(medians[CLOCK_STEP_PACKETS:] - medians[:-CLOCK_STEP_PACKETS])
+    if len(steps) == 0 or steps.max() < min_step_s:
+        return "The two clocks ran at different rates over a stretch."
+    # The medians place the step to within a few packets, and the clocks can jump one
+    # packet after the other, so take how far each goes over the packets around it.
+    last_before = int(np.argmax(steps)) + CLOCK_STEP_PACKETS - 1
+    around = slice(
+        max(last_before - CLOCK_STEP_PACKETS, 0), last_before + CLOCK_STEP_PACKETS + 2
+    )
+    counter_s, sys_clock_s = counter_s[around], sys_clock_s[around]
+    counter_jump = counter_s[-1] - counter_s[0]
+    sys_clock_jump = sys_clock_s[-1] - sys_clock_s[0]
+    jumps = np.maximum(np.abs(np.diff(counter_s)), np.abs(np.diff(sys_clock_s)))
+    where = f"after packet {first_packet + around.start + int(np.argmax(jumps))}"
+    counter_goes_on = abs(counter_jump) < MIN_CLOCK_JUMP_S
+    sys_clock_goes_on = abs(sys_clock_jump) < MIN_CLOCK_JUMP_S
+    if counter_goes_on and sys_clock_goes_on:
+        return f"The two clocks part ways {where}, but neither jumps there."
+    if counter_goes_on:
+        return (
+            f"The system clock jumps {sys_clock_jump:+.1f} s {where} while the Trodes "
+            "counter goes on, as when the computer's clock is changed or the computer "
+            "stalls."
+        )
+    if sys_clock_goes_on:
+        return (
+            f"The Trodes counter jumps {counter_jump:+.1f} s {where} while the system "
+            "clock goes on."
+        )
+    return (
+        f"Both clocks jump {where}, but not by the same time: the Trodes counter by "
+        f"{counter_jump:+.1f} s and the system clock by {sys_clock_jump:+.1f} s."
+    )
+
+
 class ClockBlock:
     """The counter runs and the fit sums of consecutive packets.
 
@@ -324,6 +432,8 @@ class ClockBlock:
             after = self.counter.dropped_after
             self.filled_sums = FitSums.of(counter[after] + 1, sys_clock[after])
             self.last_clock = int(sys_clock[-1])
+            self.median_packets = median_packets(counter, sys_clock, self.ns_per_count)
+            self.median_clocks = sys_clock[self.median_packets]
 
 
 def join_clock_blocks(

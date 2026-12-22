@@ -1,0 +1,245 @@
+"""A .rec whose system clock and Trodes counter disagree must not be converted (#260).
+
+The times come from one straight line through the two clocks. The tests write
+clocks into the packets of a sample .rec and read it.
+"""
+
+import re
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from trodes_to_nwb import convert_ephys, spike_gadgets_raw_io
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
+from trodes_to_nwb.packet_times import CLOCK_CHECK_PACKETS, MAX_CLOCK_FIT_ERROR_S
+from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
+from trodes_to_nwb.tests.utils import data_path, write_rec_with_clocks
+
+SAMPLE_REC = Path(data_path) / "behavior_only.rec"
+SECOND = 10**9  # ns
+SAMPLING_RATE = 30_000
+N_PACKETS = 20 * CLOCK_CHECK_PACKETS
+MIDDLE = N_PACKETS // 2
+
+
+def open_rec(path: Path, **kwargs) -> SpikeGadgetsRawIO:
+    io = SpikeGadgetsRawIO(filename=str(path), **kwargs)
+    io.parse_header()
+    return io
+
+
+@pytest.fixture
+def fit(tmp_path):
+    """Writes clocks into a .rec, reads it and returns its times."""
+
+    def write_and_fit(counter, sys_clock, **kwargs) -> np.ndarray:
+        path = tmp_path / "clocks.rec"
+        write_rec_with_clocks(path, SAMPLE_REC, counter, sys_clock)
+        return open_rec(path, **kwargs).get_regressed_systime(0, None)
+
+    return write_and_fit
+
+
+@pytest.fixture(scope="module")
+def sample_clocks() -> tuple[np.ndarray, np.ndarray]:
+    """The counter and the system clock (ns) of each packet of the sample .rec."""
+    io = open_rec(SAMPLE_REC)
+    counter = io.get_analogsignal_timestamps(0, None).astype(np.int64)
+    return counter, io.get_sys_clock(0, None)
+
+
+def make_clocks(
+    counter_jumps_s=0.0,
+    sys_clock_jumps_s=0.0,
+    at=MIDDLE,
+    sys_clock_at=None,
+    n_packets=N_PACKETS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Clocks that agree, but for a jump of each before packet `at`."""
+    packet = np.arange(n_packets, dtype=np.int64)
+    counter = 1000 + packet + (packet >= at) * int(counter_jumps_s * SAMPLING_RATE)
+    sys_clock = 17 * 10**17 + packet * SECOND // SAMPLING_RATE
+    is_after = packet >= (at if sys_clock_at is None else sys_clock_at)
+    return counter, sys_clock + is_after * int(sys_clock_jumps_s * SECOND)
+
+
+def stretch(clock: np.ndarray, start: int, n_packets: int) -> np.ndarray:
+    """The clock with some packets 1.2 ms apart instead of 33 us, as in lab files."""
+    steps = np.diff(clock, prepend=clock[0])
+    steps[start : start + n_packets] *= 36
+    return clock[0] + np.cumsum(steps)
+
+
+def test_sample_file_passes():
+    assert len(open_rec(SAMPLE_REC).get_regressed_systime(0, None)) > 0
+
+
+def test_error_says_where_and_how_far(fit, sample_clocks):
+    counter, sys_clock = sample_clocks
+    middle = len(counter) // 2
+    sys_clock = sys_clock + (np.arange(len(counter)) >= middle) * 60 * SECOND
+
+    with pytest.raises(ValueError, match="#260") as error:
+        fit(counter, sys_clock)
+
+    message = str(error.value)
+    assert "clocks.rec" in message
+    # the line splits the 60 s step, so it is about 30 s off next to the step
+    match = re.search(r"([0-9.]+) s off .* from packet (\d+), (\d+)% into", message)
+    assert float(match[1]) == pytest.approx(30, abs=1)
+    assert abs(int(match[2]) - middle) <= CLOCK_CHECK_PACKETS
+    assert int(match[3]) in (49, 50)
+    match = re.search(r"system clock jumps \+([0-9.]+) s after packet (\d+)", message)
+    assert float(match[1]) == pytest.approx(60, abs=0.1)
+    assert int(match[2]) == middle - 1
+
+
+@pytest.mark.parametrize(
+    "jumps, expected",
+    [
+        (
+            {"sys_clock_jumps_s": 60},
+            r"system clock jumps \+60\.0 s after packet 40959 while the Trodes "
+            "counter goes on",
+        ),
+        (
+            {"counter_jumps_s": 60},
+            r"Trodes counter jumps \+60\.0 s after packet 40959 while the system "
+            "clock goes on",
+        ),
+        (
+            {"counter_jumps_s": 60, "sys_clock_jumps_s": 20},
+            r"Both clocks jump after packet 40959, .* counter by \+60\.0 s and the "
+            r"system clock by \+20\.0 s",
+        ),
+        # as in 20260727_Marcus_10_s10.rec: one packet after the other
+        (
+            {
+                "counter_jumps_s": 43.4,
+                "sys_clock_jumps_s": 1.9,
+                "sys_clock_at": MIDDLE - 1,
+            },
+            r"Both clocks jump after packet 40959, .* counter by \+43\.4 s and the "
+            r"system clock by \+1\.9 s",
+        ),
+        (
+            {"counter_jumps_s": -30},
+            r"Trodes counter jumps -30\.0 s after packet 40959",
+        ),
+    ],
+)
+def test_error_names_the_clock_that_jumps(fit, monkeypatch, jumps, expected):
+    # in a recording of 3 s the line mostly follows a jump of the counter
+    monkeypatch.setattr(spike_gadgets_raw_io, "MAX_CLOCK_FIT_ERROR_S", 0.1)
+    counter, sys_clock = make_clocks(**jumps)
+    # a packet far off on its own, as before some pauses, is not the jump
+    sys_clock[N_PACKETS // 4] += 30 * SECOND
+
+    with pytest.raises(ValueError) as error:
+        fit(counter, sys_clock)
+
+    assert re.search(expected, str(error.value)), error.value
+
+
+@pytest.mark.parametrize("start", [N_PACKETS // 3, N_PACKETS - 3 * CLOCK_CHECK_PACKETS])
+def test_different_rates_raise(fit, start):
+    """In the middle of the file, and up to its end."""
+    counter, sys_clock = make_clocks()
+    with pytest.raises(ValueError, match="ran at different rates over a stretch"):
+        fit(counter, stretch(sys_clock, start, 3 * CLOCK_CHECK_PACKETS))
+
+
+@pytest.mark.parametrize("factor, raises", [(1.8, False), (2.2, True)])
+def test_the_limit(fit, factor, raises):
+    """The line is off by about half of a step."""
+    clocks = make_clocks(sys_clock_jumps_s=factor * MAX_CLOCK_FIT_ERROR_S)
+    if raises:
+        with pytest.raises(ValueError, match="#260"):
+            fit(*clocks)
+    else:
+        assert len(fit(*clocks)) == N_PACKETS
+
+
+@pytest.mark.parametrize("n_packets", [N_PACKETS, N_PACKETS + 2, N_PACKETS + 1000])
+def test_a_few_packets_far_off_pass(fit, n_packets):
+    """At some pauses the packet before has the system clock from after it."""
+    counter, sys_clock = make_clocks(n_packets=n_packets)
+    for packet in (n_packets // 4, MIDDLE, MIDDLE + 1, n_packets - 2, n_packets - 1):
+        sys_clock[packet] += 60 * SECOND
+    assert len(fit(counter, sys_clock)) == n_packets
+
+
+def test_a_step_in_the_last_packets_raises(fit):
+    n_packets = N_PACKETS + 3000  # not a whole number of checked stretches
+    clocks = make_clocks(sys_clock_jumps_s=60, at=N_PACKETS + 100, n_packets=n_packets)
+    with pytest.raises(ValueError) as error:
+        fit(*clocks)
+    assert f"from packet {N_PACKETS}," in str(error.value)
+    assert f"+60.0 s after packet {N_PACKETS + 99} " in str(error.value)
+
+
+@pytest.mark.parametrize("hours", [1, 25])
+def test_a_pause_of_both_clocks_passes(fit, hours):
+    counter, sys_clock = make_clocks(hours * 3600, hours * 3600)
+    assert np.all(np.diff(fit(counter, sys_clock)) > 0)
+
+
+@pytest.mark.parametrize("share_after, raises", [(0.1, False), (0.9, True)])
+def test_a_long_pause_within_a_stretch(fit, share_after, raises):
+    """Most packets of the stretch decide, on whichever side of the pause they are.
+
+    The system clock gains 3 s in a first pause of 1 h, and the line follows it. In a
+    second one, in the last stretch, it gains nothing, so the packets after it are
+    some seconds off the line. By the sampling rate both sides look the same.
+    """
+    hour = 3600
+    last_pause = N_PACKETS - int(share_after * CLOCK_CHECK_PACKETS)
+    counter, sys_clock = make_clocks(hour, hour + 3)
+    packet = np.arange(N_PACKETS)
+    is_after = packet >= last_pause
+    counter += is_after * hour * SAMPLING_RATE
+    sys_clock += is_after * hour * SECOND
+    # 1 ms of noise on the larger side, so the middle packet is on the other one
+    is_larger_side = is_after if raises else ~is_after
+    sys_clock += is_larger_side * (packet % 2 * 2 - 1) * SECOND // 1000
+
+    if raises:
+        with pytest.raises(ValueError, match=f"from packet {N_PACKETS - 4096},"):
+            fit(counter, sys_clock)
+    else:
+        assert len(fit(counter, sys_clock)) == N_PACKETS
+
+
+@pytest.mark.parametrize("max_iterator_size", [30_000, 10**9])
+@pytest.mark.parametrize("options", [{}, {"keep_packet_headers": True}])
+@pytest.mark.parametrize("fill_dropped", [False, True])
+def test_every_iterator_raises(
+    monkeypatch, tmp_path, max_iterator_size, options, fill_dropped
+):
+    """Also with files read in parts, with drops filled in, or with headers kept."""
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+    counter, sys_clock = make_clocks(sys_clock_jumps_s=60)
+    counter[100:] += 1  # a dropped packet
+    path = tmp_path / "clocks.rec"
+    write_rec_with_clocks(path, SAMPLE_REC, counter, sys_clock)
+    # packets are numbered as in the file, without the one filled in
+    with pytest.raises(ValueError, match=r"\+60\.0 s after packet 40959 while"):
+        RecFileDataChunkIterator(
+            [str(path)],
+            stream_id="ECU_analog",
+            is_analog=True,
+            behavior_only=True,
+            interpolate_dropped_packets=fill_dropped,
+            **options,
+        )
+
+
+def test_file_is_not_read_again_when_the_clocks_agree(fit, monkeypatch):
+    """The check needs one packet of each stretch, found while reading the clock."""
+
+    def no_read(*args):
+        raise AssertionError("the system clock was read again")
+
+    monkeypatch.setattr(SpikeGadgetsRawIO, "_sys_clock_column", no_read)
+    assert len(fit(*make_clocks())) == N_PACKETS

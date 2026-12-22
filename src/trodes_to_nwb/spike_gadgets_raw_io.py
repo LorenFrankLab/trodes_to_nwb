@@ -24,9 +24,12 @@ from neo.rawio.baserawio import (  # TODO the import location was updated for th
 
 from .blosc2_threads import releasing_gil
 from .packet_times import (
+    CLOCK_CHECK_PACKETS,
+    MAX_CLOCK_FIT_ERROR_S,
     ClockBlock,
     CounterRuns,
     FitSums,
+    describe_disagreement,
     join_clock_blocks,
 )
 
@@ -194,6 +197,9 @@ class PacketClock:
         The same with the single dropped packets filled in.
     headers : PacketHeaders, optional
         The bytes before the ephys samples of each packet, if they were kept.
+    median_packets, median_clocks : np.ndarray of int64, shape (n_stretches,), optional
+        The packet that stands for each stretch of CLOCK_CHECK_PACKETS packets when
+        the fit is checked, and its system clock in ns.
     """
 
     def __init__(
@@ -202,8 +208,13 @@ class PacketClock:
         sums: FitSums | None = None,
         filled_sums: FitSums | None = None,
         headers: PacketHeaders | None = None,
+        *,
+        median_packets: np.ndarray | None = None,
+        median_clocks: np.ndarray | None = None,
     ) -> None:
         self.counter = counter
+        self.median_packets = median_packets
+        self.median_clocks = median_clocks
         self._sums = sums
         self._filled_sums = filled_sums
         self.headers = headers
@@ -229,6 +240,14 @@ class PacketClock:
             raise ValueError("sysClock not available")
         slope, intercept = sums.line()
         return {"slope": slope, "intercept": intercept}
+
+    def fit_errors(self, slope: float, intercept: float) -> np.ndarray:
+        """The system clock minus the fit, in seconds, shape (n_stretches,).
+
+        The median over each stretch of CLOCK_CHECK_PACKETS packets.
+        """
+        fitted = self.counter[self.median_packets] * slope + intercept
+        return (self.median_clocks - fitted) / NANOSECONDS_PER_SECOND
 
     def part(self, start: int, stop: int) -> "PacketClock":
         """The timestamps of some of the packets."""
@@ -977,7 +996,18 @@ class SpikeGadgetsRawIO(BaseRawIO):
             headers = PacketHeaders(
                 header_blocks, header_packets, (n_packets, header_size)
             )
-        return PacketClock(*join_clock_blocks(clock_blocks), headers)
+        clock = PacketClock(*join_clock_blocks(clock_blocks), headers)
+        if self.sysClock_byte and n_packets:
+            clock.median_packets = np.concatenate(
+                [
+                    i * COLUMN_BLOCK_PACKETS + block.median_packets
+                    for i, block in enumerate(clock_blocks)
+                ]
+            )
+            clock.median_clocks = np.concatenate(
+                [block.median_clocks for block in clock_blocks]
+            )
+        return clock
 
     def read_from_headers(self, headers: PacketHeaders) -> None:
         """Reads everything but ephys samples from memory from now on."""
@@ -1451,15 +1481,74 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """Fits the system clock of the whole file, if that was not done yet.
 
         Reads the clock of the whole file if it is not in memory.
+
+        Raises
+        ------
+        ValueError
+            If the system clock is more than `MAX_CLOCK_FIT_ERROR_S` from the fit
+            somewhere: the two clocks disagree there, so all times would be wrong
+            (#260).
         """
         if not self.regressed_systime_parameters:
             clock = self._packet_clock or self.load_packet_clock()
             try:
-                self.regressed_systime_parameters = clock.fit(
-                    fill_dropped=self.interpolate_dropped_packets
-                )
+                fit = clock.fit(fill_dropped=self.interpolate_dropped_packets)
+                self._check_fit(clock, fit)
             except ValueError as error:
                 raise ValueError(f"{self.filename}: {error}") from error
+            self.regressed_systime_parameters = fit
+
+    def _check_fit(self, clock: PacketClock, fit: dict[str, float]) -> None:
+        """Raises an error if the system clock is far from its fit somewhere."""
+        errors = clock.fit_errors(**fit)
+        n_packets = len(clock.counter)
+        stretch_starts = (
+            clock.median_packets // CLOCK_CHECK_PACKETS * CLOCK_CHECK_PACKETS
+        )
+        stretch_stops = np.minimum(stretch_starts + CLOCK_CHECK_PACKETS, n_packets)
+        # The packets were chosen with the sampling rate, not with the slope of the
+        # line. That can change the median by the difference over the stretch, which is
+        # a lot only if there is a long pause in it. Where it matters, take the median
+        # of all packets.
+        ns_per_count = NANOSECONDS_PER_SECOND / self._sampling_rate
+        counts = np.abs(
+            clock.counter[stretch_stops - 1] - clock.counter[stretch_starts]
+        )
+        uncertainty = counts * abs(fit["slope"] - ns_per_count) / NANOSECONDS_PER_SECOND
+        distance_to_limit = np.abs(np.abs(errors) - MAX_CLOCK_FIT_ERROR_S)
+        for i in np.flatnonzero(distance_to_limit <= uncertainty):
+            start, stop = int(stretch_starts[i]), int(stretch_stops[i])
+            fitted = clock.counter[start:stop] * fit["slope"] + fit["intercept"]
+            sys_clock = self._sys_clock_column(start, stop)
+            errors[i] = np.median(sys_clock - fitted) / NANOSECONDS_PER_SECOND
+
+        if len(errors) == 0 or np.abs(errors).max() <= MAX_CLOCK_FIT_ERROR_S:
+            return
+        worst = int(np.argmax(np.abs(errors)))
+        start = int(stretch_starts[worst])
+        description = ""
+        if len(errors) > 1:
+            # read the two stretches between which the error changes most
+            changes = np.abs(np.diff(errors))
+            i = int(np.argmax(changes))
+            first = int(stretch_starts[i])
+            last = min(first + 2 * CLOCK_CHECK_PACKETS, n_packets)
+            description = " " + describe_disagreement(
+                clock.counter[first:last],
+                self._sys_clock_column(first, last),
+                first,
+                ns_per_count,
+                min_step_s=changes[i] / 2,
+            )
+        raise ValueError(
+            f"The system clock is {abs(errors[worst]):.1f} s off the straight line "
+            f"fitted to it and the Trodes counter (median over {CLOCK_CHECK_PACKETS} "
+            f"packets from packet {start}, {start / n_packets:.0%} into the file); the "
+            f"limit is {MAX_CLOCK_FIT_ERROR_S} s. The two clocks disagree in part of the "
+            "file, so all times computed from the line would be wrong."
+            f"{description} Other causes can be garbage packets at the end of the file "
+            "(#235). See issue #260."
+        )
 
     def get_systime_from_trodes_timestamps(
         self, i_start: int, i_stop: int | None = None
