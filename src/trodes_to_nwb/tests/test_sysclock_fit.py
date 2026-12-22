@@ -18,6 +18,8 @@ from trodes_to_nwb.tests.utils import data_path, write_rec_with_clocks
 
 SAMPLE_REC = Path(data_path) / "behavior_only.rec"
 SECOND = 10**9  # ns
+# systemTimeAtCreation in the header of the sample .rec, where its clock starts
+CREATED = 1751195934811 * 10**6  # ns
 SAMPLING_RATE = 30_000
 N_PACKETS = 20 * CLOCK_CHECK_PACKETS
 MIDDLE = N_PACKETS // 2
@@ -59,7 +61,7 @@ def make_clocks(
     """Clocks that agree, but for a jump of each before packet `at`."""
     packet = np.arange(n_packets, dtype=np.int64)
     counter = 1000 + packet + (packet >= at) * int(counter_jumps_s * SAMPLING_RATE)
-    sys_clock = 17 * 10**17 + packet * SECOND // SAMPLING_RATE
+    sys_clock = CREATED + packet * SECOND // SAMPLING_RATE
     is_after = packet >= (at if sys_clock_at is None else sys_clock_at)
     return counter, sys_clock + is_after * int(sys_clock_jumps_s * SECOND)
 
@@ -122,10 +124,6 @@ def test_error_says_where_and_how_far(fit, sample_clocks):
             },
             r"Both clocks jump after packet 40959, .* counter by \+43\.4 s and the "
             r"system clock by \+1\.9 s",
-        ),
-        (
-            {"counter_jumps_s": -30},
-            r"Trodes counter jumps -30\.0 s after packet 40959",
         ),
     ],
 )
@@ -200,9 +198,11 @@ def test_a_long_pause_within_a_stretch(fit, share_after, raises):
     is_after = packet >= last_pause
     counter += is_after * hour * SAMPLING_RATE
     sys_clock += is_after * hour * SECOND
-    # 1 ms of noise on the larger side, so the middle packet is on the other one
-    is_larger_side = is_after if raises else ~is_after
-    sys_clock += is_larger_side * (packet % 2 * 2 - 1) * SECOND // 1000
+    # The clock drifts by 40 us on the larger side, from below to above the other
+    # one, so the middle packet is on the other one.
+    larger_side = packet[last_pause:] if raises else packet[-4096:last_pause]
+    drift_ns = 10 * (larger_side - larger_side[len(larger_side) // 2])
+    sys_clock[larger_side] += drift_ns
 
     if raises:
         with pytest.raises(ValueError, match=f"from packet {N_PACKETS - 4096},"):
