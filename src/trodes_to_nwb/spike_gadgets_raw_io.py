@@ -28,6 +28,7 @@ from .blosc2_threads import releasing_gil
 from .packet_times import (
     UINT32_WRAP,
     ClockBlock,
+    ClockPoint,
     CounterRuns,
     FitSums,
     join_clock_blocks,
@@ -663,6 +664,69 @@ def _scan_for_valid_end(
     return None
 
 
+def _recording_goes_on(
+    packets: np.ndarray,
+    n_valid: int,
+    *,
+    timestamp_byte: int,
+    sysclock_byte: int | bool,
+    sysclock_bounds_ns: tuple[int, int] | None,
+    ns_per_count: float,
+) -> bool:
+    """Whether the packet after the last valid one continues the recording.
+
+    `_is_plausible_packet` takes the counter to be at most 2**31 ticks (19.9 h at
+    30 kHz) beyond the number of packets, so packets are not plausible after a
+    longer pause, or after several that add up to more. Here only the step to the
+    packet is checked: it must be valid as in `_is_valid_step`. A pause of more
+    than 2**31 ticks looks like a step back of the counter; the system clock tells
+    the two apart, as in `ClockPoint.unwrap`.
+
+    Parameters
+    ----------
+    packets : np.ndarray, shape (n_packets, packet_size)
+        The packets of the file as uint8.
+    n_valid : int
+        Index of the packet to check; at least 1.
+    timestamp_byte, sysclock_byte : int
+        See `_read_packet_fields`.
+    sysclock_bounds_ns : tuple of int or None
+        Inclusive (low, high) bounds on SysClock; None without SysClock.
+    ns_per_count : float
+        Time in which the counter goes up by one, from the sampling rate.
+
+    Returns
+    -------
+    goes_on : bool
+    """
+    # two packets before it, as the last one before a pause can have the system
+    # clock from after the pause
+    sync, trodes_timestamp, sysclock = _read_packet_fields(
+        packets,
+        slice(max(n_valid - 2, 0), n_valid + 1),
+        timestamp_byte,
+        sysclock_byte,
+    )
+    if sync[-1] != SYNC_BYTE:
+        return False
+    if sysclock is not None and not (
+        _in_sysclock_bounds(sysclock[-1], sysclock_bounds_ns)
+        and sysclock[-1] > sysclock[-2]
+    ):
+        return False
+    last_counter, counter = trodes_timestamp[-2:]
+    if _is_forward_step((counter - last_counter) % UINT32_WRAP):
+        return True
+    if sysclock is None:
+        return False
+    packet = ClockPoint(0, counter, sysclock[-1:])
+    return any(
+        packet.unwrap(ClockPoint(0, last_counter, clock), ns_per_count)[0]
+        > last_counter
+        for clock in sysclock[:-1]
+    )
+
+
 def _raise_if_counter_restart(
     packets: np.ndarray,
     n_valid: int,
@@ -751,6 +815,7 @@ def find_valid_packet_count(
     timestamp_byte: int,
     sysclock_byte: int | bool,
     system_time_at_creation_ms: int,
+    ns_per_count: float,
     filename: str,
 ) -> int:
     """Count the packets of a .rec file that come before a garbage tail.
@@ -758,8 +823,9 @@ def find_valid_packet_count(
     Scans backward from the end of the file for the last packet that ends a run of
     at least `MIN_VALID_RUN_PACKETS` valid packets (see `_is_plausible_packet`,
     `_is_valid_step` and `_scan_for_valid_end`). A clean file costs about
-    2 * `MIN_VALID_RUN_PACKETS` packets of reads, whatever its size. Before
-    cutting, it reads the `MIN_VALID_RUN_PACKETS` packets after the cut: if they
+    2 * `MIN_VALID_RUN_PACKETS` packets of reads, whatever its size. If the
+    recording goes on after that packet (see `_recording_goes_on`), it scans again
+    from there. Before cutting, it reads the `MIN_VALID_RUN_PACKETS` packets after the cut: if they
     are well-formed data on a restarted counter (see `_raise_if_counter_restart`),
     they are not garbage, and it raises.
 
@@ -773,6 +839,8 @@ def find_valid_packet_count(
         Byte offset of the int64 SysClock in a packet, or False if absent.
     system_time_at_creation_ms : int
         Header systemTimeAtCreation, Unix ms.
+    ns_per_count : float
+        Time in which the counter goes up by one, from the sampling rate.
     filename : str
         Name of the file, for error messages.
 
@@ -791,9 +859,6 @@ def find_valid_packet_count(
     n_packets = packets.shape[0]
     if n_packets == 0:
         return 0
-    first_trodes_timestamp = int(
-        _read_packet_fields(packets, slice(0, 1), timestamp_byte, sysclock_byte)[1][0]
-    )
     sysclock_bounds_ns = None
     if sysclock_byte:
         creation_ns = system_time_at_creation_ms * 10**6
@@ -804,16 +869,31 @@ def find_valid_packet_count(
 
     # the scan goes past the MAX_GARBAGE_TAIL_FRACTION limit, so that a counter
     # restart that would cut too much is found and reported as one
-    run_end = _scan_for_valid_end(
-        packets,
-        timestamp_byte=timestamp_byte,
-        sysclock_byte=sysclock_byte,
-        first_trodes_timestamp=first_trodes_timestamp,
-        sysclock_bounds_ns=sysclock_bounds_ns,
-    )
-    if run_end is None:
-        raise _too_much_garbage_error(filename, n_packets)
-    n_valid = run_end + 1
+    n_valid, not_scanned = 0, packets
+    while True:
+        _, first_timestamp, _ = _read_packet_fields(
+            not_scanned, slice(0, 1), timestamp_byte, sysclock_byte
+        )
+        run_end = _scan_for_valid_end(
+            not_scanned,
+            timestamp_byte=timestamp_byte,
+            sysclock_byte=sysclock_byte,
+            first_trodes_timestamp=int(first_timestamp[0]),
+            sysclock_bounds_ns=sysclock_bounds_ns,
+        )
+        if run_end is None:
+            raise _too_much_garbage_error(filename, n_packets)
+        n_valid += run_end + 1
+        if n_valid == n_packets or not _recording_goes_on(
+            packets,
+            n_valid,
+            timestamp_byte=timestamp_byte,
+            sysclock_byte=sysclock_byte,
+            sysclock_bounds_ns=sysclock_bounds_ns,
+            ns_per_count=ns_per_count,
+        ):
+            break
+        not_scanned = packets[n_valid:]
     if n_valid < n_packets:
         _raise_if_counter_restart(
             packets,
@@ -1051,6 +1131,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
             timestamp_byte=self._timestamp_byte,
             sysclock_byte=self.sysClock_byte,
             system_time_at_creation_ms=int(self.system_time_at_creation),
+            ns_per_count=NANOSECONDS_PER_SECOND / self._sampling_rate,
             filename=self.filename,
         )
         if num_valid_packet < num_packet:

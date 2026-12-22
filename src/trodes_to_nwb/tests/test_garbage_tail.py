@@ -184,6 +184,55 @@ def test_pause_in_last_packets_is_kept(tmp_path, counter_jump_s, sysclock_jump_s
     assert io._raw_memmap.shape[0] == N_CLEAN
 
 
+def _pause(packets: np.ndarray, at: int, hours: float, clock_hours=None) -> None:
+    """Makes both clocks jump before packet `at`, by default by the same time."""
+    counts = round(hours * 3600 * SAMPLING_RATE)
+    counter = packets["trodes_timestamp"].astype(np.int64)
+    packets["trodes_timestamp"][at:] = (counter[at:] + counts) % 2**32
+    if "sysclock" in packets.dtype.names:
+        clock_hours = hours if clock_hours is None else clock_hours
+        packets["sysclock"][at:] += round(clock_hours * 3600 * 1e9)
+
+
+@pytest.mark.parametrize("n_after", [N_CLEAN // 2, 2_000, 300, 1])
+@pytest.mark.parametrize("hours", [15, 25, 35, 45, 70])
+@pytest.mark.parametrize("clock_is_early", [False, True])
+def test_long_pause_is_kept(tmp_path, n_after, hours, clock_is_early):
+    """Also one over which the counter goes round by more than half (19.9 h)."""
+    clean = _clean_packets()
+    pause = N_CLEAN - n_after
+    # over a 15 h pause of a lab file the two clocks differed by 0.4 h
+    _pause(clean, pause, hours, clock_hours=hours + 0.4)
+    if clock_is_early:  # as at some pauses of lab files
+        clean["sysclock"][pause - 1] = clean["sysclock"][pause] - 30_000
+    io = _read(_write_rec(tmp_path / "pause.rec", clean))
+    assert io.garbage_tail is None
+    assert io._raw_memmap.shape[0] == N_CLEAN
+
+
+@pytest.mark.parametrize("with_sysclock", [True, False])
+@pytest.mark.parametrize("n_pauses", [2, 3, 4])
+def test_pauses_that_add_up_are_kept(tmp_path, with_sysclock, n_pauses):
+    """Each is short enough for the counter alone, but not all of them together."""
+    clean = _clean_packets(with_sysclock=with_sysclock)
+    for i in range(n_pauses):
+        _pause(clean, N_CLEAN - 1_500 * (i + 1), hours=12)
+    io = _read(_write_rec(tmp_path / "pauses.rec", clean))
+    assert io.garbage_tail is None
+    assert io._raw_memmap.shape[0] == N_CLEAN
+
+
+@pytest.mark.parametrize("n_after", [N_CLEAN // 2, 300])
+@pytest.mark.parametrize("hours", [25, 45])
+def test_garbage_after_a_long_pause_is_dropped(tmp_path, n_after, hours):
+    clean = _clean_packets()
+    _pause(clean, N_CLEAN - n_after, hours)
+    garbage = _sc157_tail(3_000).tobytes()
+    io = _read(_write_rec(tmp_path / "both.rec", clean, garbage))
+    assert io._raw_memmap.shape[0] == N_CLEAN
+    assert io.garbage_tail.n_packets_in_file == N_CLEAN + 3_000
+
+
 @pytest.mark.parametrize("n_packets", [N_CLEAN, 300])
 @pytest.mark.parametrize("with_sysclock", [True, False])
 def test_clean_file_is_unchanged(tmp_path, caplog, n_packets, with_sysclock):
@@ -306,6 +355,7 @@ def test_scan_reads_only_the_tail(tmp_path):
         timestamp_byte=9,
         sysclock_byte=1,
         system_time_at_creation_ms=CREATION_MS,
+        ns_per_count=NS_PER_TICK,
         filename="x.rec",
     )
     assert n_valid == len(clean)
