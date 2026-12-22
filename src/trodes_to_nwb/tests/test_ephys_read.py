@@ -2,7 +2,6 @@
 
 import re
 import threading
-import time
 
 import numpy as np
 import pytest
@@ -344,10 +343,17 @@ WRONG_SHAPE = r"sample_01_a1\.rec: rows 3000:4000 were read as shape"
     ],
     ids=["read_error", "one_row_short", "one_column"],
 )
+# The read starts at the bad block: the e-series pool reads it, and the
+# analog iterator reads it alone, before its pool.
+@pytest.mark.parametrize("is_analog", [False, True], ids=["eseries", "analog"])
 def test_iterator_raises_when_a_block_goes_wrong(
-    monkeypatch, change_block, error, message
+    raw_io, monkeypatch, change_block, error, message, is_analog
 ):
-    iterator = threaded_iterator(4)
+    iterator = (
+        analog_iterator(raw_io, 4, rec_files=REC_FILES[:1])
+        if is_analog
+        else threaded_iterator(4)
+    )
     read_chunk = SpikeGadgetsRawIO.get_analogsignal_chunk
 
     def changed_read_chunk(self, **kwargs):
@@ -357,7 +363,7 @@ def test_iterator_raises_when_a_block_goes_wrong(
     monkeypatch.setattr(SpikeGadgetsRawIO, "get_analogsignal_chunk", changed_read_chunk)
 
     with pytest.raises(error, match=message):
-        iterator._get_data((slice(0, 20000), slice(0, 128)))
+        iterator._get_data((slice(3000, 20000), slice(0, iterator.maxshape[1])))
 
 
 @pytest.mark.parametrize("allowed_cpus, n_read_threads", [({0, 1}, 2), (range(64), 8)])
@@ -378,7 +384,7 @@ def test_iterator_rejects_fewer_than_one_read_thread(n_read_threads):
 
 
 def analog_iterator(
-    raw_io: SpikeGadgetsRawIO, n_read_threads: int | None, rec_files=REC_FILES
+    raw_io: SpikeGadgetsRawIO, n_read_threads: int, rec_files=REC_FILES
 ) -> RecFileDataChunkIterator:
     """An analog iterator over the files, with the multiplexed channels."""
     channels = raw_io.header["signal_channels"]
@@ -393,20 +399,6 @@ def analog_iterator(
 
 @pytest.mark.usefixtures("small_read_blocks")
 @pytest.mark.parametrize("n_read_threads", [1, 4])
-def test_analog_iterator_data_matches_scaled_packet_bytes(raw_io, n_read_threads):
-    iterator = analog_iterator(raw_io, n_read_threads)
-    n_time, n_channels = iterator.maxshape
-    # the multiplexed channels are part of the data
-    assert n_channels > len(iterator.nwb_hw_channel_order)
-
-    # one read over both files, many blocks in each
-    data = iterator._get_data((slice(0, n_time), slice(0, n_channels)))
-
-    np.testing.assert_array_equal(data, scaled_packet_bytes(iterator))
-
-
-@pytest.mark.usefixtures("small_read_blocks")
-@pytest.mark.parametrize("n_read_threads", [1, 4])
 def test_analog_iterator_reads_blocks_in_the_requested_threads(
     raw_io, read_threads, n_read_threads
 ):
@@ -417,41 +409,48 @@ def test_analog_iterator_reads_blocks_in_the_requested_threads(
     if n_read_threads == 1:
         assert read_threads == {threading.main_thread()}
     else:
-        # the first block is read here, the others by the threads
+        # the first block is read in the calling thread, the others by the pool
         other_threads = read_threads - {threading.main_thread()}
         assert 1 < len(other_threads) <= n_read_threads
 
 
 @pytest.mark.usefixtures("small_read_blocks")
-def test_analog_iterator_reads_the_first_block_before_the_threads_start(
-    raw_io, monkeypatch
-):
-    """The first block of a read is finished before any thread reads another.
+def test_analog_iterator_reads_each_files_first_block_alone_once(raw_io, monkeypatch):
+    """On a file's first read, the calling thread reads the first block first.
 
-    The first read of a file decodes its multiplexed channels, which threads
-    starting together would each do again.
+    The first read from a reader goes through the whole file for its
+    multiplexed channels, which threads starting together would each do again.
+    Later reads leave all blocks to the pool.
     """
-    events = []
+    reads = []
     read_chunk = SpikeGadgetsRawIO.get_analogsignal_chunk
 
     def recording_read_chunk(self, **kwargs):
-        events.append(("start", kwargs["i_start"]))
-        if kwargs["i_start"] == 3000:
-            # long enough for another thread to start, if one were running
-            time.sleep(0.2)
-        block = read_chunk(self, **kwargs)
-        events.append(("end", kwargs["i_start"]))
-        return block
+        in_caller = threading.current_thread() is threading.main_thread()
+        reads.append((self.filename, kwargs["i_start"], in_caller))
+        return read_chunk(self, **kwargs)
 
     monkeypatch.setattr(
         SpikeGadgetsRawIO, "get_analogsignal_chunk", recording_read_chunk
     )
-    iterator = analog_iterator(raw_io, 4, rec_files=REC_FILES[:1])
+    iterator = analog_iterator(raw_io, 4)
+    # a read that starts inside the first file and ends inside the second
+    start = iterator.n_time[0] - 5500
+    selection = (slice(start, start + 11000), slice(0, iterator.maxshape[1]))
 
-    iterator._get_data((slice(3000, 20000), slice(0, iterator.maxshape[1])))
-
-    assert events[:2] == [("start", 3000), ("end", 3000)]
-    assert len(events) == 2 * 17
+    for read in ["first", "second"]:
+        reads.clear()
+        iterator._get_data(selection)
+        for neo_io, first_row in zip(iterator.neo_io, [start, 0], strict=True):
+            file_reads = [
+                (i, in_caller) for f, i, in_caller in reads if f == neo_io.filename
+            ]
+            blocks = range(first_row, first_row + 5500, 1000)
+            if read == "first":
+                assert file_reads[0] == (first_row, True)
+                assert sorted(file_reads[1:]) == [(i, False) for i in blocks[1:]]
+            else:
+                assert sorted(file_reads) == [(i, False) for i in blocks]
 
 
 def test_analog_iterator_returns_all_channels_without_copying_them(raw_io, monkeypatch):
@@ -479,8 +478,9 @@ def test_analog_iterator_returns_all_channels_without_copying_them(raw_io, monke
         ("ECU_analog", 1.0, (1000, 8), (7000, 16)),
     ],
 )
+@pytest.mark.parametrize("n_read_threads", [1, 4])
 def test_iterator_output_matches_packet_bytes_across_buffers(
-    raw_io, stream_id, conversion, chunk_shape, buffer_shape
+    raw_io, stream_id, conversion, chunk_shape, buffer_shape, n_read_threads
 ):
     is_analog = stream_id == "ECU_analog"
     channels = raw_io.header["signal_channels"]
@@ -495,6 +495,7 @@ def test_iterator_output_matches_packet_bytes_across_buffers(
         is_analog=is_analog,
         chunk_shape=chunk_shape,
         buffer_shape=buffer_shape,
+        n_read_threads=n_read_threads,
     )
     n_time, n_channels = iterator.maxshape
     # buffers cross the file boundary, and the last one in time is partial

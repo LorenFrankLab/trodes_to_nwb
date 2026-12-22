@@ -14,7 +14,13 @@ from trodes_to_nwb.convert_analog import (
 )
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.parallel_compression import fill_deferred_writes
-from trodes_to_nwb.tests.utils import data_path, hdf5_filters
+from trodes_to_nwb.tests.utils import (
+    NOT_THE_DEFAULT_THREADS,
+    StopAfterIterator,
+    data_path,
+    hdf5_filters,
+    stop_after_iterator,
+)
 
 
 def test_add_analog_data():
@@ -205,20 +211,16 @@ def test_selection_of_multiplexed_data():
         assert data.shape[1] == expected
 
 
-def test_add_analog_data_passes_n_read_threads_to_its_iterator(monkeypatch):
-    real_iterator_class = convert_analog.RecFileDataChunkIterator
-
-    class StopAfterIterator(Exception):
-        pass
-
-    def build_then_stop(*args, **kwargs):
-        raise StopAfterIterator(real_iterator_class(*args, **kwargs).n_read_threads)
-
-    monkeypatch.setattr(convert_analog, "RecFileDataChunkIterator", build_then_stop)
+def test_update_analog_data_passes_n_read_threads_to_its_iterator(monkeypatch):
+    stop_after_iterator(monkeypatch, convert_analog)
 
     with pytest.raises(StopAfterIterator) as stopped:
-        convert_analog.add_analog_data(
-            None, [data_path / "20230622_sample_01_a1.rec"], n_read_threads=3
+        # with timestamps given, the NWB file is not opened before the iterator
+        update_analog_data(
+            "not_opened.nwb",
+            [str(data_path / "20230622_sample_01_a1.rec")],
+            timestamps=np.arange(2.0),
+            n_read_threads=NOT_THE_DEFAULT_THREADS,
         )
 
-    assert stopped.value.args == (3,)
+    assert stopped.value.args == (NOT_THE_DEFAULT_THREADS,)

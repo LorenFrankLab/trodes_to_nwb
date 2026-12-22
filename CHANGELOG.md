@@ -25,9 +25,9 @@
 - Fix a piece of a split `.rec` asked for some of its multiplexed channels starting each channel from another channel's previous state; the conversion asks for all channels and is not affected #244
 - Fix reads with `interpolate_dropped_packets=True` that came back one packet short when the read ended on a filled-in packet, and open-ended reads that raised `TypeError` #217
 - Read all DIO channels in one pass over each `.rec` instead of one pass per channel, with identical output #247
-- Compress the raw ephys, analog and sample count data and their timestamps with several threads (8 at most) while the next part of the recording is read, so that a compressed conversion takes about as long as an uncompressed one; the data reads back identical to data written through the filter. A write that fails now removes the incomplete output file. Adds the `blosc2` dependency #303
 - Compress the raw ephys, analog and sample count data and their timestamps with several threads (8 at most) while the next part of the recording is read, so that a compressed conversion takes about as long as an uncompressed one; the data reads back identical to data written through the filter. A write that fails now removes the incomplete output file. `RecFileDataChunkIterator` stores timestamps it is given as float64, so compressed timestamps keep the NWB type. Adds the `blosc2` dependency #303
 - Take the DIO times from the packet times the conversion has already computed when every `.rec` has a system clock column, instead of fitting each `.rec` to the system clock again, and read the `.rec` files at the same time (up to 8 threads), with identical output #305
+- Read the analog data with several threads too (`n_read_threads` now sets both, and `update_analog_data` takes it as well) and without one extra copy of each buffer, with identical output #306
 
 ### Optogenetics
 

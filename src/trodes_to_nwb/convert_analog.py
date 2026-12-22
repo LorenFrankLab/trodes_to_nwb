@@ -64,8 +64,8 @@ def add_analog_data(
         with the rest of the file; an ``(H5DataIO, source)`` pair for each is
         appended. See ``convert_ephys.chunked_data_io``. By default None.
     n_read_threads : int, optional
-        number of threads that read and scale the data, at least 1. By default the
-        number of CPUs this process may run on, capped at 8.
+        Number of threads that read and scale the data, at least 1. By default
+        the number of CPUs this process may run on, capped at 8.
     **kwargs
         Additional keyword arguments.
     """
@@ -130,6 +130,7 @@ def update_analog_data(
     rec_file_path: list[str],
     timestamps: np.ndarray = None,
     behavior_only: bool = False,
+    n_read_threads: int | None = None,
 ) -> None:
     """Updates the analog signal data in an existing NWB file in-place.
 
@@ -149,6 +150,9 @@ def update_analog_data(
         read from the existing NWB file.
     behavior_only : bool, optional
         Whether to process only behavior data, by default False.
+    n_read_threads : int, optional
+        Number of threads that read and scale the data, at least 1. By default
+        the number of CPUs this process may run on, capped at 8.
 
     Raises
     ------
@@ -172,6 +176,7 @@ def update_analog_data(
         is_analog=True,
         timestamps=timestamps,
         behavior_only=behavior_only,
+        n_read_threads=n_read_threads,
     )
 
     n_samples, n_channels = rec_dci.maxshape
