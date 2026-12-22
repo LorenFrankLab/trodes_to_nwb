@@ -164,10 +164,10 @@ def test_failed_write_leaves_no_output_file(tmp_path, mocker, caplog, error):
     write_compressed_chunks = parallel_compression.write_compressed_chunks
     filled = []
 
-    def failing_write_compressed_chunks(dataset, data):
+    def failing_write_compressed_chunks(dataset, data, **kwargs):
         if len(filled) == 2:
             raise error("the .rec file could not be read")
-        write_compressed_chunks(dataset, data)
+        write_compressed_chunks(dataset, data, **kwargs)
         filled.append(dataset.name)
 
     mocker.patch(
@@ -582,7 +582,7 @@ def test_conversion_reads_packet_headers_once(tmp_path, monkeypatch, max_iterato
 
         monkeypatch.setattr(SpikeGadgetsRawIO, name, recording_method)
     # write the timestamps in pieces that are small next to the sample session
-    monkeypatch.setattr(parallel_compression, "ARRAY_BUFFER_BYTES", 2**20)
+    monkeypatch.setattr(parallel_compression, "MAX_BUFFER_BYTES", 2**20)
     read_counter = CounterRuns.__getitem__
     counter_reads = []
 

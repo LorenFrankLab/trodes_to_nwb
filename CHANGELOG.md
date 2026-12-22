@@ -33,6 +33,7 @@
 - Unwrap the uint32 Trodes timestamp counter, so that timestamps stay correct past its wrap after 39.8 h, also for a `.rec` read in parts and for one without a system clock. Each wrap is recorded in the description of the `sample_count` series, with the file, packet and time, and in a warning. Corrupt counter values are not taken for wraps. After a pause of more than half the time in which the counter wraps (19.9 h at 30 kHz), the system clock tells how often it wrapped #169
 - Compute the timestamps and sample counts in small pieces when they are written or read, with identical output: the large arrays they took before could stall a machine whose memory is full of cached files
 - Find the DIO changes and the values of the multiplexed analog channels with several threads per `.rec` (`create_nwbs(n_read_threads=...)`), with identical output. The `.rec` files are read for DIO one after the other
+- Read the e-series, analog and time data to write with several threads (`create_nwbs(n_read_threads=...)`) in pieces of 16 MB, and compress each piece as soon as it is read, with identical output
 
 ### Optogenetics
 

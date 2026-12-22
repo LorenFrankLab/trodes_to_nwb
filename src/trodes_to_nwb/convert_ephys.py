@@ -18,7 +18,7 @@ from pynwb.ecephys import ElectricalSeries
 from trodes_to_nwb import convert_rec_header
 
 from .packet_times import LazyConcatenation, distinct_steps
-from .parallel_compression import ARRAY_BUFFER_BYTES
+from .parallel_compression import MAX_BUFFER_BYTES
 from .spike_gadgets_raw_io import (
     PacketClock,
     SpikeGadgetsRawIO,
@@ -107,7 +107,7 @@ def compress_1d(
     if isinstance(data, LazyConcatenation):
         # pynwb would write it as one array, computing every value at once
         data = _BlockIterator(
-            data, chunk_shape=chunks, buffer_gb=ARRAY_BUFFER_BYTES / 1e9
+            data, chunk_shape=chunks, buffer_gb=MAX_BUFFER_BYTES / 1e9
         )
     if not compress:
         return data
@@ -315,8 +315,6 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         self.conversion = conversion
         self.is_analog = is_analog
         self.n_read_threads = read_thread_count(n_read_threads)
-        # indexes into self.neo_io of the files read from at least once
-        self._files_read = set()
         self.neo_io = [
             SpikeGadgetsRawIO(
                 filename=file,
@@ -449,6 +447,11 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                     j += MAXIMUM_ITERATOR_SIZE
                 self.neo_io.pop(iterator_loc)
                 self.neo_io[iterator_loc:iterator_loc] = sub_iterators
+        if self.is_analog:
+            # Find the multiplexed channels' values now, once for each reader:
+            # threads that read data at the same time would each do it.
+            for neo_io in self.neo_io:
+                neo_io._multiplexed_updates()
         logger.info(f"# iterators: {len(self.neo_io)}")
         if isinstance(timestamps, LazyConcatenation):
             self.timestamps = timestamps
@@ -599,10 +602,8 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         """Read rows of one file, scaled and truncated to int16.
 
         The rows are read and scaled a block at a time, by up to
-        `self.n_read_threads` threads when there is more than one block (with
-        `is_analog`, on the first read of a file, the first block is read first,
-        alone). The values equal
-        ``(raw * conversion).astype("int16")`` for the whole range.
+        `self.n_read_threads` threads when there is more than one block. The
+        values equal ``(raw * conversion).astype("int16")`` for the whole range.
 
         Parameters
         ----------
@@ -656,16 +657,9 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             for block_start in block_starts:
                 read_block(block_start)
         else:
-            if self.is_analog and io_stream not in self._files_read:
-                # The first read from a reader goes through the whole file for
-                # its multiplexed channels and keeps the result. Read one block
-                # before starting the threads, so that they do not each do that.
-                read_block(block_starts[0])
-                block_starts = block_starts[1:]
             with ThreadPoolExecutor(self.n_read_threads) as pool:
                 # list() raises here if a block failed
                 list(pool.map(read_block, block_starts))
-        self._files_read.add(io_stream)
         return scaled
 
     def _get_maxshape(self) -> tuple[int, int]:

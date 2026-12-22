@@ -475,7 +475,7 @@ def _create_nwb(
     try:
         with io:
             io.write(nwb_file)
-            fill_deferred_writes(deferred_writes, logger)
+            fill_deferred_writes(deferred_writes, logger, n_read_threads)
     except BaseException:
         # the datasets filled after the write exist at full size from the
         # start, so a file left behind here would open as a complete NWB file
