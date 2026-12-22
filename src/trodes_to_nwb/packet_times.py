@@ -1,0 +1,375 @@
+"""The packet timestamps of .rec files and their fit to the system clock.
+
+A recording has billions of packets, so an array with a value for each takes
+many gigabytes. The classes here give the values of any packets when asked,
+from a few numbers per recording.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from fractions import Fraction
+
+import numpy as np
+
+UINT32_MASK = 2**32 - 1
+# the counter goes up by this much over a single dropped packet
+STEP_OVER_DROP = 2
+
+
+class CounterRuns:
+    """A counter that goes up by one per row, except at a few rows.
+
+    Only the rows where it does something else are stored. Reading rows gives
+    int64 values; the Trodes timestamp is their lowest 32 bits.
+
+    Parameters
+    ----------
+    starts : np.ndarray of int64, shape (n_runs,)
+        First row of each run of rows in which the counter goes up by one. The
+        first is 0, unless there are no rows.
+    offsets : np.ndarray of int64, shape (n_runs,)
+        The counter minus the row, for the rows of each run.
+    n_rows : int
+        Number of rows.
+    """
+
+    def __init__(self, starts: np.ndarray, offsets: np.ndarray, n_rows: int) -> None:
+        self.starts = starts
+        self._offsets = offsets
+        self._n_rows = n_rows
+
+    def __len__(self) -> int:
+        return self._n_rows
+
+    def __getitem__(self, rows: slice | np.ndarray) -> np.ndarray:
+        """The counter at a slice of rows, or at an array of rows from 0 on."""
+        if not isinstance(rows, slice):
+            return rows + self._offsets[np.searchsorted(self.starts, rows, "right") - 1]
+        start, stop, step = rows.indices(self._n_rows)
+        if step != 1:
+            raise IndexError("A counter is read by slices of consecutive rows")
+        values = np.arange(start, max(start, stop), dtype=np.int64)
+        if len(values):
+            runs = self._runs(start, stop)
+            edges = np.append(np.maximum(self.starts[runs], start), stop)
+            values += np.repeat(self._offsets[runs], np.diff(edges))
+        return values
+
+    def _runs(self, start: int, stop: int) -> slice:
+        """The runs that rows `start` to `stop` are in."""
+        return slice(
+            np.searchsorted(self.starts, start, "right") - 1,
+            np.searchsorted(self.starts, stop, "left"),
+        )
+
+    def part(self, start: int, stop: int) -> "CounterRuns":
+        """Rows `start` to `stop`, counted from 0."""
+        start, stop, _ = slice(start, stop).indices(self._n_rows)
+        if stop <= start:
+            return CounterRuns(self.starts[:0], self._offsets[:0], 0)
+        runs = self._runs(start, stop)
+        return CounterRuns(
+            np.maximum(self.starts[runs] - start, 0),
+            self._offsets[runs] + start,
+            stop - start,
+        )
+
+    def _skips_one(self) -> np.ndarray:
+        """Whether one value is missing before each run, shape (n_runs,)."""
+        skipped = np.diff(self._offsets, prepend=self._offsets[:1])
+        return (skipped & UINT32_MASK) == 1
+
+    @property
+    def dropped_after(self) -> np.ndarray:
+        """The rows after which exactly one value is missing."""
+        return self.starts[self._skips_one()] - 1
+
+    def filled(self) -> "CounterRuns":
+        """The counter with a row put in wherever exactly one value is missing."""
+        skips_one = self._skips_one()
+        n_added = np.cumsum(skips_one)
+        return CounterRuns(
+            (self.starts + n_added)[~skips_one],
+            (self._offsets - n_added)[~skips_one],
+            self._n_rows + int(np.count_nonzero(skips_one)),
+        )
+
+
+# Exact sums of int64 values: each value is split into signed limbs of 21 bits,
+# so the sum of 2**20 products of two limbs stays below 2**62.
+_LIMB_BITS = 21
+MAX_SUMMED_VALUES = 2**20
+
+
+def _limbs(values: np.ndarray) -> list[np.ndarray]:
+    """Splits int64 values: values == sum(limb << (21 * i) for i, limb)."""
+    limbs = []
+    while values.min() < -(1 << _LIMB_BITS) or values.max() >= 1 << _LIMB_BITS:
+        limbs.append(values & ((1 << _LIMB_BITS) - 1))
+        values = values >> _LIMB_BITS
+    return [*limbs, values]
+
+
+def _exact_dot(a: list[np.ndarray], b: list[np.ndarray]) -> int:
+    """The sum of the products of two arrays, given their limbs."""
+    return sum(
+        int(np.dot(a_limb, b_limb)) << (_LIMB_BITS * (i + j))
+        for i, a_limb in enumerate(a)
+        for j, b_limb in enumerate(b)
+    )
+
+
+@dataclass(frozen=True)
+class FitSums:
+    """What a least-squares line through points needs of them, as exact integers.
+
+    The sums of blocks of points can be added, so that a line is fitted to more
+    points than fit in memory, with the same result for any choice of blocks.
+    """
+
+    n: int = 0
+    x: int = 0
+    y: int = 0
+    xx: int = 0
+    xy: int = 0
+
+    @classmethod
+    def of(cls, x: np.ndarray, y: np.ndarray) -> "FitSums":
+        """The sums for int64 points, at most MAX_SUMMED_VALUES, each shape (n,)."""
+        if len(x) == 0:
+            return cls()
+        if len(x) > MAX_SUMMED_VALUES:
+            raise ValueError(f"At most {MAX_SUMMED_VALUES} points, got {len(x)}")
+        # sums of small numbers need fewer limbs
+        x_0, y_0 = int(x[0]), int(y[0])
+        x_limbs, y_limbs = _limbs(x - x_0), _limbs(y - y_0)
+        ones = [np.ones(len(x), dtype=np.int64)]
+        return cls(
+            len(x),
+            _exact_dot(x_limbs, ones),
+            _exact_dot(y_limbs, ones),
+            _exact_dot(x_limbs, x_limbs),
+            _exact_dot(x_limbs, y_limbs),
+        ).shifted(x_0, y_0)
+
+    def shifted(self, dx: int, dy: int) -> "FitSums":
+        """The sums with `dx` and `dy` added to every point."""
+        return FitSums(
+            self.n,
+            self.x + self.n * dx,
+            self.y + self.n * dy,
+            self.xx + 2 * dx * self.x + self.n * dx * dx,
+            self.xy + dx * self.y + dy * self.x + self.n * dx * dy,
+        )
+
+    def __add__(self, other: "FitSums") -> "FitSums":
+        return FitSums(
+            self.n + other.n,
+            self.x + other.x,
+            self.y + other.y,
+            self.xx + other.xx,
+            self.xy + other.xy,
+        )
+
+    def line(self) -> tuple[float, float]:
+        """The slope and intercept of the least-squares line."""
+        spread = self.n * self.xx - self.x * self.x
+        if spread == 0:
+            raise ValueError(
+                "The system clock cannot be fitted to the Trodes timestamps: "
+                f"the {self.n} packets do not have two different timestamps"
+            )
+        slope = float(Fraction(self.n * self.xy - self.x * self.y, spread))
+        intercept = float((self.y - Fraction(slope) * self.x) / self.n)
+        return slope, intercept
+
+
+class ClockBlock:
+    """The counter runs and the fit sums of consecutive packets.
+
+    Parameters
+    ----------
+    timestamps : np.ndarray of uint32, shape (n_packets,)
+        Trodes timestamps, at least one.
+    sys_clock : np.ndarray of int64, shape (n_packets,), or None
+        System clock in ns, if the file has one.
+    """
+
+    def __init__(self, timestamps: np.ndarray, sys_clock: np.ndarray | None) -> None:
+        self.n_packets = len(timestamps)
+        steps = np.diff(timestamps)  # of uint32: 1 at a wrap too
+        starts = np.append(0, np.flatnonzero(steps != 1) + 1)
+        self.starts = starts
+        self.values = timestamps[starts].astype(np.int64)
+        self.last_value = int(timestamps[-1])
+        self.sums = self.filled_sums = None
+        if sys_clock is not None:
+            counter = timestamps.astype(np.int64)
+            self.sums = FitSums.of(counter, sys_clock)
+            after = np.flatnonzero(steps == STEP_OVER_DROP)
+            self.filled_sums = FitSums.of(counter[after] + 1, sys_clock[after])
+            self.last_clock = int(sys_clock[-1])
+
+
+def join_clock_blocks(
+    blocks: list[ClockBlock],
+) -> tuple[CounterRuns, FitSums | None, FitSums | None]:
+    """Joins the blocks of a file, in order.
+
+    Returns
+    -------
+    counter : CounterRuns
+        The Trodes timestamp of every packet.
+    sums : FitSums or None
+        For the fit of the system clock to the timestamps, if there is one.
+    filled_sums : FitSums or None
+        The same with a point added for each single dropped packet: its
+        timestamp, and the system clock of the packet before it.
+    """
+    starts = [np.empty(0, dtype=np.int64)]
+    offsets = [np.empty(0, dtype=np.int64)]
+    sums = filled_sums = None
+    if blocks and blocks[0].sums is not None:
+        sums = filled_sums = FitSums()
+    n_rows = 0
+    previous = None
+    for block in blocks:
+        step = None
+        if previous is not None:
+            step = (int(block.values[0]) - previous.last_value) & UINT32_MASK
+        # the first row of a block starts a run only if the counter jumps there
+        runs = slice(1 if step == 1 else 0, None)
+        block_starts = block.starts + n_rows
+        starts.append(block_starts[runs])
+        offsets.append((block.values - block_starts)[runs])
+        if sums is not None:
+            sums += block.sums
+            filled_sums += block.filled_sums
+            if step == STEP_OVER_DROP:
+                filled_sums += FitSums.of(
+                    np.array([previous.last_value + 1]), np.array([previous.last_clock])
+                )
+        n_rows += block.n_packets
+        previous = block
+    counter = CounterRuns(np.concatenate(starts), np.concatenate(offsets), n_rows)
+    return counter, sums, None if sums is None else sums + filled_sums
+
+
+class LazyConcatenation:
+    """A 1-D array made of parts whose values are computed when they are read.
+
+    It is indexed like a NumPy array, and every read returns a new array. To
+    keep memory low, read slices or the rows needed; `np.asarray` and `[:]`
+    compute every value.
+
+    Parameters
+    ----------
+    read_parts : list[Callable]
+        For each part, a function that returns the values at a slice of
+        consecutive rows of the part, or at an array of its rows.
+    starts : list[np.ndarray]
+        For each part, the rows at which its values do not go on as before,
+        starting with 0. Between them, neighbours differ by a fixed amount.
+    lengths : list[int]
+        Number of rows of each part.
+    dtype : np.dtype
+        Type of the values.
+    """
+
+    ndim = 1
+
+    def __init__(
+        self,
+        read_parts: list[Callable[[slice | np.ndarray], np.ndarray]],
+        starts: list[np.ndarray],
+        lengths: list[int],
+        dtype: np.dtype,
+    ) -> None:
+        self._read_parts = read_parts
+        self._starts = starts
+        self._edges = np.cumsum([0, *lengths])
+        self.dtype = np.dtype(dtype)
+        self.shape = (int(self._edges[-1]),)
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    @property
+    def size(self) -> int:
+        return self.shape[0]
+
+    def __getitem__(self, index: int | slice | np.ndarray) -> np.ndarray:
+        if isinstance(index, slice):
+            start, stop, step = index.indices(len(self))
+            if step == 1:
+                return self._read_slice(start, stop)
+            return self._read_rows(np.arange(start, stop, step))
+        if isinstance(index, (int, np.integer)):
+            row = range(len(self))[index]
+            return self._read_slice(row, row + 1)[0]
+        index = np.asarray(index)
+        if index.dtype == bool:
+            if index.shape != self.shape:
+                raise IndexError(
+                    f"A mask of shape {index.shape} cannot index {len(self)} values"
+                )
+            return self._read_rows(np.flatnonzero(index))
+        if index.size == 0:
+            return np.empty(index.shape, dtype=self.dtype)
+        if index.ndim != 1 or not np.issubdtype(index.dtype, np.integer):
+            raise IndexError("Index with an integer, a slice, or a 1-D array of rows")
+        rows = index.astype(np.int64)
+        rows[rows < 0] += len(self)
+        if rows.min() < 0 or rows.max() >= len(self):
+            raise IndexError(f"Rows out of bounds for {len(self)} values")
+        return self._read_rows(rows)
+
+    def _read_slice(self, start: int, stop: int) -> np.ndarray:
+        values = np.empty(max(stop - start, 0), dtype=self.dtype)
+        for read, first, last in zip(
+            self._read_parts, self._edges[:-1], self._edges[1:], strict=True
+        ):
+            part_start, part_stop = max(start, first), min(stop, last)
+            if part_start < part_stop:
+                values[part_start - start : part_stop - start] = read(
+                    slice(part_start - first, part_stop - first)
+                )
+        return values
+
+    def _read_rows(self, rows: np.ndarray) -> np.ndarray:
+        values = np.empty(len(rows), dtype=self.dtype)
+        parts = np.searchsorted(self._edges, rows, "right") - 1
+        for part in np.unique(parts):
+            in_part = parts == part
+            values[in_part] = self._read_parts[part](rows[in_part] - self._edges[part])
+        return values
+
+    def __array__(self, dtype=None, copy=None) -> np.ndarray:
+        if copy is False:
+            raise ValueError("The values are computed, so they cannot be shared")
+        values = self[:]
+        return values if dtype is None else values.astype(dtype, copy=False)
+
+    def distinct_steps(self) -> np.ndarray:
+        """The differences between neighbours, without most of the repeated ones.
+
+        Includes every difference that occurs, so it answers whether the values
+        always increase without computing all of them.
+        """
+        starts = np.concatenate(
+            [
+                starts + first
+                for starts, first in zip(self._starts, self._edges[:-1], strict=True)
+            ]
+        )
+        # the step into each run, and the first step within it
+        rows = np.union1d(starts, starts + 1)
+        rows = rows[(rows > 0) & (rows < len(self))]
+        return self._read_rows(rows) - self._read_rows(rows - 1)
+
+
+def distinct_steps(values: np.ndarray | LazyConcatenation) -> np.ndarray:
+    """The differences between neighbours; for a lazy array, each at least once."""
+    if isinstance(values, LazyConcatenation):
+        return values.distinct_steps()
+    return np.diff(values)

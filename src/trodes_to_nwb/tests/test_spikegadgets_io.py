@@ -2,11 +2,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
+from scipy.stats import linregress
 
 from trodes_to_nwb import spike_gadgets_raw_io
 from trodes_to_nwb.spike_gadgets_raw_io import (
     InsertedMemmap,
-    PacketClock,
     SpikeGadgetsRawIO,
 )
 from trodes_to_nwb.tests.utils import data_path
@@ -318,7 +318,7 @@ def test_inserted_memmap_slices_match_the_inserted_rows():
     raw = np.arange(10, dtype=np.uint8).reshape(10, 1) * np.ones((1, 3), np.uint8)
     # one gap filled before raw row 5, two before raw row 8
     inserted = InsertedMemmap(raw, np.array([5, 8, 8]))
-    rows = raw[inserted.mapped_index]
+    rows = np.insert(raw, [5, 8, 8], raw[[5, 8, 8]], axis=0)
     assert inserted.shape == rows.shape == (13, 3)
     # every slice, including those that stop or start on an inserted row, empty
     # and open-ended ones
@@ -331,6 +331,10 @@ def test_inserted_memmap_slices_match_the_inserted_rows():
             np.testing.assert_array_equal(
                 inserted[start:stop, 1:], rows[start:stop, 1:]
             )
+    for index in [0, -1, [9, 0, 12], np.array([-13, 5, 6]), slice(None, None, 3)]:
+        np.testing.assert_array_equal(inserted[index], rows[index])
+    with pytest.raises(IndexError):
+        inserted[np.ones(13, dtype=bool)]
 
 
 def test_interpolation_read_timestamps(raw_io_interpolated):
@@ -625,23 +629,50 @@ def test_dropped_packets_found_across_blocks(clock_columns):
 
 
 def forbid_file_reads(monkeypatch):
-    """Make any further read of a clock column from a file fail."""
+    """Make any further read of the clock from a file fail."""
 
     def fail(*args, **kwargs):
-        raise AssertionError("read the clock columns from the file again")
+        raise AssertionError("read the clock from the file again")
 
-    monkeypatch.setattr(spike_gadgets_raw_io, "_copy_columns", fail)
+    monkeypatch.setattr(spike_gadgets_raw_io, "_for_each_block", fail)
 
 
 @pytest.mark.parametrize("n_read_threads", [1, 4])
-def test_packet_clock_holds_both_columns(clock_columns, n_read_threads):
+def test_packet_clock_matches_the_packets(clock_columns, n_read_threads):
     make_reader, counter, sys_clock = clock_columns
 
     clock = make_reader(n_read_threads=n_read_threads).load_packet_clock()
 
-    np.testing.assert_array_equal(clock.timestamps, counter)
-    np.testing.assert_array_equal(clock.sys_clock, sys_clock)
-    np.testing.assert_array_equal(clock.dropped_after, DROPPED_AFTER)
+    np.testing.assert_array_equal(clock.counter[:], counter)
+    np.testing.assert_array_equal(clock.counter.dropped_after, DROPPED_AFTER)
+    after = np.array(DROPPED_AFTER)
+    filled = (
+        np.insert(counter, after + 1, counter[after] + 1),
+        np.insert(sys_clock, after + 1, sys_clock[after]),
+    )
+    for fill_dropped, columns in [(False, (counter, sys_clock)), (True, filled)]:
+        x, y = columns[0].astype(np.int64), columns[1]
+        reference = linregress(x - x[0], y - y[0])
+        fit = clock.fit(fill_dropped)
+        assert fit["slope"] == pytest.approx(reference.slope, rel=1e-12)
+        np.testing.assert_allclose(
+            fit["slope"] * x + fit["intercept"],
+            reference.slope * (x - x[0]) + reference.intercept + y[0],
+            rtol=0,
+            atol=600,  # ns: float64 holds these times to 256 ns
+        )
+
+
+def test_packet_clock_without_system_clock(clock_columns):
+    make_reader, counter, _ = clock_columns
+    io = make_reader()
+    io.sysClock_byte = False
+
+    clock = io.load_packet_clock()
+
+    np.testing.assert_array_equal(clock.counter[:], counter)
+    with pytest.raises(ValueError, match="sysClock not available"):
+        clock.fit(fill_dropped=False)
 
 
 @pytest.mark.parametrize("fill_dropped", [False, True])
@@ -667,45 +698,28 @@ def test_reader_with_packet_clock_gives_the_same_times(
         np.testing.assert_array_equal(
             io.get_analogsignal_timestamps(start, stop), values
         )
-    # filling the drops did not change the columns that other readers share
-    np.testing.assert_array_equal(clock.timestamps, counter)
-
-
-def test_packet_clock_drops_sys_clock_after_the_last_fit(clock_columns):
-    """The system clock is kept only while a fit can still need it."""
-    make_reader, counter, sys_clock = clock_columns
-
-    with_drops = PacketClock(counter, sys_clock)
-    with_drops.fit(fill_dropped=False)
-    assert with_drops.sys_clock is not None
-    filled = with_drops.fit(fill_dropped=True)
-    assert with_drops.sys_clock is None
-    assert with_drops.fit(fill_dropped=True) == filled
-
-    no_drops = PacketClock(counter[101:641], sys_clock[101:641])
-    unfilled = no_drops.fit(fill_dropped=False)
-    assert no_drops.sys_clock is None
-    assert no_drops.fit(fill_dropped=True) == unfilled
+    # filling the drops did not change the clock that other readers share
+    np.testing.assert_array_equal(clock.counter[:], counter)
 
 
 def test_packet_clock_of_another_file_raises(clock_columns):
-    make_reader, counter, sys_clock = clock_columns
+    make_reader, _, _ = clock_columns
+    clock = make_reader().load_packet_clock()
 
     with pytest.raises(ValueError, match="1003 packets.*1002"):
-        make_reader().load_packet_clock(PacketClock(counter[1:], sys_clock[1:]))
+        make_reader().load_packet_clock(clock.part(1, 1003))
 
 
 @pytest.mark.parametrize("n_read_threads", [1, 4])
 def test_packet_headers_match_packet_bytes(clock_columns, n_read_threads):
     """The headers and clock read in one pass are the bytes in the file."""
-    make_reader, counter, sys_clock = clock_columns
+    make_reader, counter, _ = clock_columns
     io = make_reader(n_read_threads=n_read_threads)
     expected = np.array(io._raw_memmap[:, : TIMESTAMP_BYTE + 4])
 
     clock = io.load_packet_clock(keep_headers=True)
 
-    np.testing.assert_array_equal(clock.timestamps, counter)
-    np.testing.assert_array_equal(clock.sys_clock, sys_clock)
+    np.testing.assert_array_equal(clock.counter[:], counter)
     headers = clock.headers
     assert headers.shape == expected.shape
     for rows in [

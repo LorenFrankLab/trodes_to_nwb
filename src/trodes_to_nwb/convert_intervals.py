@@ -8,7 +8,12 @@ import numpy as np
 import pandas as pd
 from pynwb import NWBFile, TimeSeries
 
-from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
+from trodes_to_nwb.convert_ephys import (
+    RecFileDataChunkIterator,
+    join_packets,
+    written_in_blocks,
+)
+from trodes_to_nwb.packet_times import LazyConcatenation
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 MILLISECONDS_PER_SECOND = 1e3
@@ -121,12 +126,17 @@ def get_epoch_row(nwbfile: NWBFile, epoch: int, source: str) -> pd.Series:
 def add_sample_count(
     nwbfile: NWBFile,
     rec_dci: RecFileDataChunkIterator,
-):
+) -> LazyConcatenation:
     """add sample counts to nwbfile
     nwbfile : NWBFile
         nwbfle to add sample counts to
     rec_dci: RecFileDataChunkIterator
         rec file iterator with all the rec files for the session already in it
+
+    Returns
+    -------
+    LazyConcatenation, shape (n_samples,)
+        The acquisition system sample counts, computed when they are read.
     """
     if "sample_count" in nwbfile.processing:
         try:
@@ -142,11 +152,9 @@ def add_sample_count(
         description="corespondence between sample count and timestamps",
     )
 
-    # get the systime information
-    systime = np.array(rec_dci.timestamps)
     # get the sample count information
-    trodes_sample = np.concatenate(
-        [neo_io.get_analogsignal_timestamps(0, None) for neo_io in rec_dci.neo_io]
+    trodes_sample = join_packets(
+        rec_dci.neo_io, [io.trodes_timestamps for io in rec_dci.neo_io], np.uint32
     )
 
     # insert into nwbfile
@@ -154,8 +162,9 @@ def add_sample_count(
         TimeSeries(
             name="sample_count",
             description="acquisition system sample count",
-            data=trodes_sample,
-            timestamps=systime,
+            data=written_in_blocks(trodes_sample),
+            timestamps=written_in_blocks(rec_dci.timestamps),
             unit="int64",
         )
     )
+    return trodes_sample

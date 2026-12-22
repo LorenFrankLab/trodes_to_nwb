@@ -59,7 +59,10 @@ def test_add_sample_count():
     rec_dci = RecFileDataChunkIterator(recfile, stream_id="trodes")
 
     # add sample counts
-    add_sample_count(nwbfile, rec_dci)
+    trodes_sample = add_sample_count(nwbfile, rec_dci)
+    # returned as an array, not the H5DataIO it is wrapped in for writing
+    assert trodes_sample.dtype == np.uint32
+    assert trodes_sample.shape == rec_dci.timestamps.shape
 
     assert "sample_count" in nwbfile.processing
 

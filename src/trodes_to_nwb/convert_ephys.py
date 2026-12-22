@@ -4,6 +4,7 @@ into an NWB ElectricalSeries object. Includes a DataChunkIterator for efficient 
 
 import logging
 import os
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from warnings import warn
 
@@ -15,6 +16,7 @@ from pynwb.ecephys import ElectricalSeries
 
 from trodes_to_nwb import convert_rec_header
 
+from .packet_times import LazyConcatenation, distinct_steps
 from .spike_gadgets_raw_io import (
     PacketClock,
     SpikeGadgetsRawIO,
@@ -37,11 +39,89 @@ MAXIMUM_ITERATOR_SIZE = int(
 )  # 30 min of data at 30 kHz
 DEFAULT_CHUNK_TIME_DIM = 16384
 DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
+# chunk length of the 1-D timestamp and sample count arrays (1 MB of float64)
+DEFAULT_CHUNK_1D = 131072
+# a lazy array is computed and written this many bytes at a time
+ARRAY_BUFFER_BYTES = 2**27
+
+
+def written_in_blocks(
+    data: np.ndarray | LazyConcatenation,
+) -> np.ndarray | GenericDataChunkIterator:
+    """Wraps a lazy 1-D array so that it is never computed as a whole when written.
+
+    Parameters
+    ----------
+    data : np.ndarray or LazyConcatenation, shape (n_samples,)
+        Timestamps or sample counts.
+
+    Returns
+    -------
+    np.ndarray or GenericDataChunkIterator
+        An array unchanged, which is written as one contiguous block, or an
+        iterator over a lazy array, which is written chunked. An empty lazy
+        array is returned as an array, because HDF5 cannot chunk it.
+    """
+    if not isinstance(data, LazyConcatenation):
+        return data
+    if len(data) == 0:
+        return np.asarray(data)
+    # pynwb would write it as one array, computing every value at once
+    return _BlockIterator(
+        data,
+        chunk_shape=(min(len(data), DEFAULT_CHUNK_1D),),
+        buffer_gb=ARRAY_BUFFER_BYTES / 1e9,
+    )
+
+
+class _BlockIterator(GenericDataChunkIterator):
+    """Gives a 1-D array to HDF5 a block at a time."""
+
+    def __init__(self, data: np.ndarray | LazyConcatenation, **kwargs) -> None:
+        self._data = data
+        super().__init__(**kwargs)
+
+    def _get_data(self, selection: tuple[slice]) -> np.ndarray:
+        return self._data[selection[0]]
+
+    def _get_maxshape(self) -> tuple[int]:
+        return self._data.shape
+
+    def _get_dtype(self) -> np.dtype:
+        return self._data.dtype
+
+
 # rows each thread reads and scales at a time
 READ_BLOCK_TIME_DIM = 4 * DEFAULT_CHUNK_TIME_DIM
 # measured on a 64-core machine, 128 channels read from the page cache: 16 and
 # 32 threads were no faster than 8
 MAX_READ_THREADS = 8
+
+
+def join_packets(
+    neo_io: list[SpikeGadgetsRawIO],
+    read_packets: list[Callable[[slice | np.ndarray], np.ndarray]],
+    dtype: type,
+) -> LazyConcatenation:
+    """A value of every packet of several readers, computed when it is read.
+
+    Parameters
+    ----------
+    neo_io : list[SpikeGadgetsRawIO]
+        The readers, in order.
+    read_packets : list[Callable]
+        For each reader, its method that gives the value of some packets, e.g.
+        `packet_times` or `trodes_timestamps`.
+    dtype : type
+        Type of the values.
+    """
+    counters = [io.counter for io in neo_io]
+    return LazyConcatenation(
+        read_packets,
+        [counter.starts for counter in counters],
+        [len(counter) for counter in counters],
+        dtype,
+    )
 
 
 class RecFileDataChunkIterator(GenericDataChunkIterator):
@@ -81,8 +161,8 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             whether this is an analog stream, by default False
         interpolate_dropped_packets : bool, optional
             whether to interpolate single dropped packets, by default False
-        timestamps : [type], optional
-            timestamps to use. Can provide efficiency improvements by skipping recalculating timestamps from rec files, by default None
+        timestamps : np.ndarray or LazyConcatenation, shape (n_samples,), optional
+            timestamps to use, in seconds; stored as float64. Can provide efficiency improvements by skipping recalculating timestamps from rec files, by default None
         behavior_only : bool, optional
             indicate if file contains only behavior data (no e-phys), by default False
         n_read_threads : int, optional
@@ -135,16 +215,12 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         # TODO see what else spikeinterface does and whether it is necessary
         logger.info("Parsing header COMPLETE")
         # Read the clock of each file once, for this iterator and for others given
-        # its packet_clocks. Fitting a file before reading the next frees most of
-        # its system clock.
+        # its packet_clocks.
         if packet_clocks is None and timestamps is None:
-            packet_clocks = []
-            for neo_io in self.neo_io:
-                packet_clocks.append(
-                    neo_io.load_packet_clock(keep_headers=keep_packet_headers)
-                )
-                if neo_io.sysClock_byte:
-                    neo_io.fit_regressed_systime()
+            packet_clocks = [
+                neo_io.load_packet_clock(keep_headers=keep_packet_headers)
+                for neo_io in self.neo_io
+            ]
         elif packet_clocks is not None:
             for neo_io, clock in zip(self.neo_io, packet_clocks, strict=True):
                 neo_io.load_packet_clock(clock)
@@ -262,25 +338,24 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 self.neo_io.pop(iterator_loc)
                 self.neo_io[iterator_loc:iterator_loc] = sub_iterators
         logger.info(f"# iterators: {len(self.neo_io)}")
-        # NOTE: this will read all the timestamps from the rec file, which can be slow
-        if timestamps is not None:
+        if isinstance(timestamps, LazyConcatenation):
             self.timestamps = timestamps
-
+        elif timestamps is not None:
+            # float64 seconds, as computed below and required by NWB
+            self.timestamps = np.asarray(timestamps, dtype=np.float64)
         elif self.neo_io[0].sysClock_byte:  # use this if have sysClock
-            self.timestamps = np.concatenate(
-                [neo_io.get_regressed_systime(0, None) for neo_io in self.neo_io]
+            for neo_io in self.neo_io:
+                neo_io.fit_regressed_systime()
+            self.timestamps = join_packets(
+                self.neo_io, [io.fitted_times for io in self.neo_io], np.float64
             )
-
         else:  # use this to convert Trodes timestamps into systime based on sampling rate
-            self.timestamps = np.concatenate(
-                [
-                    neo_io.get_systime_from_trodes_timestamps(0, None)
-                    for neo_io in self.neo_io
-                ]
+            self.timestamps = join_packets(
+                self.neo_io, [io.times_from_creation for io in self.neo_io], np.float64
             )
 
         logger.info("Reading timestamps COMPLETE")
-        is_timestamps_sequential = np.all(np.diff(self.timestamps))
+        is_timestamps_sequential = np.all(distinct_steps(self.timestamps))
         if not is_timestamps_sequential:
             warn(
                 "Timestamps are not sequential. This may cause problems with some software or data analysis.",
@@ -570,7 +645,7 @@ def add_raw_ephys(
     eseries = ElectricalSeries(
         name="e-series",
         data=data_data_io,
-        timestamps=rec_dci.timestamps,
+        timestamps=written_in_blocks(rec_dci.timestamps),
         electrodes=electrode_table_region,  # TODO
         conversion=VOLTS_PER_MICROVOLT,
         offset=0.0,  # TODO

@@ -253,10 +253,11 @@ def test_synthetic_interpolated_packets_match_packet_decode(monkeypatch):
     raw = synthetic_packets(500, seed=4)
     # a filled-in packet lands on each block boundary from 64 to 448, and one
     # lands inside a block
-    inserted = InsertedMemmap(raw, np.array([64, 127, 190, 253, 316, 379, 442, 450]))
+    inserted_index = np.array([64, 127, 190, 253, 316, 379, 442, 450])
+    inserted = InsertedMemmap(raw, inserted_index)
     boundaries = np.arange(64, 500, 64)
     assert set(boundaries) < set(inserted.inserted_locations)
-    packets = raw[inserted.mapped_index]
+    packets = np.insert(raw, inserted_index, raw[inserted_index], axis=0)
     io = synthetic_io(inserted)
     expected = hold_last_sent_value(packets, SYNTHETIC_POSITIONS)
     # the packet before each boundary carries a new value for this channel
@@ -278,7 +279,7 @@ def test_decode_after_dropped_packets_are_filled_in():
     # the first decode; the next decode follows the filled-in packets
     io.interpolate_index = np.array([100, 300])
     io._interpolate_raw_memmap()
-    packets = raw[io._raw_memmap.mapped_index]
+    packets = np.insert(raw, [100, 300], raw[[100, 300]], axis=0)
     np.testing.assert_array_equal(
         io.get_analogsignal_multiplexed(),
         hold_last_sent_value(packets, SYNTHETIC_POSITIONS),

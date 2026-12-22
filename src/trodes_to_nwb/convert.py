@@ -404,7 +404,6 @@ def _create_nwb(
         nwb_file,
         rec_filepaths,
         metadata,
-        timestamps=rec_dci_timestamps,
         packet_clocks=rec_dci.packet_clocks,
     )
     logger.info("ADDING ANALOG DATA")
@@ -417,7 +416,7 @@ def _create_nwb(
         packet_clocks=rec_dci.packet_clocks,
     )
     logger.info("ADDING SAMPLE COUNTS")
-    add_sample_count(nwb_file, rec_dci)
+    trodes_sample = add_sample_count(nwb_file, rec_dci)
     logger.info("ADDING EPOCHS")
     add_epochs(
         nwbfile=nwb_file,
@@ -441,9 +440,7 @@ def _create_nwb(
             session_df,
             ptp_enabled=ptp_enabled,
             rec_dci_timestamps=rec_dci_timestamps,
-            sample_count=nwb_file.processing["sample_count"]
-            .data_interfaces["sample_count"]
-            .data,
+            sample_count=trodes_sample,
         )
 
     # write file

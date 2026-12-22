@@ -9,7 +9,7 @@ from hdmf.backends.hdf5 import H5DataIO
 from pynwb import NWBFile
 
 from trodes_to_nwb import convert_rec_header
-from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, written_in_blocks
 from trodes_to_nwb.spike_gadgets_raw_io import PacketClock
 
 DEFAULT_CHUNK_TIME_DIM = 16384
@@ -107,7 +107,7 @@ def add_analog_data(
                 analog_channel_ids
             ),  # NOTE: matches rec_to_nwb system
             data=data_data_io,
-            timestamps=rec_dci.timestamps,
+            timestamps=written_in_blocks(rec_dci.timestamps),
             unit="-1",
         )
     )

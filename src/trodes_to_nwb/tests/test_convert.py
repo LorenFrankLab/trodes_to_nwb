@@ -22,6 +22,7 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.packet_times import CounterRuns
 from trodes_to_nwb.spike_gadgets_raw_io import PacketHeaders, SpikeGadgetsRawIO
 from trodes_to_nwb.tests.utils import (
     NOT_THE_DEFAULT_THREADS,
@@ -457,7 +458,10 @@ def test_check_file_timing_parses_header():
 
 @pytest.mark.parametrize("max_iterator_size", [5000, 10**9])
 def test_conversion_reads_packet_headers_once(tmp_path, monkeypatch, max_iterator_size):
-    """Apart from the e-series data, a conversion goes through each .rec once."""
+    """Apart from the e-series data, a conversion goes through each .rec once.
+
+    It never holds the time or the sample count of every packet either.
+    """
     monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
     monkeypatch.chdir(tmp_path)
     for_each_block = spike_gadgets_raw_io._for_each_block
@@ -479,6 +483,17 @@ def test_conversion_reads_packet_headers_once(tmp_path, monkeypatch, max_iterato
             return _method(self, *args, **kwargs)
 
         monkeypatch.setattr(SpikeGadgetsRawIO, name, recording_method)
+    # write the timestamps in pieces that are small next to the sample session
+    monkeypatch.setattr(convert_ephys, "ARRAY_BUFFER_BYTES", 2**20)
+    read_counter = CounterRuns.__getitem__
+    counter_reads = []
+
+    def recording_read_counter(self, rows):
+        values = read_counter(self, rows)
+        counter_reads.append(len(values))
+        return values
+
+    monkeypatch.setattr(CounterRuns, "__getitem__", recording_read_counter)
     exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
     create_nwbs(
         path=data_path,
@@ -492,6 +507,7 @@ def test_conversion_reads_packet_headers_once(tmp_path, monkeypatch, max_iterato
         ),
     )
 
+    assert max(counter_reads) <= 2 * convert_ephys.DEFAULT_CHUNK_1D
     with NWBHDF5IO(tmp_path / "sample20230622.nwb") as io:
         n_packets = len(io.read().processing["sample_count"]["sample_count"].data)
     # the checks of the start and end of each epoch read single packets
