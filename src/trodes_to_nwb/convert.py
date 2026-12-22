@@ -443,9 +443,10 @@ def _inspect_nwb(nwbfile_path: Path, logger: logging.Logger):
     required for upload to the DANDI archive."""
     # this may take some time
     # check_regular_timestamps loads every full timestamps array into memory
-    # (~30 B per sample per series, tens of GiB for multi-hour sessions). It
+    # (about 20 B per sample per series, tens of GiB for multi-hour sessions). It
     # only suggests replacing regular timestamps with starting_time + rate, so
-    # skip it to keep the inspection's memory bounded.
+    # skip it to keep the inspection's memory bounded. A name nwbinspector does
+    # not know is ignored without an error; a test checks that it knows this one.
     messages = list(
         nwbinspector.inspect_nwbfile(
             nwbfile_path=nwbfile_path,

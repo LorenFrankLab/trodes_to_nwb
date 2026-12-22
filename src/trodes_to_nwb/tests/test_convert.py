@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import nwbinspector
 from pynwb import NWBHDF5IO, NWBFile, TimeSeries
 
 from unittest.mock import MagicMock
@@ -162,6 +163,9 @@ def test_inspect_nwb_skips_regular_timestamps_check(tmp_path, capsys):
 
     report = (tmp_path / "test_nwbinspector_report.txt").read_text()
     assert "check_regular_timestamps" not in report
+    # the check was skipped, not renamed: nwbinspector ignores unknown names
+    known_checks = {check.__name__ for check in nwbinspector.available_checks}
+    assert "check_regular_timestamps" in known_checks
     assert "Importance.CRITICAL: check_subject_exists" in report
     assert "critical errors:" in capsys.readouterr().out
 
