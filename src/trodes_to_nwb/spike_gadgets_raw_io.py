@@ -9,6 +9,7 @@ Intended as a temporary solution until official support is available in Neo.
 # see https://github.com/NeuralEnsemble/python-neo/pull/1303
 
 import functools
+from concurrent.futures import ThreadPoolExecutor
 from xml.etree import ElementTree
 
 import numpy as np
@@ -27,6 +28,46 @@ TIMESTAMP_SIZE_BYTES = 4  # uint32
 SYSCLOCK_SIZE_BYTES = 8  # int64
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
+# Packets each thread copies a column from at a time (148 MB of file at 566 bytes
+# per packet)
+COLUMN_BLOCK_PACKETS = 2**18
+
+
+def _copy_column(column: np.ndarray, n_threads: int) -> np.ndarray:
+    """Copies one value per packet out of a .rec file.
+
+    A column of a memory-mapped file is a view: each use of its values goes through
+    all of the packets again, on one thread. For a file that is not in memory, that
+    is a read of the whole file from storage.
+
+    Parameters
+    ----------
+    column : np.ndarray, shape (n_packets,)
+        View of one value of each packet.
+    n_threads : int
+        Number of threads that copy when there is more than one block. On the lab's
+        network storage, eight read a file that is not in memory about twice as
+        fast as one.
+
+    Returns
+    -------
+    np.ndarray, shape (n_packets,)
+        The values, in memory.
+    """
+    values = np.empty_like(column)
+    block_starts = range(0, len(column), COLUMN_BLOCK_PACKETS)
+
+    def copy_block(start: int) -> None:
+        block = slice(start, start + COLUMN_BLOCK_PACKETS)
+        values[block] = column[block]
+
+    if n_threads == 1 or len(block_starts) <= 1:
+        values[:] = column
+        return values
+    # numpy releases the GIL while it copies, so the threads wait for storage together
+    with ThreadPoolExecutor(min(n_threads, len(block_starts))) as pool:
+        list(pool.map(copy_block, block_starts))  # list() raises if a copy failed
+    return values
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -38,6 +79,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         filename: str = "",
         selected_streams: list[str] | str | None = None,
         interpolate_dropped_packets: bool = False,
+        n_read_threads: int = 1,
     ):
         """
         Initializes the SpikeGadgetsRawIO class for reading SpikeGadgets .rec files.
@@ -51,8 +93,11 @@ class SpikeGadgetsRawIO(BaseRawIO):
             If a list, loads multiple specified streams.
         interpolate_dropped_packets : bool, optional
             If True, enables interpolation for dropped packets in analog data. Default is False.
+        n_read_threads : int, optional
+            Number of threads that read the packet timestamps and the system clock. Default is 1.
         """
         BaseRawIO.__init__(self)
+        self.n_read_threads = n_read_threads
         self.filename = filename
         self.selected_streams = selected_streams
         self.interpolate_dropped_packets = interpolate_dropped_packets
@@ -657,7 +702,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
             raw_uint32 = (
                 raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
             )
-            return raw_uint32
+            return _copy_column(raw_uint32, self.n_read_threads)
 
         if self.interpolate_dropped_packets and self.interpolate_index is None:
             # first call in a interpolation iterator, needs to find the dropped packets
@@ -665,8 +710,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
             raw_uint8 = self._raw_memmap[
                 :, self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES
             ]
-            raw_uint32 = (
-                raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
+            raw_uint32 = _copy_column(
+                raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1),
+                self.n_read_threads,
             )
             self.interpolate_index = np.where(
                 np.diff(raw_uint32) == EXPECTED_TIMESTAMP_DIFF_DROP
@@ -682,7 +728,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
             i_start:i_stop,
             self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES,
         ]
-        raw_uint32 = raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
+        raw_uint32 = _copy_column(
+            raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1),
+            self.n_read_threads,
+        )
         # add +1 to the inserted locations
         inserted_locations = np.array(self._raw_memmap.inserted_locations) - i_start + 1
         inserted_locations = inserted_locations[
@@ -716,7 +765,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
             self.sysClock_byte : self.sysClock_byte + SYSCLOCK_SIZE_BYTES,
         ]
         raw_uint64 = raw_uint8.view(dtype=np.int64).reshape(-1)
-        return raw_uint64
+        return _copy_column(raw_uint64, self.n_read_threads)
 
     @functools.lru_cache(maxsize=2)
     def get_analogsignal_multiplexed(
@@ -978,10 +1027,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
             A NumPy array containing the adjusted system timestamps.
         """
         NANOSECONDS_PER_SECOND = 1e9
-        # get trodes timestamp values
-        trodestime = self.get_analogsignal_timestamps(i_start, i_stop)
-        # Convert
-        trodestime_index = np.asarray(trodestime, dtype=np.float64)
+        # get trodes timestamp values, keeping only the converted array
+        trodestime_index = np.asarray(
+            self.get_analogsignal_timestamps(i_start, i_stop), dtype=np.float64
+        )
         if not self.regressed_systime_parameters:
             # get raw systime values
             systime_seconds = self.get_sys_clock(i_start, i_stop)
@@ -1194,6 +1243,7 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self.timestamp_at_creation = full_io.timestamp_at_creation
         self._sampling_rate = full_io._sampling_rate
         self.sysClock_byte = full_io.sysClock_byte
+        self.n_read_threads = full_io.n_read_threads
         self._timestamp_byte = full_io._timestamp_byte
         self._mask_channels_ids = full_io._mask_channels_ids
         self._mask_channels_bytes = full_io._mask_channels_bytes
@@ -1228,8 +1278,9 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
             raw_uint8 = self._raw_memmap[
                 :, self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES
             ]
-            raw_uint32 = (
-                raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
+            raw_uint32 = _copy_column(
+                raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1),
+                self.n_read_threads,
             )
             self.interpolate_index = np.where(
                 np.diff(raw_uint32) == EXPECTED_TIMESTAMP_DIFF_DROP

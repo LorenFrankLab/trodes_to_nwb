@@ -1,6 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import pytest
 
+from trodes_to_nwb import spike_gadgets_raw_io
 from trodes_to_nwb.spike_gadgets_raw_io import InsertedMemmap, SpikeGadgetsRawIO
 from trodes_to_nwb.tests.utils import data_path
 
@@ -473,3 +476,123 @@ def test_produce_ephys_channel_ids():
     with pytest.raises(ValueError) as excinfo:
         SpikeGadgetsRawIO._produce_ephys_channel_ids(64, 63, 16, ["1", "2", "3"])
     assert "hw_channels_recorded must be provided" in str(excinfo.value)
+
+
+# --- Reading the clock columns with several threads ---
+
+N_PACKETS = 1003
+BLOCK_PACKETS = 100
+TIMESTAMP_BYTE = 13  # not a multiple of 4, as in lab files with an odd header
+SYSCLOCK_BYTE = 5
+DROPPED_AFTER = [99, 100, 640]  # the counter skips one value after these packets
+
+
+@pytest.fixture
+def clock_columns(tmp_path, monkeypatch):
+    """A reader of packets on disk, with their counter and system clock values.
+
+    The file is ten blocks and three packets long.
+    """
+    monkeypatch.setattr(spike_gadgets_raw_io, "COLUMN_BLOCK_PACKETS", BLOCK_PACKETS)
+    rng = np.random.default_rng(0)
+    steps = np.ones(N_PACKETS, dtype=np.int64)
+    steps[np.array(DROPPED_AFTER) + 1] = 2
+    counter = (5000 + np.cumsum(steps)).astype(np.uint32)
+    sys_clock = 1_700_000_000_000_000_000 + counter.astype(np.int64) * 33_333
+    sys_clock += rng.integers(0, 5000, N_PACKETS)
+    packets = rng.integers(0, 256, (N_PACKETS, 31), dtype=np.uint8)
+    packets[:, TIMESTAMP_BYTE : TIMESTAMP_BYTE + 4] = counter.view(np.uint8).reshape(
+        -1, 4
+    )
+    packets[:, SYSCLOCK_BYTE : SYSCLOCK_BYTE + 8] = sys_clock.view(np.uint8).reshape(
+        -1, 8
+    )
+    path = tmp_path / "packets.rec"
+    packets.tofile(path)
+
+    def make_reader(interpolate_dropped_packets=False, n_read_threads=4):
+        io = SpikeGadgetsRawIO(
+            filename=str(path),
+            interpolate_dropped_packets=interpolate_dropped_packets,
+            n_read_threads=n_read_threads,
+        )
+        io._raw_memmap = np.memmap(path, mode="r", dtype="<u1").reshape(N_PACKETS, 31)
+        io._timestamp_byte = TIMESTAMP_BYTE
+        io.sysClock_byte = SYSCLOCK_BYTE
+        io.interpolate_index = None
+        io.regressed_systime_parameters = {}
+        return io
+
+    return make_reader, counter, sys_clock
+
+
+@pytest.mark.parametrize("method", ["get_analogsignal_timestamps", "get_sys_clock"])
+@pytest.mark.parametrize(
+    "start, stop", [(0, None), (0, 1), (250, 251), (37, 899), (100, 300), (950, 1003)]
+)
+def test_clock_columns_match_packet_bytes(clock_columns, method, start, stop):
+    make_reader, counter, sys_clock = clock_columns
+    expected = counter if method == "get_analogsignal_timestamps" else sys_clock
+
+    values = getattr(make_reader(), method)(start, stop)
+
+    assert values.dtype == expected.dtype
+    np.testing.assert_array_equal(values, expected[start:stop])
+
+
+@pytest.mark.parametrize("method", ["get_analogsignal_timestamps", "get_sys_clock"])
+def test_clock_columns_are_read_once(clock_columns, method):
+    """A view of the file would read it again each time the values are used."""
+    make_reader, _, _ = clock_columns
+    io = make_reader()
+
+    assert not np.shares_memory(getattr(io, method)(0, None), io._raw_memmap)
+
+
+def test_interpolated_timestamps_are_read_once(clock_columns):
+    """The same for a reader that fills drops, in a range without any."""
+    make_reader, counter, _ = clock_columns
+    io = make_reader(interpolate_dropped_packets=True)
+    packets = io._raw_memmap
+    io.get_analogsignal_timestamps(0, 1)  # finds the drops
+
+    timestamps = io.get_analogsignal_timestamps(200, 600)
+
+    np.testing.assert_array_equal(timestamps, counter[0] + np.arange(200, 600))
+    assert not np.shares_memory(timestamps, packets)
+
+
+@pytest.mark.parametrize(
+    "n_packets, n_read_threads, n_started",
+    [(100, 8, None), (250, 8, 3), (1003, 8, 8), (1003, 2, 2), (1003, 1, None)],
+)
+def test_clock_columns_threads(
+    clock_columns, monkeypatch, n_packets, n_read_threads, n_started
+):
+    """One thread per block up to the number asked for, and no pool for one."""
+    pool_sizes = []
+
+    class RecordingPool(ThreadPoolExecutor):
+        def __init__(self, max_workers):
+            pool_sizes.append(max_workers)
+            super().__init__(max_workers)
+
+    monkeypatch.setattr(spike_gadgets_raw_io, "ThreadPoolExecutor", RecordingPool)
+    make_reader, _, _ = clock_columns
+
+    make_reader(n_read_threads=n_read_threads).get_sys_clock(0, n_packets)
+
+    assert pool_sizes == ([] if n_started is None else [n_started])
+
+
+def test_dropped_packets_found_across_blocks(clock_columns):
+    """Drops at the edge of a block and inside one are found and filled."""
+    make_reader, counter, _ = clock_columns
+    io = make_reader(interpolate_dropped_packets=True)
+
+    timestamps = io.get_analogsignal_timestamps(0, None)
+
+    np.testing.assert_array_equal(io.interpolate_index, DROPPED_AFTER)
+    np.testing.assert_array_equal(
+        timestamps, np.arange(counter[0], counter[-1] + 1, dtype=np.uint32)
+    )
