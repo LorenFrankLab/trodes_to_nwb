@@ -423,6 +423,7 @@ def _create_nwb(
         rec_filepaths,
         metadata,
         packet_clocks=rec_dci.packet_clocks,
+        n_read_threads=n_read_threads,
     )
     logger.info("ADDING ANALOG DATA")
     add_analog_data(

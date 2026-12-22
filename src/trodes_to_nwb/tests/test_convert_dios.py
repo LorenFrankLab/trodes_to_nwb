@@ -2,7 +2,6 @@ import copy
 import functools
 import os
 from pathlib import Path
-import threading
 
 import numpy as np
 import pynwb
@@ -280,22 +279,23 @@ def test_add_dios_times_are_those_of_the_packets(monkeypatch, file_without_clock
         assert np.all(np.isin(first_state_times, times))
 
 
-def test_add_dios_reads_the_files_at_the_same_time(monkeypatch):
+@pytest.mark.parametrize("n_read_threads", [1, 3])
+def test_add_dios_reads_with_the_requested_threads(monkeypatch, n_read_threads):
     expected = dio_series(SAMPLE_REC_FILES)
-    # passes only when both files are being read at once
-    both_reading = threading.Barrier(len(SAMPLE_REC_FILES), timeout=5)
+    used = []
     get_digitalsignals = SpikeGadgetsRawIO.get_digitalsignals
 
-    def waiting_get_digitalsignals(self, *args, **kwargs):
-        both_reading.wait()
+    def recording_get_digitalsignals(self, *args, **kwargs):
+        used.append(self.n_read_threads)
         return get_digitalsignals(self, *args, **kwargs)
 
     monkeypatch.setattr(
-        SpikeGadgetsRawIO, "get_digitalsignals", waiting_get_digitalsignals
+        SpikeGadgetsRawIO, "get_digitalsignals", recording_get_digitalsignals
     )
 
-    actual = dio_series(SAMPLE_REC_FILES)
+    actual = dio_series(SAMPLE_REC_FILES, n_read_threads=n_read_threads)
 
+    assert used == [n_read_threads] * len(SAMPLE_REC_FILES)
     assert_same_series(actual, expected)
 
 

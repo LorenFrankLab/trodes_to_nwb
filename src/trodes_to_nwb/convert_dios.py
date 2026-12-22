@@ -3,17 +3,14 @@ from Trodes .rec files into NWB TimeSeries within a BehavioralEvents container.
 """
 
 import logging
-from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from pynwb import NWBFile, TimeSeries
 from pynwb.behavior import BehavioralEvents
 
+from .convert_ephys import read_thread_count
 from .convert_rec_header import read_header
 from .spike_gadgets_raw_io import PacketClock, SpikeGadgetsRawIO
-
-# most .rec files add_dios reads at the same time, one per thread
-MAX_READ_THREADS = 8
 
 
 def _get_digital_channel_input_map(recfile: str) -> dict[str, str | None]:
@@ -79,10 +76,9 @@ def add_dios(
     recfile: list[str],
     metadata: dict,
     packet_clocks: list[PacketClock] | None = None,
+    n_read_threads: int | None = None,
 ) -> None:
     """Adds DIO event information and data to nwb file.
-
-    The rec files are read at the same time, by up to `MAX_READ_THREADS` threads.
 
     Parameters
     ----------
@@ -96,11 +92,17 @@ def add_dios(
         `RecFileDataChunkIterator.packet_clocks` for the files in `recfile`, so
         that their clock is not read again. If they hold the packet headers, the
         files themselves are not read.
+    n_read_threads : int, optional
+        Number of threads that read each file, at least 1. By default the number
+        of CPUs this process may run on, capped at 8.
     """
 
     # TODO remove redundancy with convert_ephys.py
     neo_io = [
-        SpikeGadgetsRawIO(filename=file) for file in recfile
+        SpikeGadgetsRawIO(
+            filename=file, n_read_threads=read_thread_count(n_read_threads)
+        )
+        for file in recfile
     ]  # get all streams for all files
     [neo_io.parse_header() for neo_io in neo_io]
     if packet_clocks is not None:
@@ -137,12 +139,10 @@ def add_dios(
 
     channel_ids = [prefix + channel_name for channel_name in channel_name_map]
 
-    def read_file(io: SpikeGadgetsRawIO) -> list[tuple[np.ndarray, np.ndarray]]:
-        return io.get_digitalsignals(stream_name, channel_ids)
-
     # Get timestamps and state changes for each channel from every io object
-    with ThreadPoolExecutor(MAX_READ_THREADS) as pool:
-        files_digital_signals = list(pool.map(read_file, neo_io))
+    files_digital_signals = [
+        io.get_digitalsignals(stream_name, channel_ids) for io in neo_io
+    ]
     # each channel's (times, states) from every file, in file order
     for channel_name, channel_signals in zip(
         channel_name_map, zip(*files_digital_signals), strict=True

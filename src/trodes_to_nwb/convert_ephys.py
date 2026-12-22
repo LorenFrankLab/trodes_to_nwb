@@ -202,6 +202,27 @@ READ_BLOCK_TIME_DIM = 4 * DEFAULT_CHUNK_TIME_DIM
 MAX_READ_THREADS = 8
 
 
+def read_thread_count(n_read_threads: int | None) -> int:
+    """Returns the number of threads to read with, by default one per CPU, at most 8.
+
+    Raises
+    ------
+    ValueError
+        If fewer than one thread is asked for.
+    """
+    if n_read_threads is None:
+        # the CPUs this process may run on (taskset, SLURM), where the OS
+        # reports them
+        if hasattr(os, "sched_getaffinity"):
+            n_cpus = len(os.sched_getaffinity(0))
+        else:
+            n_cpus = os.cpu_count() or 1
+        return min(MAX_READ_THREADS, n_cpus)
+    if n_read_threads < 1:
+        raise ValueError(f"n_read_threads must be at least 1, got {n_read_threads}")
+    return n_read_threads
+
+
 def join_packets(
     neo_io: list[SpikeGadgetsRawIO],
     read_packets: list[Callable[[slice | np.ndarray], np.ndarray]],
@@ -293,17 +314,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         logger = logging.getLogger("convert")
         self.conversion = conversion
         self.is_analog = is_analog
-        if n_read_threads is None:
-            # the CPUs this process may run on (taskset, SLURM), where the OS
-            # reports them
-            if hasattr(os, "sched_getaffinity"):
-                n_cpus = len(os.sched_getaffinity(0))
-            else:
-                n_cpus = os.cpu_count() or 1
-            n_read_threads = min(MAX_READ_THREADS, n_cpus)
-        elif n_read_threads < 1:
-            raise ValueError(f"n_read_threads must be at least 1, got {n_read_threads}")
-        self.n_read_threads = n_read_threads
+        self.n_read_threads = read_thread_count(n_read_threads)
         # indexes into self.neo_io of the files read from at least once
         self._files_read = set()
         self.neo_io = [

@@ -10,6 +10,7 @@ Intended as a temporary solution until official support is available in Neo.
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 from xml.etree import ElementTree
 
 import blosc2
@@ -37,7 +38,7 @@ EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 NANOSECONDS_PER_SECOND = 1e9
 MILLISECONDS_PER_SECOND = 1e3
 # packets read at a time when looking for multiplexed channel updates
-MULTIPLEXED_BLOCK_PACKETS = 2**20
+MULTIPLEXED_BLOCK_PACKETS = 2**18
 # packets read at a time when looking for digital state changes
 DIGITAL_BLOCK_PACKETS = 2**20
 # Packets each thread reads at a time (148 MB of file at 566 bytes per packet)
@@ -82,21 +83,29 @@ def _packet_values(packets: np.ndarray, byte: int, dtype: type) -> np.ndarray:
     return packets[:, byte : byte + size].copy().view(dtype)[:, 0]
 
 
+def _map_blocks(
+    read_block: Callable[[slice], Any],
+    n_packets: int,
+    block_packets: int,
+    n_threads: int,
+) -> list:
+    """The results of `read_block` for each `block_packets` packets, read in threads."""
+    blocks = [
+        slice(start, min(start + block_packets, n_packets))
+        for start in range(0, n_packets, block_packets)
+    ]
+    if n_threads == 1 or len(blocks) <= 1:
+        return [read_block(block) for block in blocks]
+    # numpy releases the GIL while it copies, so the threads wait for storage together
+    with ThreadPoolExecutor(min(n_threads, len(blocks))) as pool:
+        return list(pool.map(read_block, blocks))  # raises if a read failed
+
+
 def _for_each_block(
     read_block: Callable[[slice], None], n_packets: int, n_threads: int
 ) -> None:
     """Calls `read_block` with each COLUMN_BLOCK_PACKETS packets, in threads."""
-    blocks = [
-        slice(start, min(start + COLUMN_BLOCK_PACKETS, n_packets))
-        for start in range(0, n_packets, COLUMN_BLOCK_PACKETS)
-    ]
-    if n_threads == 1 or len(blocks) <= 1:
-        for block in blocks:
-            read_block(block)
-        return
-    # numpy releases the GIL while it copies, so the threads wait for storage together
-    with ThreadPoolExecutor(min(n_threads, len(blocks))) as pool:
-        list(pool.map(read_block, blocks))  # list() raises if a read failed
+    _map_blocks(read_block, n_packets, COLUMN_BLOCK_PACKETS, n_threads)
 
 
 class PacketHeaders:
@@ -1189,13 +1198,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
         id_bits = {(id_byte, id_bit) for _, id_byte, id_bit in offsets}
         first_id_byte = min((id_byte for id_byte, _ in id_bits), default=0)
         stop_id_byte = max((id_byte + 1 for id_byte, _ in id_bits), default=0)
-        update_packets = [[] for _ in channel_names]
-        update_values = [[] for _ in channel_names]
-        n_packets = self._raw_memmap.shape[0]
-        for block_start in range(0, n_packets, MULTIPLEXED_BLOCK_PACKETS):
-            block = self._raw_memmap[
-                block_start : min(block_start + MULTIPLEXED_BLOCK_PACKETS, n_packets)
-            ]
+
+        def read_block(rows: slice) -> list[tuple[np.ndarray, np.ndarray]]:
+            block = self._raw_memmap[rows]
             # one pass over the block for the ID bytes; the values are then read
             # only from the packets that carry one
             id_byte_values = np.ascontiguousarray(block[:, first_id_byte:stop_id_byte])
@@ -1205,16 +1210,27 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 )
                 for id_byte, id_bit in id_bits
             }
-            for j, (start_byte, id_byte, id_bit) in enumerate(offsets):
+            updates = []
+            for start_byte, id_byte, id_bit in offsets:
                 updated = updated_by_bit[id_byte, id_bit]
                 value_bytes = block[
                     updated, start_byte : start_byte + EPHYS_SAMPLE_SIZE_BYTES
                 ]
-                update_packets[j].append(updated + block_start)
-                update_values[j].append(value_bytes.view("int16").reshape(-1))
+                updates.append(
+                    (updated + rows.start, value_bytes.view("int16").reshape(-1))
+                )
+            return updates
+
+        with releasing_gil():
+            blocks = _map_blocks(
+                read_block,
+                self._raw_memmap.shape[0],
+                MULTIPLEXED_BLOCK_PACKETS,
+                self.n_read_threads,
+            )
         self._multiplexed_update_cache = {
-            name: (np.concatenate(update_packets[j]), np.concatenate(update_values[j]))
-            for j, name in enumerate(channel_names)
+            name: tuple(np.concatenate(parts) for parts in zip(*channel_updates))
+            for name, channel_updates in zip(channel_names, zip(*blocks), strict=True)
         }
         return self._multiplexed_update_cache
 
@@ -1305,7 +1321,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """
         Retrieves the digital signal changes for several channels of a stream.
 
-        The file is read once for all the channels, a block of packets at a time.
+        The file is read once for all the channels, a block of packets at a time,
+        by `n_read_threads` threads.
 
         Parameters
         ----------
@@ -1325,7 +1342,6 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """
         if not channel_ids:
             return []
-        n_packets = self._raw_memmap.shape[0]
         stream_channel_ids = self._mask_channels_ids[stream_id]
         byte_columns = []
         bits = []
@@ -1356,40 +1372,47 @@ class SpikeGadgetsRawIO(BaseRawIO):
         # element by element with a list of columns.
         column_span = slice(read_columns[0], read_columns[-1] + 1)
         span_columns = read_columns - read_columns[0]
-        previous_bytes = None
-        change_packets = [[] for _ in channel_ids]
-        change_states = [[] for _ in channel_ids]
-        for block_start in range(0, n_packets, DIGITAL_BLOCK_PACKETS):
+
+        def read_changes(rows: slice) -> list[tuple[np.ndarray, np.ndarray]]:
+            # from the packet before, which the first packet is compared with
             block_bytes = self._raw_memmap[
-                block_start : min(block_start + DIGITAL_BLOCK_PACKETS, n_packets),
-                column_span,
+                max(rows.start - 1, 0) : rows.stop, column_span
             ][:, span_columns]
-            if previous_bytes is None:
+            if rows.start == 0:
                 # every bit differs from its complement, so the first packet
                 # gives each channel its first entry
-                previous_bytes = ~block_bytes[0]
+                block_bytes = np.concatenate((~block_bytes[:1], block_bytes))
             # bits that differ from the packet before
-            changed_bits = block_bytes ^ np.concatenate(
-                (previous_bytes[np.newaxis], block_bytes[:-1])
-            )
-            previous_bytes = block_bytes[-1]
+            changed_bits = block_bytes[1:] ^ block_bytes[:-1]
+            block_bytes = block_bytes[1:]
             # the packets where each byte read changes, found once per byte
             changed_rows = [
                 np.flatnonzero(changed_bits[:, column_index])
                 for column_index in range(len(read_columns))
             ]
-            for j, (column_index, bit) in enumerate(zip(channel_columns, bits)):
+            changes = []
+            for column_index, bit in zip(channel_columns, bits):
                 changed = changed_rows[column_index]
-                rows = changed[((changed_bits[changed, column_index] >> bit) & 1) == 1]
-                change_packets[j].append(rows + block_start)
-                change_states[j].append((block_bytes[rows, column_index] >> bit) & 1)
+                changed = changed[
+                    ((changed_bits[changed, column_index] >> bit) & 1) == 1
+                ]
+                states = (block_bytes[changed, column_index] >> bit) & 1
+                changes.append((changed + rows.start, states))
+            return changes
 
+        with releasing_gil():
+            blocks = _map_blocks(
+                read_changes,
+                self._raw_memmap.shape[0],
+                DIGITAL_BLOCK_PACKETS,
+                self.n_read_threads,
+            )
         return [
             (
                 self.packet_times(np.concatenate(packets)),
                 np.concatenate(states).astype(np.uint8),
             )
-            for packets, states in zip(change_packets, change_states)
+            for packets, states in (zip(*changes) for changes in zip(*blocks))
         ]
 
     def packet_times(self, rows: slice | np.ndarray) -> np.ndarray:
