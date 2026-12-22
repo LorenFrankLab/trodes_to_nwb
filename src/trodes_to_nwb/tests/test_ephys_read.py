@@ -537,3 +537,13 @@ def test_iterator_accepts_chunk_mb():
         DEFAULT_CHUNK_TIME_DIM,
         DEFAULT_CHUNK_MAX_CHANNEL_DIM,
     )
+
+
+def test_iterator_readers_use_its_read_threads(monkeypatch):
+    """Whole files and the parts of a long file read their clock with its threads."""
+    whole = threaded_iterator(3, rec_files=REC_FILES)
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", 100_000)
+    split = threaded_iterator(3, rec_files=REC_FILES)
+
+    assert len(split.neo_io) > len(whole.neo_io)
+    assert {io.n_read_threads for io in whole.neo_io + split.neo_io} == {3}

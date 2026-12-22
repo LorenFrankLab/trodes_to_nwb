@@ -238,9 +238,9 @@ def create_nwbs(
         tools outside Python); the rest of the file can be read without it.
         Set to False to write the uncompressed layout that needs no plugin.
     n_read_threads : int, optional
-        Number of threads, at least 1, that read and scale each session's
-        e-series data and then its analog data. By default the number of CPUs
-        this process may run on, capped at 8. With ``n_workers > 1`` each worker
+        Number of threads that read each session's timestamps, and that read and
+        scale its e-series data and then its analog data, at least 1. By default
+        the number of CPUs this process may run on, capped at 8. With ``n_workers > 1`` each worker
         converts up to 20 sessions at once, each with its own read threads, so a
         smaller value keeps the total number of threads near the number of CPUs.
 
@@ -340,6 +340,7 @@ def _create_nwb(
         interpolate_dropped_packets=False,
         stream_id="ECU_analog" if behavior_only else "trodes",
         behavior_only=behavior_only,
+        n_read_threads=n_read_threads,
     )
     rec_dci_timestamps = (
         rec_dci.timestamps

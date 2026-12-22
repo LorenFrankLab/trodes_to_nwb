@@ -49,6 +49,7 @@ def empty_blosc2_dataset(file, shape, dtype, chunks, name: str = "d"):
         name, shape=shape, dtype=dtype, chunks=chunks, **COMPRESSION
     )
 
+
 # above the default's cap, so that it cannot be the default on any machine
 NOT_THE_DEFAULT_THREADS = MAX_READ_THREADS + 1
 

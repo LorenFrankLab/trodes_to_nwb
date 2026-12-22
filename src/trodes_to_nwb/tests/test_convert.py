@@ -11,9 +11,12 @@ from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
 
-from trodes_to_nwb import convert_ephys
-from trodes_to_nwb import parallel_compression
-from trodes_to_nwb import convert_analog, convert_ephys
+from trodes_to_nwb import (
+    convert,
+    convert_analog,
+    convert_ephys,
+    parallel_compression,
+)
 from trodes_to_nwb.convert import (
     check_file_timing,
     create_nwbs,
@@ -202,11 +205,11 @@ def test_convert_full_partial_iterators(tmp_path):
         check_sample_nwb_file(convert_sample_session(tmp_path), compress=True)
 
 
-@pytest.mark.parametrize("module", [convert_ephys, convert_analog])
-def test_create_nwbs_passes_n_read_threads_to_the_data_iterators(
+@pytest.mark.parametrize("module", [convert, convert_ephys, convert_analog])
+def test_create_nwbs_passes_n_read_threads_to_the_iterators(
     tmp_path, monkeypatch, module
 ):
-    """The e-series and analog iterators get the thread count given to create_nwbs."""
+    """The session, e-series and analog iterators get the count given to create_nwbs."""
     stop_after_iterator(monkeypatch, module)
     # the conversion log is written to the working directory
     monkeypatch.chdir(tmp_path)

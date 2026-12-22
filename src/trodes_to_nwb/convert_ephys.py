@@ -208,7 +208,8 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         behavior_only : bool, optional
             indicate if file contains only behavior data (no e-phys), by default False
         n_read_threads : int, optional
-            number of threads that read and scale the data, at least 1. By
+            number of threads that read and scale the data, and that read the
+            packet timestamps and system clock of each file, at least 1. By
             default the number of CPUs this process may run on, capped at 8.
         kwargs : dict
             additional arguments to pass to GenericDataChunkIterator. Unless
@@ -237,7 +238,9 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         self._files_read = set()
         self.neo_io = [
             SpikeGadgetsRawIO(
-                filename=file, interpolate_dropped_packets=interpolate_dropped_packets
+                filename=file,
+                interpolate_dropped_packets=interpolate_dropped_packets,
+                n_read_threads=self.n_read_threads,
             )
             for file in rec_file_path
         ]  # get all streams for all files

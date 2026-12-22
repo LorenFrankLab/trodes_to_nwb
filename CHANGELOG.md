@@ -28,6 +28,7 @@
 - Compress the raw ephys, analog and sample count data and their timestamps with several threads (8 at most) while the next part of the recording is read, so that a compressed conversion takes about as long as an uncompressed one; the data reads back identical to data written through the filter. A write that fails now removes the incomplete output file. `RecFileDataChunkIterator` stores timestamps it is given as float64, so compressed timestamps keep the NWB type. Adds the `blosc2` dependency #303
 - Take the DIO times from the packet times the conversion has already computed when every `.rec` has a system clock column, instead of fitting each `.rec` to the system clock again, and read the `.rec` files at the same time (up to 8 threads), with identical output #305
 - Read the analog data with several threads too (`n_read_threads` now sets both, and `update_analog_data` takes it as well) and without one extra copy of each buffer, with identical output #306
+- Read the packet timestamps and system clock of the `.rec` files with the same threads (`create_nwbs(n_read_threads=...)`), with identical output #307
 
 ### Optogenetics
 
