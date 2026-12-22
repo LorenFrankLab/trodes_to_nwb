@@ -11,9 +11,11 @@ Intended as a temporary solution until official support is available in Neo.
 import contextlib
 import functools
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from xml.etree import ElementTree
 
+import blosc2
 import numpy as np
 from neo.rawio.baserawio import (  # TODO the import location was updated for this notebook
     BaseRawIO,
@@ -23,6 +25,8 @@ from neo.rawio.baserawio import (  # TODO the import location was updated for th
     _spike_channel_dtype,
 )
 from scipy.stats import linregress
+
+from .parallel_compression import releasing_gil
 
 BITS_PER_BYTE = 8
 TIMESTAMP_SIZE_BYTES = 4  # uint32
@@ -65,21 +69,109 @@ def _copy_columns(columns: list[np.ndarray], n_threads: int) -> list[np.ndarray]
         The values, in memory.
     """
     copies = [np.empty_like(column) for column in columns]
-    block_starts = range(0, len(columns[0]), COLUMN_BLOCK_PACKETS)
 
-    def copy_block(start: int) -> None:
-        block = slice(start, start + COLUMN_BLOCK_PACKETS)
+    def copy_block(block: slice) -> None:
         for values, column in zip(copies, columns, strict=True):
             values[block] = column[block]
 
-    if n_threads == 1 or len(block_starts) <= 1:
-        for start in block_starts:
-            copy_block(start)
-        return copies
-    # numpy releases the GIL while it copies, so the threads wait for storage together
-    with ThreadPoolExecutor(min(n_threads, len(block_starts))) as pool:
-        list(pool.map(copy_block, block_starts))  # list() raises if a copy failed
+    _for_each_block(copy_block, len(columns[0]), n_threads)
     return copies
+
+
+def _for_each_block(
+    read_block: Callable[[slice], None], n_packets: int, n_threads: int
+) -> None:
+    """Calls `read_block` with each COLUMN_BLOCK_PACKETS packets, in threads."""
+    blocks = [
+        slice(start, min(start + COLUMN_BLOCK_PACKETS, n_packets))
+        for start in range(0, n_packets, COLUMN_BLOCK_PACKETS)
+    ]
+    if n_threads == 1 or len(blocks) <= 1:
+        for block in blocks:
+            read_block(block)
+        return
+    # numpy releases the GIL while it copies, so the threads wait for storage together
+    with ThreadPoolExecutor(min(n_threads, len(blocks))) as pool:
+        list(pool.map(read_block, blocks))  # list() raises if a read failed
+
+
+class PacketHeaders:
+    """The bytes before the ephys samples of each packet of a .rec, in memory.
+
+    They hold the clock, the digital and analog inputs and the headstage sensors.
+    They take the place of a reader's memory map, for reads that need no ephys
+    samples: a slice of packets, or one packet, and optionally a slice of bytes.
+    The bytes are compressed: 54 bytes per packet take about 7 in lab files.
+
+    Parameters
+    ----------
+    blocks : list[bytes]
+        The compressed bytes of each `block_packets` packets.
+    block_packets : int
+        Number of packets in every block but the last, which may have fewer.
+    shape : tuple[int, int]
+        Number of packets, and of bytes kept of each.
+    first_packet : int, optional
+        Packet of the first block that is packet 0 of this object, by default 0.
+    """
+
+    def __init__(
+        self,
+        blocks: list[bytes],
+        block_packets: int,
+        shape: tuple[int, int],
+        first_packet: int = 0,
+    ) -> None:
+        self._blocks = blocks
+        self._block_packets = block_packets
+        self._first_packet = first_packet
+        self.shape = shape
+
+    @staticmethod
+    def compress(packet_bytes: np.ndarray) -> bytes:
+        """Compresses the bytes of some packets, shape (n_packets, n_bytes)."""
+        return blosc2.compress2(
+            packet_bytes,
+            codec=blosc2.Codec.ZSTD,
+            clevel=1,
+            # puts the same byte of all packets together
+            typesize=packet_bytes.shape[1],
+            filters=[blosc2.Filter.SHUFFLE],
+            nthreads=1,
+        )
+
+    def part(self, start: int, stop: int) -> "PacketHeaders":
+        """Some of the packets, without a copy."""
+        start, stop, _ = slice(start, stop).indices(self.shape[0])
+        return PacketHeaders(
+            self._blocks,
+            self._block_packets,
+            (max(stop - start, 0), self.shape[1]),
+            self._first_packet + start,
+        )
+
+    def __getitem__(self, index: int | slice | tuple) -> np.ndarray:
+        rows, columns = index if isinstance(index, tuple) else (index, slice(None))
+        if not isinstance(rows, slice):
+            packet = range(self.shape[0])[rows]
+            return self[packet : packet + 1, columns][0]
+        start, stop, step = rows.indices(self.shape[0])
+        if step != 1 or not isinstance(columns, slice):
+            raise IndexError("PacketHeaders are read by slices of packets and bytes")
+        n_columns = len(range(*columns.indices(self.shape[1])))
+        values = np.empty((max(stop - start, 0), n_columns), dtype=np.uint8)
+        # packets counted from the start of the first block
+        start, stop = start + self._first_packet, stop + self._first_packet
+        position = start
+        while position < stop:
+            i_block, offset = divmod(position, self._block_packets)
+            block = np.frombuffer(
+                blosc2.decompress2(self._blocks[i_block], nthreads=1), dtype=np.uint8
+            ).reshape(-1, self.shape[1])
+            block = block[offset : offset + stop - position, columns]
+            values[position - start : position - start + len(block)] = block
+            position += len(block)
+        return values
 
 
 class PacketClock:
@@ -94,14 +186,20 @@ class PacketClock:
     sys_clock : np.ndarray, shape (n_packets,), or None
         System clock of each packet in ns. None if the file has none, and once no
         fit can need it any more: it is two thirds of the memory.
+    headers : PacketHeaders or None
+        The bytes before the ephys samples of each packet, if they were kept.
     """
 
     def __init__(
-        self, timestamps: np.ndarray, sys_clock: np.ndarray | None = None
+        self,
+        timestamps: np.ndarray,
+        sys_clock: np.ndarray | None = None,
+        headers: PacketHeaders | None = None,
     ) -> None:
         self.timestamps = timestamps.view()
         self.timestamps.flags.writeable = False
         self.sys_clock = sys_clock
+        self.headers = headers
         self._fits = {}
 
     @functools.cached_property
@@ -826,7 +924,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
         self.interpolate_index = clock.dropped_after
         self._interpolate_raw_memmap()
 
-    def load_packet_clock(self, clock: PacketClock | None = None) -> PacketClock:
+    def load_packet_clock(
+        self, clock: PacketClock | None = None, keep_headers: bool = False
+    ) -> PacketClock:
         """Takes the timestamps from memory from now on, and the clock fit.
 
         Call it on a reader of a whole file, before its first read.
@@ -836,6 +936,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
         clock : PacketClock, optional
             The clock columns that another reader of the same file loaded. By
             default they are read from the file.
+        keep_headers : bool, optional
+            Whether to keep the bytes before the ephys samples of each packet too,
+            when the clock is read from the file, by default False.
 
         Returns
         -------
@@ -843,7 +946,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
             The clock columns, to give to other readers of the file.
         """
         n_packets = self._raw_memmap.shape[0]
-        if clock is None:
+        if clock is None and keep_headers:
+            clock = self._read_packet_headers()
+        elif clock is None:
             columns = [self._timestamp_column(0, None)]
             if self.sysClock_byte:
                 columns.append(self._sys_clock_column(0, None))
@@ -855,6 +960,52 @@ class SpikeGadgetsRawIO(BaseRawIO):
             )
         self._packet_clock = clock
         return clock
+
+    def _read_packet_headers(self) -> PacketClock:
+        """Reads the clock columns and the packet headers in one pass of the file."""
+        n_packets = self._raw_memmap.shape[0]
+        # the timestamp is the last thing before the ephys samples
+        header_size = self._timestamp_byte + TIMESTAMP_SIZE_BYTES
+        # smaller blocks than are read at a time, as later reads are of few packets
+        block_packets = COLUMN_BLOCK_PACKETS // 4
+        blocks = [None] * -(-n_packets // block_packets)
+        timestamps = np.empty(n_packets, dtype=np.uint32)
+        sys_clock = np.empty(n_packets, dtype=np.int64) if self.sysClock_byte else None
+
+        def read_block(block: slice) -> None:
+            headers = np.array(self._raw_memmap[block, :header_size])
+            timestamps[block] = (
+                headers[:, self._timestamp_byte :].copy().view(np.uint32)[:, 0]
+            )
+            if self.sysClock_byte:
+                sys_clock[block] = (
+                    headers[
+                        :, self.sysClock_byte : self.sysClock_byte + SYSCLOCK_SIZE_BYTES
+                    ]
+                    .copy()
+                    .view(np.int64)[:, 0]
+                )
+            for start in range(0, len(headers), block_packets):
+                blocks[(block.start + start) // block_packets] = PacketHeaders.compress(
+                    headers[start : start + block_packets]
+                )
+
+        with releasing_gil():
+            _for_each_block(read_block, n_packets, self.n_read_threads)
+        return PacketClock(
+            timestamps,
+            sys_clock,
+            PacketHeaders(blocks, block_packets, (n_packets, header_size)),
+        )
+
+    def read_from_headers(self, headers: PacketHeaders) -> None:
+        """Reads everything but ephys samples from memory from now on."""
+        if headers.shape[0] != self._raw_memmap.shape[0]:
+            raise ValueError(
+                f"{self.filename} has {self._raw_memmap.shape[0]} packets, but the "
+                f"headers given for it are of {headers.shape[0]}"
+            )
+        self._raw_memmap = headers
 
     def get_sys_clock(self, i_start: int, i_stop: int) -> np.ndarray:
         """Get system clock data from the raw memory map.
@@ -1545,7 +1696,10 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
             self._raw_memmap = full_io._raw_memmap._raw_memmap
         else:
             self._raw_memmap = full_io._raw_memmap
-        self._raw_memmap = self._raw_memmap[start_index:stop_index]
+        if isinstance(self._raw_memmap, PacketHeaders):
+            self._raw_memmap = self._raw_memmap.part(start_index, stop_index)
+        else:
+            self._raw_memmap = self._raw_memmap[start_index:stop_index]
         self._packet_clock = None
         if full_io._packet_clock is not None:
             self._packet_clock = full_io._packet_clock.part(start_index, stop_index)

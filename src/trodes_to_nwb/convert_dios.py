@@ -10,7 +10,7 @@ from pynwb import NWBFile, TimeSeries
 from pynwb.behavior import BehavioralEvents
 
 from .convert_rec_header import read_header
-from .spike_gadgets_raw_io import SpikeGadgetsRawIO
+from .spike_gadgets_raw_io import PacketClock, SpikeGadgetsRawIO
 
 # most .rec files add_dios reads at the same time, one per thread
 MAX_READ_THREADS = 8
@@ -79,6 +79,7 @@ def add_dios(
     recfile: list[str],
     metadata: dict,
     timestamps: np.ndarray | None = None,
+    packet_clocks: list[PacketClock] | None = None,
 ) -> None:
     """Adds DIO event information and data to nwb file.
 
@@ -101,6 +102,9 @@ def add_dios(
         file is fitted to the system clock again. Otherwise `timestamps` is
         only checked for its length, and each file's packet times are computed
         from that file.
+    packet_clocks : list[PacketClock], optional
+        `RecFileDataChunkIterator.packet_clocks` for the files in `recfile`. If
+        they hold the packet headers, the files themselves are not read.
 
     Raises
     ------
@@ -114,6 +118,11 @@ def add_dios(
         SpikeGadgetsRawIO(filename=file) for file in recfile
     ]  # get all streams for all files
     [neo_io.parse_header() for neo_io in neo_io]
+    if packet_clocks is not None:
+        for io, clock in zip(neo_io, packet_clocks, strict=True):
+            io.load_packet_clock(clock)
+            if clock.headers is not None:
+                io.read_from_headers(clock.headers)
 
     # Make a processing module for behavior and add to the nwbfile
     if "behavior" not in nwbfile.processing:

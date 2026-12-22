@@ -341,6 +341,8 @@ def _create_nwb(
         stream_id="ECU_analog" if behavior_only else "trodes",
         behavior_only=behavior_only,
         n_read_threads=n_read_threads,
+        # the DIO and analog data are taken from these, not from the files
+        keep_packet_headers=True,
     )
     rec_dci_timestamps = (
         rec_dci.timestamps
@@ -416,7 +418,13 @@ def _create_nwb(
             packet_clocks=rec_dci.packet_clocks,
         )
     logger.info("ADDING DIO DATA")
-    add_dios(nwb_file, rec_filepaths, metadata, timestamps=rec_dci_timestamps)
+    add_dios(
+        nwb_file,
+        rec_filepaths,
+        metadata,
+        timestamps=rec_dci_timestamps,
+        packet_clocks=rec_dci.packet_clocks,
+    )
     logger.info("ADDING ANALOG DATA")
     add_analog_data(
         nwb_file,

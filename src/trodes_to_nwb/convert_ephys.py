@@ -188,6 +188,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         behavior_only: bool = False,
         n_read_threads: int | None = None,
         packet_clocks: list[PacketClock] | None = None,
+        keep_packet_headers: bool = False,
         **kwargs,
     ):
         """
@@ -219,7 +220,11 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         packet_clocks : list[PacketClock], optional
             `packet_clocks` of another iterator over the same files, so that the
             timestamps and system clock are not read from the files again. By
-            default they are read, unless `timestamps` is given.
+            default they are read, unless `timestamps` is given. If they hold the
+            packet headers, a stream other than ``trodes`` is read from those.
+        keep_packet_headers : bool, optional
+            Whether to keep the packet headers in `packet_clocks`, for readers of
+            the digital and analog inputs, by default False.
         kwargs : dict
             additional arguments to pass to GenericDataChunkIterator. Unless
             `chunk_mb` or `chunk_shape` is given, `chunk_shape` defaults to
@@ -263,7 +268,9 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         if packet_clocks is None and timestamps is None:
             packet_clocks = []
             for neo_io in self.neo_io:
-                packet_clocks.append(neo_io.load_packet_clock())
+                packet_clocks.append(
+                    neo_io.load_packet_clock(keep_headers=keep_packet_headers)
+                )
                 if neo_io.sysClock_byte:
                     neo_io.fit_regressed_systime()
         elif packet_clocks is not None:
@@ -307,6 +314,10 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             )
         self.stream_id = stream_id
         self.stream_index = stream_index
+        if stream_id != "trodes" and packet_clocks is not None:
+            for neo_io, clock in zip(self.neo_io, packet_clocks, strict=True):
+                if clock.headers is not None:
+                    neo_io.read_from_headers(clock.headers)
 
         # check that all files have the same number of channels.
         if (

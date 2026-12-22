@@ -693,3 +693,45 @@ def test_packet_clock_of_another_file_raises(clock_columns):
 
     with pytest.raises(ValueError, match="1003 packets.*1002"):
         make_reader().load_packet_clock(PacketClock(counter[1:], sys_clock[1:]))
+
+
+@pytest.mark.parametrize("n_read_threads", [1, 4])
+def test_packet_headers_match_packet_bytes(clock_columns, n_read_threads):
+    """The headers and clock read in one pass are the bytes in the file."""
+    make_reader, counter, sys_clock = clock_columns
+    io = make_reader(n_read_threads=n_read_threads)
+    expected = np.array(io._raw_memmap[:, : TIMESTAMP_BYTE + 4])
+
+    clock = io.load_packet_clock(keep_headers=True)
+
+    np.testing.assert_array_equal(clock.timestamps, counter)
+    np.testing.assert_array_equal(clock.sys_clock, sys_clock)
+    headers = clock.headers
+    assert headers.shape == expected.shape
+    for rows in [
+        slice(None),
+        slice(0, 1),
+        slice(24, 26),
+        slice(37, 899),
+        slice(1000, 5000),
+        slice(50, 50),
+        0,
+        -1,
+        500,
+    ]:
+        np.testing.assert_array_equal(headers[rows], expected[rows])
+        np.testing.assert_array_equal(headers[rows, 3:9], expected[rows, 3:9])
+    part = headers.part(110, 777).part(13, 5000)
+    assert part.shape == (654, expected.shape[1])
+    np.testing.assert_array_equal(part[:], expected[123:777])
+    np.testing.assert_array_equal(part[60:81, 2:], expected[183:204, 2:])
+    with pytest.raises(IndexError):
+        headers[len(expected)]
+
+
+def test_packet_headers_of_another_file_raise(clock_columns):
+    make_reader, _, _ = clock_columns
+    headers = make_reader().load_packet_clock(keep_headers=True).headers
+
+    with pytest.raises(ValueError, match="1003 packets.*1002"):
+        make_reader().read_from_headers(headers.part(1, 1003))
