@@ -42,9 +42,10 @@ def read_header(recfile: Path | str) -> ElementTree.Element:
             raise ValueError(
                 "SpikeGadgets: the xml header does not contain '</Configuration>': "
                 f"{recfile}. The file is empty, truncated, or not a Trodes header. "
-                "If it is a session .rec, it holds no readable data: move it, and "
-                "that epoch's other files (video, tracking, logs), out of the data "
-                "folder."
+                "If it is a session .rec, it holds no readable data: move it out of "
+                "the data folder. If it is the epoch's only .rec, also move that "
+                "epoch's other files (video, tracking, logs) and remove its videos "
+                "from the metadata yml."
             )
 
         f.seek(0)

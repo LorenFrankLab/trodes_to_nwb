@@ -531,7 +531,7 @@ def test_parse_header_without_complete_packet_raises(
     rec_path.write_bytes(sample_rec_header_bytes + data)
     io = SpikeGadgetsRawIO(filename=str(rec_path))
     with pytest.raises(
-        ValueError, match="(?s)no complete data packet.*holds no data. Move it"
+        ValueError, match="(?s)no complete data packet.*holds no data. Move it out"
     ) as excinfo:
         io.parse_header()
     assert str(rec_path) in str(excinfo.value)
