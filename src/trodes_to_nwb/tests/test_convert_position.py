@@ -1294,7 +1294,7 @@ def test_ptp_missing_camera_timing_raises(ptp_session, tmp_path):
     nwbfile, rec_clock = _ptp_nwbfile(ptp_session)
     camera_timing = get_camera_timing(metadata, session_df, rec_clock)
     del camera_timing[_camera_file(session_df, 2)]
-    match = f"No PTP camera timing for .*{SAMPLE_HW_SYNC[2]}"
+    match = f"No camera timing for .*{SAMPLE_HW_SYNC[2]}"
     with pytest.raises(ValueError, match=match):
         add_position(nwbfile, metadata, session_df, camera_timing=camera_timing)
     with pytest.raises(ValueError, match=match):
@@ -1305,7 +1305,7 @@ def test_ptp_missing_camera_timing_raises(ptp_session, tmp_path):
             str(tmp_path),
             camera_timing=camera_timing,
         )
-    with pytest.raises(ValueError, match="No PTP camera timing"):
+    with pytest.raises(ValueError, match="No camera timing"):
         add_position(nwbfile, metadata, session_df)
 
 

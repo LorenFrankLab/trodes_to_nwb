@@ -131,7 +131,8 @@ UNEXPECTED_CAMERA_TIMING = (
     "This is unexpected; please report it as an issue at "
     "https://github.com/LorenFrankLab/trodes_to_nwb/issues with this message. "
     "As a last resort only, disable_ptp=True converts the whole session "
-    "without PTP, aligning all its cameras with the camera DIO ticks."
+    "without PTP, aligning all its cameras with the camera DIO ticks (without a "
+    "camera DIO channel, they get no times)."
 )
 
 
@@ -3257,8 +3258,8 @@ def raise_on_ptp_mismatch(camera_timing: dict[str, CameraTiming]) -> None:
             "on_ptp_mismatch='fallback' (the default) they would be timed as "
             f"follows:\n{listing}\nConvert with on_ptp_mismatch='fallback' to "
             "use these times, or with disable_ptp=True to align all cameras "
-            "with the camera DIO ticks instead of PTP time. No files were "
-            "written."
+            "with the camera DIO ticks instead of PTP time (without a camera "
+            "DIO channel, they get no times). No files were written."
         )
 
 
@@ -3465,7 +3466,7 @@ def get_camera_timing(
 def _get_file_camera_timing(
     camera_timing: dict[str, CameraTiming] | None, camera_filepath: Path | str
 ) -> CameraTiming:
-    """The timing of a PTP camera file from :func:`get_camera_timing`.
+    """The timing of a camera file from :func:`get_camera_timing`.
 
     Raises
     ------
@@ -3475,7 +3476,7 @@ def _get_file_camera_timing(
     timing = (camera_timing or {}).get(str(camera_filepath))
     if timing is None:
         raise ValueError(
-            f"No PTP camera timing for {camera_filepath}: compute it with "
+            f"No camera timing for {camera_filepath}: compute it with "
             "get_camera_timing() and pass it as camera_timing"
         )
     return timing
