@@ -457,10 +457,10 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             )
 
         logger.info("Reading timestamps COMPLETE")
-        is_timestamps_sequential = np.all(distinct_steps(self.timestamps))
+        is_timestamps_sequential = np.all(distinct_steps(self.timestamps) > 0)
         if not is_timestamps_sequential:
             warn(
-                "Timestamps are not sequential. This may cause problems with some software or data analysis.",
+                "Timestamps are not sequential: some repeat or go backwards. This may cause problems with some software or data analysis.",
                 stacklevel=2,
             )
 
