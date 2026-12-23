@@ -1309,7 +1309,7 @@ def test_ptp_missing_camera_timing_raises(ptp_session, tmp_path):
 
 
 def test_ptp_frozen_pos_timestamp_keeps_ptp_time(ptp_session, tmp_path):
-    """Frames that arrived while the .rec clock was paused (mid-file) or
+    """Frames that arrived while the stream was stalled (mid-file) or
     stopped (at the end), camera on PTP time, are not compared and keep their
     HWTimestamp: across a camera clock gap of 2 s with the frame count
     advancing to match, and after a frame counter restart where the camera
@@ -1337,7 +1337,7 @@ def test_ptp_frozen_pos_timestamp_keeps_ptp_time(ptp_session, tmp_path):
 
 
 def test_ptp_frozen_pos_timestamp_in_fallback(ptp_session, tmp_path):
-    """Frames that arrived while the .rec clock was paused, inside a 1970
+    """Frames that arrived while the stream was stalled, inside a 1970
     stretch, are timed on the stretch's line, close to their true time."""
     session_df, metadata, _ = ptp_session
     nwbfile, rec_clock = _ptp_nwbfile(ptp_session)
@@ -1402,8 +1402,8 @@ def test_ptp_camera_clock_jump_in_fallback(ptp_session, tmp_path):
 def test_ptp_frozen_pos_timestamp_camera_jump_in_1970_untimed(
     ptp_session, tmp_path, caplog
 ):
-    """A camera clock jump at a frame that arrived while the .rec clock was
-    paused, inside a 1970 stretch, with no compared frame after it before the
+    """A camera clock jump at a frame that arrived while the stream was
+    stalled, inside a 1970 stretch, with no compared frame after it before the
     clock locks to PTP time: that camera clock segment has no arrival time
     and is in 1970, so its frames get no times. The rest of the camera is
     timed as usual (the rest of the 1970 stretch within 2 ms of the truth);
@@ -2263,7 +2263,7 @@ def test_ptp_late_lock_with_delivery_stalls_converts():
         pytest.param(
             _late_block_after_pause, _true_counter, 50, id="late_block_after_pause"
         ),
-        # real case: 20260914_James epoch 6, a 40 s .rec pause with one frame
+        # real case: 20260914_James epoch 6, a 40 s .rec gap with one frame
         # 8.47 s off on the per-frame check
         pytest.param(
             _no_packets_for_40_s, _counter_held_for_10_s, 40, id="counter_held"
@@ -2271,13 +2271,14 @@ def test_ptp_late_lock_with_delivery_stalls_converts():
     ],
 )
 def test_ptp_pos_timestamp_in_rec_pause_not_compared(packet_clock, counter, pause_s):
-    """The .rec file has no packets for 40-50 s (recording paused) while the
-    camera runs on. A frame whose PosTimestamp falls in the pause has its
-    arrival time interpolated across the pause, which is not a measurement:
-    here either the packets of the first 0.3 s after the pause reach the
-    computer in one late block (interpolated arrivals up to 0.3 s late), or
-    the Trodes counter stops for part of the pause (interpolated arrivals up
-    to 10 s early; frames during the stop repeat one PosTimestamp). These
+    """The .rec file has no packets for 40-50 s (a stall; a Trodes Pause
+    would stop the camera file too) while the camera runs on. A frame whose
+    PosTimestamp falls in the gap has its arrival time interpolated across
+    the gap, which is not a measurement: here either the packets of the
+    first 0.3 s after the gap reach the computer in one late block
+    (interpolated arrivals up to 0.3 s late), or the Trodes counter stops
+    for part of the gap (interpolated arrivals up to 10 s early; frames
+    during the stop repeat one PosTimestamp). These
     frames are not compared, the camera clock is one segment on PTP time,
     and no frame falls back."""
     n_frames = 3 * 60 * 30
@@ -2304,12 +2305,12 @@ def test_ptp_pos_timestamp_in_rec_pause_not_compared(packet_clock, counter, paus
 
 
 def test_ptp_pos_timestamp_in_rec_pause_at_counter_wrap_not_compared():
-    """A 40 s .rec pause during which the Trodes counter stops for 10 s and
+    """A 40 s .rec gap during which the Trodes counter stops for 10 s and
     then wraps (real case: 20231008_SC1002_12_h1, whose counter drops from
-    4,002,114,765 to 766,450 across a pause; one frame per camera 0.38-0.46 s
+    4,002,114,765 to 766,450 across a gap; one frame per camera 0.38-0.46 s
     off on the per-frame check). Frames whose PosTimestamp is after the last
     packet before the wrap, or before the first packet after it, lie between
-    those two packets, 40 s apart: they are in the pause and not compared,
+    those two packets, 40 s apart: they are in the gap and not compared,
     rather than extrapolated from one side. No frame falls back."""
     n_frames = 3 * 60 * 30
     pause_start, pause_s = T0 + 60, 40
@@ -2430,6 +2431,68 @@ def test_ptp_clock_step_hidden_by_acquisition_stall():
     assert list(zip(runs.start_frame, runs.stop_frame, strict=True)) == [
         (ahead, back - 1)
     ]
+
+
+def _late_delivery_session(late_s, *, is_gradual):
+    """10 min of a 12.6 Hz PTP camera whose frames arrive late for ``late_s``.
+
+    Real case: 20230609_SC38_10_h1, camera 2, from frames 602756 and 603183.
+    The recording computer stalls 2 s, drops 21 frames, and receives the next
+    ones 0.25 s late, until it catches up, at once or gradually.
+    """
+    frame_s, first_late = 0.0792246, 3000
+    frame_count = np.arange(7600)
+    frame_count[first_late + 6 :] += 21  # dropped by the recording computer
+    truth = T0 + 1 + frame_count * frame_s
+    lag, _ = _one_sided_lag(
+        np.random.default_rng(38), len(truth), 0.1, 0.006, base_s=0.094
+    )
+    stall = slice(first_late, first_late + 6)
+    lag[stall] += 2.0 - np.arange(6) * frame_s
+    since_stall = truth - truth[first_late]
+    is_late = (since_stall > 0) & (since_stall < late_s)
+    is_late[stall] = False
+    lag[is_late] += 0.25 * (1 - since_stall[is_late] / late_s if is_gradual else 1.0)
+    return truth, lag, is_late, frame_count
+
+
+@pytest.mark.parametrize("is_gradual", [False, True])
+@pytest.mark.parametrize("late_s", [8.0, 24.0])
+def test_ptp_late_delivery_is_not_a_clock_step(late_s, is_gradual):
+    """Frames that arrive late for seconds, then on time again, as after a
+    stall of the recording computer that also drops frames, are not a step of
+    the camera clock: it advances by the frame period times the frame count
+    throughout. Every frame keeps its HWTimestamp. 24 s is the longest late
+    delivery in the lab's PTP camera files (20250829_SC115_07_s4)."""
+    truth, lag, is_late, frame_count = _late_delivery_session(
+        late_s, is_gradual=is_gradual
+    )
+    summary, timing, _, hw_s, _ = _synthetic_session(
+        lag, truth=truth, frame_count=frame_count
+    )
+    # late enough to be off PTP time if taken for a clock step
+    raw_offset = hw_s - summary.rec_time
+    assert np.median(raw_offset[is_late][:20]) < WINDOW[0]
+    assert not summary.segment.any()
+    assert not summary.is_bad.any()
+    assert timing.action == "none"
+    np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
+
+
+def test_ptp_small_lasting_arrival_step_is_a_clock_step():
+    """Real case: 20251114_SC131_05_s3, camera 1, frame 8377: frames arrive
+    18 ms later, 35 ms a few seconds after, and stay late. Barely more than the
+    smallest step looked for, but the arrival times never return to their level,
+    so it is not late delivery and the segment is split there."""
+    n_frames, first_rise, second_rise = 9000, 4500, 4680  # 6 s apart
+    rng = np.random.default_rng(131)
+    lag = CAMERA_LAG_S + rng.uniform(0, 0.002, n_frames)
+    lag[first_rise:] += 0.018
+    lag[second_rise:] += 0.017
+    summary, timing, _, _, _ = _synthetic_session(lag, n_frames)
+    (split,) = np.flatnonzero(np.diff(summary.segment)) + 1
+    assert first_rise <= split <= second_rise
+    assert timing.action == "none"
 
 
 def test_ptp_arrival_time_step_splits_slewed_clock():
