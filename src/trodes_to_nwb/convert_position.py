@@ -109,9 +109,9 @@ ARRIVAL_STEP_MIN_S = 0.030
 # (20250829_SC115_07_s4); the one hidden camera clock step known (20240823_SC79
 # epoch 9) lasted 208 s.
 LATE_DELIVERY_MAX_S = 60.0
-# A camera run whose frames are all this late (seconds) or later was not
-# delivered late, its clock is behind (`_late_segments`). The latest frames in
-# that scan were 8 s late (20230608_SC38_12_h1, camera 2).
+# Frames this late (seconds) or later until the camera stops were not delivered
+# late, the camera clock is behind (`_split_late_delivery`, `_late_segments`).
+# The latest frames in that scan were 8 s late (20230608_SC38_12_h1, camera 2).
 MAX_LATENESS_S = 10.0
 # The Trodes counter (PosTimestamp, .rec sample count) is 32-bit
 TRODES_COUNTER_PERIOD = 2**32
@@ -1739,12 +1739,14 @@ def _camera_clock_segments(
         # odd, so the medians are centred on frames
         window = int(np.ceil(ARRIVAL_STEP_WINDOW_S / period)) // 2 * 2 + 1
         arrival_minus_hw = rec_time[frames] - hw_timestamps[frames]
+        stop = np.searchsorted(segment, segment[frames[0]] + 1)
         steps, late_until, late_from = _split_late_delivery(
             _arrival_steps(arrival_minus_hw, window, ARRIVAL_STEP_MIN_S),
             arrival_minus_hw,
             hw_timestamps[frames],
             window,
             offset_window,
+            is_end_stepped=stop < len(segment) and is_clock_step[stop],
         )
         is_late[frames[:late_until]] = True
         is_late[frames[late_from:]] = True
@@ -1892,6 +1894,8 @@ def _split_late_delivery(
     hw_timestamps: np.ndarray,
     window: int,
     offset_window: tuple[float, float],
+    *,
+    is_end_stepped: bool,
 ) -> tuple[np.ndarray, int, int]:
     """Remove the arrival steps around frames that were only delivered late.
 
@@ -1908,12 +1912,16 @@ def _split_late_delivery(
 
     If the segment ends within ``LATE_DELIVERY_MAX_S`` of a step to later
     arrival, the frames had no time to be back (20230912_SC1001_11_h1, camera
-    1: late from frame 10705 until the camera restarts at frame 10842);
-    likewise if a step to earlier arrival follows the segment's start as
-    closely. A step of the camera clock would look the same, but is far rarer
-    (it needs a stall of the same size to hide it) and, if the frames on the
-    other side of the step are on PTP time, wrongly assuming one moves correct
-    times. So these steps are removed too, and the late frames returned.
+    1: late from frame 10705 until the camera restarts at frame 10842). A camera
+    clock that steps back under a stall of the same size would look the same,
+    but is far rarer and, if the frames before the step are on PTP time, wrongly
+    assuming it moves correct times. So the step is removed too, and the late
+    frames returned, unless the frames are ``MAX_LATENESS_S`` late or the camera
+    clock itself steps at the segment's end, which shows that it was wrong.
+
+    Likewise, frames before a step to earlier arrival within
+    ``LATE_DELIVERY_MAX_S`` of the segment's start, after which they are on PTP
+    time, were late from its start: nothing hides a camera clock's step forward.
 
     Parameters
     ----------
@@ -1929,6 +1937,8 @@ def _split_late_delivery(
         Number of frames whose median is a level, odd.
     offset_window : tuple[float, float]
         Valid ``(min, max)`` camera minus arrival time in seconds.
+    is_end_stepped : bool
+        Whether the camera clock steps at the segment's end.
 
     Returns
     -------
@@ -1964,7 +1974,8 @@ def _split_late_delivery(
         if is_back.any() and np.all(lateness[:first_back] > 0):
             on_time_from = step + first_back + half
         elif (
-            level_after > level
+            0 < level_after - level < MAX_LATENESS_S
+            and not is_end_stepped
             and step + n_near == n_comparable
             and is_on_ptp_time(level)
         ):

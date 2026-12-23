@@ -2710,6 +2710,37 @@ def test_ptp_short_run_far_behind_is_not_late():
     np.testing.assert_allclose(timing.frame_timestamps, truth, rtol=0, atol=0.002)
 
 
+@pytest.mark.parametrize("behind_s", [0.5, 5.0])
+def test_ptp_wrong_clock_until_a_clock_step_is_not_late(behind_s):
+    """The camera clock falls behind, hidden by a stall of the same size, and
+    steps back to PTP time 30 s later. The frames in between look delivered late
+    until their segment ends, but the clock's own step there shows that it was
+    wrong."""
+    truth = T0 + 1 + np.arange(9000) / 30
+    truth[6000:] += behind_s  # the stall
+    offset = np.zeros(9000)
+    offset[6000:6900] = -behind_s
+    _, timing, _, _, _ = _synthetic_session(
+        CAMERA_LAG_S, truth=truth, camera_offset_s=offset
+    )
+    assert timing.n_bad == 900
+    np.testing.assert_allclose(timing.frame_timestamps, truth, rtol=0, atol=0.002)
+
+
+def test_ptp_far_behind_until_camera_stops_is_not_late():
+    """A camera clock that falls 40 s behind, hidden by a stall, for the last
+    30 s of the file: no frame is delivered that late, so its clock was wrong."""
+    truth = T0 + 1 + np.arange(6000) / 30
+    truth[5100:] += 40
+    offset = np.zeros(6000)
+    offset[5100:] = -40.0
+    _, timing, _, _, _ = _synthetic_session(
+        CAMERA_LAG_S, truth=truth, camera_offset_s=offset
+    )
+    assert timing.n_bad == 900
+    np.testing.assert_allclose(timing.frame_timestamps, truth, rtol=0, atol=0.002)
+
+
 def test_ptp_frames_long_after_rec_not_compared():
     """A camera that runs on for hours after the .rec's last packet: the
     counter drifts from SysClock, so arrival times extrapolated that far say
