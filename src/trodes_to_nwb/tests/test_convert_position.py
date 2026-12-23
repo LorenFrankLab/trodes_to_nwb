@@ -2992,7 +2992,6 @@ def _timing(action, **kwargs):
         "fallback_runs": pd.DataFrame(columns=["start_frame", "stop_frame", "method"]),
         "action": action,
         "n_bad": 0,
-        "fallback_fraction": 0.0,
         "fallback_seconds": 0.0,
         "n_stretches": 0,
         "first_frame_after_pause": None,
@@ -3004,8 +3003,8 @@ def test_report_camera_timing(caplog):
     partial = _timing(
         "partial_fallback",
         fallback_runs=_runs("rec_time_plus_latency", "clock_1970", latency=-0.1041),
-        n_bad=4,
-        fallback_fraction=0.081,
+        n_bad=81,
+        frame_timestamps=np.zeros(1000),
         fallback_seconds=206.04,
         n_stretches=1,
     )

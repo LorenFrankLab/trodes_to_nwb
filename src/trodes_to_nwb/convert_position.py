@@ -766,6 +766,16 @@ def _unwrap_frame_count(frame_count: np.ndarray) -> np.ndarray:
     )
 
 
+def _frame_count(camera_data: np.ndarray) -> np.ndarray:
+    """Camera frame counter of each frame of a .cameraHWSync file's data.
+
+    Named ``frameCount`` in some files.
+    """
+    names = camera_data.dtype.names
+    field = "HWframeCount" if "HWframeCount" in names else "frameCount"
+    return np.asarray(camera_data[field]).reshape(-1)
+
+
 def _hw_timestamps_s(camera_data: np.ndarray) -> np.ndarray:
     """Camera ``HWTimestamp`` (nanoseconds in the file) in seconds.
 
@@ -1066,6 +1076,14 @@ class CounterRestartError(ValueError):
     """The .rec Trodes counter decreases within a .rec file other than by one wrap."""
 
 
+def _is_counter_restart(step):
+    """Whether steps of the Trodes counter are restarts.
+
+    A decrease by more than half the counter's period is a wrap instead.
+    """
+    return (-TRODES_COUNTER_PERIOD // 2 < step) & (step < 0)
+
+
 # packets compared per step when looking for counter decreases, to bound memory
 _COUNTER_CHUNK_SIZE = 2**24
 
@@ -1198,12 +1216,8 @@ class RecClock:
         runs = []
         for i in io_ind:
             start, stop = int(self._io_start[i]), int(self._io_start[i + 1])
-            # a decrease by more than half the counter period is a wrap
             step = int(self.sample_count[start]) - int(self.sample_count[start - 1])
-            is_restart = (
-                start > epoch_slice.start and -TRODES_COUNTER_PERIOD // 2 < step < 0
-            )
-            if not runs or is_restart:
+            if not runs or _is_counter_restart(step):
                 runs.append([start, stop, []])
             runs[-1][1] = stop
             runs[-1][2].append(self._neo_io[i].filename)
@@ -1255,24 +1269,6 @@ class RecClock:
             at the header sampling rate.
         """
         return self._timestamps[np.asarray(packet_ind)]
-
-
-def _unwrapped_ticks(ticks: np.ndarray, is_after_wrap: np.ndarray) -> np.ndarray:
-    """Trodes counter values, counting on through one 32-bit wrap.
-
-    Parameters
-    ----------
-    ticks : np.ndarray of int, shape (n,)
-        Trodes counter values.
-    is_after_wrap : np.ndarray of bool or int, shape (n,)
-        True (1) for the values after the counter wraps.
-
-    Returns
-    -------
-    np.ndarray of int64, shape (n,)
-        The counter values, plus ``TRODES_COUNTER_PERIOD`` after the wrap.
-    """
-    return ticks.astype(np.int64) + TRODES_COUNTER_PERIOD * is_after_wrap
 
 
 def _arrival_times(
@@ -1332,7 +1328,7 @@ def _arrival_times(
         )
     pos_timestamps = np.asarray(pos_timestamps).astype(np.int64)
     step = np.diff(pos_timestamps)
-    drops = np.flatnonzero((step < 0) & (step > -TRODES_COUNTER_PERIOD // 2)) + 1
+    drops = np.flatnonzero(_is_counter_restart(step)) + 1
     parts = np.split(np.arange(len(pos_timestamps)), drops)
     stem = Path(camera_filepath).name.split(".")[0]
     named = [
@@ -1433,7 +1429,9 @@ def _run_arrival_times(
 
     def packet_ticks(ind):
         """Counter of these packets, counting on through the wrap."""
-        return _unwrapped_ticks(run_sample_count[ind], ind >= after_wrap)
+        return run_sample_count[ind].astype(np.int64) + TRODES_COUNTER_PERIOD * (
+            ind >= after_wrap
+        )
 
     first_tick, last_tick = packet_ticks(np.array([0, n_packets - 1])).tolist()
     # Frames' ticks counted on from the first packet. A camera can run before
@@ -1595,8 +1593,18 @@ def compute_ptp_offsets(
     # the timing pause, found on the arrival times; position drops the frames
     # before it
     first_frame_after_pause = _first_frame_after_timing_pause(rec_time, pos_timestamps)
-    segment, is_clock_step, is_late = _camera_clock_segments(
-        hw_timestamps, frame_count, rec_time, is_comparable, offset_window
+    frame_period = _frame_periods(hw_timestamps, frame_count)
+    segment, is_clock_step = _camera_clock_segments(
+        hw_timestamps, frame_count, frame_period, is_comparable
+    )
+    segment, is_late = _split_at_arrival_steps(
+        segment,
+        is_clock_step,
+        hw_timestamps,
+        rec_time,
+        is_comparable,
+        frame_period,
+        offset_window,
     )
     offset_s = _dejittered_offsets(
         hw_timestamps,
@@ -1609,11 +1617,8 @@ def compute_ptp_offsets(
         hw_timestamps, offset_s, segment, is_clock_step, offset_window
     )
     offset_s[is_late] = np.nan
-    # NaN offsets (unchecked frames) compare False
-    is_bad = (
-        ((hw_timestamps < YEAR_2000_S) & ~np.isnan(offset_s))
-        | (offset_s < offset_window[0])
-        | (offset_s > offset_window[1])
+    is_bad = ~np.isnan(offset_s) & (
+        (hw_timestamps < YEAR_2000_S) | ~_is_in_window(offset_s, offset_window)
     )
     return PTPOffsetSummary(
         rec_time=rec_time,
@@ -1629,10 +1634,9 @@ def compute_ptp_offsets(
 def _camera_clock_segments(
     hw_timestamps: np.ndarray,
     frame_count: np.ndarray,
-    rec_time: np.ndarray,
+    frame_period: np.ndarray,
     is_comparable: np.ndarray,
-    offset_window: tuple[float, float],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Split a camera file's frames where the camera clock is discontinuous.
 
     The camera clock advances by the frame period times the frame count step
@@ -1644,26 +1648,18 @@ def _camera_clock_segments(
     - the frame count does not increase (the camera restarted acquisition,
       as at the acquisition timing pause; the 65535 to 1 wrap is unwrapped
       first), or
-    - the camera clock crosses into or out of 1970 (before 2000), or
-    - the comparable frames' arrival time minus camera clock steps by more
-      than ``ARRIVAL_STEP_MIN_S`` and stays there (:func:`_arrival_steps`):
-      the clock stepped while acquisition stalled by as much, so its step
-      per frame looks normal (20240823_SC79 epoch 9, camera 1: back 0.27 s
-      at frame 19153, under a 0.27 s stall), or the arrival times' clock
-      stepped. Frames that arrive late for up to ``LATE_DELIVERY_MAX_S`` and
-      then on time again were only delivered late, and do not split it; nor
-      do frames late for up to that long until the segment ends or from its
-      start (:func:`_split_late_delivery`).
+    - the camera clock crosses into or out of 1970 (before 2000).
 
-    The frame period is the median camera clock step over steps of one
-    frame, in each run between camera restarts (:func:`_frame_periods`). A segment with no comparable frame (all arrived while the stream
-    was stopped or stalled, or inside a .rec gap) cannot be checked on
-    its own. It is joined to the segment before it, or else after it, if
-    the camera clock advances by one frame period (within half a period)
-    between them without crossing 1970: only the frame counter restarted,
-    the clock did not step, so its state did not change. Otherwise it is
-    left unchecked (see :func:`_dejittered_offsets`): its frames arrived
-    outside the .rec recording, e.g. a camera restart after the .rec stopped.
+    (:func:`_split_at_arrival_steps` finds the clock steps that a stall hides.)
+
+    A segment with no comparable frame (all arrived while the stream was stopped
+    or stalled, or inside a .rec gap) cannot be checked on its own. It is joined
+    to the segment before it, or else after it, if the camera clock advances by
+    one frame period (within half a period) between them without crossing 1970:
+    only the frame counter restarted, the clock did not step, so its state did
+    not change. Otherwise it is left unchecked (see :func:`_dejittered_offsets`):
+    its frames arrived outside the .rec recording, e.g. a camera restart after
+    the .rec stopped.
 
     Parameters
     ----------
@@ -1671,12 +1667,10 @@ def _camera_clock_segments(
         Camera ``HWTimestamp`` of every frame of the camera file, in seconds.
     frame_count : np.ndarray, shape (n_frames,)
         Camera ``HWframeCount`` of each frame.
-    rec_time : np.ndarray, shape (n_frames,)
-        Arrival time (seconds) of each frame on the host clock.
+    frame_period : np.ndarray, shape (n_frames,)
+        Frame period (seconds) at each frame (:func:`_frame_periods`).
     is_comparable : np.ndarray of bool, shape (n_frames,)
         Frames whose arrival time can be compared with their camera clock.
-    offset_window : tuple[float, float]
-        Valid ``(min, max)`` camera minus arrival time in seconds.
 
     Returns
     -------
@@ -1685,62 +1679,90 @@ def _camera_clock_segments(
     is_clock_step : np.ndarray of bool, shape (n_frames,)
         First frames of the segments that begin with a step of the camera clock
         itself: it differs from the step of the frame count, which goes on.
-    is_late : np.ndarray of bool, shape (n_frames,)
-        Frames that arrive late until their segment ends or from its start.
     """
     hw_step = np.diff(hw_timestamps)
     count_step = np.diff(_unwrap_frame_count(frame_count))
-    # (by the count as read: when unwrapped, a camera restart after more than
-    # half of the counter's values looks like a wrap)
-    is_count_up = np.diff(np.asarray(frame_count).astype(np.int64)) > 0
-    frame_period = _frame_periods(hw_step, count_step == 1, ~is_count_up)
+    period = frame_period[1:]
     is_1970 = hw_timestamps < YEAR_2000_S
     is_1970_crossing = is_1970[1:] != is_1970[:-1]
     is_split = (
-        (np.abs(hw_step - count_step * frame_period) > frame_period / 2)
+        (np.abs(hw_step - count_step * period) > period / 2)
         | (count_step <= 0)
         | is_1970_crossing
     )
-    is_continuous = (np.abs(hw_step - frame_period) <= frame_period / 2) & (
-        ~is_1970_crossing
-    )
+    is_continuous = (np.abs(hw_step - period) <= period / 2) & ~is_1970_crossing
 
-    def segment_of(is_split):
-        return np.concatenate(([0], np.cumsum(is_split)))
+    segment = _segment_of(is_split)
+    edges = np.searchsorted(segment, np.arange(segment[-1] + 2))
+    is_empty = ~np.logical_or.reduceat(is_comparable, edges[:-1])
+    for start, stop in zip(edges[:-1][is_empty], edges[1:][is_empty], strict=True):
+        if start > 0 and is_continuous[start - 1]:
+            is_split[start - 1] = False
+        elif stop < len(segment) and is_continuous[stop - 1]:
+            is_split[stop - 1] = False
+    is_clock_step = np.append(False, is_split & _is_count_up(frame_count))
+    return _segment_of(is_split), is_clock_step
 
-    def empty_segments(segment):
-        """Frames of each segment with no comparable frame."""
-        n_comparable = np.bincount(segment, weights=is_comparable.astype(float))
-        return [
-            np.flatnonzero(segment == empty)
-            for empty in np.flatnonzero(n_comparable == 0)
-        ]
 
-    segment = segment_of(is_split)
-    for frames in empty_segments(segment):
-        first, last = frames[0], frames[-1]
-        if first > 0 and is_continuous[first - 1]:
-            is_split[first - 1] = False
-        elif last < len(segment) - 1 and is_continuous[last]:
-            is_split[last] = False
-    segment = segment_of(is_split)
-    is_clock_step = np.concatenate(([False], is_split & is_count_up))
-    is_late = np.zeros(len(hw_timestamps), dtype=bool)
-    comparable = np.flatnonzero(is_comparable)
-    for frames in np.split(
-        comparable, np.flatnonzero(np.diff(segment[comparable])) + 1
-    ):
-        if len(frames) < 2:
-            continue
-        period = frame_period[frames[0]]
-        # (False without a frame period, or if the camera reports no clock)
-        if not period > 0:
+def _segment_of(is_split: np.ndarray) -> np.ndarray:
+    """Segment of each frame, given at which frame steps a new one starts."""
+    return np.append(0, np.cumsum(is_split))
+
+
+def _split_at_arrival_steps(
+    segment: np.ndarray,
+    is_clock_step: np.ndarray,
+    hw_timestamps: np.ndarray,
+    rec_time: np.ndarray,
+    is_comparable: np.ndarray,
+    frame_period: np.ndarray,
+    offset_window: tuple[float, float],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Split camera clock segments where the frames' arrival times step.
+
+    Where the comparable frames' arrival time minus camera clock steps by more
+    than ``ARRIVAL_STEP_MIN_S`` and stays there (:func:`_arrival_steps`), the
+    camera clock stepped while acquisition stalled by as much, so its step per
+    frame looks normal (20240823_SC79 epoch 9, camera 1: back 0.27 s at frame
+    19153, under a 0.27 s stall), or the arrival times' clock stepped. Frames
+    that were only delivered late for up to ``LATE_DELIVERY_MAX_S`` do not split
+    a segment (:func:`_split_late_delivery`).
+
+    Parameters
+    ----------
+    segment : np.ndarray of int, shape (n_frames,)
+        Segment of each frame (:func:`_camera_clock_segments`).
+    is_clock_step : np.ndarray of bool, shape (n_frames,)
+        First frames of the segments that begin with a step of the camera clock.
+    hw_timestamps : np.ndarray, shape (n_frames,)
+        Camera ``HWTimestamp`` of every frame of the camera file, in seconds.
+    rec_time : np.ndarray, shape (n_frames,)
+        Arrival time (seconds) of each frame on the host clock.
+    is_comparable : np.ndarray of bool, shape (n_frames,)
+        Frames whose arrival time can be compared with their camera clock.
+    frame_period : np.ndarray, shape (n_frames,)
+        Frame period (seconds) at each frame (:func:`_frame_periods`).
+    offset_window : tuple[float, float]
+        Valid ``(min, max)`` camera minus arrival time in seconds.
+
+    Returns
+    -------
+    segment : np.ndarray of int, shape (n_frames,)
+        Segment of each frame, numbered from 0 in frame order.
+    is_late : np.ndarray of bool, shape (n_frames,)
+        Frames that arrive late until their segment ends or from its start.
+    """
+    is_split = np.diff(segment) > 0
+    is_late = np.zeros(len(segment), dtype=bool)
+    edges = np.searchsorted(segment, np.arange(segment[-1] + 2))
+    for start, stop in zip(edges[:-1], edges[1:], strict=True):
+        frames = start + np.flatnonzero(is_comparable[start:stop])
+        # (no period if the camera reports no clock or frame count)
+        if len(frames) < 2 or not frame_period[start] > 0:
             continue
         # odd, so the medians are centred on frames
-        window = int(np.ceil(ARRIVAL_STEP_WINDOW_S / period)) // 2 * 2 + 1
+        window = int(np.ceil(ARRIVAL_STEP_WINDOW_S / frame_period[start])) // 2 * 2 + 1
         arrival_minus_hw = rec_time[frames] - hw_timestamps[frames]
-        # the segment's frames, comparable or not, are first to stop - 1
-        first, stop = np.searchsorted(segment, segment[frames[0]] + np.array([0, 1]))
         steps, late_until, late_from = _split_late_delivery(
             _arrival_steps(arrival_minus_hw, window, ARRIVAL_STEP_MIN_S),
             arrival_minus_hw,
@@ -1750,17 +1772,15 @@ def _camera_clock_segments(
             is_end_stepped=stop < len(segment) and is_clock_step[stop],
         )
         if late_until > 0:
-            is_late[first : frames[late_until]] = True
+            is_late[start : frames[late_until]] = True
         if late_from < len(frames):
             is_late[frames[late_from] : stop] = True
         is_split[frames[steps] - 1] = True
-    return segment_of(is_split), is_clock_step, is_late
+    return _segment_of(is_split), is_late
 
 
-def _frame_periods(
-    hw_step: np.ndarray, is_one_frame: np.ndarray, is_restart: np.ndarray
-) -> np.ndarray:
-    """Frame period of the camera at each frame step.
+def _frame_periods(hw_timestamps: np.ndarray, frame_count: np.ndarray) -> np.ndarray:
+    """Frame period of the camera at each frame.
 
     The frame rate can change when the camera restarts (20260522_SC142_03_s2,
     camera 1: from 11 to 49 Hz), so each run of frames between restarts has its
@@ -1768,28 +1788,42 @@ def _frame_periods(
 
     Parameters
     ----------
-    hw_step : np.ndarray, shape (n_frames - 1,)
-        Camera clock step (seconds) to each frame from the one before it.
-    is_one_frame : np.ndarray of bool, shape (n_frames - 1,)
-        Steps by one in the frame count.
-    is_restart : np.ndarray of bool, shape (n_frames - 1,)
-        Steps to the first frame of a run.
+    hw_timestamps : np.ndarray, shape (n_frames,)
+        Camera ``HWTimestamp`` of every frame of the camera file, in seconds.
+    frame_count : np.ndarray, shape (n_frames,)
+        Camera ``HWframeCount`` of each frame, not unwrapped.
 
     Returns
     -------
-    np.ndarray, shape (n_frames - 1,)
-        Median step (seconds) over the steps by one frame in the step's run,
-        or in the whole file if the run has fewer than 3; NaN if the file has
-        none.
+    np.ndarray, shape (n_frames,)
+        Median camera clock step (seconds) over the steps by one frame in the
+        frame's run, or in the whole file if the run has fewer than 3; NaN if
+        the file has none.
     """
+    hw_step = np.diff(hw_timestamps)
+    is_one_frame = np.diff(_unwrap_frame_count(frame_count)) == 1
     if not is_one_frame.any():
-        return np.full(len(hw_step), np.nan)
-    frame_period = np.full(len(hw_step), np.median(hw_step[is_one_frame]))
-    for run in np.split(np.arange(len(hw_step)), np.flatnonzero(is_restart)):
-        run_step = hw_step[run][is_one_frame[run]]
+        return np.full(len(hw_timestamps), np.nan)
+    frame_period = np.full(len(hw_timestamps), np.median(hw_step[is_one_frame]))
+    restarts = np.flatnonzero(~_is_count_up(frame_count)) + 1
+    for start, stop in zip(
+        np.append(0, restarts), np.append(restarts, len(hw_timestamps)), strict=True
+    ):
+        # (with the step to its first frame: by one frame at a counter wrap)
+        steps = slice(max(start - 1, 0), stop - 1)
+        run_step = hw_step[steps][is_one_frame[steps]]
         if len(run_step) >= 3:
-            frame_period[run] = np.median(run_step)
+            frame_period[start:stop] = np.median(run_step)
     return frame_period
+
+
+def _is_count_up(frame_count: np.ndarray) -> np.ndarray:
+    """Whether the frame count, as read, increases at each frame step.
+
+    (When unwrapped, a camera restart after more than half of the counter's
+    values looks like a wrap.)
+    """
+    return np.diff(np.asarray(frame_count).astype(np.int64)) > 0
 
 
 def _arrival_steps(
@@ -1824,7 +1858,7 @@ def _arrival_steps(
     ms of drift and packet rounding). On lab data (SC127 20250923 epoch 4,
     a 0.1 s step of the .rec time base) the fit alone put frames
     33,538-33,542 on the higher level, timing them 20-102 ms after they
-    arrived. Steps placed fewer than ``MIN_FIT_FRAMES`` apart are one.
+    arrived. Steps placed fewer than 10 frames apart are one.
     Steps within about ``window`` comparable frames of the segment's ends
     are not found.
 
@@ -1888,7 +1922,13 @@ def _arrival_steps(
         steps.append(first + step)
     steps = np.unique(np.asarray(steps, dtype=int))
     # a run broken by noise is one step, placed at nearly the same frame
-    return steps[np.diff(steps, prepend=-MIN_FIT_FRAMES) >= MIN_FIT_FRAMES]
+    min_distance = 10
+    return steps[np.diff(steps, prepend=-min_distance) >= min_distance]
+
+
+def _is_in_window(offset_s, offset_window: tuple[float, float]):
+    """Whether offsets (seconds, camera minus arrival time) are valid, NaN not."""
+    return (offset_window[0] <= offset_s) & (offset_s <= offset_window[1])
 
 
 def _split_late_delivery(
@@ -1953,9 +1993,6 @@ def _split_late_delivery(
         ``n_comparable`` if none did).
     """
 
-    def is_on_ptp_time(level):
-        return offset_window[0] <= -level <= offset_window[1]
-
     half = window // 2
     n_comparable = len(arrival_minus_hw)
     kept = []
@@ -1972,22 +2009,21 @@ def _split_late_delivery(
         # lateness[k]: median of the window frames from step + k, minus the level
         after = arrival_minus_hw[step : step + n_near]
         lateness = median_filter(after, size=window, mode="nearest")[half:-half] - level
-        is_back = np.abs(lateness) <= ARRIVAL_STEP_MIN_S / 2
-        first_back = int(np.argmax(is_back)) if is_back.any() else 0
-        if is_back.any() and np.all(lateness[:first_back] > 0):
-            on_time_from = step + first_back + half
+        is_back = np.flatnonzero(np.abs(lateness) <= ARRIVAL_STEP_MIN_S / 2)
+        if len(is_back) and np.all(lateness[: is_back[0]] > 0):
+            on_time_from = step + is_back[0] + half
         elif (
             0 < level_after - level < MAX_LATENESS_S
             and not is_end_stepped
             and step + n_near == n_comparable
-            and is_on_ptp_time(level)
+            and _is_in_window(-level, offset_window)
         ):
             late_from = int(step)
             break
         elif (
             level_after < level
             and hw_timestamps[step] - hw_timestamps[0] <= LATE_DELIVERY_MAX_S
-            and is_on_ptp_time(level_after)
+            and _is_in_window(-level_after, offset_window)
         ):
             kept.clear()
             late_until = on_time_from = int(step)
@@ -2040,14 +2076,14 @@ def _late_segments(
     starts = np.flatnonzero(np.diff(segment, prepend=-1))
     offset = np.array([np.median(x) for x in np.split(offset_s, starts[1:])])
     # (NaN offsets, of unchecked segments, compare False)
-    is_same = np.abs(np.diff(offset)) <= ARRIVAL_STEP_MIN_S
-    group_starts = starts[np.concatenate(([True], ~is_same))]
-    group_stops = np.append(group_starts[1:], len(hw_timestamps))
-    group_offset = offset[np.concatenate(([True], ~is_same))]
-    duration = hw_timestamps[group_stops - 1] - hw_timestamps[group_starts]
-    is_on_ptp_time = (offset_window[0] <= group_offset) & (
-        group_offset <= offset_window[1]
+    is_group_start = np.concatenate(
+        ([True], ~(np.abs(np.diff(offset)) <= ARRIVAL_STEP_MIN_S))
     )
+    group_starts = starts[is_group_start]
+    group_stops = np.append(group_starts[1:], len(hw_timestamps))
+    group_offset = offset[is_group_start]
+    duration = hw_timestamps[group_stops - 1] - hw_timestamps[group_starts]
+    is_on_ptp_time = _is_in_window(group_offset, offset_window)
     longest_on_ptp_time = np.max(duration, initial=0.0, where=is_on_ptp_time)
     # whether a clock step begins the group or the next one
     is_stepped = is_clock_step[group_starts]
@@ -2162,8 +2198,6 @@ class CameraTiming(NamedTuple):
         ``fallback_runs``.
     n_bad : int
         Number of frames whose camera clock is not on PTP time.
-    fallback_fraction : float
-        Fraction of the file's frames timed from the .rec clock.
     fallback_seconds : float
         Total time (seconds) of the frames timed from the .rec clock, each
         counted until the next frame, but at most one frame interval (a gap
@@ -2182,7 +2216,6 @@ class CameraTiming(NamedTuple):
     fallback_runs: pd.DataFrame
     action: str
     n_bad: int
-    fallback_fraction: float
     fallback_seconds: float
     n_stretches: int
     first_frame_after_pause: int | None
@@ -2214,43 +2247,12 @@ _FALLBACK_RUN_COLUMNS = [
 ]
 
 
-def _unchecked_camera_timing(
-    camera_filepath: Path | str,
-    hw_timestamps: np.ndarray,
-    pos_timestamps: np.ndarray,
-    *,
-    reason: str,
-    epoch_span: tuple[float, float],
-) -> CameraTiming:
-    """Timing of a camera file none of whose frames can be checked.
-
-    Every frame is unchecked (see :func:`_get_ptp_frame_timestamps`): it
-    keeps its camera clock, or, in 1970, gets no time. The timing pause is
-    found on the camera clock.
-
-    Parameters
-    ----------
-    camera_filepath : Path or str
-        The .cameraHWSync file, named in the warning.
-    hw_timestamps : np.ndarray, shape (n_frames,)
-        Camera ``HWTimestamp`` of each frame, in seconds.
-    pos_timestamps : np.ndarray, shape (n_frames,)
-        Trodes timestamp (``PosTimestamp``) of each frame.
-    reason : str
-        Why the frames cannot be checked: ``"outside_rec"`` (the epoch has no
-        .rec file) or ``"counter_restart"`` (the counter restarts within a
-        .rec file).
-    epoch_span : tuple[float, float]
-        NWB time of the epoch's first and last .rec packet (NaN without a
-        .rec file).
-
-    Returns
-    -------
-    CameraTiming
-        Action ``"not_checked"``, or ``"untimed"`` if every frame is in 1970.
-    """
+def _unchecked_offsets(
+    hw_timestamps: np.ndarray, pos_timestamps: np.ndarray
+) -> PTPOffsetSummary:
+    """Summary of a camera file none of whose frames can be checked."""
     n_frames = len(hw_timestamps)
-    summary = PTPOffsetSummary(
+    return PTPOffsetSummary(
         rec_time=np.full(n_frames, np.nan),
         is_comparable=np.zeros(n_frames, dtype=bool),
         segment=np.zeros(n_frames, dtype=int),
@@ -2260,13 +2262,6 @@ def _unchecked_camera_timing(
         first_frame_after_pause=_first_frame_after_timing_pause(
             hw_timestamps, pos_timestamps
         ),
-    )
-    return _get_ptp_frame_timestamps(
-        camera_filepath,
-        summary,
-        hw_timestamps,
-        epoch_span=epoch_span,
-        unchecked_reason=reason,
     )
 
 
@@ -2321,29 +2316,27 @@ def _untimed_runs(
             "method": "untimed",
             "latency": np.nan,
         },
-        columns=_FALLBACK_RUN_COLUMNS,
     )
 
 
 def _fallback_runs(
     frame_timestamps: np.ndarray,
-    hw_timestamps: np.ndarray,
+    frame_interval: float,
     is_fallback: np.ndarray,
     segment: np.ndarray,
     *,
     reason: np.ndarray,
     method: str,
     latency: np.ndarray,
-) -> tuple[pd.DataFrame, float, int]:
+) -> pd.DataFrame:
     """Rows of the fallback table for one camera file.
 
     Parameters
     ----------
     frame_timestamps : np.ndarray, shape (n_frames,)
         Time (seconds) of each frame of the camera file.
-    hw_timestamps : np.ndarray, shape (n_frames,)
-        Camera ``HWTimestamp`` of each frame, in seconds, for the frame
-        interval.
+    frame_interval : float
+        The camera's median frame interval in seconds.
     is_fallback : np.ndarray of bool, shape (n_frames,)
         Frames listed in the table.
     segment : np.ndarray of int, shape (n_frames,)
@@ -2359,33 +2352,20 @@ def _fallback_runs(
 
     Returns
     -------
-    fallback_runs : pd.DataFrame, shape (n_runs, 7)
+    pd.DataFrame, shape (n_runs, 7)
         One row per run of consecutive fallback frames within one segment
-        with one reason, split where the camera has no frames; see
+        (so with one reason), split where the camera has no frames; see
         ``CameraTiming.fallback_runs``.
-    fallback_seconds : float
-        Total time (seconds) of the fallback frames, each counted until the
-        next frame, but at most one frame interval.
-    n_stretches : int
-        Number of stretches of consecutive fallback frames, whatever their
-        segment.
     """
-    n_frames = len(hw_timestamps)
-    # runs of consecutive fallback frames within one segment with one reason,
-    # split where the camera has no frames (the frame times are more than
+    # runs of consecutive fallback frames within one segment, split where the camera has no frames (the frame times are more than
     # FRAME_GAP_INTERVALS frame intervals apart), so a row does not cover a gap
-    frame_interval = float(np.median(np.diff(hw_timestamps))) if n_frames > 1 else 0.0
     frame_step = np.diff(frame_timestamps)
     is_gap_before = np.concatenate(
         ([False], frame_step > FRAME_GAP_INTERVALS * frame_interval)
     )
     is_new_segment = np.diff(segment, prepend=-1) != 0
-    is_new_reason = np.concatenate(([True], reason[1:] != reason[:-1]))
     is_first = is_fallback & (
-        is_new_segment
-        | is_new_reason
-        | is_gap_before
-        | ~np.concatenate(([False], is_fallback[:-1]))
+        is_new_segment | is_gap_before | ~np.concatenate(([False], is_fallback[:-1]))
     )
     is_last = is_fallback & np.concatenate((is_first[1:] | ~is_fallback[1:], [True]))
     run_first, run_last = np.flatnonzero(is_first), np.flatnonzero(is_last)
@@ -2396,7 +2376,7 @@ def _fallback_runs(
     run_stop_time = np.fmin(
         frame_timestamps[run_last] + frame_interval, next_frame_time
     )
-    fallback_runs = pd.DataFrame(
+    return pd.DataFrame(
         {
             "start_frame": run_first,
             "stop_frame": run_last,
@@ -2405,14 +2385,8 @@ def _fallback_runs(
             "reason": reason[run_first],
             "method": method,
             "latency": latency[run_first],
-        },
-        columns=_FALLBACK_RUN_COLUMNS,
+        }
     )
-    # each frame counts until the next frame, but at most one frame interval,
-    # so a gap without frames does not count
-    frame_seconds = np.fmin(np.append(frame_step, np.inf), frame_interval)
-    fallback_seconds = float(np.sum(frame_seconds[is_fallback]))
-    return fallback_runs, fallback_seconds, label(is_fallback)[1]
 
 
 def _fit_camera_clock(
@@ -2470,7 +2444,7 @@ def _fit_camera_clock(
     y = arrival_time - arrival_time[0]
     fit_slope = len(x) >= MIN_FIT_FRAMES and x[-1] >= MIN_FIT_SECONDS
     intercept, slope, is_kept, spread = _fit_one_sided_line(x, y, fit_slope=fit_slope)
-    if fit_slope and extrapolate_s > 0:
+    if fit_slope:
         slope_error = spread / (np.std(x[is_kept]) * np.sqrt(is_kept.sum()))
         if slope_error * extrapolate_s > MAX_RATE_ERROR_S:
             intercept, slope, _, _ = _fit_one_sided_line(x, y, fit_slope=False)
@@ -2525,7 +2499,7 @@ def _nearest_latency(
     camera 2: from 104 to 52 ms), so a segment gets that of the nearest segment
     (itself, if possible; the earlier of two as near) with at least
     ``MIN_PTP_GOOD_FRAMES`` frames on PTP time, or of the whole file if there
-    is none.
+    is none. A file with fewer such frames in all has no latency.
 
     Parameters
     ----------
@@ -2540,20 +2514,27 @@ def _nearest_latency(
     -------
     np.ndarray, shape (n_frames,)
         Median offset (seconds) of the good frames of the segment used for each
-        frame; NaN if the file has none.
+        frame; NaN if the file has too few.
     """
-    if not is_good.any():
+    edges = np.searchsorted(segment, np.arange(segment[-1] + 2))
+    n_good = np.add.reduceat(is_good, edges[:-1], dtype=int)
+    if n_good.sum() < MIN_PTP_GOOD_FRAMES:
         return np.full(len(offset_s), np.nan)
-    segments = np.arange(segment[-1] + 1)
-    usable = np.flatnonzero(
-        np.bincount(segment[is_good], minlength=len(segments)) >= MIN_PTP_GOOD_FRAMES
-    )
+    usable = np.flatnonzero(n_good >= MIN_PTP_GOOD_FRAMES)
     if not len(usable):
         return np.full(len(offset_s), np.median(offset_s[is_good]))
     latency = np.array(
-        [np.median(offset_s[is_good & (segment == seg)]) for seg in usable]
+        [
+            np.median(offset_s[start:stop][is_good[start:stop]])
+            for start, stop in zip(edges[usable], edges[usable + 1], strict=True)
+        ]
     )
-    nearest = np.argmin(np.abs(segments[:, np.newaxis] - usable), axis=1)
+    # usable segments at or after, and before, each segment
+    segments = np.arange(len(n_good))
+    after = np.searchsorted(usable, segments).clip(max=len(usable) - 1)
+    before = np.maximum(after - 1, 0)
+    is_before_nearer = segments - usable[before] <= np.abs(usable[after] - segments)
+    nearest = np.where(is_before_nearer, before, after)
     return latency[nearest][segment]
 
 
@@ -2631,11 +2612,12 @@ def _get_ptp_frame_timestamps(
     name = Path(camera_filepath).name
     n_frames = len(hw_timestamps)
     is_good = summary.is_comparable & ~summary.is_bad & ~np.isnan(summary.offset_s)
-    n_bad, n_good = int(summary.is_bad.sum()), int(is_good.sum())
+    n_bad = int(summary.is_bad.sum())
+    frame_latency = _nearest_latency(summary.offset_s, is_good, summary.segment)
     is_1970 = hw_timestamps < YEAR_2000_S
     is_unchecked = np.isnan(summary.offset_s)
 
-    if n_bad and n_good < MIN_PTP_GOOD_FRAMES:
+    if n_bad and np.isnan(frame_latency).any():
         # no latency: the whole file is untimed
         n_bad_1970 = int((summary.is_bad & is_1970).sum())
         untimed_reason = "clock_1970" if 2 * n_bad_1970 >= n_bad else "clock_offset"
@@ -2648,7 +2630,6 @@ def _get_ptp_frame_timestamps(
         is_kept_unchecked = is_unchecked & ~is_1970
         is_untimed = is_unchecked & is_1970
     # the segment's line at the frame's camera clock time, plus the latency
-    frame_latency = _nearest_latency(summary.offset_s, is_good, summary.segment)
     frame_timestamps = np.where(
         is_fallback, hw_timestamps - summary.offset_s + frame_latency, hw_timestamps
     )
@@ -2676,18 +2657,20 @@ def _get_ptp_frame_timestamps(
             f"{UNEXPECTED_CAMERA_TIMING}"
         )
 
-    fallback_runs, fallback_seconds, n_stretches = _fallback_runs(
+    frame_interval = float(np.median(np.diff(hw_timestamps))) if n_frames > 1 else 0.0
+    frame_seconds = np.fmin(np.diff(frame_timestamps, append=np.inf), frame_interval)
+    fallback_runs = _fallback_runs(
         frame_timestamps,
-        hw_timestamps,
+        frame_interval,
         is_fallback,
         summary.segment,
         reason=np.where(is_1970, "clock_1970", "clock_offset"),
         method="rec_time_plus_latency",
         latency=frame_latency,
     )
-    unchecked_runs, _, _ = _fallback_runs(
+    unchecked_runs = _fallback_runs(
         frame_timestamps,
-        hw_timestamps,
+        frame_interval,
         is_kept_unchecked,
         summary.segment,
         reason=np.where(summary.is_late, "late_arrival", unchecked_reason),
@@ -2715,9 +2698,8 @@ def _get_ptp_frame_timestamps(
         ),
         action=action,
         n_bad=n_bad,
-        fallback_fraction=float(is_fallback.mean()),
-        fallback_seconds=fallback_seconds,
-        n_stretches=n_stretches,
+        fallback_seconds=float(np.sum(frame_seconds[is_fallback])),
+        n_stretches=label(is_fallback)[1],
         first_frame_after_pause=summary.first_frame_after_pause,
     )
     if runs:
@@ -2812,15 +2794,13 @@ def camera_timing_message(
         sentences.append(
             "camera clock not on PTP time for "
             f"{camera_timing.fallback_seconds:.1f} s "
-            f"({camera_timing.fallback_fraction:.1%} of frames, "
+            f"({camera_timing.n_bad / len(camera_timing.frame_timestamps):.1%} of frames, "
             f"{_stretches(camera_timing.n_stretches)}); those frames are timed "
             f"from the .rec clock {latency_text} ms camera latency "
             f"({REC_TIME_PLUS_LATENCY_ACCURACY})."
         )
     for reason, why in _WHY_UNCHECKED.items():
-        n_unchecked = _n_frames(
-            runs[(runs.method == "ptp_unchecked") & (runs.reason == reason)]
-        )
+        n_unchecked = _n_frames(runs[runs.reason == reason])
         if n_unchecked:
             sentences.append(
                 f"{n_unchecked} frames keep their camera clock times unchecked: {why}."
@@ -2999,32 +2979,28 @@ def add_camera_timing_fallback_intervals(
             "frames are exposed before they arrive); NaN if no latency was added"
         ),
     )
-    for run in runs.itertuples():
-        table.add_row(
-            start_time=run.start_time,
-            stop_time=run.stop_time,
-            camera_file=run.camera_file,
-            reason=run.reason,
-            method=run.method,
-            latency=run.latency,
-        )
+    for run in runs.drop(columns=["start_frame", "stop_frame"]).to_dict("records"):
+        # (the check for ragged values scans the whole table for each row)
+        table.add_row(**run, check_ragged=False)
     nwb_file.add_time_intervals(table)
 
 
 def _get_camera_timing(
     camera_filepath: Path | str,
+    camera_data: np.ndarray,
     *,
     rec_clock: RecClock,
     epoch_slice: slice | None,
     offset_window: tuple[float, float],
-    camera_data: np.ndarray | None = None,
 ) -> CameraTiming:
     """Check every frame of a PTP camera file against the .rec clock and time it.
 
     Parameters
     ----------
     camera_filepath : Path or str
-        The .cameraHWSync file.
+        The .cameraHWSync file, named in warnings and errors.
+    camera_data : np.ndarray
+        The file's data (:func:`read_trodes_datafile`).
     rec_clock : RecClock
         The session's packets.
     epoch_slice : slice or None
@@ -3032,8 +3008,6 @@ def _get_camera_timing(
         if the epoch has no .rec file.
     offset_window : tuple[float, float]
         Valid ``(min, max)`` camera minus .rec clock offset in seconds.
-    camera_data : np.ndarray, optional
-        The file's data, if already read with :func:`read_trodes_datafile`.
 
     Returns
     -------
@@ -3043,11 +3017,9 @@ def _get_camera_timing(
         (:func:`compute_ptp_offsets`). If the epoch has no .rec file
         (reason ``"outside_rec"``) or the .rec counter restarts within one of
         its .rec files (``"counter_restart"``), no frame can be checked: action
-        ``"not_checked"`` (see :func:`_unchecked_camera_timing`), logged as a
-        warning, with the pause found on the camera clock.
+        ``"not_checked"`` (or ``"untimed"``, if every frame is in 1970), logged as
+        a warning, with the pause found on the camera clock.
     """
-    if camera_data is None:
-        camera_data = read_trodes_datafile(camera_filepath)["data"]
     hw_timestamps = _hw_timestamps_s(camera_data)
     if not len(hw_timestamps):
         return CameraTiming(
@@ -3055,47 +3027,36 @@ def _get_camera_timing(
             fallback_runs=pd.DataFrame(columns=_FALLBACK_RUN_COLUMNS),
             action="none",
             n_bad=0,
-            fallback_fraction=0.0,
             fallback_seconds=0.0,
             n_stretches=0,
             first_frame_after_pause=None,
         )
     pos_timestamps = np.asarray(camera_data["PosTimestamp"]).reshape(-1)
-    if epoch_slice is None:
-        return _unchecked_camera_timing(
-            camera_filepath,
-            hw_timestamps,
-            pos_timestamps,
-            reason="outside_rec",
-            epoch_span=(np.nan, np.nan),
+    summary, unchecked_reason, epoch_span = None, "outside_rec", (np.nan, np.nan)
+    if epoch_slice is not None:
+        epoch_span = tuple(
+            rec_clock.nwb_time(np.array([epoch_slice.start, epoch_slice.stop - 1]))
         )
-    epoch_span = tuple(
-        rec_clock.nwb_time(np.array([epoch_slice.start, epoch_slice.stop - 1]))
-    )
-    # named as in get_position_timestamps
-    frame_count_field = (
-        "HWframeCount" if "HWframeCount" in camera_data.dtype.names else "frameCount"
-    )
-    try:
-        summary = compute_ptp_offsets(
-            hw_timestamps,
-            pos_timestamps,
-            np.asarray(camera_data[frame_count_field]).reshape(-1),
-            camera_filepath=camera_filepath,
-            rec_clock=rec_clock,
-            epoch_slice=epoch_slice,
-            offset_window=offset_window,
-        )
-    except CounterRestartError:
-        return _unchecked_camera_timing(
-            camera_filepath,
-            hw_timestamps,
-            pos_timestamps,
-            reason="counter_restart",
-            epoch_span=epoch_span,
-        )
+        try:
+            summary = compute_ptp_offsets(
+                hw_timestamps,
+                pos_timestamps,
+                _frame_count(camera_data),
+                camera_filepath=camera_filepath,
+                rec_clock=rec_clock,
+                epoch_slice=epoch_slice,
+                offset_window=offset_window,
+            )
+        except CounterRestartError:
+            unchecked_reason = "counter_restart"
+    if summary is None:
+        summary = _unchecked_offsets(hw_timestamps, pos_timestamps)
     return _get_ptp_frame_timestamps(
-        camera_filepath, summary, hw_timestamps, epoch_span=epoch_span
+        camera_filepath,
+        summary,
+        hw_timestamps,
+        epoch_span=epoch_span,
+        unchecked_reason=unchecked_reason,
     )
 
 
@@ -3155,11 +3116,29 @@ def report_camera_timing(
         logger.info("Camera timing summary: All camera clocks on PTP time")
 
 
-def _get_epoch_rec_filepaths(session_df: pd.DataFrame, epoch: int) -> list[str]:
-    """The .rec files of an epoch; empty if it has none."""
+def _get_epoch_filepaths(
+    session_df: pd.DataFrame, epoch: int, file_extension: str
+) -> list[str]:
+    """The files of an epoch with this extension; empty if it has none."""
     return session_df[
-        (session_df.epoch == epoch) & (session_df.file_extension == ".rec")
+        (session_df.epoch == epoch) & (session_df.file_extension == file_extension)
     ].full_path.to_list()
+
+
+def _get_camera_hw_sync_filepaths(
+    session_df: pd.DataFrame, epoch: int, video_filepath: str
+) -> list[str]:
+    """The .cameraHWSync files of an epoch for a video or position tracking file.
+
+    They have the same camera number in their name, e.g.
+    ``name.1.videoTimeStamps.cameraHWSync`` for ``name.1.h264``.
+    """
+    camera = video_filepath.split(".")[-2]
+    return [
+        filepath
+        for filepath in _get_epoch_filepaths(session_df, epoch, ".cameraHWSync")
+        if filepath.split(".")[-3] == camera
+    ]
 
 
 def _get_position_filepaths(
@@ -3174,29 +3153,11 @@ def _get_position_filepaths(
         if the epoch has no position tracking file or no matching
         .cameraHWSync file.
     """
-    try:
-        position_tracking_filepath = session_df.loc[
-            np.logical_and(
-                session_df.epoch == epoch,
-                session_df.file_extension == ".videoPositionTracking",
-            )
-        ].full_path.to_list()[0]
-        # find the matching hw timestamps filepath
-        video_index = position_tracking_filepath.split(".")[-2]
-        video_hw_df = session_df.loc[
-            np.logical_and(
-                session_df.epoch == epoch,
-                session_df.file_extension == ".cameraHWSync",
-            )
-        ]
-        position_timestamps_filepath = [
-            full_path
-            for full_path in video_hw_df.full_path
-            if full_path.split(".")[-3] == video_index
-        ][0]
-    except IndexError:
+    tracking = _get_epoch_filepaths(session_df, epoch, ".videoPositionTracking")
+    if not tracking:
         return None
-    return position_tracking_filepath, position_timestamps_filepath
+    hw_sync = _get_camera_hw_sync_filepaths(session_df, epoch, tracking[0])
+    return (tracking[0], hw_sync[0]) if hw_sync else None
 
 
 def _get_video_filepaths(
@@ -3239,24 +3200,14 @@ def _get_video_filepaths(
             f"Could not find video file {video_metadata['name']} in session_df"
         )
 
-    # find the matching hw timestamps filepath
-    video_index = video_path.split(".")[-2]
-    video_hw_df = session_df.loc[
-        np.logical_and(
-            session_df.epoch == epoch,
-            session_df.file_extension == ".cameraHWSync",
-        )
-    ]
-    video_timestamps_filepaths = [
-        full_path
-        for full_path in video_hw_df.full_path
-        if full_path.split(".")[-3] == video_index
-    ]
+    video_timestamps_filepaths = _get_camera_hw_sync_filepaths(
+        session_df, epoch, video_path
+    )
     if not video_timestamps_filepaths:
         raise ValueError(
             f"No .cameraHWSync file found for video {video_path} (epoch "
             f"{epoch}). Video timestamps are read from the matching "
-            f"'.{video_index}.videoTimeStamps.cameraHWSync' file; sessions "
+            f"'.{video_path.split('.')[-2]}.videoTimeStamps.cameraHWSync' file; sessions "
             "without it (e.g. only .videoTimeStamps) are not supported."
         )
     return video_path, video_timestamps_filepaths[0]
@@ -3312,9 +3263,10 @@ def get_camera_timing(
 
     def add_timing(camera_filepath: str, epoch: int) -> None:
         if camera_filepath not in camera_timing:
-            rec_filepaths = _get_epoch_rec_filepaths(session_df, epoch)
+            rec_filepaths = _get_epoch_filepaths(session_df, epoch, ".rec")
             camera_timing[camera_filepath] = _get_camera_timing(
                 camera_filepath,
+                read_trodes_datafile(camera_filepath)["data"],
                 rec_clock=rec_clock,
                 epoch_slice=(
                     rec_clock.epoch_slice(rec_filepaths) if rec_filepaths else None
@@ -3779,23 +3731,21 @@ def add_position(
         logger.info(f"\tposition_tracking_filepath: {position_tracking_filepath}")
 
         # restrict dio camera timestamps to the current epoch
-        if not ptp_enabled:
+        timing = epoch_interval = dio_camera_timestamps_epoch = None
+        if ptp_enabled:
+            timing = _get_file_camera_timing(
+                camera_timing, position_timestamps_filepath
+            )
+            if timing.is_untimed:
+                logger.info(
+                    f"\tNo position for epoch {epoch}: its camera's frames have no "
+                    f"times (see {_FALLBACK_TABLE_PATH})"
+                )
+                continue
+        else:
             epoch_interval, dio_camera_timestamps_epoch = (
                 _get_epoch_interval_and_camera_dio(nwb_file, epoch_df, epoch)
             )
-        else:
-            epoch_interval, dio_camera_timestamps_epoch = None, None
-        timing = (
-            _get_file_camera_timing(camera_timing, position_timestamps_filepath)
-            if ptp_enabled
-            else None
-        )
-        if timing is not None and timing.is_untimed:
-            logger.info(
-                f"\tNo position for epoch {epoch}: its camera's frames have no "
-                f"times (see {_FALLBACK_TABLE_PATH})"
-            )
-            continue
 
         position_df = get_position_timestamps(
             position_timestamps_filepath,
