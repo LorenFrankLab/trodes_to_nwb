@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from ndx_franklab_novela import CameraDevice
 from ndx_ophys_devices import (
     ExcitationSource,
@@ -14,6 +15,7 @@ from ndx_optogenetics import (
     OptogeneticVirusInjections,
 )
 from pynwb import TimeSeries
+from pynwb.behavior import BehavioralEvents
 
 from trodes_to_nwb import convert, convert_optogenetics, convert_yaml
 from trodes_to_nwb.convert_dios import add_dios
@@ -91,3 +93,45 @@ def test_add_optogenetic_epochs():
     assert stim_obj.name == "Light_1"
     assert np.allclose(stim_obj.timestamps, np.array([1.68747480e09, 1.68747483e09]))
     assert np.allclose(opto_df.wavelength_in_nm.values, np.array([488.0, 500.0]))
+
+
+def test_opto_epochs_matched_by_epoch_number():
+    """Opto rows take the times and name of their own epoch when the epochs
+    table holds epochs 0 and 2, and epoch 1 has files but no .rec file."""
+    metadata, _ = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml", []
+    )
+    session_df = get_file_info(data_path)
+    session_df = session_df[
+        (session_df.animal == "sample") & (session_df.date == 20230622)
+    ].copy()
+    is_rec = session_df.file_extension == ".rec"
+    session_df.loc[is_rec & (session_df.epoch == 1), "epoch"] = 0
+    assert set(session_df.epoch) == {0, 1, 2}
+    rec_dci = RecFileDataChunkIterator(
+        session_df[is_rec].full_path.to_list(), stream_id="trodes"
+    )
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    add_epochs(nwbfile, session_df, rec_dci.neo_io)
+    convert_yaml.add_cameras(nwbfile, metadata)
+    light = TimeSeries(name="Light_1", data=[0, 1], timestamps=[0.0, 1.0], unit="N/A")
+    nwbfile.create_processing_module("behavior", "behavior").add(
+        BehavioralEvents(name="behavioral_events", time_series=[light])
+    )
+    fs_gui_metadata = {**metadata["fs_gui_yamls"][0], "epochs": [0, 2]}
+
+    rows = convert_optogenetics.compile_opto_entries(
+        fs_gui_metadata, nwbfile, data_path
+    )
+    epoch_df = nwbfile.epochs.to_dataframe()
+    epoch_df.index = epoch_df.tags.str[0]
+    assert [row["epoch_number"] for row in rows] == [0, 2]
+    assert [row["epoch_name"] for row in rows] == ["00_a1", "02_a1"]
+    for row in rows:
+        epoch_row = epoch_df.loc[row["epoch_name"]]
+        assert row["start_time"] == epoch_row.start_time
+        assert row["stop_time"] == epoch_row.stop_time
+
+    fs_gui_metadata["epochs"] = [1]
+    with pytest.raises(ValueError, match=r"Epoch 1 .*fsgui_theta_trigger\.yaml"):
+        convert_optogenetics.compile_opto_entries(fs_gui_metadata, nwbfile, data_path)
