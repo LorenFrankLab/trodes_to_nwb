@@ -1434,16 +1434,14 @@ class SpikeGadgetsRawIO(BaseRawIO):
         and the Trodes timestamp then, timestampAtCreation. The first packet comes
         seconds later.
         """
-        return self._time_from_creation(
-            self.counter[rows], self.packet_clock.first_count
-        )
+        first_count = self.packet_clock.first_count
+        delay = self._counts_before_first_packet(first_count)
+        return self._time_after_creation(self.counter[rows] - first_count + delay)
 
     def seconds_from_creation_to_first_packet(self) -> float:
         """How long after the file's creation its first packet comes."""
-        first_count = self.packet_clock.first_count
-        return float(self._time_from_creation(first_count, first_count)) - (
-            int(self.system_time_at_creation) / MILLISECONDS_PER_SECOND
-        )
+        delay = self._counts_before_first_packet(self.packet_clock.first_count)
+        return delay / self._sampling_rate
 
     def first_time_from_creation(self) -> float:
         """The time of the first packet, without reading the clock of the whole file.
@@ -1454,20 +1452,22 @@ class SpikeGadgetsRawIO(BaseRawIO):
         timestamps = self.get_analogsignal_timestamps(0, N_FIRST_PACKETS)
         ns_per_count = NANOSECONDS_PER_SECOND / self._sampling_rate
         first_count = ClockBlock(timestamps, None, ns_per_count).counter.first
-        return float(self._time_from_creation(first_count, first_count))
+        return float(
+            self._time_after_creation(self._counts_before_first_packet(first_count))
+        )
 
-    def _time_from_creation(
-        self, counts: int | np.ndarray, first_count: int
-    ) -> float | np.ndarray:
-        """The time at which the counter had some values, in seconds.
+    def _time_after_creation(self, counts: int | np.ndarray) -> float | np.ndarray:
+        """The time in seconds, some counts after the file's creation."""
+        return (
+            counts * (1.0 / self._sampling_rate)
+            + int(self.system_time_at_creation) / MILLISECONDS_PER_SECOND
+        )
 
-        Parameters
-        ----------
-        counts : int or np.ndarray of int64
-            Trodes timestamps, going on past 2**32.
-        first_count : int
-            Trodes timestamp of the first packet of the file. The counter may have
-            wrapped between the file's creation and this packet.
+    def _counts_before_first_packet(self, first_count: int) -> int:
+        """How far the counter went from the file's creation to its first packet.
+
+        It may have wrapped in between. `first_count` is the Trodes timestamp of the
+        first packet.
 
         Raises
         ------
@@ -1493,9 +1493,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 "cannot be used, and the file has no system clock. The times of its "
                 "packets cannot be determined."
             )
-        return (counts - (first_count - delay)) * (1.0 / self._sampling_rate) + (
-            int(self.system_time_at_creation) / MILLISECONDS_PER_SECOND
-        )
+        return delay
 
     def get_regressed_systime(
         self, i_start: int, i_stop: int | None = None
