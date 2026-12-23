@@ -9,17 +9,11 @@ import numpy as np
 import pytest
 from pynwb import NWBHDF5IO
 
-from trodes_to_nwb import (
-    convert_ephys,
-    convert_rec_header,
-    convert_yaml,
-    spike_gadgets_raw_io,
-)
+from trodes_to_nwb import convert_ephys, spike_gadgets_raw_io
 from trodes_to_nwb.convert_analog import _get_ecu_analog_channel_ids
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
-from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
-from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.test_convert_ephys import nwbfile_with_electrodes
+from trodes_to_nwb.tests.utils import data_path, open_rec
 
 REC_FILE = data_path / "20230622_sample_01_a1.rec"
 N_PACKETS = 60_000
@@ -48,26 +42,9 @@ def rec_files(tmp_path, monkeypatch) -> tuple[Path, Path]:
     return paths
 
 
-def open_rec(path: Path) -> SpikeGadgetsRawIO:
-    reader = SpikeGadgetsRawIO(filename=str(path))
-    reader.parse_header()
-    return reader
-
-
 def write_eseries(rec_file: Path) -> tuple[np.ndarray, np.ndarray]:
     """The e-series and its times, from the NWB file made for a recording."""
-    metadata, probe_metadata = convert_yaml.load_metadata(
-        data_path / "20230622_sample_metadata.yml", [data_path / "tetrode_12.5.yml"]
-    )
-    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
-    spike_config = convert_rec_header.read_header(rec_file).find("SpikeConfiguration")
-    convert_yaml.add_electrode_groups(
-        nwbfile,
-        metadata,
-        probe_metadata,
-        convert_rec_header.make_hw_channel_map(metadata, spike_config),
-        convert_rec_header.make_ref_electrode_map(metadata, spike_config),
-    )
+    nwbfile = nwbfile_with_electrodes(rec_file)
     add_raw_ephys(nwbfile, [str(rec_file)], list(range(len(nwbfile.electrodes))))
     path = rec_file.with_suffix(".nwb")
     with NWBHDF5IO(path, "w") as io:

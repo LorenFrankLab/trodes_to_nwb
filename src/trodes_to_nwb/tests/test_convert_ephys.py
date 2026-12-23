@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 import numpy as np
 import pynwb
@@ -9,6 +10,24 @@ from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
 
 MICROVOLTS_PER_VOLT = 1e6
+
+
+def nwbfile_with_electrodes(rec_file: Path) -> pynwb.NWBFile:
+    """An NWB file with the electrodes of the sample metadata, to add data to."""
+    metadata, probe_metadata = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml", [data_path / "tetrode_12.5.yml"]
+    )
+    rec_header = convert_rec_header.read_header(rec_file)
+    nwbfile = convert_yaml.initialize_nwb(metadata, rec_header)
+    spike_config = rec_header.find("SpikeConfiguration")
+    convert_yaml.add_electrode_groups(
+        nwbfile,
+        metadata,
+        probe_metadata,
+        convert_rec_header.make_hw_channel_map(metadata, spike_config),
+        convert_rec_header.make_ref_electrode_map(metadata, spike_config),
+    )
+    return nwbfile
 
 
 def test_add_raw_ephys_single_rec():
