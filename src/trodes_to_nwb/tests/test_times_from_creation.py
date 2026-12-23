@@ -1,16 +1,21 @@
 """Times of recordings without a system clock, from the header's creation time (#215)."""
 
+import logging
 from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 import pytest
+from pynwb.testing.mock.file import mock_NWBFile
 
+from trodes_to_nwb import convert_ephys
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
+from trodes_to_nwb.convert_intervals import add_sample_count
 from trodes_to_nwb.spike_gadgets_raw_io import (
     SpikeGadgetsRawIO,
     SpikeGadgetsRawIOPartial,
 )
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, remove_system_clock
 
 # These have a system clock, so that the times can be compared with it. Their first
 # packets come 1.8 s to 66.5 s after the creation of the file.
@@ -156,3 +161,26 @@ def test_no_timestamp_at_creation_raises(method, timestamp_at_creation):
 
     with pytest.raises(ValueError, match=f"{FIRST_FILE}.*timestampAtCreation"):
         getattr(reader, method)(*arguments)
+
+
+@pytest.mark.parametrize("max_iterator_size", [100_000, 10**9])
+def test_late_first_packet_without_a_system_clock_warns(
+    monkeypatch, caplog, max_iterator_size
+):
+    """The first packets come 2.2 and 10.8 s after the creation of the files."""
+    remove_system_clock(monkeypatch)
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+    files = [str(data_path / name) for name in REC_FILES[:2]]
+    nwbfile = mock_NWBFile()
+
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        add_sample_count(nwbfile, RecFileDataChunkIterator(files, stream_id="trodes"))
+
+    description = nwbfile.processing["sample_count"]["sample_count"].description
+    first_line, warning = description.split("\n")
+    assert first_line == "acquisition system sample count"
+    assert warning.startswith(
+        f"{REC_FILES[1]}: the times of this file may all be wrong"
+    )
+    assert "its first packet comes 10.8 s after that" in warning
+    assert [record.getMessage() for record in caplog.records] == [warning]

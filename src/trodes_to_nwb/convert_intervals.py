@@ -19,6 +19,11 @@ from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 # with more missing at a wrap, say that the counter may have been restarted instead
 MAX_HOURS_MISSING_AT_WRAP = 1 / 60
+# Without a system clock, warn if the first packet comes later than this after the time
+# in the header. In 5,276 lab recordings with a system clock, the time of the first
+# packet counted from the header is more than 1 s off in 23 of 2,205 with a longer
+# delay, by up to 36 minutes, and in 2 of 3,071 with a shorter one (#215).
+MAX_SECONDS_TO_FIRST_PACKET = 10
 
 
 def add_epochs(
@@ -154,6 +159,34 @@ def _describe_counter_wraps(rec_dci: RecFileDataChunkIterator) -> str:
     return "".join(sentences)
 
 
+def _describe_late_first_packets(rec_dci: RecFileDataChunkIterator) -> str:
+    """Says which files without a system clock may have a wrong start time (#215).
+
+    Returns
+    -------
+    str
+        One sentence for each file whose first packet comes long after the time in its
+        header, each on a new line, or "".
+    """
+    delays = {
+        io.filename: io.seconds_from_creation_to_first_packet()
+        for io in rec_dci.neo_io
+        if not io.sysClock_byte
+    }
+    sentences = [
+        f"{Path(filename).name}: the times of this file may all be wrong by the same "
+        "amount. It has no system clock, so they are counted from the time in its "
+        f"header, and its first packet comes {delay:.1f} s after that by the Trodes "
+        f"counter. After more than {MAX_SECONDS_TO_FIRST_PACKET} s, about 1 in 100 "
+        "recordings starts seconds to minutes earlier or later than that."
+        for filename, delay in delays.items()
+        if delay > MAX_SECONDS_TO_FIRST_PACKET
+    ]
+    for sentence in sentences:
+        logging.getLogger("convert").warning(sentence)
+    return "".join(f"\n{sentence}" for sentence in sentences)
+
+
 def add_sample_count(
     nwbfile: NWBFile,
     rec_dci: RecFileDataChunkIterator,
@@ -161,7 +194,8 @@ def add_sample_count(
     """add sample counts to nwbfile
 
     The stored sample counts are the counter as recorded, a uint32. If it wrapped,
-    the description of the series says at which packets and times.
+    the description of the series says at which packets and times. It also says which
+    files without a system clock may have a wrong start time.
 
     nwbfile : NWBFile
         nwbfle to add sample counts to
@@ -198,7 +232,8 @@ def add_sample_count(
         TimeSeries(
             name="sample_count",
             description="acquisition system sample count"
-            + _describe_counter_wraps(rec_dci),
+            + _describe_counter_wraps(rec_dci)
+            + _describe_late_first_packets(rec_dci),
             data=written_in_blocks(trodes_sample),
             timestamps=written_in_blocks(rec_dci.timestamps),
             unit="int64",

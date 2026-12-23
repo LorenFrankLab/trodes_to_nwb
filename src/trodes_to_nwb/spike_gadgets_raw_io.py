@@ -1438,6 +1438,13 @@ class SpikeGadgetsRawIO(BaseRawIO):
             self.counter[rows], self.packet_clock.first_count
         )
 
+    def seconds_from_creation_to_first_packet(self) -> float:
+        """How long after the file's creation its first packet comes."""
+        first_count = self.packet_clock.first_count
+        return float(self._time_from_creation(first_count, first_count)) - (
+            int(self.system_time_at_creation) / MILLISECONDS_PER_SECOND
+        )
+
     def first_time_from_creation(self) -> float:
         """The time of the first packet, without reading the clock of the whole file.
 
