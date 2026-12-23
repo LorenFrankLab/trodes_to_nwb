@@ -421,22 +421,32 @@ def test_interpolation_read_timestamps(raw_io_interpolated, rec_packets):
     np.testing.assert_array_equal(timestamps, expected)
 
 
-def test_interpolation_read_data_chunk(raw_io_interpolated, rec_packets):
+@pytest.mark.parametrize(
+    "i_start, i_stop",
+    [
+        (DROPPED_PACKET - 5, DROPPED_PACKET + 5),
+        (DROPPED_PACKET - 10, DROPPED_PACKET),
+        (DROPPED_PACKET + 1, DROPPED_PACKET + 10),
+    ],
+    ids=["across", "before", "after"],
+)
+def test_interpolation_read_data_chunk(
+    raw_io_interpolated, rec_packets, i_start, i_stop
+):
     """The inserted row repeats the previous packet's samples; every other row
     equals the original recording's."""
     stream_index = raw_io_interpolated.get_stream_index_from_id("trodes")
     channels = raw_io_interpolated.header["signal_channels"]
     channel_ids = [int(c) for c in channels[channels["stream_id"] == "trodes"]["id"]]
-    i_start, i_stop = DROPPED_PACKET - 5, DROPPED_PACKET + 5
 
     data = raw_io_interpolated._get_analogsignal_chunk(
         0, 0, i_start, i_stop, stream_index, channel_indexes=None
     )
 
-    original = _expected_ephys(rec_packets, channel_ids, i_start, i_stop)
-    expected = original.copy()
-    held = DROPPED_PACKET - i_start
-    expected[held] = original[held - 1]
+    expected = _expected_ephys(rec_packets, channel_ids, i_start, i_stop)
+    if i_start <= DROPPED_PACKET < i_stop:
+        inserted = DROPPED_PACKET - i_start
+        expected[inserted] = expected[inserted - 1]
     assert data.dtype == np.int16
     np.testing.assert_array_equal(data, expected)
 
