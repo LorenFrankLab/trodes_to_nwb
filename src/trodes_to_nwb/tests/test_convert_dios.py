@@ -267,17 +267,19 @@ def test_add_dios_times_are_those_of_the_packets(monkeypatch, file_without_clock
         remove_system_clock(
             monkeypatch, None if file_without_clock == "all" else file_without_clock
         )
-    first_state_times = []
+    first_state_times, packet_times = [], []
     for file in SAMPLE_REC_FILES:
         io = SpikeGadgetsRawIO(filename=str(file))
         io.parse_header()
         method = "get_regressed_systime"
         if not io.sysClock_byte:
             method = "get_systime_from_trodes_timestamps"
-        first_state_times.append(getattr(io, method)(0, None)[0])
+        packet_times.append(getattr(io, method)(0, None))
+        first_state_times.append(packet_times[-1][0])
 
     for times, _ in dio_series(SAMPLE_REC_FILES).values():
         assert np.all(np.isin(first_state_times, times))
+        assert np.all(np.isin(times, np.concatenate(packet_times)))
 
 
 def test_add_dios_reads_the_files_at_the_same_time(monkeypatch):

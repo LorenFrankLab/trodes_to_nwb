@@ -61,6 +61,34 @@ def ignore_system_clock(monkeypatch) -> None:
     )
 
 
+@pytest.mark.parametrize("max_iterator_size", [PART_PACKETS, 10**9])
+def test_times_without_a_system_clock(monkeypatch, max_iterator_size):
+    """Over a range of more than 2**32 values, with two pauses of 25 h."""
+    header = SpikeGadgetsRawIO(filename=REC_FILES[0])
+    header.parse_header()
+    first = int(header.get_analogsignal_timestamps(0, 1)[0])
+    pauses = [80_000, 250_000]  # the longest run is between them
+    ignore_system_clock(monkeypatch)
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+    packet_values = spike_gadgets_raw_io._packet_values
+
+    def paused_packet_values(packets, byte, dtype):
+        values = packet_values(packets, byte, dtype)
+        if dtype is np.uint32:
+            n_pauses = np.searchsorted(pauses, values - first, "right")
+            values = values + n_pauses.astype(np.uint32) * np.uint32(25 * 3600 * 30_000)
+        return values
+
+    monkeypatch.setattr(spike_gadgets_raw_io, "_packet_values", paused_packet_values)
+
+    times = RecFileDataChunkIterator(REC_FILES[:1], stream_id="trodes").timestamps[:]
+
+    packets = np.arange(len(times))
+    seconds = packets / 30_000 + 25 * 3600 * np.searchsorted(pauses, packets, "right")
+    created = int(header.system_time_at_creation) / 1000
+    np.testing.assert_allclose(times, created + seconds, rtol=0, atol=1e-6)
+
+
 @pytest.mark.parametrize("fill_dropped", [False, True])
 def test_parts_without_a_system_clock_go_on_from_each_other(monkeypatch, fill_dropped):
     """The time of a packet is counted from the start of its file, not of its part."""
