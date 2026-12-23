@@ -1518,7 +1518,7 @@ def test_ptp_camera_epoch_without_rec(ptp_session, tmp_path, caplog, in_1970):
     np.testing.assert_array_equal(timestamps, TRUTH[frame_ind])
     note = (
         f"{len(HW_NS)} of this camera's frames keep their camera clock times "
-        "unchecked (no .rec arrival time to check them against); see "
+        "unchecked (no .rec arrival time to check them against, or a late one); see "
         "intervals/camera_timing_fallback."
     )
     position = nwbfile.processing["behavior"]["position"]
@@ -2571,6 +2571,108 @@ def test_ptp_camera_clock_at_zero_is_untimed():
     assert np.isnan(timing.frame_timestamps).all()
 
 
+def _check_late_frames_keep_camera_clock(timing, hw_s, late_runs):
+    """Every frame keeps its HWTimestamp, and the runs of late frames (first
+    and last frame) are listed as unchecked."""
+    np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
+    assert timing.n_bad == 0
+    runs = timing.fallback_runs
+    assert list(zip(runs.start_frame, runs.stop_frame, strict=True)) == late_runs
+    assert set(runs.reason) == {"late_arrival"}
+    assert set(runs.method) == {"ptp_unchecked"}
+
+
+@pytest.mark.parametrize("late_s", [8.0, 24.0, 50.0])
+@pytest.mark.parametrize("side", ["end", "start"])
+def test_ptp_late_arrival_until_camera_stops_or_from_its_start(side, late_s):
+    """Frames that arrive 0.4 s late until the camera file ends (or from its
+    start) look like a step of the camera clock hidden by a stall, but the
+    camera clock is continuous. Real case: 20230912_SC1001_11_h1, camera 1,
+    frames 10705-10841, late until the camera restarts."""
+    n_frames, n_late = 6000, int(late_s * 30)
+    late = slice(n_frames - n_late, None) if side == "end" else slice(0, n_late)
+    lag, _ = _one_sided_lag(np.random.default_rng(1001), n_frames, 0.1, 0.006)
+    lag[late] += 0.4
+    _, timing, _, hw_s, _ = _synthetic_session(lag, n_frames)
+    first, last = np.arange(n_frames)[late][[0, -1]].tolist()
+    _check_late_frames_keep_camera_clock(timing, hw_s, [(first, last)])
+
+
+def _camera_restarts(n_frames_per_run, gap_s, burst_s=0.45):
+    """A 30 Hz camera that restarts, `gap_s` after each run of frames. The
+    first frames after each start arrive 2 ms apart, `burst_s` late at first. Returns the frames' times, lags and counts.
+    """
+    truth, lag, frame_count = [], [], []
+    start = T0 + 1
+    for n_frames in n_frames_per_run:
+        since_start = np.arange(n_frames) / 30
+        truth.append(start + since_start)
+        lag.append(CAMERA_LAG_S + np.maximum(burst_s - since_start * 0.94, 0))
+        frame_count.append(np.arange(1, n_frames + 1))
+        start = truth[-1][-1] + gap_s
+    return tuple(np.concatenate(x) for x in (truth, lag, frame_count))
+
+
+def test_ptp_short_camera_restarts_keep_camera_clock():
+    """Two camera restarts 13 frames apart: each run holds only the frames that
+    arrive late after a start, so all of it is late. Real case:
+    20230909_SC1000_01_s1, camera 2, frames 39595-39620."""
+    truth, lag, frame_count = _camera_restarts([3000, 13, 13, 3000], gap_s=5.0)
+    _, timing, _, hw_s, _ = _synthetic_session(
+        lag, truth=truth, frame_count=frame_count
+    )
+    _check_late_frames_keep_camera_clock(timing, hw_s, [(3000, 3012), (3013, 3025)])
+
+
+def test_ptp_short_wrong_clock_before_a_clock_step_is_fallback():
+    """A camera clock 0.9 s behind for the first 35 s, then stepped to PTP
+    time: the clock's own step shows that it was wrong, short as it was, also
+    for the frames before the timing pause. Real case: 20240605_SC59_01_s1,
+    camera 2, frames 0-398."""
+    truth, lag, frame_count = _camera_restarts([5, 4000], gap_s=0.54, burst_s=0)
+    n_wrong = 5 + 35 * 30
+    offset = np.zeros(len(truth))
+    offset[:n_wrong] = -0.9
+    _, timing, _, _, _ = _synthetic_session(
+        lag, truth=truth, frame_count=frame_count, camera_offset_s=offset
+    )
+    assert timing.n_bad == n_wrong
+    np.testing.assert_allclose(timing.frame_timestamps, truth, rtol=0, atol=0.002)
+
+
+def test_ptp_short_run_far_behind_is_not_late():
+    """A camera 40 s behind for a short run before it restarts on PTP time:
+    no frame is delivered that late, so its clock was wrong."""
+    truth, lag, frame_count = _camera_restarts([600, 3000], gap_s=5.0, burst_s=0)
+    offset = np.zeros(len(truth))
+    offset[:600] = -40.0
+    _, timing, _, _, _ = _synthetic_session(
+        lag, truth=truth, frame_count=frame_count, camera_offset_s=offset
+    )
+    assert timing.n_bad == 600
+    np.testing.assert_allclose(timing.frame_timestamps, truth, rtol=0, atol=0.002)
+
+
+def test_ptp_frames_long_after_rec_not_compared():
+    """A camera that runs on for hours after the .rec's last packet: the
+    counter drifts from SysClock, so arrival times extrapolated that far say
+    nothing. Real case: 20260210_SC137_05_h2 (15 h)."""
+    n_frames = 30 * 7200
+    drift = 5e-5
+
+    _, timing, _, hw_s, _ = _synthetic_session(
+        CAMERA_LAG_S,
+        truth=T0 + 1 + np.arange(n_frames) / 30,
+        # the counter runs fast after the .rec, whose last packet is at 600 s
+        counter=lambda time: np.round(
+            (time - T0 + drift * np.maximum(time - T0 - 600, 0)) * FS
+        ),
+        packet_clock=lambda time: (time < T0 + 600, time),
+    )
+    assert timing.action == "none"
+    np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
+
+
 def test_ptp_small_lasting_arrival_step_is_a_clock_step():
     """Real case: 20251114_SC131_05_s3, camera 1, frame 8377: frames arrive
     18 ms later, 35 ms a few seconds after, and stay late. Barely more than the
@@ -2629,9 +2731,9 @@ def test_ptp_arrival_time_step_splits_slewed_clock():
     [
         # as SC127 20250923 epoch 4, frames 33,537-33,542, scaled to a 0.1 s
         # step: the transition frames are 33-80 ms above the old level
-        ([0.033, 0.080, 0.069, 0.072], 0.1, 1500),
+        ([0.033, 0.080, 0.069, 0.072], 0.1, 3000),
         # the .rec time base steps back: 20-70 ms below the old level
-        ([-0.020, -0.045, -0.040, -0.070], -0.1, 1496),
+        ([-0.020, -0.045, -0.040, -0.070], -0.1, 2996),
     ],
     ids=["up", "down"],
 )
@@ -2646,7 +2748,8 @@ def test_ptp_arrival_time_step_transition_goes_to_lower_level(
     and no comparable frame's time on its segment's line (the time a frame
     timed from the .rec clock gets) is after its arrival time by more than
     the jitter (2 ms, plus up to 1 ms to the next packet)."""
-    n_frames, first_transition = 3000, 1496
+    # each side longer than a late delivery
+    n_frames, first_transition = 6000, 2996
     rng = np.random.default_rng(127)
     lag = CAMERA_LAG_S + rng.uniform(0, 0.002, n_frames)
     truth = T0 + 1 + np.arange(n_frames) * FRAME_TICKS / FS
