@@ -71,9 +71,9 @@ FALLBACK_REASONS = (
     "counter_restart",
     "late_arrival",
 )
-# Consecutive frames whose times are more than this many median frame
-# intervals apart have a gap between them (the camera made no frames): a
-# fallback row ends at it, and it is not counted as fallback time.
+# Consecutive frames whose times are more than this many frame intervals apart
+# have a gap between them (the camera made no frames): a fallback row ends at it,
+# and it is not counted as fallback time.
 FRAME_GAP_INTERVALS = 1.5
 # How it is timed: "untimed" frames get no time (the camera file's video is
 # copied but not added to the NWB file, and its position leaves them out);
@@ -1057,6 +1057,9 @@ class PTPOffsetSummary(NamedTuple):
         after the camera stopped or restarted: their arrival times cannot tell
         a late delivery from a camera clock that is behind, and nothing else
         shows a step of the clock, so it is kept, unchecked.
+    frame_period : np.ndarray, shape (n_frames,)
+        Frame period (seconds) of the camera at each frame
+        (:func:`_frame_periods`).
     first_frame_after_pause : int or None
         Frame index of the first frame after the acquisition timing pause,
         found on ``rec_time`` (:func:`_first_frame_after_timing_pause`), or
@@ -1069,6 +1072,7 @@ class PTPOffsetSummary(NamedTuple):
     offset_s: np.ndarray
     is_bad: np.ndarray
     is_late: np.ndarray
+    frame_period: np.ndarray
     first_frame_after_pause: int | None
 
 
@@ -1627,6 +1631,7 @@ def compute_ptp_offsets(
         offset_s=offset_s,
         is_bad=is_bad,
         is_late=is_late,
+        frame_period=frame_period,
         first_frame_after_pause=first_frame_after_pause,
     )
 
@@ -2177,7 +2182,7 @@ class CameraTiming(NamedTuple):
         ``start_frame`` and ``stop_frame`` (frame index
         in the camera file of the first and last frame), ``start_time`` (the
         first frame's time) and ``stop_time`` (the last frame's time plus the
-        camera's median frame interval, or the next frame's time if earlier,
+        camera's frame interval, or the next frame's time if earlier,
         so rows do not overlap), ``reason`` (one of
         ``FALLBACK_REASONS``), ``method`` (one of ``FALLBACK_METHODS``) and
         ``latency`` (seconds added to the fitted arrival time; NaN without a
@@ -2248,7 +2253,7 @@ _FALLBACK_RUN_COLUMNS = [
 
 
 def _unchecked_offsets(
-    hw_timestamps: np.ndarray, pos_timestamps: np.ndarray
+    hw_timestamps: np.ndarray, pos_timestamps: np.ndarray, frame_count: np.ndarray
 ) -> PTPOffsetSummary:
     """Summary of a camera file none of whose frames can be checked."""
     n_frames = len(hw_timestamps)
@@ -2259,6 +2264,7 @@ def _unchecked_offsets(
         offset_s=np.full(n_frames, np.nan),
         is_bad=np.zeros(n_frames, dtype=bool),
         is_late=np.zeros(n_frames, dtype=bool),
+        frame_period=_frame_periods(hw_timestamps, frame_count),
         first_frame_after_pause=_first_frame_after_timing_pause(
             hw_timestamps, pos_timestamps
         ),
@@ -2321,7 +2327,7 @@ def _untimed_runs(
 
 def _fallback_runs(
     frame_timestamps: np.ndarray,
-    frame_interval: float,
+    frame_interval: np.ndarray,
     is_fallback: np.ndarray,
     segment: np.ndarray,
     *,
@@ -2335,8 +2341,8 @@ def _fallback_runs(
     ----------
     frame_timestamps : np.ndarray, shape (n_frames,)
         Time (seconds) of each frame of the camera file.
-    frame_interval : float
-        The camera's median frame interval in seconds.
+    frame_interval : np.ndarray, shape (n_frames,)
+        The camera's frame interval (seconds) at each frame.
     is_fallback : np.ndarray of bool, shape (n_frames,)
         Frames listed in the table.
     segment : np.ndarray of int, shape (n_frames,)
@@ -2361,7 +2367,7 @@ def _fallback_runs(
     # FRAME_GAP_INTERVALS frame intervals apart), so a row does not cover a gap
     frame_step = np.diff(frame_timestamps)
     is_gap_before = np.concatenate(
-        ([False], frame_step > FRAME_GAP_INTERVALS * frame_interval)
+        ([False], frame_step > FRAME_GAP_INTERVALS * frame_interval[:-1])
     )
     is_new_segment = np.diff(segment, prepend=-1) != 0
     is_first = is_fallback & (
@@ -2374,7 +2380,7 @@ def _fallback_runs(
     next_frame_time = np.append(frame_timestamps[1:], np.inf)[run_last]
     # (fmin: frames without times are NaN)
     run_stop_time = np.fmin(
-        frame_timestamps[run_last] + frame_interval, next_frame_time
+        frame_timestamps[run_last] + frame_interval[run_last], next_frame_time
     )
     return pd.DataFrame(
         {
@@ -2657,7 +2663,11 @@ def _get_ptp_frame_timestamps(
             f"{UNEXPECTED_CAMERA_TIMING}"
         )
 
-    frame_interval = float(np.median(np.diff(hw_timestamps))) if n_frames > 1 else 0.0
+    # (without steps by one frame, there is no frame period)
+    median_step = np.median(np.diff(hw_timestamps)) if n_frames > 1 else 0.0
+    frame_interval = np.where(
+        np.isnan(summary.frame_period), median_step, summary.frame_period
+    )
     frame_seconds = np.fmin(np.diff(frame_timestamps, append=np.inf), frame_interval)
     fallback_runs = _fallback_runs(
         frame_timestamps,
@@ -3032,6 +3042,7 @@ def _get_camera_timing(
             first_frame_after_pause=None,
         )
     pos_timestamps = np.asarray(camera_data["PosTimestamp"]).reshape(-1)
+    frame_count = _frame_count(camera_data)
     summary, unchecked_reason, epoch_span = None, "outside_rec", (np.nan, np.nan)
     if epoch_slice is not None:
         epoch_span = tuple(
@@ -3041,7 +3052,7 @@ def _get_camera_timing(
             summary = compute_ptp_offsets(
                 hw_timestamps,
                 pos_timestamps,
-                _frame_count(camera_data),
+                frame_count,
                 camera_filepath=camera_filepath,
                 rec_clock=rec_clock,
                 epoch_slice=epoch_slice,
@@ -3050,7 +3061,7 @@ def _get_camera_timing(
         except CounterRestartError:
             unchecked_reason = "counter_restart"
     if summary is None:
-        summary = _unchecked_offsets(hw_timestamps, pos_timestamps)
+        summary = _unchecked_offsets(hw_timestamps, pos_timestamps, frame_count)
     return _get_ptp_frame_timestamps(
         camera_filepath,
         summary,

@@ -2711,6 +2711,24 @@ def test_ptp_frame_rate_changes_at_camera_restart(n_slow):
     np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
 
 
+def test_ptp_table_row_uses_the_run_s_frame_interval():
+    """A camera restarts at 11 instead of 49 Hz with its clock 2 s ahead: its
+    slow run is one row of the table, not one per frame, and counts in full."""
+    fast = T0 + 1 + np.arange(6000) * 0.02038
+    slow = fast[-1] + 1 + np.arange(1000) * 0.0904
+    truth = np.concatenate((fast, slow))
+    _, timing, _, _, _ = _synthetic_session(
+        CAMERA_LAG_S,
+        truth=truth,
+        frame_count=np.concatenate((np.arange(6000), np.arange(1000))) + 1,
+        camera_offset_s=np.where(truth < slow[0], 0.0, 2.0),
+    )
+    (row,) = timing.fallback_runs.itertuples()
+    assert (row.start_frame, row.stop_frame) == (6000, 6999)
+    assert timing.fallback_seconds == pytest.approx(1000 * 0.0904, abs=0.01)
+    assert row.stop_time - row.start_time == pytest.approx(1000 * 0.0904, abs=0.01)
+
+
 def test_ptp_short_run_far_behind_is_not_late():
     """A camera 40 s behind for a short run before it restarts on PTP time:
     no frame is delivered that late, so its clock was wrong."""
