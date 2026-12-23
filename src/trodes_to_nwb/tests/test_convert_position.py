@@ -712,7 +712,7 @@ def test_add_associated_video_files_non_ptp_camera_clock_jump(non_ptp_session):
 def test_non_ptp_with_camera_dio_unchanged(non_ptp_session):
     """With a camera DIO channel, non-PTP cameras stay aligned with its ticks:
     the video timestamps are those of get_video_timestamps_no_ptp, no camera
-    is timed from the .rec clock (no camera timing needed, no fallback table)
+    is timed from the .rec clock (no camera timing needed)
     and the series descriptions have no timing note."""
     session_dir, metadata, video_dir = non_ptp_session
     with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "r", load_namespaces=True) as io:
@@ -725,7 +725,6 @@ def test_non_ptp_with_camera_dio_unchanged(non_ptp_session):
         add_associated_video_files(
             nwbfile, metadata, session_df, str(video_dir), **kwargs
         )
-        assert FALLBACK_TABLE not in nwbfile.intervals
         position = nwbfile.processing["behavior"]["position"]
         for epoch, stem in GINNY_VIDEOS.items():
             video = nwbfile.processing["video_files"]["video"][f"{stem}.h264"]
@@ -2368,7 +2367,7 @@ def test_ptp_drifting_clock_crosses_window_edge():
 NO_DIO_STEM = "20250920_synth_01_s1"
 
 
-def _no_camera_dio_session(tmp_path, n_frames=300, *, with_rec=True):
+def _no_camera_dio_session(tmp_path, *, with_rec=True):
     """A non-PTP session with no camera DIO channel, in tmp_path.
 
     One epoch and one 30 Hz camera, 14 s behind the true time, with position
@@ -2382,6 +2381,7 @@ def _no_camera_dio_session(tmp_path, n_frames=300, *, with_rec=True):
     session's rec_clock (see `_add_no_camera_dio_position`), and the NWB time
     of each packet.
     """
+    n_frames = 300
     truth = T0 + 1 + np.arange(n_frames) * FRAME_TICKS / FS
     hw_s = truth - 14.0
     packet_ticks = np.arange(0, round((truth[-1] + 1 - T0) * FS), PACKET_TICKS)

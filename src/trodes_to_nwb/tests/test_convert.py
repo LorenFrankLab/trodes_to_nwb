@@ -113,6 +113,54 @@ def _convert_sample(output_dir, **kwargs):
     )
 
 
+def _assert_sample_cameras_untimed(output_dir):
+    """The converted sample has no position or video series, but its video files
+    are copied, and each camera file is one untimed row spanning its epoch's
+    .rec packets. Returns the camera_timing_fallback table."""
+    nwb_path = output_dir / "sample20230622.nwb"
+    with NWBHDF5IO(nwb_path, "r", load_namespaces=True) as io:
+        nwbfile = io.read()
+        intervals = nwbfile.intervals["camera_timing_fallback"].to_dataframe()
+        # no empty containers, which would not be valid NWB
+        assert "position" not in nwbfile.processing["behavior"].data_interfaces
+        assert "video_files" not in nwbfile.processing
+        epochs = nwbfile.epochs.to_dataframe()
+    assert sorted(path.name for path in output_dir.glob("*.h264")) == [
+        f"20230622_sample_0{epoch}_a1.1.h264" for epoch in (1, 2)
+    ]
+    assert list(intervals.method) == ["untimed"] * 2
+    assert sorted(intervals.camera_file) == [
+        f"20230622_sample_0{epoch}_a1.1.videoTimeStamps.cameraHWSync"
+        for epoch in (1, 2)
+    ]
+    # each row is within its epoch (which starts when the .rec file was
+    # created, seconds before its first packet)
+    for row, (_, epoch) in zip(
+        intervals.sort_values("camera_file").itertuples(),
+        epochs.iterrows(),
+        strict=True,
+    ):
+        assert epoch.start_time < row.start_time < row.stop_time
+        assert row.stop_time == pytest.approx(epoch.stop_time, abs=0.1)
+    # the NWB Inspector's only message about the table or the missing series (an
+    # empty Position or BehavioralEvents would fail PyNWB validation): the
+    # table's latency column is all NaN (no row here has a latency)
+    messages = [
+        message
+        for message in nwbinspector.inspect_nwbfile(
+            nwbfile_path=nwb_path, config=nwbinspector.load_config("dandi")
+        )
+        if any(
+            name in f"{message.object_name} {message.location}"
+            for name in ("camera_timing_fallback", "position", "video")
+        )
+    ]
+    assert [message.check_function_name for message in messages] == [
+        "check_col_not_nan"
+    ]
+    return intervals
+
+
 def test_convert_ptp_offset_window(tmp_path, caplog):
     """create_nwbs passes ptp_offset_window down to the PTP camera check: the
     sample's offsets (about -50 ms) are outside a window that excludes them, so
@@ -122,27 +170,7 @@ def test_convert_ptp_offset_window(tmp_path, caplog):
     summary line each, and the NWB Inspector finds nothing new."""
     with caplog.at_level(logging.INFO, logger="convert"):
         _convert_sample(tmp_path, ptp_offset_window=(-0.03, 0.1))
-    with NWBHDF5IO(tmp_path / "sample20230622.nwb", "r", load_namespaces=True) as io:
-        nwbfile = io.read()
-        intervals = nwbfile.intervals["camera_timing_fallback"].to_dataframe()
-        # no empty containers, which would not be valid NWB
-        assert "position" not in nwbfile.processing["behavior"].data_interfaces
-        assert "video_files" not in nwbfile.processing
-        epochs = nwbfile.epochs.to_dataframe()
-    assert list(intervals.method) == ["untimed"] * 2
-    assert sorted(intervals.camera_file) == [
-        f"20230622_sample_0{epoch}_a1.1.videoTimeStamps.cameraHWSync"
-        for epoch in (1, 2)
-    ]
-    # each row spans its epoch's .rec packets, within the epoch (which starts
-    # when the .rec file was created, seconds before its first packet)
-    for row, (_, epoch) in zip(
-        intervals.sort_values("camera_file").itertuples(),
-        epochs.iterrows(),
-        strict=True,
-    ):
-        assert epoch.start_time < row.start_time < row.stop_time
-        assert row.stop_time == pytest.approx(epoch.stop_time, abs=0.1)
+    _assert_sample_cameras_untimed(tmp_path)
     summary = [
         record.message
         for record in caplog.records
@@ -153,27 +181,6 @@ def test_convert_ptp_offset_window(tmp_path, caplog):
         "position is not written, and its video file is copied but not added" in line
         for line in summary
     )
-    # the video files are still copied
-    assert sorted(path.name for path in tmp_path.glob("*.h264")) == [
-        f"20230622_sample_0{epoch}_a1.1.h264" for epoch in (1, 2)
-    ]
-    # the only message about the table or the missing series (an empty
-    # Position or BehavioralEvents would fail PyNWB validation): the table's
-    # latency column is all NaN (no row here has a latency)
-    messages = [
-        message
-        for message in nwbinspector.inspect_nwbfile(
-            nwbfile_path=tmp_path / "sample20230622.nwb",
-            config=nwbinspector.load_config("dandi"),
-        )
-        if any(
-            name in f"{message.object_name} {message.location}"
-            for name in ("camera_timing_fallback", "position", "video")
-        )
-    ]
-    assert [message.check_function_name for message in messages] == [
-        "check_col_not_nan"
-    ]
 
 
 def test_convert_non_ptp_without_camera_dio(tmp_path, caplog):
@@ -185,28 +192,9 @@ def test_convert_non_ptp_without_camera_dio(tmp_path, caplog):
     there is no PTP summary, and the NWB Inspector finds nothing new."""
     with caplog.at_level(logging.INFO, logger="convert"):
         _convert_sample(tmp_path, disable_ptp=True)
-    with NWBHDF5IO(tmp_path / "sample20230622.nwb", "r", load_namespaces=True) as io:
-        nwbfile = io.read()
-        intervals = nwbfile.intervals["camera_timing_fallback"].to_dataframe()
-        # no empty containers, which would not be valid NWB
-        assert "position" not in nwbfile.processing["behavior"].data_interfaces
-        assert "video_files" not in nwbfile.processing
-        epochs = nwbfile.epochs.to_dataframe()
-    assert sorted(path.name for path in tmp_path.glob("*.h264")) == [
-        f"20230622_sample_0{epoch}_a1.1.h264" for epoch in (1, 2)
-    ]
+    intervals = _assert_sample_cameras_untimed(tmp_path)
     assert list(intervals.reason) == ["no_camera_dio"] * 2
-    assert list(intervals.method) == ["untimed"] * 2
     assert intervals.latency.isna().all()
-    # each row spans its epoch's .rec packets, within the epoch (which starts
-    # when the .rec file was created, seconds before its first packet)
-    for row, (_, epoch) in zip(
-        intervals.sort_values("camera_file").itertuples(),
-        epochs.iterrows(),
-        strict=True,
-    ):
-        assert epoch.start_time < row.start_time < row.stop_time
-        assert row.stop_time == pytest.approx(epoch.stop_time, abs=0.1)
     warnings = [
         record.message for record in caplog.records if record.levelname == "WARNING"
     ]
@@ -221,22 +209,6 @@ def test_convert_non_ptp_without_camera_dio(tmp_path, caplog):
             "intervals/camera_timing_fallback."
         ]
     assert not any("Camera timing summary" in message for message in caplog.messages)
-    # the only message about the table or the missing series: the table's
-    # latency column is all NaN
-    messages = [
-        message
-        for message in nwbinspector.inspect_nwbfile(
-            nwbfile_path=tmp_path / "sample20230622.nwb",
-            config=nwbinspector.load_config("dandi"),
-        )
-        if any(
-            name in f"{message.object_name} {message.location}"
-            for name in ("camera_timing_fallback", "position", "video")
-        )
-    ]
-    assert [message.check_function_name for message in messages] == [
-        "check_col_not_nan"
-    ]
 
 
 def test_convert_ptp_all_on_ptp_summary(tmp_path, caplog):
