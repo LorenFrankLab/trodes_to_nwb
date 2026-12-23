@@ -106,14 +106,6 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
     # description (#116 traceability + #117 direction).
     channel_input_map = _get_digital_channel_input_map(recfile[0])
 
-    # Channels read from their hardware bit because the header put them on
-    # another channel's bit (#282), noted in their descriptions. The headers of
-    # a session's files can differ, so there is one correction per such file.
-    bit_corrections = {}
-    for io in neo_io:
-        for channel_id, correction in io.dio_bit_corrections.items():
-            bit_corrections.setdefault(channel_id, []).append(correction)
-
     # Loop through the channels from the metadata YAML and add a TimeSeries for each one
     stream_name = "ECU_digital"
     # Address issue where some Trodes verions have ECU_ prefix and some don't
@@ -159,8 +151,14 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
         else:
             direction = "input" if input_flag == "1" else "output"
             description = f"{full_channel_id}, input={input_flag} (digital {direction})"
-        if full_channel_id in bit_corrections:
-            corrections = bit_corrections[full_channel_id]
+        # One correction for each file whose header put this channel on another
+        # channel's bit (#282); the headers of a session's files can differ.
+        corrections = [
+            io.dio_bit_corrections[full_channel_id]
+            for io in neo_io
+            if full_channel_id in io.dio_bit_corrections
+        ]
+        if corrections:
             correction = corrections[0]
             header = "the .rec header"
             if len(corrections) < len(neo_io):

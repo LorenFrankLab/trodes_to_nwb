@@ -1,7 +1,6 @@
 import logging
 import os
 import re
-from xml.etree import ElementTree
 
 import numpy as np
 import pynwb
@@ -9,6 +8,7 @@ import pytest
 
 from trodes_to_nwb import convert_yaml
 from trodes_to_nwb.convert_dios import add_dios
+from trodes_to_nwb.convert_rec_header import read_header
 from trodes_to_nwb.spike_gadgets_raw_io import DioBitCorrection, SpikeGadgetsRawIO
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
@@ -156,6 +156,13 @@ PATTERN_P = np.zeros(N_ECU_DIO_PACKETS, dtype=bool)
 PATTERN_P[150:200] = PATTERN_P[250:260] = True
 PATTERN_Q = np.zeros(N_ECU_DIO_PACKETS, dtype=bool)
 PATTERN_Q[50:100] = True
+# (startByte, bit) -> pattern, for Dout25 on Dout17's bit
+DOUT25_PATTERNS = {
+    (0, 0): PATTERN_P,
+    (0, 1): PATTERN_Q,
+    (7, 0): PATTERN_P,
+    (6, 0): PATTERN_Q,
+}
 # the initial state, then the state after each edge, as get_digitalsignal gives
 STATES_P = [0, 1, 0, 1, 0]
 STATES_Q = [0, 1, 0]
@@ -171,36 +178,16 @@ def ecu_dio_source():
     """
     if not ECU_DIO_REC_FILE.exists():
         pytest.skip(f"Test data file not found: {ECU_DIO_REC_FILE}")
-    with open(ECU_DIO_REC_FILE, "rb") as f:
-        head = f.read(2_000_000)
-    end = head.index(b"</Configuration>") + len(b"</Configuration>")
-    end = head.index(b"\n", end) + 1  # the header ends with its line
-    header = head[:end].decode("utf8")
-    assert _ecu_position(header, "ECU_Dout17") == (6, 0)
-    assert _ecu_position(header, "ECU_Dout25") == (6, 0)
+    positions = _header_positions(ECU_DIO_REC_FILE)
+    assert positions["ECU_Dout17"] == positions["ECU_Dout25"] == (6, 0)
 
     io = SpikeGadgetsRawIO(filename=str(ECU_DIO_REC_FILE))
     io._parse_header()
-    packet_size = io._raw_memmap.shape[1]
-    ecu_offset = _mask_positions(io)["ECU_Din1"][0]  # Din1 is at ECU byte 0
     with open(ECU_DIO_REC_FILE, "rb") as f:
-        f.seek(end)
-        packets = np.frombuffer(
-            f.read(packet_size * N_ECU_DIO_PACKETS), dtype=np.uint8
-        ).reshape(N_ECU_DIO_PACKETS, packet_size)
+        header = f.read(io._raw_memmap.offset).decode("utf8")
+    packets = np.array(io._raw_memmap[:N_ECU_DIO_PACKETS])
+    ecu_offset = _mask_positions(io)["ECU_Din1"][0]  # Din1 is at ECU byte 0
     return header, packets, ecu_offset
-
-
-def _ecu_channel_pattern(channel_id: str) -> str:
-    return rf'<Channel [^>]*id="{channel_id}"[^>]*/>'
-
-
-def _ecu_position(header: str, channel_id: str) -> tuple[int, int]:
-    (channel,) = re.findall(_ecu_channel_pattern(channel_id), header)
-    return (
-        int(re.search(r'startByte="(\d+)"', channel).group(1)),
-        int(re.search(r'bit="(\d+)"', channel).group(1)),
-    )
 
 
 def _move(header: str, channel_id: str, start_byte: int, bit: int) -> str:
@@ -210,7 +197,7 @@ def _move(header: str, channel_id: str, start_byte: int, bit: int) -> str:
         channel = re.sub(r'startByte="\d+"', f'startByte="{start_byte}"', match[0])
         return re.sub(r'bit="\d+"', f'bit="{bit}"', channel)
 
-    header, n = re.subn(_ecu_channel_pattern(channel_id), replace, header)
+    header, n = re.subn(rf'<Channel [^>]*id="{channel_id}"[^>]*/>', replace, header)
     assert n == 1
     return header
 
@@ -244,12 +231,9 @@ def _mask_positions(io: SpikeGadgetsRawIO) -> dict[str, tuple[int, int]]:
     return positions
 
 
-def _header_positions(header: str, ecu_offset: int) -> dict[str, tuple[int, int]]:
+def _header_positions(path, ecu_offset: int = 0) -> dict[str, tuple[int, int]]:
     """``{channel id: (packet byte, bit)}`` of the ECU channels in the header."""
-    hardware = ElementTree.fromstring(header[header.index("<Configuration") :]).find(
-        "HardwareConfiguration"
-    )
-    (ecu,) = [device for device in hardware if device.attrib["name"] == "ECU"]
+    ecu = read_header(path).find("HardwareConfiguration/Device[@name='ECU']")
     return {
         channel.attrib["id"]: (
             ecu_offset + int(channel.attrib["startByte"]),
@@ -278,16 +262,16 @@ def _ecu_warnings(caplog) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    "layout, prefix, moved, shared_with, header_position, true_position",
+    "prefix, moved, shared_with, header_position, true_position",
     [
         # layout A: Dout25 on Dout17's bit, startByte 7 bit 0 unmapped
-        ("A", "ECU_", "Dout25", "Dout17", (6, 0), (7, 0)),
+        ("ECU_", "Dout25", "Dout17", (6, 0), (7, 0)),
         # Trodes 1.x ids have no "ECU_" prefix
-        ("A", "", "Dout25", "Dout17", (6, 0), (7, 0)),
+        ("", "Dout25", "Dout17", (6, 0), (7, 0)),
         # layout C: Dout32 on Dout31's bit, startByte 7 bit 7 unmapped
-        ("C", "ECU_", "Dout32", "Dout31", (7, 6), (7, 7)),
+        ("ECU_", "Dout32", "Dout31", (7, 6), (7, 7)),
         # Din25 on Din17's bit, startByte 3 bit 0 unmapped
-        ("Din", "ECU_", "Din25", "Din17", (2, 0), (3, 0)),
+        ("ECU_", "Din25", "Din17", (2, 0), (3, 0)),
     ],
     ids=["layout_A", "layout_A_unprefixed_ids", "layout_C", "din25_on_din17"],
 )
@@ -295,7 +279,6 @@ def test_ecu_dio_shared_bit_read_from_hardware_bit(
     ecu_dio_source,
     tmp_path,
     caplog,
-    layout,
     prefix,
     moved,
     shared_with,
@@ -304,15 +287,11 @@ def test_ecu_dio_shared_bit_read_from_hardware_bit(
 ):
     """A channel on another channel's bit is read from its hardware bit."""
     header, packets, ecu_offset = ecu_dio_source
-    if layout != "A":
-        header = _move(header, "ECU_Dout25", 7, 0)  # fix layout A
-        header = _move(header, f"ECU_{moved}", *header_position)
+    header = _move(header, "ECU_Dout25", 7, 0)  # no shared bit
+    header = _move(header, f"ECU_{moved}", *header_position)
     if prefix == "":
         header = header.replace('id="ECU_D', 'id="D')
     moved, shared_with = prefix + moved, prefix + shared_with
-    assert _ecu_position(header, moved) == header_position
-    assert _ecu_position(header, shared_with) == header_position
-
     path = _write_ecu_dio_rec(
         tmp_path / "shared_bit.rec",
         header,
@@ -335,7 +314,8 @@ def test_ecu_dio_shared_bit_read_from_hardware_bit(
     _assert_same_signal(io, moved, f"{prefix}Din1", STATES_P)
     _assert_same_signal(io, shared_with, f"{prefix}Din2", STATES_Q)
     # every other channel is read where the header puts it
-    expected = _header_positions(header, ecu_offset)
+    expected = _header_positions(path, ecu_offset)
+    assert expected[moved] == expected[shared_with]
     expected[moved] = (ecu_offset + true_position[0], true_position[1])
     assert _mask_positions(io) == expected
     # logged at info level, not as a warning
@@ -350,9 +330,9 @@ def test_ecu_dio_shared_bit_read_from_hardware_bit(
     ]
 
 
-def _assert_header_mapping_kept(io, header, ecu_offset):
+def _assert_header_mapping_kept(io, ecu_offset):
     assert io.dio_bit_corrections == {}
-    assert _mask_positions(io) == _header_positions(header, ecu_offset)
+    assert _mask_positions(io) == _header_positions(io.filename, ecu_offset)
 
 
 def test_ecu_dio_correct_mapping_unchanged(ecu_dio_source, tmp_path, caplog):
@@ -364,12 +344,12 @@ def test_ecu_dio_correct_mapping_unchanged(ecu_dio_source, tmp_path, caplog):
         header,
         packets,
         ecu_offset,
-        {(0, 0): PATTERN_P, (0, 1): PATTERN_Q, (7, 0): PATTERN_P, (6, 0): PATTERN_Q},
+        DOUT25_PATTERNS,
     )
     io = SpikeGadgetsRawIO(filename=str(path))
     with caplog.at_level(logging.WARNING, logger="convert"):
         io._parse_header()
-    _assert_header_mapping_kept(io, header, ecu_offset)
+    _assert_header_mapping_kept(io, ecu_offset)
     _assert_same_signal(io, "ECU_Dout25", "ECU_Din1", STATES_P)
     _assert_same_signal(io, "ECU_Dout17", "ECU_Din2", STATES_Q)
     assert _ecu_warnings(caplog) == []
@@ -380,15 +360,11 @@ def test_ecu_dio_trodes_2_6_header_unchanged(caplog):
     path = data_path / "behavior_only.rec"
     if not path.exists():
         pytest.skip(f"Test data file not found: {path}")
-    with open(path, "rb") as f:
-        head = f.read(2_000_000)
-    header = head[: head.index(b"</Configuration>")].decode("utf8")
-    assert _ecu_position(header, "ECU_Dout25") == (7, 0)
+    assert _header_positions(path)["ECU_Dout25"] == (7, 0)
     io = SpikeGadgetsRawIO(filename=str(path))
     with caplog.at_level(logging.WARNING, logger="convert"):
         io._parse_header()
-    ecu_offset = _mask_positions(io)["ECU_Din1"][0]
-    _assert_header_mapping_kept(io, header + "</Configuration>", ecu_offset)
+    _assert_header_mapping_kept(io, _mask_positions(io)["ECU_Din1"][0])
     assert _ecu_warnings(caplog) == []
 
 
@@ -434,18 +410,37 @@ def test_ecu_dio_unresolvable_shared_bit_keeps_header(
         header,
         packets,
         ecu_offset,
-        {(0, 0): PATTERN_P, (0, 1): PATTERN_Q, (7, 0): PATTERN_P, (6, 0): PATTERN_Q},
+        DOUT25_PATTERNS,
     )
     io = SpikeGadgetsRawIO(filename=str(path))
     with caplog.at_level(logging.WARNING, logger="convert"):
         io._parse_header()
-    _assert_header_mapping_kept(io, header, ecu_offset)
+    _assert_header_mapping_kept(io, ecu_offset)
     channel_25 = rename.get("ECU_Dout25", "ECU_Dout25")
     _assert_same_signal(io, channel_25, "ECU_Din2", STATES_Q)  # Dout17's bit
     assert _ecu_warnings(caplog) == [f"{path}: {warning}"]
 
 
-def test_add_dios_describes_corrected_channel(ecu_dio_source, tmp_path, caplog):
+@pytest.fixture(scope="module")
+def sample_metadata():
+    """Metadata of the sample session, loaded once as that takes a second."""
+    return convert_yaml.load_metadata(data_path / "20230622_sample_metadata.yml", [])[0]
+
+
+def _add_dios(paths, sample_metadata, channels):
+    """The DIO series that `add_dios` makes of `channels`, named after them."""
+    metadata = {
+        **sample_metadata,
+        "behavioral_events": [{"description": c, "name": c} for c in channels],
+    }
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    add_dios(nwbfile, paths, metadata)
+    return nwbfile.processing["behavior"]["behavioral_events"]
+
+
+def test_add_dios_describes_corrected_channel(
+    ecu_dio_source, sample_metadata, tmp_path, caplog
+):
     """The NWB series of a corrected channel holds its true bit and says so."""
     header, packets, ecu_offset = ecu_dio_source
     path = _write_ecu_dio_rec(
@@ -453,19 +448,13 @@ def test_add_dios_describes_corrected_channel(ecu_dio_source, tmp_path, caplog):
         header,
         packets,
         ecu_offset,
-        {(0, 0): PATTERN_P, (0, 1): PATTERN_Q, (7, 0): PATTERN_P, (6, 0): PATTERN_Q},
+        DOUT25_PATTERNS,
     )
-    metadata, _ = convert_yaml.load_metadata(
-        data_path / "20230622_sample_metadata.yml", []
-    )
-    metadata["behavioral_events"] = [
-        {"description": channel, "name": channel.lower()}
-        for channel in ("Din1", "Din2", "Dout17", "Dout25")
-    ]
-    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
 
     with caplog.at_level(logging.WARNING, logger="convert"):
-        add_dios(nwbfile, [path], metadata)
+        events = _add_dios(
+            [path], sample_metadata, ("Din1", "Din2", "Dout17", "Dout25")
+        )
 
     # one warning, for the converted channel that was corrected
     assert [r.getMessage() for r in caplog.records if "#282" in r.getMessage()] == [
@@ -473,27 +462,26 @@ def test_add_dios_describes_corrected_channel(ecu_dio_source, tmp_path, caplog):
         "(startByte 6, bit 0), so it was read from its hardware bit (startByte 7, "
         "bit 0) (#282)."
     ]
-    events = nwbfile.processing["behavior"]["behavioral_events"]
-    assert events["dout25"].description == (
+    assert events["Dout25"].description == (
         "ECU_Dout25, input=0 (digital output); the .rec header maps it to "
         "ECU_Dout17's bit (startByte 6, bit 0), so it was read from its "
         "hardware bit (startByte 7, bit 0) (#282)"
     )
-    assert events["dout17"].description == "ECU_Dout17, input=0 (digital output)"
-    for channel, reference in (("dout25", "din1"), ("dout17", "din2")):
+    assert events["Dout17"].description == "ECU_Dout17, input=0 (digital output)"
+    for channel, reference in (("Dout25", "Din1"), ("Dout17", "Din2")):
         np.testing.assert_array_equal(
             events[channel].data[:], events[reference].data[:]
         )
         np.testing.assert_array_equal(
             events[channel].timestamps[:], events[reference].timestamps[:]
         )
-    assert not np.array_equal(events["dout25"].data[:], events["dout17"].data[:])
+    assert not np.array_equal(events["Dout25"].data[:], events["Dout17"].data[:])
 
 
 @pytest.mark.parametrize("prefix", ["ECU_", ""])
 @pytest.mark.parametrize("shared_file", [0, 1])
 def test_add_dios_files_with_different_headers(
-    ecu_dio_source, tmp_path, shared_file, prefix
+    ecu_dio_source, sample_metadata, tmp_path, shared_file, prefix
 ):
     """Two files of a session, only one of them with Dout25 on Dout17's bit."""
     header, packets, ecu_offset = ecu_dio_source
@@ -505,21 +493,13 @@ def test_add_dios_files_with_different_headers(
             text.replace('id="ECU_D', f'id="{prefix}D'),
             packets,
             ecu_offset,
-            {(7, 0): PATTERN_P, (6, 0): PATTERN_Q},
+            DOUT25_PATTERNS,
         )
         for i, text in enumerate(headers)
     ]
-    metadata, _ = convert_yaml.load_metadata(
-        data_path / "20230622_sample_metadata.yml", []
-    )
-    metadata["behavioral_events"] = [
-        {"description": channel, "name": channel} for channel in ("Dout17", "Dout25")
-    ]
-    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
 
-    add_dios(nwbfile, paths, metadata)
+    events = _add_dios(paths, sample_metadata, ("Dout17", "Dout25"))
 
-    events = nwbfile.processing["behavior"]["behavioral_events"]
     np.testing.assert_array_equal(events["Dout25"].data[:], STATES_P * 2)
     np.testing.assert_array_equal(events["Dout17"].data[:], STATES_Q * 2)
     assert (
