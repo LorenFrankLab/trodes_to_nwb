@@ -3536,7 +3536,7 @@ def find_camera_dio_channel_per_epoch(
 
 def _select_camera_dio_channel(
     channels: dict[str, np.ndarray],
-    match: Callable[[np.ndarray], object],
+    match: Callable[[np.ndarray], "DioMatch"],
     *,
     epoch: int,
     camera_filepath: Path | str,
@@ -3547,7 +3547,9 @@ def _select_camera_dio_channel(
     all pulsing during an epoch. Each one is tried by matching the camera's
     frames to its pulses (``match``, which raises a ``ValueError`` if they
     do not match, see :func:`_match_frames_to_dio_pulses`); the one channel
-    whose pulses match is the camera's.
+    whose pulses match is the camera's. If several match, it is the one whose
+    pulses agree best with the camera clock across the acquisition timing
+    pause (``pause_offset``), by at least ``MIN_PAUSE_OFFSET_MARGIN_S``.
 
     Parameters
     ----------
@@ -3555,7 +3557,7 @@ def _select_camera_dio_channel(
         Rising edge times (seconds), shape (n_pulses,), of each camera DIO
         channel active in the epoch, by name
         (:func:`_camera_dio_channels_per_epoch`).
-    match : Callable[[np.ndarray], object]
+    match : Callable[[np.ndarray], DioMatch]
         Matches the camera's frames to a channel's pulses; raises
         ``ValueError`` if they do not match. Not called for a single channel.
     epoch : int
@@ -3566,25 +3568,32 @@ def _select_camera_dio_channel(
     Returns
     -------
     np.ndarray, shape (n_pulses,)
-        The pulses of the only channel, or of the only channel whose pulses
-        match the camera's frames.
+        The pulses of the only channel, or of the channel whose pulses match
+        the camera's frames (best).
 
     Raises
     ------
     ValueError
         If there are several channels and the frames match the pulses of
-        none of them, or of more than one.
+        none of them, or of more than one equally well.
     """
     if len(channels) == 1:
         return next(iter(channels.values()))
     errors = {}
+    offsets = {}
     for name, pulses in channels.items():
         try:
-            match(pulses)
+            offsets[name] = abs(match(pulses).pause_offset)
         except ValueError as err:
             errors[name] = err
-    matching = [name for name in channels if name not in errors]
-    if len(matching) == 1:
+    # the closest first (an unknown offset, NaN, is last)
+    matching = sorted(
+        offsets, key=lambda name: np.nan_to_num(offsets[name], nan=np.inf)
+    )
+    if len(matching) == 1 or (
+        len(matching) > 1
+        and offsets[matching[1]] - offsets[matching[0]] >= MIN_PAUSE_OFFSET_MARGIN_S
+    ):
         return channels[matching[0]]
     cannot = (
         f"Epoch {epoch}: {len(channels)} camera DIO channels ('camera ticks') have "
@@ -3660,7 +3669,7 @@ def _get_epoch_interval_and_camera_dio(
             sample_count=sample_count,
             epoch_interval=epoch_interval,
             rec_clock=rec_clock,
-        ),
+        )[1],
         epoch=epoch,
         camera_filepath=camera_filepath,
     )
@@ -3711,6 +3720,20 @@ class PulseOffLineError(ValueError):
         self.counted = counted
 
 
+class OtherCameraPulsesError(ValueError):
+    """The camera DIO pulses are not those of the camera whose frames are
+    matched to them (:func:`_match_frames_to_dio_pulses`)."""
+
+    def __init__(self, name: str, why: str):
+        super().__init__(
+            f"{name}: the camera DIO pulses are not this camera's: {why}. Check "
+            "that the 'camera ticks' channels of the metadata's behavioral_events "
+            "include the channel this camera is wired to. If it has none, remove "
+            "'camera ticks' from the other cameras' channel names: the cameras "
+            "then get no times."
+        )
+
+
 class DioMatch(NamedTuple):
     """Camera frames matched to their own camera DIO pulses.
 
@@ -3741,6 +3764,10 @@ class DioMatch(NamedTuple):
     notes : tuple[str, ...]
         How runs that could not be anchored by counting pulses from a gap
         were anchored, one sentence each.
+    pause_offset : float
+        How far (seconds) the pulses before the acquisition timing pause are
+        from the camera clock line of the frames after it
+        (:func:`_offset_across_pause`); NaN if not known.
     """
 
     frame_timestamps: np.ndarray
@@ -3751,6 +3778,7 @@ class DioMatch(NamedTuple):
     latency: float
     is_untrusted: np.ndarray
     notes: tuple[str, ...]
+    pause_offset: float
 
 
 class TimeBaseStep(NamedTuple):
@@ -3838,6 +3866,27 @@ DIO_BLOCK_S = 10.0
 # of the 15.2 ms frame period of the fastest non-PTP camera on lab data. The
 # anchored frames' pulses must be within that quarter period of the line.
 MAX_LINE_CARRY_S = 60.0
+# Across the acquisition timing pause, a camera's own pulses agree with its
+# clock to within this long (seconds; `_offset_across_pause`): at most 0.51 ms
+# on 1,164 non-PTP lab recordings with one channel pulsing. Another camera's
+# channel is off by any fraction of a frame period, as its camera pauses for
+# another time: by more than this in 180 of 188 lab recordings with two.
+MAX_PAUSE_OFFSET_S = 1e-3
+# Plus this much per second of camera clock across the pause: most camera
+# clocks run within 30 ppm of the .rec clock, but DSA01's 370 ppm fast.
+MAX_CLOCK_DRIFT = 5e-4
+# It is measured on the frames up to this long (seconds) before the pause, and
+# after it if the run is too short to fit the camera clock's rate
+# (`_pulse_line`).
+PAUSE_OFFSET_SPAN_S = 1.0
+# If several channels agree with the camera's clock that well, the camera's is
+# the closest, if the next is at least this much (seconds) further off: on lab
+# data the camera's own channel is within 0.04 ms, and the other camera's at
+# least 0.17 ms further.
+MIN_PAUSE_OFFSET_MARGIN_S = 1e-4
+# A camera's own pulses are as far apart as its frames to within this fraction
+# (0.12% at most on lab data, over about 1 s).
+MAX_PULSE_PERIOD_DEVIATION = 0.01
 # The frame period is fitted over camera clock steps of at most this many
 # frame counts (see `_frame_count_runs`).
 MAX_PERIOD_FIT_COUNT_STEP = 10
@@ -4195,6 +4244,57 @@ def _check_carried_anchor(
         )
 
 
+def _offset_across_pause(
+    hw_before: np.ndarray,
+    pulses_before: np.ndarray,
+    hw_after: np.ndarray,
+    pulses_after: np.ndarray,
+    frame_period: float,
+) -> float:
+    """How far the pulses before the timing pause are off the camera clock.
+
+    The camera clock runs on through the pause, so its line through the frames
+    after the pause, extended back, meets the pulses before it, if they are the
+    camera's own. Which pulse is whose does not matter (it cannot be told: the
+    last frames before the pause can be missing from the camera file), only
+    how far each frame's time on the line is from the nearest pulse.
+
+    Parameters
+    ----------
+    hw_before : np.ndarray, shape (n_before,)
+        Camera clock time (seconds) of the frames before the pause.
+    pulses_before : np.ndarray, shape (n_pulses,)
+        Times (seconds) of the pulses before the pause, at least one.
+    hw_after, pulses_after : np.ndarray, shape (n_after,)
+        Camera clock and pulse times (seconds) of matched frames after it.
+    frame_period : float
+        Camera clock time (seconds) per frame count.
+
+    Returns
+    -------
+    float
+        Median of the nearest pulse time minus the line, over the frames in the
+        last ``PAUSE_OFFSET_SPAN_S`` before the pause whose time on the line is
+        within the pulses; NaN if there is none, or the
+        pause is longer than ``MAX_LINE_CARRY_S``.
+    """
+    if hw_after[0] - hw_before[-1] > MAX_LINE_CARRY_S:
+        return np.nan
+    hw_before = hw_before[hw_before >= hw_before[-1] - PAUSE_OFFSET_SPAN_S]
+    if hw_after[-1] - hw_after[0] < MIN_FIT_SECONDS:
+        is_near = hw_after <= hw_after[0] + PAUSE_OFFSET_SPAN_S
+        hw_after, pulses_after = hw_after[is_near], pulses_after[is_near]
+    hw0, intercept, slope = _pulse_line(hw_after, pulses_after)
+    line = intercept + slope * (hw_before - hw0)
+    line = line[
+        (line >= pulses_before[0] - frame_period / 2)
+        & (line <= pulses_before[-1] + frame_period / 2)
+    ]
+    if not len(line):
+        return np.nan
+    return float(np.median(pulses_before[_nearest(pulses_before, line)] - line))
+
+
 def _match_frames_to_dio_pulses(
     hw_timestamps: np.ndarray,
     frame_count: np.ndarray,
@@ -4268,6 +4368,12 @@ def _match_frames_to_dio_pulses(
        microseconds, where one line through a long file could be off by
        more than a quarter of a frame period.
 
+    The pulses must be the camera's own: as far apart as its frames, and, as
+    the camera clock does not step at the acquisition timing pause, those
+    before the pause a whole number of frame periods from the camera clock
+    line of the frames after it (:func:`_offset_across_pause`). Another
+    camera's lie on a line too, but its pause has another length.
+
     A pulse more than a quarter of a frame period off the line is an error,
     except in a stretch of the pulse train (between gaps) with no anchored
     frames and at most ``MAX_UNTRUSTED_STRETCH_FRAMES`` matched frames over
@@ -4316,6 +4422,8 @@ def _match_frames_to_dio_pulses(
 
     Raises
     ------
+    OtherCameraPulsesError
+        If the pulses are another camera's (as above).
     ValueError
         If a run cannot be anchored by counting pulses from a gap (as
         above), nor on a carried camera clock line (no matched frame before
@@ -4367,6 +4475,13 @@ def _match_frames_to_dio_pulses(
             f"after it. {UNEXPECTED_DIO_TIMING}"
         )
     pulse_step = np.diff(clock_pulses)
+    pulse_period = float(np.median(pulse_step))
+    if abs(pulse_period / frame_period - 1) > MAX_PULSE_PERIOD_DEVIATION:
+        raise OtherCameraPulsesError(
+            name,
+            f"they are {pulse_period * 1e3:.1f} ms apart, but its frames "
+            f"{frame_period * 1e3:.1f} ms",
+        )
     # a pulse is missing after this one (a .rec gap or camera restart)
     is_gap_after = np.append(pulse_step > 1.5 * frame_period, True)
     # a pulse is missing, or there is an extra edge, after this one
@@ -4561,6 +4676,28 @@ def _match_frames_to_dio_pulses(
             residual[first:last] = res
             is_anchored[first:last] = anchored
 
+    pause_offset = np.nan
+    if first_run and anchor[1]:
+        # the frames counted from the gap, before any step of the camera clock
+        segment_stop = np.append(np.flatnonzero(is_segment_start), n_frames)
+        stop = segment_stop[segment_stop > run_start[1]][0]
+        after = run_start[1] + np.flatnonzero(is_anchored[run_start[1] : stop])
+        pause_offset = _offset_across_pause(
+            hw[: run_start[1]],
+            clock_pulses[: anchor[1]],
+            hw[after],
+            clock_pulses[pulse_ind[after]],
+            frame_period,
+        )
+    pause_s = hw[run_start[first_run]] - hw[max(run_start[first_run] - 1, 0)]
+    if abs(pause_offset) > MAX_PAUSE_OFFSET_S + MAX_CLOCK_DRIFT * pause_s:
+        raise OtherCameraPulsesError(
+            name,
+            f"across the acquisition timing pause, they are "
+            f"{pause_offset * 1e3:+.1f} ms from the times its camera clock gives "
+            "(at most 0.5 ms for a camera's own pulses on lab data)",
+        )
+
     # A pulse more than a quarter of a frame period off the line: the camera
     # clock and the pulses disagree. In a short stretch of the pulse train
     # (between gaps, so beside a .rec pause, and ending at the next pause or
@@ -4739,6 +4876,7 @@ def _match_frames_to_dio_pulses(
         latency=float(np.nanmedian(latency_s)),
         is_untrusted=is_untrusted,
         notes=tuple(notes),
+        pause_offset=pause_offset,
     )
 
 

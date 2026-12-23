@@ -3331,6 +3331,52 @@ def test_match_frames_no_agreeing_arrival_raises():
         _match_restart_camera(hw, frame_count, arrival, pulses)
 
 
+@pytest.mark.parametrize(
+    "n_before, n_after, gap_s", [(3000, 25, 25.0), (12000, 3000, 6.0)]
+)
+def test_match_frames_own_pulses_after_long_pause_or_run(n_before, n_after, gap_s):
+    """Lab recordings whose first restart is late in the file: 25 s after the
+    frames before it (SC100 20250523 s3), or after minutes of frames (SC127
+    20250918 07_h4). The camera clock's drift against the .rec clock (50 ppm,
+    and a rate that wanders) adds up to over 1 ms over these times, but the
+    pulses are the camera's own."""
+    hw, frame_count, arrival, pulses = _restart_camera(n_before, n_after, gap_s)
+    time = hw - hw[n_before]
+    hw = hw + 5e-5 * time + 2e-8 * time**2
+    match = _match_restart_camera(hw, frame_count, arrival, pulses)
+    np.testing.assert_array_equal(
+        match.pulse_ind[n_before:], np.arange(n_before, len(hw))
+    )
+
+
+@pytest.mark.parametrize("n_after", [240, 3000])
+def test_match_frames_own_pulses_fast_camera_clock(n_after):
+    """The DSA01 camera's clock runs 370 ppm fast against the .rec clock: its
+    own pulses are still told as its own, also after a pause followed by a run
+    too short (8 s) to fit the camera clock's rate."""
+    hw, frame_count, arrival, pulses = _restart_camera(n_after=n_after)
+    match = _match_restart_camera(hw * (1 + 3.7e-4), frame_count, arrival, pulses)
+    np.testing.assert_array_equal(match.pulse_ind[7:], np.arange(7, len(hw)))
+
+
+@pytest.mark.parametrize("rate", [None, 25.0], ids=["same_rate", "25_hz"])
+def test_match_frames_other_cameras_pulses_raise(rate):
+    """The pulses are another camera's: at the same rate, but it paused 12 ms
+    longer at the timing pause than this camera's clock says, or at 25 Hz.
+    They lie on a line against the camera clock either way; raise rather than
+    time the frames by them."""
+    hw, frame_count, arrival, pulses = _restart_camera()
+    if rate is None:
+        pulses[7:] += 0.012
+    else:
+        pulses[7:] = pulses[7] + np.arange(3000) / rate
+    with pytest.raises(
+        ValueError,
+        match=r"a\.cameraHWSync: the camera DIO pulses are not this camera's",
+    ):
+        _match_restart_camera(hw, frame_count, arrival, pulses)
+
+
 def test_match_frames_camera_clock_stands_still_raises():
     """A camera clock that never advances (HWTimestamp all the same) gives no
     frame period to match by: raise naming the file and why."""
@@ -3786,6 +3832,55 @@ def test_non_ptp_camera_dio_two_channels_ambiguous_raises(tmp_path, shifts, reas
     assert all(name in message for name in names)
     with pytest.raises(ValueError, match=r"camera ticks A.*camera ticks B"):
         find_camera_dio_channel_per_epoch(nwbfile, *_epoch_interval(nwbfile, 1))
+
+
+def _other_cameras_ticks(own, extra_pause_s):
+    """Rising edges of another camera at the same rate as `own`'s, paused
+    `extra_pause_s` longer at the timing pause."""
+    other = own + 0.004
+    other[N_PRE_PAUSE:] += extra_pause_s
+    return other
+
+
+@pytest.mark.parametrize("own_first", [True, False], ids=["own_first", "own_last"])
+@pytest.mark.parametrize(
+    "extra_pause_s, extra_edge", [(0.008, False), (0.0006, False), (0.008, True)]
+)
+def test_non_ptp_camera_dio_two_cameras_restart_together(
+    tmp_path, own_first, extra_pause_s, extra_edge
+):
+    """Two cameras at the same rate, each with its own channel, restart at the
+    timing pause: both pulse trains have a gap there and can be counted from
+    it, but only the camera's own agrees with its clock across the pause. It
+    is used even if the other is only 0.6 ms off, or it has an extra edge."""
+    session = _camera_dio_session(tmp_path, minutes=2.0)
+    nwbfile, metadata, session_df, kwargs, pulse, exposure, _ = session
+    own = _own_camera_ticks(nwbfile)
+    other = _other_cameras_ticks(own, extra_pause_s)
+    if extra_edge:
+        own = np.sort(np.append(own, own[N_PRE_PAUSE] + 30.010))
+    channels = [("camera ticks 1", own), ("camera ticks 2", other)]
+    nwbfile = _with_camera_dio_channels(
+        nwbfile, dict(channels if own_first else channels[::-1])
+    )
+    _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+    _, times = _frame_times(nwbfile)
+    np.testing.assert_array_equal(times, pulse[N_PRE_PAUSE:])
+
+
+def test_non_ptp_camera_dio_defective_own_channel_is_not_replaced(tmp_path):
+    """The camera's own channel cannot be matched (its pulses jump 12 ms after
+    a minute): raise, rather than time the frames by the other camera's."""
+    session = _camera_dio_session(tmp_path, minutes=3.0)
+    nwbfile, metadata, session_df, kwargs, *_ = session
+    own = _own_camera_ticks(nwbfile)
+    other = _other_cameras_ticks(own, 0.008)
+    own[own > own[N_PRE_PAUSE] + 90] += 0.012
+    nwbfile = _with_camera_dio_channels(
+        nwbfile, {"camera ticks 1": own, "camera ticks 2": other}
+    )
+    with pytest.raises(ValueError, match="its frames match the pulses of none of them"):
+        _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
 
 
 def test_select_camera_dio_channel_single_channel_not_matched():
