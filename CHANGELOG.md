@@ -18,6 +18,8 @@
 - Decode the multiplexed analog channels (headstage sensors, `Controller_Ain1`) several times faster and with less memory, with identical conversion output: each `.rec` is scanned once for the packets that carry a new value. `get_analogsignal_multiplexed` takes `i_start` and `i_stop`, and accepts a list of channel names #244
 - Fix a piece of a split `.rec` asked for some of its multiplexed channels starting each channel from another channel's previous state; the conversion asks for all channels and is not affected #244
 - Fix reads with `interpolate_dropped_packets=True` that came back one packet short when the read ended on a filled-in packet, and open-ended reads that raised `TypeError` #217
+- Read all DIO channels in one pass over each `.rec` instead of one pass per channel, with identical output #247
+- Take the DIO times from the packet times the conversion has already computed when every `.rec` has a system clock column, instead of fitting each `.rec` to the system clock again, and read the `.rec` files at the same time (up to 8 threads), with identical output #305
 
 ### Optogenetics
 
