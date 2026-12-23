@@ -126,7 +126,8 @@ def drop_same_file_duplicates(file_info: pd.DataFrame) -> pd.DataFrame:
 
     A symlink to a session file (e.g. in a DeepLabCut project's video folder)
     is found by the recursive scan under the same name as its target, but it
-    is the same data, not a conflicting copy. The non-link path is kept.
+    is the same data, not a conflicting copy. The non-link path is kept. A link
+    under another session file's name is kept too: it is that file's only entry.
 
     Parameters
     ----------
@@ -140,14 +141,15 @@ def drop_same_file_duplicates(file_info: pd.DataFrame) -> pd.DataFrame:
     """
     # only rows sharing a session-file key can be links to each other; checking
     # just those avoids a filesystem lookup per file (slow on network storage)
-    candidates = file_info.duplicated(SESSION_FILE_KEY, keep=False).to_numpy()
-    paths = [Path(path) for path in file_info.full_path[candidates]]
-    is_link = pd.Series([path.is_symlink() for path in paths], dtype=bool)
-    target = pd.Series([str(path.resolve()) for path in paths], dtype=object)
-    redundant = is_link & (target.isin(target[~is_link]) | target.duplicated())
-    drop = candidates.copy()
-    drop[candidates] = redundant.to_numpy()
-    return file_info[~drop]
+    candidates = file_info[file_info.duplicated(SESSION_FILE_KEY, keep=False)]
+    paths = [Path(path) for path in candidates.full_path]
+    candidates = candidates.assign(
+        is_link=[path.is_symlink() for path in paths],
+        target=[str(path.resolve()) for path in paths],
+    ).sort_values("is_link", kind="stable")
+    same_file = candidates.duplicated([*SESSION_FILE_KEY, "target"])
+    redundant = candidates.full_path[candidates.is_link & same_file]
+    return file_info[~file_info.full_path.isin(redundant)]
 
 
 # extensions whose files the converter never looks up by session key
@@ -191,6 +193,7 @@ def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
         "Found multiple files that map to the same session file (same date, "
         "animal, epoch, tag, tag index and extension). The data folder is "
         "scanned recursively, including subfolders. Move or remove the extra "
-        "copies. If a copy is a video from an earlier conversion, set "
+        "copies. If they are parts of one recording, number them .1.rec, .2.rec and "
+        "so on (a name without a number counts as .1). If a copy is a video from an earlier conversion, set "
         "`video_directory` to a folder outside the data folder.\n" + groups
     )

@@ -309,7 +309,7 @@ def _create_nwb(
     disable_ptp: bool = False,
     behavior_only: bool = False,
 ):
-    # before any .rec is read; fails only this session
+    # before any .rec is read
     check_for_duplicate_files(session_df)
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")

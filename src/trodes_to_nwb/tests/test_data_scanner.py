@@ -108,9 +108,28 @@ def test_links_to_the_same_file_are_not_duplicates(tmp_path):
     link.parent.mkdir(parents=True)
     link.symlink_to(tmp_path / "20250618_rat_01_r1.1.h264")
 
-    file_info = drop_same_file_duplicates(get_file_info(tmp_path))
+    # get_file_info repeats its row labels, so rows cannot be told apart by them
+    file_info = get_file_info(tmp_path)
+    file_info = drop_same_file_duplicates(file_info.set_axis([0] * len(file_info)))
 
     check_for_duplicate_files(file_info)
     videos = file_info[file_info.file_extension == ".h264"].full_path
     assert list(videos) == [str(tmp_path / "20250618_rat_01_r1.1.h264")]
     assert len(file_info) == len(SESSION_FILES)
+
+
+def test_links_under_another_epochs_name_are_kept(tmp_path):
+    """Both links of epoch 2 lead to epoch 1's file by mistake. Epoch 2 must not
+    vanish from the session; the check of the start times then raises."""
+    raw = tmp_path / "raw"
+    _touch(raw, ["original.rec"])
+    for folder in ("a", "b"):
+        (tmp_path / folder).mkdir()
+        for epoch in ("01", "02"):
+            link = tmp_path / folder / f"20250618_rat_{epoch}_r1.rec"
+            link.symlink_to(raw / "original.rec")
+
+    file_info = get_file_info(tmp_path)
+    kept = drop_same_file_duplicates(file_info[file_info.animal == "rat"])
+
+    assert sorted(kept.epoch) == [1, 2]
