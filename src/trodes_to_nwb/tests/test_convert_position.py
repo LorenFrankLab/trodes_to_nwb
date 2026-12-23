@@ -2676,6 +2676,27 @@ def test_ptp_latency_from_nearest_run_on_ptp_time():
     np.testing.assert_allclose(timing.fallback_runs.latency, -0.102, atol=0.002)
 
 
+@pytest.mark.parametrize("n_slow", [9, 1000])
+def test_ptp_frame_rate_changes_at_camera_restart(n_slow):
+    """A camera restarts at another frame rate (49 instead of 11 Hz). Its
+    frames are not each a step of the camera clock, so a few that arrive late
+    are not off PTP time. Real case: 20260522_SC142_03_s2, camera 1."""
+    slow = T0 + 1 + np.arange(n_slow) * 0.0904
+    fast = slow[-1] + 1 + np.arange(6000) * 0.02038
+    truth = np.concatenate((slow, fast))
+    frame_count = np.concatenate((np.arange(n_slow), np.arange(6000))) + 1
+    lag, _ = _one_sided_lag(np.random.default_rng(142), len(truth), 0.1, 0.006)
+    lag[n_slow - 7 : n_slow - 4] += [0.4, 0.31, 0.22]
+    summary, timing, _, hw_s, _ = _synthetic_session(
+        lag, truth=truth, frame_count=frame_count
+    )
+    np.testing.assert_array_equal(
+        np.flatnonzero(np.diff(summary.segment)) + 1, [n_slow]
+    )
+    assert timing.action == "none"
+    np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
+
+
 def test_ptp_short_run_far_behind_is_not_late():
     """A camera 40 s behind for a short run before it restarts on PTP time:
     no frame is delivered that late, so its clock was wrong."""

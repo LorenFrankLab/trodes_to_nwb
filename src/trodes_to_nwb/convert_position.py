@@ -1656,7 +1656,7 @@ def _camera_clock_segments(
       start (:func:`_split_late_delivery`).
 
     The frame period is the median camera clock step over steps of one
-    frame. A segment with no comparable frame (all arrived while the stream
+    frame, in each run between camera restarts (:func:`_frame_periods`). A segment with no comparable frame (all arrived while the stream
     was stopped or stalled, or inside a .rec gap) cannot be checked on
     its own. It is joined to the segment before it, or else after it, if
     the camera clock advances by one frame period (within half a period)
@@ -1690,8 +1690,10 @@ def _camera_clock_segments(
     """
     hw_step = np.diff(hw_timestamps)
     count_step = np.diff(_unwrap_frame_count(frame_count))
-    is_one_frame = count_step == 1
-    frame_period = np.median(hw_step[is_one_frame]) if is_one_frame.any() else np.nan
+    # (by the count as read: when unwrapped, a camera restart after more than
+    # half of the counter's values looks like a wrap)
+    is_count_up = np.diff(np.asarray(frame_count).astype(np.int64)) > 0
+    frame_period = _frame_periods(hw_step, count_step == 1, ~is_count_up)
     is_1970 = hw_timestamps < YEAR_2000_S
     is_1970_crossing = is_1970[1:] != is_1970[:-1]
     is_split = (
@@ -1722,34 +1724,67 @@ def _camera_clock_segments(
         elif last < len(segment) - 1 and is_continuous[last]:
             is_split[last] = False
     segment = segment_of(is_split)
-    # (by the count as read: when unwrapped, a camera restart after more than
-    # half of the counter's values looks like a wrap)
-    is_count_up = np.diff(np.asarray(frame_count).astype(np.int64)) > 0
     is_clock_step = np.concatenate(([False], is_split & is_count_up))
     is_late = np.zeros(len(hw_timestamps), dtype=bool)
-    # (False without a frame period, or if the camera reports no clock)
-    if frame_period > 0:
+    comparable = np.flatnonzero(is_comparable)
+    for frames in np.split(
+        comparable, np.flatnonzero(np.diff(segment[comparable])) + 1
+    ):
+        if len(frames) < 2:
+            continue
+        period = frame_period[frames[0]]
+        # (False without a frame period, or if the camera reports no clock)
+        if not period > 0:
+            continue
         # odd, so the medians are centred on frames
-        window = int(np.ceil(ARRIVAL_STEP_WINDOW_S / frame_period)) // 2 * 2 + 1
-        comparable = np.flatnonzero(is_comparable)
-        arrival_minus_hw = rec_time[comparable] - hw_timestamps[comparable]
-        comparable_segment = segment[comparable]
-        for seg in np.unique(comparable_segment):
-            is_seg = comparable_segment == seg
-            steps = _arrival_steps(arrival_minus_hw[is_seg], window, ARRIVAL_STEP_MIN_S)
-            steps, late_until, late_from = _split_late_delivery(
-                steps,
-                arrival_minus_hw[is_seg],
-                hw_timestamps[comparable[is_seg]],
-                window,
-                offset_window,
-            )
-            seg_frames = comparable[is_seg]
-            is_late[seg_frames[:late_until]] = True
-            is_late[seg_frames[late_from:]] = True
-            is_split[seg_frames[steps] - 1] = True
-        segment = segment_of(is_split)
-    return segment, is_clock_step, is_late
+        window = int(np.ceil(ARRIVAL_STEP_WINDOW_S / period)) // 2 * 2 + 1
+        arrival_minus_hw = rec_time[frames] - hw_timestamps[frames]
+        steps, late_until, late_from = _split_late_delivery(
+            _arrival_steps(arrival_minus_hw, window, ARRIVAL_STEP_MIN_S),
+            arrival_minus_hw,
+            hw_timestamps[frames],
+            window,
+            offset_window,
+        )
+        is_late[frames[:late_until]] = True
+        is_late[frames[late_from:]] = True
+        is_split[frames[steps] - 1] = True
+    return segment_of(is_split), is_clock_step, is_late
+
+
+def _frame_periods(
+    hw_step: np.ndarray, is_one_frame: np.ndarray, is_restart: np.ndarray
+) -> np.ndarray:
+    """Frame period of the camera at each frame step.
+
+    The frame rate can change when the camera restarts (20260522_SC142_03_s2,
+    camera 1: from 11 to 49 Hz), so each run of frames between restarts has its
+    own period.
+
+    Parameters
+    ----------
+    hw_step : np.ndarray, shape (n_frames - 1,)
+        Camera clock step (seconds) to each frame from the one before it.
+    is_one_frame : np.ndarray of bool, shape (n_frames - 1,)
+        Steps by one in the frame count.
+    is_restart : np.ndarray of bool, shape (n_frames - 1,)
+        Steps to the first frame of a run.
+
+    Returns
+    -------
+    np.ndarray, shape (n_frames - 1,)
+        Median step (seconds) over the steps by one frame in the step's run,
+        or in the whole file if the run has fewer than 3; NaN if the file has
+        none.
+    """
+    if not is_one_frame.any():
+        return np.full(len(hw_step), np.nan)
+    frame_period = np.full(len(hw_step), np.median(hw_step[is_one_frame]))
+    for run in np.split(np.arange(len(hw_step)), np.flatnonzero(is_restart)):
+        run_step = hw_step[run][is_one_frame[run]]
+        if len(run_step) >= 3:
+            frame_period[run] = np.median(run_step)
+    return frame_period
 
 
 def _arrival_steps(
