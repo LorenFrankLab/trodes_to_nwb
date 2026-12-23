@@ -2288,7 +2288,7 @@ def _fallback_runs(
     *,
     reason: np.ndarray,
     method: str,
-    latency: float,
+    latency: np.ndarray,
 ) -> tuple[pd.DataFrame, float, int]:
     """Rows of the fallback table for one camera file.
 
@@ -2308,8 +2308,9 @@ def _fallback_runs(
         frames.
     method : str
         The frames' method, one of ``FALLBACK_METHODS``.
-    latency : float
-        Value of the rows' ``latency`` column (seconds; NaN for none).
+    latency : np.ndarray, shape (n_frames,)
+        Seconds added to each fallback frame's fitted arrival time, the same
+        within a segment (NaN for none).
 
     Returns
     -------
@@ -2358,7 +2359,7 @@ def _fallback_runs(
             "stop_time": run_stop_time,
             "reason": reason[run_first],
             "method": method,
-            "latency": latency,
+            "latency": latency[run_first],
         },
         columns=_FALLBACK_RUN_COLUMNS,
     )
@@ -2470,6 +2471,47 @@ def _fit_one_sided_line(
     return intercept, slope, keep, spread
 
 
+def _nearest_latency(
+    offset_s: np.ndarray, is_good: np.ndarray, segment: np.ndarray
+) -> np.ndarray:
+    """Camera latency for the frames of each segment, from the nearest good one.
+
+    The latency can change when the camera restarts (20230911_SC1000_07_s4,
+    camera 2: from 104 to 52 ms), so a segment gets that of the nearest segment
+    (itself, if possible; the earlier of two as near) with at least
+    ``MIN_PTP_GOOD_FRAMES`` frames on PTP time, or of the whole file if there
+    is none.
+
+    Parameters
+    ----------
+    offset_s : np.ndarray, shape (n_frames,)
+        De-jittered offset of each frame (:class:`PTPOffsetSummary`).
+    is_good : np.ndarray of bool, shape (n_frames,)
+        Comparable frames on PTP time.
+    segment : np.ndarray of int, shape (n_frames,)
+        Camera clock segment of each frame, numbered from 0.
+
+    Returns
+    -------
+    np.ndarray, shape (n_frames,)
+        Median offset (seconds) of the good frames of the segment used for each
+        frame; NaN if the file has none.
+    """
+    if not is_good.any():
+        return np.full(len(offset_s), np.nan)
+    segments = np.arange(segment[-1] + 1)
+    usable = np.flatnonzero(
+        np.bincount(segment[is_good], minlength=len(segments)) >= MIN_PTP_GOOD_FRAMES
+    )
+    if not len(usable):
+        return np.full(len(offset_s), np.median(offset_s[is_good]))
+    latency = np.array(
+        [np.median(offset_s[is_good & (segment == seg)]) for seg in usable]
+    )
+    nearest = np.argmin(np.abs(segments[:, np.newaxis] - usable), axis=1)
+    return latency[nearest][segment]
+
+
 def _get_ptp_frame_timestamps(
     camera_filepath: Path | str,
     summary: PTPOffsetSummary,
@@ -2489,9 +2531,9 @@ def _get_ptp_frame_timestamps(
     - Frames on PTP time keep their ``HWTimestamp``.
     - Frames off PTP time (camera time in 1970 or de-jittered offset outside
       the window) get their segment's line at their ``HWTimestamp``, plus the
-      camera latency ``L``, the median de-jittered offset of this camera
-      file's comparable frames on PTP time (method
-      ``"rec_time_plus_latency"``). The camera clock gives the frames'
+      camera latency ``L``, the median de-jittered offset of the comparable
+      frames on PTP time in the nearest segment that has enough of them
+      (:func:`_nearest_latency`; method ``"rec_time_plus_latency"``). The camera clock gives the frames'
       spacing; the arrival times only the line's offset and rate, so one late
       frame does not move its time.
     - Unchecked frames (NaN offset: no .rec arrival time, or a late one; see
@@ -2562,8 +2604,9 @@ def _get_ptp_frame_timestamps(
         is_kept_unchecked = is_unchecked & ~is_1970
         is_untimed = is_unchecked & is_1970
     # the segment's line at the frame's camera clock time, plus the latency
+    frame_latency = _nearest_latency(summary.offset_s, is_good, summary.segment)
     frame_timestamps = np.where(
-        is_fallback, hw_timestamps - summary.offset_s + latency, hw_timestamps
+        is_fallback, hw_timestamps - summary.offset_s + frame_latency, hw_timestamps
     )
     frame_timestamps[is_untimed] = np.nan
 
@@ -2596,7 +2639,7 @@ def _get_ptp_frame_timestamps(
         summary.segment,
         reason=np.where(is_1970, "clock_1970", "clock_offset"),
         method="rec_time_plus_latency",
-        latency=latency,
+        latency=frame_latency,
     )
     unchecked_runs, _, _ = _fallback_runs(
         frame_timestamps,
@@ -2605,7 +2648,7 @@ def _get_ptp_frame_timestamps(
         summary.segment,
         reason=np.where(summary.is_late, "late_arrival", unchecked_reason),
         method="ptp_unchecked",
-        latency=np.nan,
+        latency=np.full(n_frames, np.nan),
     )
     untimed_runs = _untimed_runs(
         frame_timestamps, is_untimed, reason=untimed_reason, epoch_span=epoch_span
@@ -2893,7 +2936,7 @@ def add_camera_timing_fallback_intervals(
         description=(
             "how the frames are timed: 'rec_time_plus_latency' = the line "
             "through their arrival times (see the table description) plus this "
-            "camera file's latency (column latency), "
+            "camera's latency (column latency), "
             f"{REC_TIME_PLUS_LATENCY_ACCURACY}; 'untimed' = not at all "
             "(too few frames on PTP time to estimate the latency, or in 1970 "
             "without a .rec arrival time); 'ptp_unchecked' = the camera clock, "

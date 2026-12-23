@@ -1079,7 +1079,8 @@ def test_ptp_fallback(ptp_session, tmp_path, bad_frames, shift_ns, reason):
     assert set(zip(intervals.reason, intervals.method, strict=True)) == {
         (reason, "rec_time_plus_latency")
     }
-    assert set(intervals.latency) == {latency}
+    # that of the nearest camera clock segment, not of the whole file
+    np.testing.assert_allclose(intervals.latency, latency, atol=0.001)
     assert intervals.start_time.iloc[0] == times[bad[0]]
     assert intervals.stop_time.iloc[-1] == min(
         times[bad[-1]] + frame_interval,
@@ -2656,6 +2657,23 @@ def test_ptp_late_frames_after_restart_do_not_tilt_the_line():
     np.testing.assert_allclose(summary.offset_s, -CAMERA_LAG_S, atol=0.010)
     assert timing.action == "none"
     np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
+
+
+def test_ptp_latency_from_nearest_run_on_ptp_time():
+    """The camera's latency changes when it restarts (from 104 to 52 ms). The
+    frames in 1970 before it locks to PTP time get the latency of the run they
+    are in, not the file's median, which would put them after the first frames
+    on PTP time. Real case: 20230911_SC1000_07_s4, camera 2."""
+    truth, lag, frame_count = _camera_restarts([3000, 6000], gap_s=4.0, burst_s=0)
+    lag[:3000] += 0.052
+    offset = np.zeros(len(truth))
+    offset[:1000] = 100.0 - T0
+    _, timing, _, _, _ = _synthetic_session(
+        lag, truth=truth, frame_count=frame_count, camera_offset_s=offset
+    )
+    assert timing.n_bad == 1000
+    np.testing.assert_allclose(timing.frame_timestamps, truth, rtol=0, atol=0.002)
+    np.testing.assert_allclose(timing.fallback_runs.latency, -0.102, atol=0.002)
 
 
 def test_ptp_short_run_far_behind_is_not_late():
