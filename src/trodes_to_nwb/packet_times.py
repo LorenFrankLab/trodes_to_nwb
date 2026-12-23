@@ -397,8 +397,10 @@ def join_clock_blocks(
     return counter, sums, sums + filled_sums
 
 
-# rows computed at a time: their arrays fit in the processor's cache
-COMPUTED_ROWS = 2**15
+# Rows computed at a time. With fewer, the threads that compress the values wait
+# more often for Python's lock; with many more, the arrays are large enough for
+# NumPy to ask for huge pages, which can stall a machine with little free memory.
+COMPUTED_ROWS = 2**17
 
 
 class LazyConcatenation:
