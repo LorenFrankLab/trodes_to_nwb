@@ -136,11 +136,11 @@ def _describe_counter_wraps(rec_dci: RecFileDataChunkIterator) -> str:
     """
     logger = logging.getLogger("convert")
     sampling_rate = rec_dci.neo_io[0]._sampling_rate
-    # a file read in parts has several readers in a row
-    filenames = dict.fromkeys(neo_io.filename for neo_io in rec_dci.neo_io)
     first_packet = 0
     sentences = []
-    for filename, clock in zip(filenames, rec_dci.packet_clocks, strict=True):
+    for filename, clock in zip(
+        rec_dci.rec_file_path, rec_dci.packet_clocks, strict=True
+    ):
         packets = clock.counter.wraps()
         if len(packets) > 0:
             times = ", ".join(

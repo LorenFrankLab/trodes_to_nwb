@@ -336,11 +336,12 @@ class ClockBlock:
         self.counter = CounterRuns(starts, offsets, n_packets)
         counter = self.counter[:]
         self.first, self.last = int(counter[0]), int(counter[-1])
-        self.sums = self.filled_sums = None
+        self.sums = self.added_sums = self.last_clock = None
         if sys_clock is not None:
             self.sums = FitSums.of(counter, sys_clock)
             after = self.counter.dropped_after
-            self.filled_sums = FitSums.of(counter[after] + 1, sys_clock[after])
+            # of the points that filling in the dropped packets adds
+            self.added_sums = FitSums.of(counter[after] + 1, sys_clock[after])
             self.last_clock = int(sys_clock[-1])
 
 
@@ -362,8 +363,8 @@ def join_clock_blocks(
     if not blocks:
         no_runs = np.empty(0, dtype=np.int64)
         return CounterRuns(no_runs, no_runs, 0), None, None
-    *first_rows, n_rows = np.cumsum([0] + [len(block.counter) for block in blocks])
-    first_rows = np.array(first_rows)
+    edges = np.cumsum([0, *(len(block.counter) for block in blocks)])
+    first_rows, n_rows = edges[:-1], edges[-1]
     has_clock = blocks[0].sums is not None
     n_runs = [len(block.counter.starts) for block in blocks]
     starts = np.concatenate([block.counter.starts for block in blocks])
@@ -383,7 +384,7 @@ def join_clock_blocks(
     sys_clock = blocks[i].reference.sys_clock
     if row < run_starts[longest]:
         row = first_rows[i] + len(blocks[i].counter) - 1
-        sys_clock = blocks[i].last_clock if has_clock else None
+        sys_clock = blocks[i].last_clock
     reference = ClockPoint(
         int(row), int(offsets[~goes_on][longest]) % UINT32_WRAP, sys_clock
     )
@@ -404,15 +405,16 @@ def join_clock_blocks(
     counter = CounterRuns(starts[is_start], offsets[is_start], int(n_rows))
     if not has_clock:
         return counter, None, None
-    sums = filled_sums = FitSums()
+    sums = added_sums = FitSums()
     last = last_clock = None  # counter and system clock of the packet before
     for block, shift in zip(blocks, shifts.tolist(), strict=True):
         sums += block.sums.shifted(shift, 0)
-        filled_sums += block.filled_sums.shifted(shift, 0)
+        added_sums += block.added_sums.shifted(shift, 0)
         if last is not None and block.first + shift - last == STEP_OVER_DROP:
-            filled_sums += FitSums.of(np.array([last + 1]), np.array([last_clock]))
+            x, y = last + 1, last_clock
+            added_sums += FitSums(1, x, y, x * x, x * y)
         last, last_clock = block.last + shift, block.last_clock
-    return counter, sums, sums + filled_sums
+    return counter, sums, sums + added_sums
 
 
 class LazyConcatenation:
