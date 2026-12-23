@@ -19,6 +19,7 @@ from trodes_to_nwb.convert_position import (
     CameraTiming,
     RecClock,
     _get_camera_timing,
+    _get_position_filepaths,
     _untimed_runs,
     add_camera_timing_fallback_intervals,
     add_associated_video_files,
@@ -2596,6 +2597,18 @@ def test_ptp_late_arrival_until_camera_stops_or_from_its_start(side, late_s):
     _, timing, _, hw_s, _ = _synthetic_session(lag, n_frames)
     first, last = np.arange(n_frames)[late][[0, -1]].tolist()
     _check_late_frames_keep_camera_clock(timing, hw_s, [(first, last)])
+
+
+def test_position_tracking_without_camera_file():
+    """An epoch with position tracking but no .cameraHWSync file has no position."""
+    files = pd.DataFrame(
+        {
+            "epoch": [1],
+            "file_extension": [".videoPositionTracking"],
+            "full_path": ["20230622_sample_01_a1.1.videoPositionTracking"],
+        }
+    )
+    assert _get_position_filepaths(files, 1) is None
 
 
 def _camera_restarts(n_frames_per_run, gap_s, burst_s=0.45):

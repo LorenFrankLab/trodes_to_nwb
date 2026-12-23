@@ -3189,12 +3189,11 @@ def _get_position_filepaths(
                 session_df.file_extension == ".cameraHWSync",
             )
         ]
-        position_timestamps_filepath = video_hw_df[
-            [
-                full_path.split(".")[-3] == video_index
-                for full_path in video_hw_df.full_path
-            ]
-        ].full_path.to_list()[0]
+        position_timestamps_filepath = [
+            full_path
+            for full_path in video_hw_df.full_path
+            if full_path.split(".")[-3] == video_index
+        ][0]
     except IndexError:
         return None
     return position_tracking_filepath, position_timestamps_filepath
