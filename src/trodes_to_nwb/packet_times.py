@@ -21,6 +21,9 @@ MAX_CLOCK_DIFFERENCE = UINT32_WRAP // 16
 # Over more counts than this, 26 days at 30 kHz, the system clock is taken to be
 # wrong. The rate of the counter is not known well enough to compare the two there.
 MAX_CLOCK_COUNTS = 16 * UINT32_WRAP
+# The counter only goes up, apart from corrupt values and steps back shorter than
+# this many counts, 9 min at 30 kHz.
+MAX_STEP_BACK = 2**24
 # Packets in a row from which the rate of the counter can be measured to a tenth:
 # about a second, as the system clock of a packet can be off by some milliseconds.
 MIN_RATE_PACKETS = 2**15
@@ -218,11 +221,14 @@ class FitSums:
         return slope, intercept
 
 
+def _from(offsets: np.ndarray, lowest: int | np.ndarray) -> np.ndarray:
+    """Adds to each offset the multiple of 2**32 that puts it in the 2**32 from `lowest`."""
+    return (offsets - lowest) % UINT32_WRAP + lowest
+
+
 def _nearest(offsets: np.ndarray, expected: int | np.ndarray) -> np.ndarray:
     """Adds to each offset the multiple of 2**32 that brings it nearest to another."""
-    return (offsets - expected + UINT32_WRAP // 2) % UINT32_WRAP + (
-        expected - UINT32_WRAP // 2
-    )
+    return _from(offsets, expected - UINT32_WRAP // 2)
 
 
 @dataclass(frozen=True)
@@ -248,16 +254,24 @@ class ClockPoint:
 
         A run of a uint32 counter belongs to one of many: the counter may have
         wrapped any number of times between it and the reference. Dropped packets
-        and pauses change the offset. As long as they add up to less than 2**31
-        counts, 19.9 h at 30 kHz, the offset nearest to that of the reference is the
-        right one. The system clock gives the right one for longer pauses too, but
-        it can be wrong itself, so it is used only where the counter agrees with it.
+        and pauses make the offset larger, the later the packet.
+
+        Without a system clock, the counter is taken to have gone up by less than
+        2**32 more than the packets, which is right if the pauses add up to less
+        than 39.6 h at 30 kHz.
+
+        The system clock gives the right offset for longer pauses too, but it can be
+        wrong itself, so it is used only where the counter agrees with it. Elsewhere
+        the offset nearest to that of the reference is taken, which is right up to
+        19.9 h and keeps corrupt values from bending the fit more than they must.
 
         This does not depend on the runs between the two, which may be corrupt values.
         """
-        nearest = _nearest(self.offset, reference.offset)
         if self.sys_clock is None:
-            return nearest
+            is_after = self.row >= reference.row
+            lowest = np.where(is_after, -MAX_STEP_BACK, MAX_STEP_BACK - UINT32_WRAP + 1)
+            return _from(self.offset, reference.offset + lowest)
+        nearest = _nearest(self.offset, reference.offset)
         # as float64, as the difference of corrupt values may not fit in an int64
         elapsed = self.sys_clock.astype(np.float64) - float(reference.sys_clock)
         counts = elapsed / ns_per_count
@@ -369,18 +383,18 @@ def join_clock_blocks(
     reference = ClockPoint(
         int(row), int(offsets[~goes_on][longest]) % UINT32_WRAP, sys_clock
     )
-    points = ClockPoint(
-        first_rows + np.array([block.reference.row for block in blocks]),
-        np.array([block.reference.offset for block in blocks]) - first_rows,
-        (
-            np.array([block.reference.sys_clock for block in blocks])
-            if has_clock
-            else None
-        ),
-    )
     ns_per_count = np.median([block.ns_per_count for block in blocks])
-    shifts = points.unwrap(reference, ns_per_count) - points.offset
-    offsets += np.repeat(shifts, n_runs)
+    if has_clock:
+        # move each block as a whole, as its sums are of the counter within it
+        points = ClockPoint(
+            first_rows + np.array([block.reference.row for block in blocks]),
+            np.array([block.reference.offset for block in blocks]) - first_rows,
+            np.array([block.reference.sys_clock for block in blocks]),
+        )
+        shifts = points.unwrap(reference, ns_per_count) - points.offset
+        offsets += np.repeat(shifts, n_runs)
+    else:
+        offsets = ClockPoint(starts, offsets, None).unwrap(reference, ns_per_count)
 
     is_start = np.diff(offsets, prepend=offsets[0] - 1) != 0
     counter = CounterRuns(starts[is_start], offsets[is_start], int(n_rows))
