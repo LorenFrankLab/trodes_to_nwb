@@ -7,7 +7,7 @@ import datetime
 import logging
 import re
 import subprocess
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 from typing import Any
 
@@ -737,8 +737,9 @@ def _get_position_timestamps_no_ptp(
             "The times of the .rec packets go backwards, so the packets of the epoch "
             f"{epoch_interval[0]} to {epoch_interval[1]} s cannot be found."
         )
-    # bisect reads a few times, not all of them
-    epoch_start_ind = bisect_right(rec_dci_timestamps, epoch_interval[0])
+    # The packets with start <= time <= stop, as epochs start and stop on a packet.
+    # bisect reads a few times, not all of them.
+    epoch_start_ind = bisect_left(rec_dci_timestamps, epoch_interval[0])
     epoch_end_ind = bisect_right(rec_dci_timestamps, epoch_interval[1])
     epoch_sample_count = sample_count[epoch_start_ind:epoch_end_ind]
     is_valid_camera_time = np.isin(video_timestamps.index, epoch_sample_count)

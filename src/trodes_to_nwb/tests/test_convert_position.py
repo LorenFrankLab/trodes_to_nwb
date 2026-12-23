@@ -1,3 +1,4 @@
+import logging
 import os
 from datetime import datetime, timezone
 
@@ -9,6 +10,7 @@ from pynwb.behavior import BehavioralEvents, Position
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import (
+    _get_position_timestamps_no_ptp,
     add_position,
     convert_datafile_to_pandas,
     correct_timestamps_for_camera_to_mcu_lag,
@@ -507,3 +509,43 @@ def test_add_position_non_ptp_epoch_missing_from_epochs_table_raises(non_ptp_pre
     """Position files for an epoch that add_epochs skipped (no .rec file)."""
     with pytest.raises(ValueError, match=r"Epoch 1 .*20211027_ginny_01_s1"):
         add_position_non_ptp_renumbered(non_ptp_prep, {1: 1, 2: 2}, table_epochs=[2])
+
+
+@pytest.mark.parametrize("boundary", ["start", "stop"])
+def test_get_position_timestamps_no_ptp_keeps_frame_on_epoch_boundary(boundary):
+    """Epochs start and stop on their first and last packets."""
+    sampling_rate = 30_000
+    samples_per_frame = 1_000  # 30 frames/s
+    n_per_epoch = 30 * samples_per_frame + 1
+    # two epochs of samples separated by a 20 s gap
+    sample_count = np.arange(2 * n_per_epoch) + 5_000
+    rec_dci_timestamps = 1.7e9 + np.arange(2 * n_per_epoch) / sampling_rate
+    rec_dci_timestamps[n_per_epoch:] += 20.0
+    # the second epoch, from its first to its last sample
+    epoch_rows = np.arange(n_per_epoch, 2 * n_per_epoch)
+    epoch_interval = [rec_dci_timestamps[epoch_rows[0]], rec_dci_timestamps[-1]]
+    # one frame every samples_per_frame samples, the first (or last) on the
+    # epoch's first (or last) sample
+    if boundary == "start":
+        frame_rows = epoch_rows[::samples_per_frame][:-1]
+    else:
+        frame_rows = epoch_rows[::-samples_per_frame][::-1][1:]
+    video_timestamps = pd.DataFrame(
+        {
+            "HWframeCount": np.arange(frame_rows.size),
+            "non_repeat_timestamp_labels": 0,
+        },
+        index=pd.Index(sample_count[frame_rows], name="trodes_timestamp"),
+    )
+
+    position_df = _get_position_timestamps_no_ptp(
+        rec_dci_timestamps=rec_dci_timestamps,
+        video_timestamps=video_timestamps,
+        logger=logging.getLogger("test"),
+        dio_camera_timestamps=rec_dci_timestamps[frame_rows],
+        sample_count=sample_count,
+        epoch_interval=epoch_interval,
+        non_repeat_timestamp_labels_id=np.array([0]),
+    )
+
+    np.testing.assert_array_equal(position_df.HWframeCount, np.arange(frame_rows.size))

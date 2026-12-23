@@ -17,8 +17,6 @@ from trodes_to_nwb.convert_ephys import (
 from trodes_to_nwb.packet_times import LazyConcatenation
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
-MILLISECONDS_PER_SECOND = 1e3
-NANOSECONDS_PER_SECOND = 1e9
 # with more missing at a wrap, say that the counter may have been restarted instead
 MAX_HOURS_MISSING_AT_WRAP = 1 / 60
 
@@ -52,23 +50,15 @@ def add_epochs(
         logger.info(list(rec_file_list.full_path))
         for io in neo_io:
             if io.filename in list(rec_file_list.full_path):
-                file_start_time = (
-                    float(io.system_time_at_creation) / MILLISECONDS_PER_SECOND
-                )
+                # the first and last packet, timed as the data, so that the epoch
+                # contains every packet of the file
+                file_start_time, file_end_time = io.packet_times(
+                    np.array([0, len(io.counter) - 1])
+                ).tolist()
                 if start_time is None or file_start_time < start_time:
                     start_time = file_start_time
-                n_time = io._raw_memmap.shape[0]
-                if io.sysClock_byte:
-                    file_end_time = (
-                        np.max(io.get_sys_clock(n_time - 1, n_time))
-                        / NANOSECONDS_PER_SECOND
-                    )
-                else:
-                    file_end_time = np.max(
-                        io.get_systime_from_trodes_timestamps(n_time - 1, n_time)
-                    )
                 if end_time is None or file_end_time > end_time:
-                    end_time = float(file_end_time)
+                    end_time = file_end_time
 
         tag = f"{epoch:02d}_{rec_file_list.tag.iloc[0]}"
         nwbfile.add_epoch(start_time, end_time, tag)
