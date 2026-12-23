@@ -151,6 +151,28 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
         else:
             direction = "input" if input_flag == "1" else "output"
             description = f"{full_channel_id}, input={input_flag} (digital {direction})"
+        # One correction for each file whose header put this channel on another
+        # channel's bit (#282); the headers of a session's files can differ.
+        corrections = [
+            io.dio_bit_corrections[full_channel_id]
+            for io in neo_io
+            if full_channel_id in io.dio_bit_corrections
+        ]
+        if corrections:
+            correction = corrections[0]
+            header = "the .rec header"
+            if len(corrections) < len(neo_io):
+                header += f" of {len(corrections)} of the {len(neo_io)} files"
+            note = (
+                f"{header} maps it to {correction.shared_with}'s bit "
+                f"(startByte {correction.header[0]}, bit {correction.header[1]}), "
+                "so it was read from its hardware bit (startByte "
+                f"{correction.hardware[0]}, bit {correction.hardware[1]}) (#282)"
+            )
+            logging.getLogger("convert").warning(
+                f"DIO channel {full_channel_id}: {note}."
+            )
+            description += f"; {note}"
         ts = TimeSeries(
             name=channel_name_map[channel_name]["name"],
             comments=channel_name_map[channel_name]["comments"],
