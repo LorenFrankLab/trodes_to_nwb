@@ -10,13 +10,13 @@ from pynwb import NWBHDF5IO
 import pytest
 
 from trodes_to_nwb.convert import check_file_timing, create_nwbs
-from trodes_to_nwb import spike_gadgets_raw_io
-from trodes_to_nwb.spike_gadgets_raw_io import (
+from trodes_to_nwb import data_end
+from trodes_to_nwb.data_end import (
     FROZEN_BLOCK_PACKETS,
     MIN_VALID_RUN_PACKETS,
-    SpikeGadgetsRawIO,
     find_valid_packet_count,
 )
+from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 from trodes_to_nwb.tests.utils import data_path
 
 SAMPLING_RATE = 30000.0
@@ -744,7 +744,7 @@ def test_other_repeated_samples_are_kept(tmp_path, kwargs, change):
 @pytest.mark.parametrize("block_packets", [1, FROZEN_BLOCK_PACKETS])
 def test_event_in_frozen_end_is_kept(tmp_path, monkeypatch, channel, block_packets):
     """The cut starts after the last packet that differs, even a single one."""
-    monkeypatch.setattr(spike_gadgets_raw_io, "FROZEN_BLOCK_PACKETS", block_packets)
+    monkeypatch.setattr(data_end, "FROZEN_BLOCK_PACKETS", block_packets)
     _, packets = _frozen_session(n_frozen=6_000)
     packets["ephys"][N_CLEAN + 2_345, channel] += 1
     io = _read(_write_with_channels(tmp_path / "event.rec", packets))
