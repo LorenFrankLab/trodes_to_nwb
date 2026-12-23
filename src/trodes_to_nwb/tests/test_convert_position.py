@@ -3331,6 +3331,93 @@ def test_match_frames_no_agreeing_arrival_raises():
         _match_restart_camera(hw, frame_count, arrival, pulses)
 
 
+def _two_run_camera(n_frames=3000, gap_s=0.6):
+    """A :func:`_restart_camera` that restarts acquisition once more after
+    `n_frames` frames. Returns its hw_timestamps, frame_count, arrival_time
+    and pulses, and the first frame of the last run."""
+    hw, frame_count, arrival, pulses = _restart_camera(n_after=2 * n_frames)
+    start = 7 + n_frames
+    for times in (hw, arrival, pulses):
+        times[start:] += gap_s
+    frame_count[start:] = np.arange(1, n_frames + 1)
+    return hw, frame_count, arrival, pulses, start
+
+
+@pytest.mark.parametrize("change", ["lost", "extra"])
+def test_match_frames_pulse_lost_or_extra_at_restart(change):
+    """The first pulse after a mid-file restart is missing (e.g. in a .rec
+    stall), or there is an extra one a frame period before it. Counting from
+    the gap would then put every frame of the run a whole frame off, with no
+    residual; the camera clock line of the frames before the restart, and the
+    frames' arrival, show it, so the run is matched on that line."""
+    hw, frame_count, arrival, exposure, start = _two_run_camera()
+    if change == "lost":
+        pulses = np.delete(exposure, start)
+    else:
+        pulses = np.insert(exposure, start, exposure[start] - DIO_FRAME_PERIOD)
+    match = _match_restart_camera(hw, frame_count, arrival, pulses)
+    np.testing.assert_allclose(match.frame_timestamps, exposure, rtol=0, atol=1e-6)
+    expected = np.flatnonzero(match.pulse_ind < 0)
+    is_lost = [start] if change == "lost" else []
+    np.testing.assert_array_equal(expected, [*range(7), *is_lost])
+
+
+def test_match_frames_time_base_step_before_restart():
+    """Like SC57 20240501 02_r1: the .rec time base steps by two frame periods
+    in a 63 s .rec gap that ends 10 frames before the camera restarts. The
+    camera clock line of those 10 frames puts them on pulses two frames off.
+    They are not taken as a reference for the run after the restart, whose
+    counted pulses arrive as long before their frames as those before the
+    gap: it stays counted."""
+    hw, frame_count, arrival, exposure, start = _two_run_camera()
+    arrival[start - 10 :] += 2 * DIO_FRAME_PERIOD
+    exposure[start - 10 :] += 2 * DIO_FRAME_PERIOD
+    is_recorded = np.ones(len(hw), dtype=bool)
+    is_recorded[start - 1910 : start - 12] = False
+    arrival[~is_recorded] = np.nan
+    match = _match_restart_camera(hw, frame_count, arrival, exposure[is_recorded])
+    np.testing.assert_array_equal(match.frame_timestamps[start:], exposure[start:])
+
+
+@pytest.mark.parametrize("is_second_lost", [False, True])
+def test_match_frames_maybe_late_run_before_restart(is_second_lost):
+    """The first pulse after the timing pause is lost in a .rec gap, so run 1
+    is a frame late, with a warning. A run after a later restart whose first
+    pulse was recorded is still counted from its own gap, not put on the late
+    run's line; one whose first pulse is lost too is in the warning as well."""
+    hw, frame_count, arrival, exposure, start = _two_run_camera()
+    lost = [7, start] if is_second_lost else [7]
+    pulses = np.delete(exposure, lost)
+    match = _match_frames_to_dio_pulses(
+        hw,
+        frame_count,
+        arrival,
+        pulses,
+        camera_filepath="a.cameraHWSync",
+        recording_start=-1.0,
+        is_recorded=lambda time: np.min(np.abs(exposure[lost] - time)) > 0.001,
+    )
+    late = match.frame_timestamps - exposure
+    np.testing.assert_allclose(late[7:start], DIO_FRAME_PERIOD, atol=1e-6)
+    assert "frames 7 to 3006, 1 pulse(s) or 33 ms" in match.lost_pulse_warning
+    is_in_warning = f"frames {start} to {len(hw) - 1}" in match.lost_pulse_warning
+    assert is_in_warning == is_second_lost
+    if not is_second_lost:
+        np.testing.assert_allclose(late[start:], 0, atol=1e-6)
+
+
+def test_match_frames_whole_frame_time_base_step_at_restart():
+    """The .rec time base steps by one frame period while the camera
+    restarts: the pulses and the arrival times after it both shift, so the
+    frames' arrival after their counted pulses does not. Counting from the
+    gap is right, although the camera clock line is a frame period off."""
+    hw, frame_count, arrival, pulses, start = _two_run_camera()
+    arrival[start:] += DIO_FRAME_PERIOD
+    pulses[start:] += DIO_FRAME_PERIOD
+    match = _match_restart_camera(hw, frame_count, arrival, pulses)
+    np.testing.assert_array_equal(match.pulse_ind[7:], np.arange(7, len(hw)))
+
+
 @pytest.mark.parametrize(
     "n_before, n_after, gap_s", [(3000, 25, 25.0), (12000, 3000, 6.0)]
 )
@@ -3395,6 +3482,23 @@ def test_match_frames_extra_edge_in_first_minute(time_s):
     pulses = np.sort(np.append(exposure, exposure[7] + time_s + 0.010))
     match = _match_restart_camera(hw, frame_count, arrival, pulses)
     np.testing.assert_array_equal(match.frame_timestamps[7:], exposure[7:])
+
+
+def test_non_ptp_camera_dio_rec_stall_at_timing_pause_warns(tmp_path, caplog):
+    """The .rec file has no packets from the timing pause until 5 ms after the
+    camera's first pulse, so that pulse is lost, and which pulse is the first
+    frame's cannot be told: the times may be a frame late. Warn, and say so in
+    the position and video descriptions."""
+    session = _camera_dio_session(tmp_path, minutes=2.0, rec_pauses=[(-0.3, 0.005)])
+    nwbfile, _, session_df, *_ = session
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        camera_timing, *_ = _time_camera_dio_session(tmp_path, session)
+    warning = camera_timing[session_df.full_path.iloc[1]].offset_warning
+    assert "had no packets just before the first camera DIO pulse" in warning
+    assert "may be late by a whole number of frames" in warning
+    assert any(warning in message for message in caplog.messages)
+    position = nwbfile.processing["behavior"]["position"]
+    assert warning in position["led_0_series_1"].description
 
 
 @pytest.mark.parametrize(
