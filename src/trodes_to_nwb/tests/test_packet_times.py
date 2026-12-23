@@ -214,6 +214,20 @@ def test_long_pauses_are_measured_with_the_system_clock(pauses, first, block_pac
 
 
 @pytest.mark.parametrize("block_packets", [1, 700, N_PACKETS])
+@pytest.mark.parametrize("first", [1000, 2**32 - 1500], ids=["", "wrap"])
+@pytest.mark.parametrize(
+    "pauses",
+    [{2000: 21}, {2000: 38}, {300: 25}, {1000: 11, 2000: 11}],
+    ids=["21 h", "38 h", "before most packets", "short ones that add up"],
+)
+def test_pauses_without_a_system_clock(pauses, first, block_packets):
+    """The counter only goes up, so up to 39 h without a value are measured right."""
+    expected, _ = make_pauses(pauses, first)
+    counter, _, _ = join(expected, block_packets=block_packets)
+    assert_same_but_for_wraps(counter, expected)
+
+
+@pytest.mark.parametrize("block_packets", [1, 700, N_PACKETS])
 @pytest.mark.parametrize("hours", [27.4, -27.4, 1e6], ids=str)
 def test_a_jump_of_the_system_clock_alone_moves_no_packet(hours, block_packets):
     """As in 20230915_SC1000_12_h1.rec, where it jumps by 27.4 h."""
