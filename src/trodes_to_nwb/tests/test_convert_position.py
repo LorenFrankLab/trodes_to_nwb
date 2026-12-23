@@ -3331,6 +3331,26 @@ def test_match_frames_no_agreeing_arrival_raises():
         _match_restart_camera(hw, frame_count, arrival, pulses)
 
 
+def test_match_frames_camera_clock_stands_still_raises():
+    """A camera clock that never advances (HWTimestamp all the same) gives no
+    frame period to match by: raise naming the file and why."""
+    hw, frame_count, arrival, pulses = _restart_camera()
+    with pytest.raises(
+        ValueError, match=r"a\.cameraHWSync: the camera clock does not advance"
+    ):
+        _match_restart_camera(np.zeros_like(hw), frame_count, arrival, pulses)
+
+
+@pytest.mark.parametrize("time_s", [5.0, 30.0])
+def test_match_frames_extra_edge_in_first_minute(time_s):
+    """One extra edge on the camera's channel in the first minute of a run
+    does not shift the count of the frames after it, or stop the conversion."""
+    hw, frame_count, arrival, exposure = _restart_camera()
+    pulses = np.sort(np.append(exposure, exposure[7] + time_s + 0.010))
+    match = _match_restart_camera(hw, frame_count, arrival, pulses)
+    np.testing.assert_array_equal(match.frame_timestamps[7:], exposure[7:])
+
+
 @pytest.mark.parametrize(
     "n_periods, match",
     [

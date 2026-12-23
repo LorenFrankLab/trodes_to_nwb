@@ -3951,7 +3951,8 @@ def _frame_count_runs(
     Raises
     ------
     ValueError
-        If no two consecutive frames are one count apart.
+        If no two consecutive frames are one count apart, or the camera clock
+        does not advance between them.
     """
     count = np.asarray(frame_count).astype(np.int64)
     count_step = np.diff(count)
@@ -3964,6 +3965,12 @@ def _frame_count_runs(
             f"matched to the camera DIO pulses. {UNEXPECTED_DIO_TIMING}"
         )
     median_period = float(np.median(hw_step[is_one_frame]))
+    if median_period <= 0:
+        raise ValueError(
+            f"{name}: the camera clock does not advance from frame to frame, so "
+            "its frames cannot be matched to the camera DIO pulses. "
+            f"{UNEXPECTED_DIO_TIMING}"
+        )
     wrapped_step = count_step + FRAME_COUNT_PERIOD
     is_wrap = (count_step <= 0) & (
         np.abs(hw_step - wrapped_step * median_period) <= median_period / 2
@@ -3995,7 +4002,7 @@ def _match_clock_segment(
     hw: np.ndarray,
     count: np.ndarray,
     pulses: np.ndarray,
-    is_gap_after: np.ndarray,
+    is_irregular_after: np.ndarray,
     *,
     pulse_range: slice,
     frame_period: float,
@@ -4006,8 +4013,8 @@ def _match_clock_segment(
 
     The segment is anchored in one of two ways. With ``base``, its first
     frames are paired with pulses by count: frame count ``c`` goes with
-    pulse ``base_pulse + c - base_count``, up to the first missing pulse
-    after ``base_pulse`` and for ``DIO_FIT_S`` of camera clock. With
+    pulse ``base_pulse + c - base_count``, up to the first missing or extra
+    pulse after ``base_pulse`` and for ``DIO_FIT_S`` of camera clock. With
     ``carried``, the line through the pulse times of matched frames before
     the segment against their camera clock is carried onto it, for at most
     ``MAX_LINE_CARRY_S`` of camera clock after the last of them: from the
@@ -4027,8 +4034,9 @@ def _match_clock_segment(
         Their unwrapped frame counts.
     pulses : np.ndarray, shape (n_pulses,)
         Rising edge times (seconds) of the camera DIO channel.
-    is_gap_after : np.ndarray of bool, shape (n_pulses,)
-        True for a pulse followed by a missing pulse (or the last pulse).
+    is_irregular_after : np.ndarray of bool, shape (n_pulses,)
+        True for a pulse not followed by the next one a frame period later: a
+        pulse is missing, or there is an extra one (or it is the last pulse).
     pulse_range : slice
         The pulses the segment's frames can be matched to (their run's).
     frame_period : float
@@ -4058,7 +4066,7 @@ def _match_clock_segment(
     if base is not None:
         base_pulse, base_count = base
         anchored_pulse = base_pulse + count - base_count
-        last_anchored = base_pulse + int(np.argmax(is_gap_after[base_pulse:]))
+        last_anchored = base_pulse + int(np.argmax(is_irregular_after[base_pulse:]))
         first = int(
             np.argmin(
                 np.append(
@@ -4361,6 +4369,10 @@ def _match_frames_to_dio_pulses(
     pulse_step = np.diff(clock_pulses)
     # a pulse is missing after this one (a .rec gap or camera restart)
     is_gap_after = np.append(pulse_step > 1.5 * frame_period, True)
+    # a pulse is missing, or there is an extra edge, after this one
+    is_irregular_after = np.append(
+        np.abs(pulse_step - frame_period) > frame_period / 4, True
+    )
     train_start = np.flatnonzero(pulse_step > DIO_RESTART_GAP_S) + 1
     if not first_run and pulses[0] - recording_start >= DIO_RESTART_GAP_S:
         train_start = np.insert(train_start, 0, 0)
@@ -4412,9 +4424,9 @@ def _match_frames_to_dio_pulses(
         train = int(before[-1])
         # frame `first` goes with the pulse count[first] - 1 after the gap
         pulse = train + int(count[first]) - 1
-        if pulse >= len(pulses) or is_gap_after[train:pulse].any():
+        if pulse >= len(pulses) or is_irregular_after[train:pulse].any():
             cannot_count[r] = (
-                "a pulse is missing (or the pulses end) between the gap in the "
+                "a pulse is missing or extra (or the pulses end) between the gap in the "
                 f"pulse train at {pulses[train]:.3f} s and frame {first} (frame "
                 f"count {count[first]}), so its pulse cannot be counted from the "
                 "gap"
@@ -4495,7 +4507,7 @@ def _match_frames_to_dio_pulses(
                 hw[first:last],
                 count[first:last],
                 clock_pulses,
-                is_gap_after,
+                is_irregular_after,
                 pulse_range=pulse_range,
                 frame_period=frame_period,
                 **kwargs,
