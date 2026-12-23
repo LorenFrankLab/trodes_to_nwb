@@ -2255,7 +2255,7 @@ class CameraTiming(NamedTuple):
     @property
     def has_untimed_frames(self) -> bool:
         """Whether any frame has no time (the video series is not written)."""
-        return bool(np.isnan(self.frame_timestamps).any())
+        return self.is_untimed or bool(np.isnan(self.frame_timestamps).any())
 
 
 _FALLBACK_RUN_COLUMNS = [
@@ -3158,17 +3158,6 @@ def _get_camera_timing(
         a warning, with the pause found on the camera clock.
     """
     hw_timestamps = _hw_timestamps_s(camera_data)
-    if not len(hw_timestamps):
-        return CameraTiming(
-            frame_timestamps=hw_timestamps,
-            fallback_runs=pd.DataFrame(columns=_FALLBACK_RUN_COLUMNS),
-            action="none",
-            n_bad=0,
-            fallback_seconds=0.0,
-            n_stretches=0,
-            first_frame_after_pause=None,
-            offset_warning="",
-        )
     epoch_span = (
         (np.nan, np.nan)
         if epoch_slice is None
@@ -3180,11 +3169,18 @@ def _get_camera_timing(
         frame_timestamps = np.full(len(hw_timestamps), np.nan)
         camera_timing = CameraTiming(
             frame_timestamps=frame_timestamps,
-            fallback_runs=_untimed_runs(
-                frame_timestamps,
-                np.ones(len(hw_timestamps), dtype=bool),
-                reason="no_camera_dio",
-                epoch_span=epoch_span,
+            # one row, also for a file without frames
+            fallback_runs=pd.DataFrame(
+                {
+                    "start_frame": 0,
+                    "stop_frame": len(hw_timestamps) - 1,
+                    "start_time": epoch_span[0],
+                    "stop_time": epoch_span[1],
+                    "reason": "no_camera_dio",
+                    "method": "untimed",
+                    "latency": np.nan,
+                },
+                index=[0],
             ),
             action="untimed",
             n_bad=0,
@@ -3197,6 +3193,17 @@ def _get_camera_timing(
             camera_timing_message(camera_filepath, camera_timing)
         )
         return camera_timing
+    if not len(hw_timestamps):
+        return CameraTiming(
+            frame_timestamps=hw_timestamps,
+            fallback_runs=pd.DataFrame(columns=_FALLBACK_RUN_COLUMNS),
+            action="none",
+            n_bad=0,
+            fallback_seconds=0.0,
+            n_stretches=0,
+            first_frame_after_pause=None,
+            offset_warning="",
+        )
     pos_timestamps = np.asarray(camera_data["PosTimestamp"]).reshape(-1)
     frame_count = _frame_count(camera_data)
     summary, unchecked_reason = None, "outside_rec"
