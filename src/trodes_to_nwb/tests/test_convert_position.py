@@ -3436,6 +3436,21 @@ def test_match_frames_own_pulses_after_long_pause_or_run(n_before, n_after, gap_
     )
 
 
+def test_match_frames_own_pulses_small_time_base_steps_after_pause():
+    """On some lab recordings the .rec time base steps by a few ms at a time in
+    the first minute after the timing pause (SC127 20250924 14_r7), too little
+    to put a pulse on the wrong frame. A line through that minute is 3 ms off
+    before the pause, but the pulses are the camera's own."""
+    hw, frame_count, arrival, pulses = _restart_camera(12, 3000, 0.56)
+    for start_s, step_s in [(5.5, 0.0044), (12.5, 0.0027), (17, 0.0007), (30, 0.0016)]:
+        is_after = hw >= hw[12] + start_s
+        arrival[is_after] += step_s
+        pulses[is_after] += step_s
+    match = _match_restart_camera(hw, frame_count, arrival, pulses)
+    np.testing.assert_array_equal(match.pulse_ind[12:], np.arange(12, len(hw)))
+    np.testing.assert_allclose(match.pause_offset, 0, atol=1e-5)
+
+
 @pytest.mark.parametrize("n_after", [240, 3000])
 def test_match_frames_own_pulses_fast_camera_clock(n_after):
     """The DSA01 camera's clock runs 370 ppm fast against the .rec clock: its

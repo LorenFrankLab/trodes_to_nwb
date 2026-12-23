@@ -3881,9 +3881,10 @@ MAX_PAUSE_OFFSET_S = 1e-3
 # Plus this much per second of camera clock across the pause: most camera
 # clocks run within 30 ppm of the .rec clock, but DSA01's 370 ppm fast.
 MAX_CLOCK_DRIFT = 5e-4
-# It is measured on the frames up to this long (seconds) before the pause, and
-# after it if the run is too short to fit the camera clock's rate
-# (`_pulse_line`).
+# It is measured on the frames up to this long (seconds) before the pause and
+# after it. Not on more: the .rec time base can step by a few ms at a time
+# soon after the pause (by 8.9 ms in 30 s on SC127 20250924 14_r7), and a line
+# fitted across the steps is off before the pause (3 ms there).
 PAUSE_OFFSET_SPAN_S = 1.0
 # If several channels agree with the camera's clock that well, the camera's is
 # the closest, if the next is at least this much (seconds) further off: on lab
@@ -4338,9 +4339,9 @@ def _offset_across_pause(
 ) -> float:
     """How far the pulses before the timing pause are off the camera clock.
 
-    The camera clock runs on through the pause, so its line through the frames
-    after the pause, extended back, meets the pulses before it, if they are the
-    camera's own. Which pulse is whose does not matter (it cannot be told: the
+    The camera clock runs on through the pause, so its line through the first
+    ``PAUSE_OFFSET_SPAN_S`` of frames after the pause, extended back, meets the
+    pulses before it, if they are the camera's own. Which pulse is whose does not matter (it cannot be told: the
     last frames before the pause can be missing from the camera file), only
     how far each frame's time on the line is from the nearest pulse.
 
@@ -4366,9 +4367,8 @@ def _offset_across_pause(
     if hw_after[0] - hw_before[-1] > MAX_LINE_CARRY_S:
         return np.nan
     hw_before = hw_before[hw_before >= hw_before[-1] - PAUSE_OFFSET_SPAN_S]
-    if hw_after[-1] - hw_after[0] < MIN_FIT_SECONDS:
-        is_near = hw_after <= hw_after[0] + PAUSE_OFFSET_SPAN_S
-        hw_after, pulses_after = hw_after[is_near], pulses_after[is_near]
+    is_near = hw_after <= hw_after[0] + PAUSE_OFFSET_SPAN_S
+    hw_after, pulses_after = hw_after[is_near], pulses_after[is_near]
     hw0, intercept, slope = _pulse_line(hw_after, pulses_after)
     line = intercept + slope * (hw_before - hw0)
     line = line[
