@@ -20,6 +20,10 @@
 - Fix reads with `interpolate_dropped_packets=True` that came back one packet short when the read ended on a filled-in packet, and open-ended reads that raised `TypeError` #217
 - Read all DIO channels in one pass over each `.rec` instead of one pass per channel, with identical output #247
 - Take the DIO times from the packet times the conversion has already computed when every `.rec` has a system clock column, instead of fitting each `.rec` to the system clock again, and read the `.rec` files at the same time (up to 8 threads), with identical output #305
+- Read e-series samples from the `.rec` about five times faster (a full conversion about 2.5 times faster; analog slightly faster), with identical output: one copy from the `.rec` per read, scaling in place, and write buffers aligned with the HDF5 chunks #245
+- Raise an error naming the file and channel when a `.rec` header places an analog channel's bytes outside its device, or gives two analog channels the same byte, instead of reading samples from the wrong bytes or failing with an unrelated NumPy error #245
+- Read and scale the e-series samples with several threads (by default up to 8; set with `create_nwbs(n_read_threads=...)`), with identical output #301
+- Read the analog data with several threads too (`n_read_threads` now sets both, and `update_analog_data` takes it as well) and without one extra copy of each buffer, with identical output #306
 
 ### Optogenetics
 

@@ -196,6 +196,7 @@ def create_nwbs(
     query_expression: str | None = None,
     disable_ptp: bool = False,
     behavior_only: bool = False,
+    n_read_threads: int | None = None,
 ):
     """
     Convert SpikeGadgets data to NWB format.
@@ -227,6 +228,12 @@ def create_nwbs(
     behavior_only : bool, optional
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
+    n_read_threads : int, optional
+        Number of threads, at least 1, that read and scale each session's
+        e-series data and then its analog data. By default the number of CPUs
+        this process may run on, capped at 8. With ``n_workers > 1`` each worker
+        converts up to 20 sessions at once, each with its own read threads, so a
+        smaller value keeps the total number of threads near the number of CPUs.
 
     """
 
@@ -258,6 +265,7 @@ def create_nwbs(
                     fs_gui_dir,
                     disable_ptp,
                     behavior_only=behavior_only,
+                    n_read_threads=n_read_threads,
                 )
                 return True
             except Exception as e:
@@ -288,6 +296,7 @@ def create_nwbs(
                 fs_gui_dir,
                 disable_ptp,
                 behavior_only=behavior_only,
+                n_read_threads=n_read_threads,
             )
 
 
@@ -302,6 +311,7 @@ def _create_nwb(
     fs_gui_dir: str = "",
     disable_ptp: bool = False,
     behavior_only: bool = False,
+    n_read_threads: int | None = None,
 ):
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
@@ -383,6 +393,7 @@ def _create_nwb(
             rec_filepaths,
             map_row_ephys_data_to_row_electrodes_table,
             metadata,
+            n_read_threads=n_read_threads,
         )
     logger.info("ADDING DIO DATA")
     add_dios(nwb_file, rec_filepaths, metadata, timestamps=rec_dci_timestamps)
@@ -392,6 +403,7 @@ def _create_nwb(
         rec_filepaths,
         timestamps=rec_dci_timestamps,
         behavior_only=behavior_only,
+        n_read_threads=n_read_threads,
     )
     logger.info("ADDING SAMPLE COUNTS")
     add_sample_count(nwb_file, rec_dci)

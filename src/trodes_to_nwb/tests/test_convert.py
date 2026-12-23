@@ -4,10 +4,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
 
+from trodes_to_nwb import convert_analog, convert_ephys
 from trodes_to_nwb.convert import (
     check_file_timing,
     create_nwbs,
@@ -15,7 +17,12 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import (
+    NOT_THE_DEFAULT_THREADS,
+    StopAfterIterator,
+    data_path,
+    stop_after_iterator,
+)
 
 MICROVOLTS_PER_VOLT = 1e6
 
@@ -94,6 +101,32 @@ def test_convert_full():
 def test_convert_full_partial_iterators():
     with patch("trodes_to_nwb.convert_ephys.MAXIMUM_ITERATOR_SIZE", new=5000):
         test_convert_full()
+
+
+@pytest.mark.parametrize("module", [convert_ephys, convert_analog])
+def test_create_nwbs_passes_n_read_threads_to_the_data_iterators(
+    tmp_path, monkeypatch, module
+):
+    """The e-series and analog iterators get the thread count given to create_nwbs."""
+    stop_after_iterator(monkeypatch, module)
+    # the conversion log is written to the working directory
+    monkeypatch.chdir(tmp_path)
+
+    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
+    with pytest.raises(StopAfterIterator) as stopped:
+        create_nwbs(
+            path=data_path,
+            device_metadata_paths=get_included_device_metadata_paths(),
+            output_dir=str(tmp_path),
+            video_directory=str(tmp_path),
+            fs_gui_dir=data_path,
+            n_workers=1,
+            query_expression=(
+                f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
+            ),
+            n_read_threads=NOT_THE_DEFAULT_THREADS,
+        )
+    assert stopped.value.args == (NOT_THE_DEFAULT_THREADS,)
 
 
 def test_convert_full_with_inspector_error(mocker):

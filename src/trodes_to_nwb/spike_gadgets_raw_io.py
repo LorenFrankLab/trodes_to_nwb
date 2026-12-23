@@ -165,7 +165,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
         Raises
         ------
         ValueError
-            If the header XML is missing or invalid.
+            If the header XML is missing or invalid, if the spike configuration
+            lists more channels than the hardware configuration, if an analog
+            channel's two bytes (startByte onward) do not fit in its device's
+            bytes, or if two analog channels use the same packet byte.
         """
         # parse file until "</Configuration>"
         header_size = None
@@ -252,6 +255,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         self._mask_channels_bits = {}  # for digital data
 
         self.multiplexed_channel_xml = {}  # dictionary from id to channel xml
+        analog_byte_owner = {}  # packet byte -> id of the analog channel using it
         if "Multiplexed" in device_bytes:
             self._multiplexed_byte_start = device_bytes["Multiplexed"]
         elif "headstageSensor" in device_bytes:
@@ -332,13 +336,29 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
                     self._mask_channels_ids[stream_id].append(channel.attrib["id"])
 
-                    num_bytes_offset = device_bytes[device_name] + int(
-                        channel.attrib["startByte"]
+                    start_byte = int(channel.attrib["startByte"])
+                    device_size = int(device.attrib["numBytes"])
+                    if not 0 <= start_byte <= device_size - EPHYS_SAMPLE_SIZE_BYTES:
+                        raise ValueError(
+                            f"SpikeGadgets: {self.filename}: analog channel "
+                            f"{chan_id} has startByte {start_byte}, but its "
+                            f"{EPHYS_SAMPLE_SIZE_BYTES} bytes do not fit in the "
+                            f"{device_size} bytes of device {device_name}"
+                        )
+                    num_bytes_offset = device_bytes[device_name] + start_byte
+                    channel_bytes = range(
+                        num_bytes_offset, num_bytes_offset + EPHYS_SAMPLE_SIZE_BYTES
                     )
+                    for byte in channel_bytes:
+                        if byte in analog_byte_owner:
+                            raise ValueError(
+                                f"SpikeGadgets: {self.filename}: analog channels "
+                                f"{analog_byte_owner[byte]} and {chan_id} both "
+                                f"use packet byte {byte}"
+                            )
+                        analog_byte_owner[byte] = chan_id
                     chan_mask_bytes = np.zeros(packet_size, dtype="bool")
-                    chan_mask_bytes[
-                        num_bytes_offset : num_bytes_offset + EPHYS_SAMPLE_SIZE_BYTES
-                    ] = True
+                    chan_mask_bytes[channel_bytes] = True
                     self._mask_channels_bytes[stream_id].append(chan_mask_bytes)
                     chan_mask_bits = np.zeros(
                         packet_size * BITS_PER_BYTE, dtype="bool"
@@ -461,11 +481,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 self._mask_channels_bytes[stream_id].append(chan_mask)
 
         # make mask as array (used in _get_analogsignal_chunk(...))
-        self._mask_streams = {}
         for stream_id, channels_bytes in self._mask_channels_bytes.items():
-            mask = np.array(channels_bytes)
-            self._mask_channels_bytes[stream_id] = mask
-            self._mask_streams[stream_id] = np.any(mask, axis=0)
+            self._mask_channels_bytes[stream_id] = np.array(channels_bytes)
 
         signal_streams = np.array(signal_streams, dtype=_signal_stream_dtype)
         signal_channels = np.array(signal_channels, dtype=_signal_channel_dtype)
@@ -562,7 +579,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         i_start: int,
         i_stop: int,
         stream_index: int,
-        channel_indexes: int | np.ndarray | slice | None = None,
+        channel_indexes: np.ndarray | list[int] | slice | None = None,
     ) -> np.ndarray:
         """Returns a chunk of the analog signal data from the .rec file.
 
@@ -578,54 +595,44 @@ class SpikeGadgetsRawIO(BaseRawIO):
             The stop index for the chunk.
         stream_index : int
             The index of the signal stream to be retrieved.
-        channel_indexes : int, np.ndarray, slice or None, optional
-            The specific channel(s) to retrieve from the stream. If `None`, retrieves all channels.
+        channel_indexes : np.ndarray of int, list of int, slice or None, optional
+            Stream channel indexes, in the order the columns are returned. If
+            `None`, retrieves all channels. neo's `get_analogsignal_chunk`
+            turns channel ids and boolean masks into these indexes.
 
         Returns
         -------
-        np.ndarray, shape (n_samples, n_channels)
-            A NumPy array containing the requested chunk of the analog signal data.
+        np.ndarray of int16, shape (n_samples, n_requested + n_multiplexed)
+            The raw samples, with columns in the requested order. For the
+            ECU_analog stream every multiplexed channel is appended after the
+            requested ones; n_multiplexed is 0 for other streams.
         """
         stream_id = self.header["signal_streams"][stream_index]["id"]
+        if stream_id.endswith("_digital"):
+            # digital channels are single bits, not two-byte samples
+            raise ValueError(
+                f"SpikeGadgets: {self.filename}: {stream_id} is a digital stream; "
+                "read it with get_digitalsignal"
+            )
 
-        raw_unit8 = self._raw_memmap[i_start:i_stop]
-
-        num_chan = len(self._mask_channels_bytes[stream_id])
-        re_order = None
         if channel_indexes is None:
-            # no loop : entire stream mask
-            stream_mask = self._mask_streams[stream_id]
-        else:
-            # accumulate mask
-            if isinstance(channel_indexes, slice):
-                chan_inds = np.arange(num_chan)[channel_indexes]
-            else:
-                chan_inds = channel_indexes
-
-                if np.any(np.diff(channel_indexes) < 0):
-                    # handle channel are not ordered
-                    sorted_channel_indexes = np.sort(channel_indexes)
-                    re_order = np.array(
-                        [
-                            list(sorted_channel_indexes).index(ch)
-                            for ch in channel_indexes
-                        ]
-                    )
-
-            stream_mask = np.zeros(raw_unit8.shape[1], dtype="bool")
-            for chan_ind in chan_inds:
-                chan_mask = self._mask_channels_bytes[stream_id][chan_ind]
-                stream_mask |= chan_mask
-
-        # this copies the data from the memmap into memory
-        raw_unit8_mask = raw_unit8[:, stream_mask]
-        shape = raw_unit8_mask.shape
-        shape = (shape[0], shape[1] // 2)
-        # reshape the and retype by view
-        raw_unit16 = raw_unit8_mask.reshape(-1).view("int16").reshape(shape)
-
-        if re_order is not None:
-            raw_unit16 = raw_unit16[:, re_order]
+            channel_indexes = slice(None)
+        elif not isinstance(channel_indexes, slice):
+            # neo passes channel_ids on as an index array; an empty selection
+            # arrives as an empty float array, which cannot index
+            channel_indexes = np.asarray(channel_indexes, dtype=int)
+        # the first of each requested channel's two bytes within a packet
+        byte_starts = np.argmax(
+            self._mask_channels_bytes[stream_id][channel_indexes], axis=1
+        )
+        byte_columns = (
+            byte_starts[:, np.newaxis] + np.arange(EPHYS_SAMPLE_SIZE_BYTES)
+        ).reshape(-1)
+        # one copy: gather each requested channel's little-endian bytes, in the
+        # requested channel order
+        raw_unit16 = np.take(
+            self._raw_memmap[i_start:i_stop], byte_columns, axis=1
+        ).view("<i2")
 
         if stream_id == "ECU_analog":
             # automatically include the interleaved analog signals:
@@ -1006,6 +1013,43 @@ class SpikeGadgetsRawIO(BaseRawIO):
             A `SpikeGadgetsRawIOPartial` leaves out the first entry of both.
         """
         return self.get_digitalsignals(stream_id, [channel_id])[0]
+        # stream_id = self.header["signal_streams"][stream_index]["id"]
+
+        # for now, allow only reading the entire dataset
+        i_start = 0
+        i_stop = None
+
+        channel_index = -1
+        for i, chan_id in enumerate(self._mask_channels_ids[stream_id]):
+            if chan_id == channel_id:
+                channel_index = i
+                break
+        assert (
+            channel_index >= 0
+        ), f"channel_id {channel_id} not found in stream {stream_id}"
+
+        # this copies the data from the memmap into memory
+        byte_mask = self._mask_channels_bytes[stream_id][channel_index]
+        raw_packets_masked = self._raw_memmap[i_start:i_stop, byte_mask]
+
+        bit_mask = self._mask_channels_bits[stream_id][channel_index]
+        continuous_dio = np.unpackbits(raw_packets_masked, axis=1)[:, bit_mask].reshape(
+            -1
+        )
+        change_dir = np.diff(continuous_dio).astype(
+            np.int8
+        )  # possible values: [-1, 0, 1]
+        change_dir_trim = change_dir[change_dir != 0]  # keeps -1 and 1
+        change_dir_trim[change_dir_trim == -1] = 0  # change -1 to 0
+        # resulting array has 1 when there is a change from 0 to 1,
+        # 0 when there is change from 1 to 0
+
+        # track the timestamps when there is a change from 0 to 1 or 1 to 0
+        if self.sysClock_byte:
+            timestamps = self.get_regressed_systime(i_start, i_stop)
+        else:
+            timestamps = self.get_systime_from_trodes_timestamps(i_start, i_stop)
+        dio_change_times = timestamps[np.where(change_dir)[0] + 1]
 
     def get_digitalsignals(
         self,
@@ -1351,7 +1395,6 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self._mask_channels_bits = full_io._mask_channels_bits
         self.multiplexed_channel_xml = full_io.multiplexed_channel_xml
         self._multiplexed_byte_start = full_io._multiplexed_byte_start
-        self._mask_streams = full_io._mask_streams
         self.selected_streams = full_io.selected_streams
         self._generate_minimal_annotations()
         self.regressed_systime_parameters = full_io.regressed_systime_parameters
