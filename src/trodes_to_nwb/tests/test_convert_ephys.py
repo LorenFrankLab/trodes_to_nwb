@@ -84,18 +84,12 @@ def test_compress_1d_does_not_defer_what_is_not_compressed(data, compress):
     assert deferred_writes == []
 
 
-def _write_large_datasets(filename, compress, deferred_writes=None) -> int:
-    """Writes the e-series, analog and sample count of one .rec file.
-
-    With a list for ``deferred_writes``, their data and timestamps are written
-    as ``_create_nwb`` writes them: after the file, in compressed chunks.
-    Returns the number of datasets written that way.
-    """
+def nwbfile_with_electrodes(rec_file: Path) -> pynwb.NWBFile:
+    """An NWB file with the electrodes of the sample metadata, to add data to."""
     metadata, probe_metadata = convert_yaml.load_metadata(
         data_path / "20230622_sample_metadata.yml", [data_path / "tetrode_12.5.yml"]
     )
-    recfile = [data_path / "20230622_sample_01_a1.rec"]
-    rec_header = convert_rec_header.read_header(recfile[0])
+    rec_header = convert_rec_header.read_header(rec_file)
     nwbfile = convert_yaml.initialize_nwb(metadata, rec_header)
     spike_config = rec_header.find("SpikeConfiguration")
     convert_yaml.add_electrode_groups(
@@ -105,6 +99,18 @@ def _write_large_datasets(filename, compress, deferred_writes=None) -> int:
         convert_rec_header.make_hw_channel_map(metadata, spike_config),
         convert_rec_header.make_ref_electrode_map(metadata, spike_config),
     )
+    return nwbfile
+
+
+def _write_large_datasets(filename, compress, deferred_writes=None) -> int:
+    """Writes the e-series, analog and sample count of one .rec file.
+
+    With a list for ``deferred_writes``, their data and timestamps are written
+    as ``_create_nwb`` writes them: after the file, in compressed chunks.
+    Returns the number of datasets written that way.
+    """
+    recfile = [data_path / "20230622_sample_01_a1.rec"]
+    nwbfile = nwbfile_with_electrodes(recfile[0])
     add_raw_ephys(
         nwbfile,
         recfile,
