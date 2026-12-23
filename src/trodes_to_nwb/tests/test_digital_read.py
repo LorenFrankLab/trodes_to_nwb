@@ -10,7 +10,7 @@ from trodes_to_nwb.spike_gadgets_raw_io import (
     SpikeGadgetsRawIO,
     SpikeGadgetsRawIOPartial,
 )
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, open_rec
 
 REC_FILE = data_path / "20230622_sample_01_a1.rec"
 
@@ -145,8 +145,7 @@ def test_digitalsignals_follow_the_requested_channels(raw_io):
 
 def test_part_of_a_reader_that_is_not_fitted(raw_io):
     """The part gets the fit of the whole file."""
-    io = SpikeGadgetsRawIO(filename=str(REC_FILE))
-    io.parse_header()
+    io = open_rec(REC_FILE)
     part = SpikeGadgetsRawIOPartial(io, start_index=50_000, stop_index=60_000)
     np.testing.assert_array_equal(
         part.get_regressed_systime(0, None),
@@ -287,7 +286,7 @@ def test_no_channels_read_nothing():
     assert counting.rows_read == 0
 
 
-def test_only_the_times_of_changes_are_computed(raw_io):
+def test_only_the_times_of_changes_are_computed(raw_io, monkeypatch):
     """Not those of every packet, which would take 8 bytes for each."""
     channel_ids = raw_io._mask_channels_ids["ECU_digital"]
     n_computed = []
@@ -297,10 +296,8 @@ def test_only_the_times_of_changes_are_computed(raw_io):
         n_computed.append(len(rows))
         return packet_times(rows)
 
-    raw_io.packet_times = recording_packet_times
-    try:
-        signals = raw_io.get_digitalsignals("ECU_digital", channel_ids)
-    finally:
-        del raw_io.packet_times
+    monkeypatch.setattr(raw_io, "packet_times", recording_packet_times)
+
+    signals = raw_io.get_digitalsignals("ECU_digital", channel_ids)
 
     assert n_computed == [len(times) for times, _ in signals]
