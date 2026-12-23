@@ -1,38 +1,8 @@
 """Record which trodes_to_nwb code wrote, or later patched, an NWB file.
 
-The record lives in ``general/source_script``. Its first line names it and
-every line after that is a ``key: value`` pair::
-
-    trodes_to_nwb provenance record
-    version: 0.1.10
-    commit: 49c7155b4d1f0c6a8e3b2a7c5d9e0f1a2b3c4d5e
-    commit_date: 2026-12-08T10:15:42-08:00
-    working_tree: clean
-    provenance_format: 1
-
-``commit``, ``commit_date`` and ``working_tree`` are written only when the
-package runs from a git checkout (an editable install, or a checkout on
-``PYTHONPATH``). They are read once, when the package is imported, so they name
-the code that ran, even if the checkout has moved since. ``version`` is the version the package was installed with: an
-editable install keeps reporting the version from when it was set up, however
-far the checkout has moved since, so for a checkout ``commit`` is what
-identifies the code. ``working_tree`` is ``modified`` when any tracked file
-differs from ``commit``.
-
-A function that changes an existing NWB file in place appends one block per
-call, after everything already there::
-
-    update: update_analog_data
-    update_date: 2026-12-18T15:40:02-08:00
-    update_version: 0.1.10
-    update_commit: 49c7155b4d1f0c6a8e3b2a7c5d9e0f1a2b3c4d5e
-    update_commit_date: 2026-12-08T10:15:42-08:00
-    update_working_tree: clean
-    update_inputs: 20230622_sample_01_a1.rec, 20230622_sample_02_a1.rec
-
-To read a record, split it on newlines and keep the lines matching
-``^([a-z_]+): (.*)$``. An absent key means not known. Files written before this
-record existed carry the single line ``trodes_to_nwb <version>`` instead.
+The record is ``key: value`` lines in ``general/source_script``: one block from
+the conversion, then one per in-place update. ``docs/provenance.md`` describes
+the format; keep it in step with this module.
 """
 
 import logging
@@ -111,16 +81,14 @@ def describe_git_checkout(package_dir: Path) -> dict[str, str]:
     tracked = _run_git(package_dir, "ls-files", "--error-unmatch", "__init__.py")
     if tracked is None:
         return {}
-    commit = _run_git(package_dir, "rev-parse", "HEAD")
-    if commit is None:
-        return {}
-    keys = {"commit": commit}
     # without --no-show-signature, a user's settings can add who signed the commit
-    commit_date = _run_git(
-        package_dir, "show", "-s", "--no-show-signature", "--format=%cI", "HEAD"
+    head = _run_git(
+        package_dir, "show", "-s", "--no-show-signature", "--format=%H %cI", "HEAD"
     )
-    if commit_date is not None:
-        keys["commit_date"] = commit_date
+    if head is None:
+        return {}
+    commit, commit_date = head.split()
+    keys = {"commit": commit, "commit_date": commit_date}
     # Untracked files are left out: they include the outputs a conversion writes.
     status = _run_git(package_dir, "status", "--porcelain", "--untracked-files=no")
     if status is not None:
@@ -176,10 +144,7 @@ def append_update_record(
     block = _render(keys)
     if SOURCE_SCRIPT_PATH in nwb_file:
         dataset = nwb_file[SOURCE_SCRIPT_PATH]
-        existing = dataset[()]
-        if isinstance(existing, bytes):
-            existing = existing.decode()
-        dataset[()] = f"{existing}\n{block}"
+        dataset[()] = f"{dataset.asstr('utf-8')[()]}\n{block}"
     else:
         # A file from another converter has no record to extend. NWB requires
         # the dataset to name a file, so name the package.

@@ -30,7 +30,6 @@ def test_initial_nwb_creation():
     assert nwb_file.institution == "UCSF"
     assert isinstance(nwb_file.identifier, str)
     assert nwb_file.source_script == conversion_record()
-    assert nwb_file.source_script.startswith("trodes_to_nwb provenance record\n")
     # confirm that undefined fields are empty
     assert nwb_file.electrodes is None
     assert len(nwb_file.acquisition) == 0

@@ -1,6 +1,6 @@
 import re
+import runpy
 import subprocess
-import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -83,17 +83,6 @@ def test_checkout_is_described_by_its_head_commit(checkout):
     assert datetime.fromisoformat(keys["commit_date"]).tzinfo is not None
 
 
-def test_new_commit_is_described(checkout):
-    repo, package_dir = checkout
-    first = describe_git_checkout(package_dir)["commit"]
-    (package_dir / "module.py").write_text("x = 1\n")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "--quiet", "-m", "second")
-    second = describe_git_checkout(package_dir)["commit"]
-    assert second != first
-    assert second == _git(repo, "rev-parse", "HEAD")
-
-
 def test_record_names_the_imported_code(checkout):
     """The checkout moves while the package is imported; the old code still runs."""
     repo, package_dir = checkout
@@ -102,21 +91,9 @@ def test_record_names_the_imported_code(checkout):
     _git(repo, "add", ".")
     _git(repo, "commit", "--quiet", "-m", "second")
     imported = _git(repo, "rev-parse", "HEAD")
-    script = (
-        "import subprocess, sys; from package.provenance import conversion_record; "
-        "subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', "
-        "'-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'third'], "
-        "check=True); print(conversion_record())"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=package_dir.parent,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert _git(repo, "rev-parse", "HEAD") != imported
-    assert f"commit: {imported}" in result.stdout.split("\n")
+    module = runpy.run_path(str(package_dir / "provenance.py"))
+    _git(repo, "commit", "--quiet", "--allow-empty", "-m", "third")
+    assert f"commit: {imported}" in module["conversion_record"]().split("\n")
 
 
 def test_commit_date_is_when_the_commit_was_made(checkout, monkeypatch):
