@@ -20,13 +20,14 @@ from trodes_to_nwb.convert_position import (
     CameraTiming,
     RecClock,
     _describe,
+    _camera_dio_channels_per_epoch,
     _dio_arrival_times,
     _fallback_runs,
     _frame_count_runs,
     _get_camera_timing,
     _match_frames_to_dio_pulses,
     _check_carried_anchor,
-    _select_camera_dio_channel,
+    _match_camera_dio_channel,
     _time_base_step,
     _get_epoch_filepaths,
     _get_position_filepaths,
@@ -39,7 +40,6 @@ from trodes_to_nwb.convert_position import (
     convert_datafile_to_pandas,
     detect_repeat_timestamps,
     detect_trodes_time_repeats_or_frame_jumps,
-    find_camera_dio_channel_per_epoch,
     find_large_frame_jumps,
     get_camera_timing,
     parse_dtype,
@@ -454,6 +454,14 @@ def _epoch_interval(nwbfile, epoch):
     return epochs.start_time.iloc[epoch - 1], epochs.stop_time.iloc[epoch - 1]
 
 
+def _camera_dio_pulses(nwbfile, epoch):
+    """Rising edge times (seconds) of an epoch's only camera DIO channel."""
+    (pulses,) = _camera_dio_channels_per_epoch(
+        nwbfile, *_epoch_interval(nwbfile, epoch)
+    ).values()
+    return pulses
+
+
 def _assert_video_on_position_clock(nwbfile, epoch, video_name, n_frames):
     """Video timestamps are finite and increasing, and equal the position
     timestamps of the same .cameraHWSync rows. Returns the timestamps and the
@@ -597,9 +605,7 @@ def test_add_associated_video_files_non_ptp_two_frames_after_pause(non_ptp_sessi
         timestamps = nwbfile.processing["video_files"]["video"][
             f"{stem}.h264"
         ].timestamps
-        pulses = find_camera_dio_channel_per_epoch(
-            nwbfile, *_epoch_interval(nwbfile, 1)
-        )
+        pulses = _camera_dio_pulses(nwbfile, 1)
         after_gap = np.flatnonzero(np.diff(pulses) > 0.4)[0] + 1
         np.testing.assert_array_equal(
             timestamps[first_aligned:], pulses[after_gap : after_gap + 2]
@@ -762,9 +768,7 @@ def test_add_associated_video_files_non_ptp_camera_clock_jump(non_ptp_session):
         timestamps = nwbfile.processing["video_files"]["video"][
             f"{stem}.h264"
         ].timestamps
-        pulses = find_camera_dio_channel_per_epoch(
-            nwbfile, *_epoch_interval(nwbfile, 1)
-        )
+        pulses = _camera_dio_pulses(nwbfile, 1)
     after_gap = np.flatnonzero(np.diff(pulses) > 0.4)[0] + 1
     raw_count = data["HWframeCount"][:, 0].astype(np.int64)
     # the first frame after the pause, where the frame counter restarts
@@ -811,9 +815,7 @@ def test_non_ptp_camera_dio_frames_get_their_pulse_times(non_ptp_session):
             timestamps, frame_ind = _assert_video_on_position_clock(
                 nwbfile, epoch, f"{stem}.h264", len(data)
             )
-            pulses = find_camera_dio_channel_per_epoch(
-                nwbfile, *_epoch_interval(nwbfile, epoch)
-            )
+            pulses = _camera_dio_pulses(nwbfile, epoch)
             after_gap = np.flatnonzero(np.diff(pulses) > 0.4)[0] + 1
             first = frame_ind[0]  # the first frame after the pause
             count = _unwrap_frame_count(data["HWframeCount"][:, 0])[first:]
@@ -2475,6 +2477,20 @@ def test_ptp_drifting_clock_crosses_window_edge():
 NO_DIO_STEM = "20250920_synth_01_s1"
 
 
+def _write_position_tracking(path, pos_timestamps):
+    """A .videoPositionTracking file with a row per `pos_timestamps`."""
+    data = np.zeros(
+        len(pos_timestamps),
+        dtype=[("time", "<u4")]
+        + [(name, "<u2") for name in ("xloc", "yloc", "xloc2", "yloc2")],
+    )
+    data["time"] = pos_timestamps
+    data["xloc"] = np.arange(len(data)) % 500
+    _write_camera_hw_sync(
+        data_path / "20230622_sample_01_a1.1.videoPositionTracking", path, data
+    )
+
+
 def _no_camera_dio_session(tmp_path, *, with_rec=True):
     """A non-PTP session with no camera DIO channel, in tmp_path.
 
@@ -2508,18 +2524,7 @@ def _no_camera_dio_session(tmp_path, *, with_rec=True):
         data_path / SAMPLE_HW_SYNC[1], camera_path, _camera_frames(hw_s, pos)
     )
     tracking_path = tmp_path / f"{NO_DIO_STEM}.1.videoPositionTracking"
-    tracking_data = np.zeros(
-        n_frames,
-        dtype=[("time", "<u4")]
-        + [(name, "<u2") for name in ("xloc", "yloc", "xloc2", "yloc2")],
-    )
-    tracking_data["time"] = pos
-    tracking_data["xloc"] = np.arange(n_frames) % 500
-    _write_camera_hw_sync(
-        data_path / "20230622_sample_01_a1.1.videoPositionTracking",
-        tracking_path,
-        tracking_data,
-    )
+    _write_position_tracking(tracking_path, pos)
     video_path = tmp_path / f"{NO_DIO_STEM}.1.h264"
     video_path.touch()
     files = {
@@ -2813,20 +2818,8 @@ def _camera_dio_session(
         camera_path,
         _camera_frames(hw_s[keep], pos[keep], frame_count[keep]),
     )
-    n_frames = int(keep.sum())
     tracking_path = tmp_path / f"{DIO_STEM}.1.videoPositionTracking"
-    tracking_data = np.zeros(
-        n_frames,
-        dtype=[("time", "<u4")]
-        + [(name, "<u2") for name in ("xloc", "yloc", "xloc2", "yloc2")],
-    )
-    tracking_data["time"] = pos[keep]
-    tracking_data["xloc"] = np.arange(n_frames) % 500
-    _write_camera_hw_sync(
-        data_path / "20230622_sample_01_a1.1.videoPositionTracking",
-        tracking_path,
-        tracking_data,
-    )
+    _write_position_tracking(tracking_path, pos[keep])
     video_path = tmp_path / f"{DIO_STEM}.1.h264"
     video_path.touch()
     session_df = pd.DataFrame(
@@ -3901,22 +3894,13 @@ def test_non_ptp_camera_dio_two_channels_picks_the_cameras(tmp_path, own_first):
     Whatever their order in the NWB file, the frames are matched to their own
     channel's pulses, in position and in video."""
     session = _camera_dio_session(tmp_path, minutes=2.0)
-    nwbfile, metadata, session_df, kwargs, pulse, exposure, _ = session
-    own = _own_camera_ticks(nwbfile)
+    pulse, exposure = session[4:6]
+    own = _own_camera_ticks(session[0])
     channels = [("camera ticks 1", own), ("camera ticks 2", own + 3.0)]
     nwbfile = _with_camera_dio_channels(
-        nwbfile, dict(channels if own_first else channels[::-1])
+        session[0], dict(channels if own_first else channels[::-1])
     )
-    video_dir = tmp_path / "videos"
-    video_dir.mkdir()
-    camera_timing = _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
-    add_associated_video_files(
-        nwbfile, metadata, session_df, str(video_dir), camera_timing=camera_timing
-    )
-    video = nwbfile.processing["video_files"]["video"][f"{DIO_STEM}.1.h264"]
-    times = np.asarray(video.timestamps)
-    frame_ind, position_times = _frame_times(nwbfile)
-    np.testing.assert_array_equal(position_times, times[frame_ind])
+    _, times, frame_ind = _time_camera_dio_session(tmp_path, (nwbfile, *session[1:]))
     _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind)
 
 
@@ -3933,8 +3917,7 @@ def test_non_ptp_camera_dio_two_channels_ambiguous_raises(tmp_path, shifts, reas
     match the pulses of both (the camera's pulses on two channels) or of
     neither (other cameras', started 3 s before and after it): the converter
     cannot tell which channel is the camera's, so it raises naming the epoch,
-    the camera file and the channels. Without a camera file to match,
-    find_camera_dio_channel_per_epoch raises too."""
+    the camera file and the channels."""
     session = _camera_dio_session(tmp_path, minutes=2.0)
     nwbfile, metadata, session_df, kwargs, *_ = session
     own = _own_camera_ticks(nwbfile)
@@ -3949,8 +3932,6 @@ def test_non_ptp_camera_dio_two_channels_ambiguous_raises(tmp_path, shifts, reas
     assert f"{DIO_STEM}.1{HW_SYNC_SUFFIX}" in message
     assert "cannot tell which channel triggers the camera" in message
     assert all(name in message for name in names)
-    with pytest.raises(ValueError, match=r"camera ticks A.*camera ticks B"):
-        find_camera_dio_channel_per_epoch(nwbfile, *_epoch_interval(nwbfile, 1))
 
 
 def _other_cameras_ticks(own, extra_pause_s):
@@ -4002,18 +3983,19 @@ def test_non_ptp_camera_dio_defective_own_channel_is_not_replaced(tmp_path):
         _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
 
 
-def test_select_camera_dio_channel_single_channel_not_matched():
-    """A single camera DIO channel active in the epoch is used as before,
-    without matching the camera's frames to it."""
+def test_match_camera_dio_channel_single_channel():
+    """With one camera DIO channel in the epoch, its match is returned, or its
+    own error raised, whatever its offset across the timing pause."""
+    channels = {"camera ticks": np.arange(200.0)}
+    kwargs = {"epoch": 1, "camera_filepath": "camera.cameraHWSync"}
+    match = _match_camera_dio_channel(channels, lambda pulses: pulses, **kwargs)
+    assert match is channels["camera ticks"]
 
-    def match(pulses):
-        raise AssertionError("a single channel is not matched")
+    def no_match(pulses):
+        raise ValueError("no pulse")
 
-    pulses = np.arange(200.0)
-    selected = _select_camera_dio_channel(
-        {"camera ticks": pulses}, match, epoch=1, camera_filepath="camera.cameraHWSync"
-    )
-    assert selected is pulses
+    with pytest.raises(ValueError, match="^no pulse$"):
+        _match_camera_dio_channel(channels, no_match, **kwargs)
 
 
 def test_frame_count_runs_wrap_or_restart():
