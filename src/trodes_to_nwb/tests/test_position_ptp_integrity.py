@@ -17,6 +17,7 @@ from trodes_to_nwb.convert_position import (
     DEFAULT_PTP_OFFSET_WINDOW_S,
     _get_camera_timing,
     get_position_timestamps,
+    read_trodes_datafile,
 )
 from trodes_to_nwb.tests.test_convert_position import _fake_rec_clock
 
@@ -117,6 +118,7 @@ def _get_ptp_position(tmp_path, seconds, is_tracked=None, tracking_offset=0):
     )
     timing = _get_camera_timing(
         timestamps_path,
+        read_trodes_datafile(timestamps_path)["data"],
         rec_clock=rec_clock,
         epoch_slice=slice(0, len(packet_ticks)),
         offset_window=DEFAULT_PTP_OFFSET_WINDOW_S,
