@@ -13,9 +13,8 @@ from trodes_to_nwb.convert_intervals import (
 )
 from trodes_to_nwb.convert_yaml import initialize_nwb, load_metadata
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path, remove_system_clock
+from trodes_to_nwb.tests.utils import data_path, open_rec, remove_system_clock
 
 NANOSECONDS_PER_SECOND = 1e9
 
@@ -70,9 +69,8 @@ def test_add_epochs_without_a_system_clock(
     rec_files = sorted(file_info[file_info.file_extension == ".rec"].full_path)
     clock_times = []
     for file in rec_files:
-        io = SpikeGadgetsRawIO(filename=file)
-        io.parse_header()
-        clock_times.append(io.get_sys_clock(0, None)[[0, -1]] / NANOSECONDS_PER_SECOND)
+        sys_clock = open_rec(file).get_sys_clock(0, None)
+        clock_times.append(sys_clock[[0, -1]] / NANOSECONDS_PER_SECOND)
     remove_system_clock(monkeypatch)
     monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
     rec_dci = RecFileDataChunkIterator(
