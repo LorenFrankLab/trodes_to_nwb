@@ -18,6 +18,8 @@ from pynwb.image import ImageSeries
 from scipy.ndimage import label
 from scipy.stats import linregress
 
+from trodes_to_nwb.convert_intervals import get_epoch_row
+
 NANOSECONDS_PER_SECOND = 1e9
 DEFAULT_MIN_PTP_PAUSE_S = (
     0.4  # Minimum duration for detecting acquisition timing pause (PTP)
@@ -1005,8 +1007,6 @@ def add_position(
         raise ValueError(
             "add_epochs() must be run before add_position() for non-ptp data"
         )
-    if not ptp_enabled:
-        epoch_df = nwb_file.epochs.to_dataframe()
 
     for epoch in session_df.epoch.unique():
         try:
@@ -1041,8 +1041,9 @@ def add_position(
 
         # restrict dio camera timestamps to the current epoch
         if not ptp_enabled:
-            epoch_start = epoch_df[epoch_df.index == epoch - 1]["start_time"].iloc[0]
-            epoch_end = epoch_df[epoch_df.index == epoch - 1]["stop_time"].iloc[0]
+            epoch_row = get_epoch_row(nwb_file, epoch, position_tracking_filepath)
+            epoch_start = epoch_row.start_time
+            epoch_end = epoch_row.stop_time
             dio_camera_timestamps_epoch = find_camera_dio_channel_per_epoch(
                 nwb_file=nwb_file, epoch_start=epoch_start, epoch_end=epoch_end
             )
