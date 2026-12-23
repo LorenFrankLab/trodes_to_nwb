@@ -21,6 +21,9 @@ MAX_CLOCK_DIFFERENCE = UINT32_WRAP // 16
 # Over more counts than this, 26 days at 30 kHz, the system clock is taken to be
 # wrong. The rate of the counter is not known well enough to compare the two there.
 MAX_CLOCK_COUNTS = 16 * UINT32_WRAP
+# If the counter went on to within this many counts, 35 s at 30 kHz, there was no
+# long pause, whatever the system clock says: it can jump by about a wrap itself.
+MAX_COUNTS_WITHOUT_PAUSE = 2**20
 # The counter only goes up, apart from corrupt values and steps back shorter than
 # this many counts, 9 min at 30 kHz.
 MAX_STEP_BACK = 2**24
@@ -272,6 +275,7 @@ class ClockPoint:
             lowest = np.where(is_after, -MAX_STEP_BACK, MAX_STEP_BACK - UINT32_WRAP + 1)
             return _from(self.offset, reference.offset + lowest)
         nearest = _nearest(self.offset, reference.offset)
+        goes_on = np.abs(nearest - reference.offset) <= MAX_COUNTS_WITHOUT_PAUSE
         # as float64, as the difference of corrupt values may not fit in an int64
         elapsed = self.sys_clock.astype(np.float64) - float(reference.sys_clock)
         counts = elapsed / ns_per_count
@@ -280,7 +284,7 @@ class ClockPoint:
         expected = reference.offset + counts - (self.row - reference.row)
         unwrapped = _nearest(self.offset, expected)
         agrees = np.abs(unwrapped - expected) <= MAX_CLOCK_DIFFERENCE
-        return np.where(is_possible & agrees, unwrapped, nearest)
+        return np.where(is_possible & agrees & ~goes_on, unwrapped, nearest)
 
 
 class ClockBlock:
