@@ -42,23 +42,13 @@ COMPRESSION = hdf5plugin.Blosc2(
 )
 
 
-def compression_kwargs(compress: bool) -> dict:
-    """Returns the ``H5DataIO`` keyword arguments that select the compression.
-
-    Parameters
-    ----------
-    compress : bool
-        Whether the dataset is to be compressed.
-
-    Returns
-    -------
-    dict
-        ``compression`` and ``compression_opts`` from ``COMPRESSION`` plus
-        ``allow_plugin_filters=True`` if ``compress``, otherwise empty.
-    """
-    if not compress:
-        return {}
-    return {**COMPRESSION, "allow_plugin_filters": True}
+DEFERRED_WRITES_REQUIRED = (
+    "Compressed datasets are created empty and filled after the file is "
+    "written: pass a list as deferred_writes, and after io.write, while the "
+    "file is still open, call "
+    "trodes_to_nwb.parallel_compression.fill_deferred_writes(deferred_writes). "
+    "Or pass compress=False to write the data uncompressed with the file."
+)
 
 
 def compress_1d(
@@ -73,30 +63,34 @@ def compress_1d(
     compress : bool
         Whether the dataset is to be compressed.
     deferred_writes : list, optional
-        If given and the array is compressed, the dataset is created empty and
+        Required if the array is compressed: the dataset is created empty and
         ``(H5DataIO, data)`` is appended to this list, for the caller to fill
-        as described in ``chunked_data_io``. By default None: the data is
-        written with the rest of the file, compressed on one thread.
+        as described in ``chunked_data_io``.
 
     Returns
     -------
     np.ndarray or H5DataIO
-        ``data`` wrapped for a compressed write if ``compress``; with
-        ``deferred_writes``, the description of the empty compressed dataset,
+        If ``compress``, the description of the empty compressed dataset,
         without ``data``. Otherwise ``data`` unchanged, which is written as one
         contiguous block. An empty ``data`` is returned unchanged, because
         HDF5 cannot chunk it.
+
+    Raises
+    ------
+    ValueError
+        If a non-empty array is to be compressed without ``deferred_writes``.
     """
     if not compress or len(data) == 0:
         return data
     chunks = (min(len(data), DEFAULT_CHUNK_1D),)
-    if deferred_writes is not None:
-        return _deferred_data_io(data, data.shape, chunks, deferred_writes)
-    return H5DataIO(data, chunks=chunks, **compression_kwargs(True))
+    return _deferred_data_io(data, data.shape, chunks, deferred_writes)
 
 
 def _deferred_data_io(
-    source, shape: tuple[int, ...], chunks: tuple[int, ...], deferred_writes: list
+    source,
+    shape: tuple[int, ...],
+    chunks: tuple[int, ...],
+    deferred_writes: list | None,
 ) -> H5DataIO:
     """Describes an empty compressed dataset and queues ``source`` to fill it.
 
@@ -108,16 +102,27 @@ def _deferred_data_io(
         Shape of the dataset, the full shape of ``source``.
     chunks : tuple[int, ...]
         HDF5 chunk shape of the dataset.
-    deferred_writes : list
+    deferred_writes : list or None
         ``(H5DataIO, source)`` is appended to it.
 
     Returns
     -------
     H5DataIO
         The description of the empty dataset.
+
+    Raises
+    ------
+    ValueError
+        If ``deferred_writes`` is None.
     """
+    if deferred_writes is None:
+        raise ValueError(DEFERRED_WRITES_REQUIRED)
     data_io = H5DataIO(
-        shape=shape, dtype=source.dtype, chunks=chunks, **compression_kwargs(True)
+        shape=shape,
+        dtype=source.dtype,
+        chunks=chunks,
+        allow_plugin_filters=True,
+        **COMPRESSION,
     )
     deferred_writes.append((data_io, source))
     return data_io
@@ -140,23 +145,27 @@ def chunked_data_io(
     compress : bool
         Whether the dataset is to be compressed.
     deferred_writes : list, optional
-        If given and ``compress``, the dataset is created empty and
+        Required if ``compress``: the dataset is created empty and
         ``(H5DataIO, rec_dci)`` is appended to this list. After the file is
-        written, the caller must fill the dataset with
-        ``parallel_compression.write_compressed_chunks(data_io.dataset, rec_dci)``
-        while the file is still open. By default None: the data is written
-        with the rest of the file, compressed on one thread.
+        written, while it is still open, the caller must fill the datasets
+        with ``parallel_compression.fill_deferred_writes(deferred_writes)``.
 
     Returns
     -------
     H5DataIO
-        The wrapped data, or the description of the empty dataset.
+        The description of the empty compressed dataset if ``compress``,
+        otherwise the wrapped data, written uncompressed with the file.
+
+    Raises
+    ------
+    ValueError
+        If ``compress`` and ``deferred_writes`` is None.
     """
-    if compress and deferred_writes is not None:
+    if compress:
         return _deferred_data_io(
             rec_dci, tuple(rec_dci.maxshape), chunks, deferred_writes
         )
-    return H5DataIO(rec_dci, chunks=chunks, **compression_kwargs(compress))
+    return H5DataIO(rec_dci, chunks=chunks)
 
 
 class RecFileDataChunkIterator(GenericDataChunkIterator):
@@ -496,9 +505,16 @@ def add_raw_ephys(
         Whether to compress the data and timestamps with ``COMPRESSION``, by
         default True.
     deferred_writes : list, optional
-        If given and ``compress``, the data and the timestamps are not written
-        with the rest of the file; an ``(H5DataIO, source)`` pair for each is
-        appended. See ``chunked_data_io``. By default None.
+        Required if ``compress``: the data and the timestamps are created
+        empty and an ``(H5DataIO, source)`` pair for each is appended, to be
+        filled after the file is written with
+        ``parallel_compression.fill_deferred_writes``. See
+        ``chunked_data_io``. By default None.
+
+    Raises
+    ------
+    ValueError
+        If ``compress`` and ``deferred_writes`` is None.
     """
 
     electrode_table_region = nwbfile.create_electrode_table_region(

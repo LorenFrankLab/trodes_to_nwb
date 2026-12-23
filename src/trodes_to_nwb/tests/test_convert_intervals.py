@@ -7,6 +7,7 @@ from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_yaml import initialize_nwb, load_metadata
 from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.parallel_compression import fill_deferred_writes
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
 
@@ -54,7 +55,8 @@ def test_add_sample_count():
     rec_dci = RecFileDataChunkIterator(recfile, stream_id="trodes")
 
     # add sample counts
-    trodes_sample = add_sample_count(nwbfile, rec_dci)
+    deferred_writes = []
+    trodes_sample = add_sample_count(nwbfile, rec_dci, deferred_writes=deferred_writes)
     # returned as a plain array, not the H5DataIO it is wrapped in for writing
     assert type(trodes_sample) is np.ndarray
 
@@ -63,6 +65,7 @@ def test_add_sample_count():
     filename = "test_add_sample_count.nwb"
     with NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
+        fill_deferred_writes(deferred_writes)
     with NWBHDF5IO(filename, "r", load_namespaces=True) as io:
         read_nwbfile = io.read()
         with NWBHDF5IO(rec_to_nwb_file, "r", load_namespaces=True) as io2:
