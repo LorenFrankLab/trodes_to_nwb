@@ -469,8 +469,9 @@ def test_add_dios_describes_corrected_channel(ecu_dio_source, tmp_path, caplog):
 
     # one warning, for the converted channel that was corrected
     assert [r.getMessage() for r in caplog.records if "#282" in r.getMessage()] == [
-        "DIO channel ECU_Dout25: the .rec header maps it to ECU_Dout17's bit, so "
-        "it was read from its hardware bit (startByte 7, bit 0) (#282)."
+        "DIO channel ECU_Dout25: the .rec header maps it to ECU_Dout17's bit "
+        "(startByte 6, bit 0), so it was read from its hardware bit (startByte 7, "
+        "bit 0) (#282)."
     ]
     events = nwbfile.processing["behavior"]["behavioral_events"]
     assert events["dout25"].description == (
@@ -487,3 +488,59 @@ def test_add_dios_describes_corrected_channel(ecu_dio_source, tmp_path, caplog):
             events[channel].timestamps[:], events[reference].timestamps[:]
         )
     assert not np.array_equal(events["dout25"].data[:], events["dout17"].data[:])
+
+
+@pytest.mark.parametrize("prefix", ["ECU_", ""])
+@pytest.mark.parametrize("shared_file", [0, 1])
+def test_add_dios_files_with_different_headers(
+    ecu_dio_source, tmp_path, shared_file, prefix
+):
+    """Two files of a session, only one of them with Dout25 on Dout17's bit."""
+    header, packets, ecu_offset = ecu_dio_source
+    headers = [_move(header, "ECU_Dout25", 7, 0)] * 2
+    headers[shared_file] = header
+    paths = [
+        _write_ecu_dio_rec(
+            tmp_path / f"{i}.rec",
+            text.replace('id="ECU_D', f'id="{prefix}D'),
+            packets,
+            ecu_offset,
+            {(7, 0): PATTERN_P, (6, 0): PATTERN_Q},
+        )
+        for i, text in enumerate(headers)
+    ]
+    metadata, _ = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml", []
+    )
+    metadata["behavioral_events"] = [
+        {"description": channel, "name": channel} for channel in ("Dout17", "Dout25")
+    ]
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+
+    add_dios(nwbfile, paths, metadata)
+
+    events = nwbfile.processing["behavior"]["behavioral_events"]
+    np.testing.assert_array_equal(events["Dout25"].data[:], STATES_P * 2)
+    np.testing.assert_array_equal(events["Dout17"].data[:], STATES_Q * 2)
+    assert (
+        f"the .rec header of 1 of the 2 files maps it to {prefix}Dout17's bit"
+        in events["Dout25"].description
+    )
+    assert "#282" not in events["Dout17"].description
+
+
+def test_ecu_dio_two_shared_bits(ecu_dio_source, tmp_path):
+    """A header with two shared bits: Din25 on Din17's, Dout25 on Dout17's."""
+    header, packets, ecu_offset = ecu_dio_source
+    path = _write_ecu_dio_rec(
+        tmp_path / "two.rec",
+        _move(header, "ECU_Din25", 2, 0),
+        packets,
+        ecu_offset,
+        {(3, 0): PATTERN_P, (2, 0): PATTERN_Q, (7, 0): PATTERN_P, (6, 0): PATTERN_Q},
+    )
+    io = SpikeGadgetsRawIO(filename=str(path))
+    io._parse_header()
+    for line in ("Din", "Dout"):
+        np.testing.assert_array_equal(_read(io, f"ECU_{line}25")[1], STATES_P)
+        np.testing.assert_array_equal(_read(io, f"ECU_{line}17")[1], STATES_Q)
