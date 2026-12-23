@@ -48,6 +48,32 @@ def wrap_counter(monkeypatch, packet: int, file: str = REC_FILES[0]) -> None:
     monkeypatch.setattr(spike_gadgets_raw_io, "_packet_values", shifted_packet_values)
 
 
+def ignore_system_clock(monkeypatch) -> None:
+    """Reads the files as if they had no system clock."""
+    parse_header = SpikeGadgetsRawIO._parse_header
+
+    def parse_header_without_system_clock(self):
+        parse_header(self)
+        self.sysClock_byte = False
+
+    monkeypatch.setattr(
+        SpikeGadgetsRawIO, "_parse_header", parse_header_without_system_clock
+    )
+
+
+@pytest.mark.parametrize("fill_dropped", [False, True])
+def test_parts_without_a_system_clock_go_on_from_each_other(monkeypatch, fill_dropped):
+    """The time of a packet is counted from the start of its file, not of its part."""
+    ignore_system_clock(monkeypatch)
+    expected = session(interpolate_dropped_packets=fill_dropped).timestamps[:]
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", PART_PACKETS)
+
+    rec_dci = session(interpolate_dropped_packets=fill_dropped)
+
+    assert len(rec_dci.neo_io) > len(REC_FILES)
+    np.testing.assert_array_equal(rec_dci.timestamps[:], expected)
+
+
 @pytest.mark.parametrize("max_iterator_size", [PART_PACKETS, 10**9])
 @pytest.mark.parametrize("packet", WRAPS.values(), ids=WRAPS)
 @pytest.mark.parametrize("fill_dropped", [False, True])
@@ -57,15 +83,7 @@ def test_times_do_not_depend_on_a_wrap(
 ):
     monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
     if not has_system_clock:
-        parse_header = SpikeGadgetsRawIO._parse_header
-
-        def parse_header_without_system_clock(self):
-            parse_header(self)
-            self.sysClock_byte = False
-
-        monkeypatch.setattr(
-            SpikeGadgetsRawIO, "_parse_header", parse_header_without_system_clock
-        )
+        ignore_system_clock(monkeypatch)
     expected = session(interpolate_dropped_packets=fill_dropped).timestamps[:]
     wrap_counter(monkeypatch, packet)
 

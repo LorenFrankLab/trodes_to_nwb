@@ -194,6 +194,9 @@ class PacketClock:
         The same with the single dropped packets filled in.
     headers : PacketHeaders, optional
         The bytes before the ephys samples of each packet, if they were kept.
+    first_count : int, optional
+        Trodes timestamp of the first packet of the file, from which times are
+        counted without a system clock. By default the first of `counter`.
     """
 
     def __init__(
@@ -202,8 +205,12 @@ class PacketClock:
         sums: FitSums | None = None,
         filled_sums: FitSums | None = None,
         headers: PacketHeaders | None = None,
+        first_count: int | None = None,
     ) -> None:
         self.counter = counter
+        if first_count is None:
+            first_count = int(counter[:1][0]) if len(counter) > 0 else 0
+        self.first_count = first_count
         self._sums = sums
         self._filled_sums = filled_sums
         self.headers = headers
@@ -232,7 +239,7 @@ class PacketClock:
 
     def part(self, start: int, stop: int) -> "PacketClock":
         """The timestamps of some of the packets."""
-        return PacketClock(self.counter.part(start, stop))
+        return PacketClock(self.counter.part(start, stop), first_count=self.first_count)
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -1418,7 +1425,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
     def times_from_creation(self, rows: slice | np.ndarray) -> np.ndarray:
         """The time of some packets, counted from the file's creation, in seconds."""
-        n_samples = self.counter[rows] - self.counter[:1]
+        n_samples = self.counter[rows] - self._packet_clock.first_count
         return (
             n_samples * (1.0 / self._sampling_rate)
             + int(self.system_time_at_creation) / MILLISECONDS_PER_SECOND
