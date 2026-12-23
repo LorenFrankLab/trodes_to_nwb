@@ -14,10 +14,9 @@ SESSION_FILES = [
     "20250618_rat_01_r1.1.h264",
     "20250618_rat_01_r1.1.videoTimeStamps.cameraHWSync",
     "20250618_rat_01_r1.1.videoPositionTracking",
-    "20250618_rat_01_r1.stateScriptLog",
 ]
-
-
+# the converter does not read these
+NOT_READ = ["20250618_rat_01_r1.stateScriptLog", "20250618_rat_01_r1.1.videoTimeStamps"]
 VIDEO = "20250618_rat_01_r1.1.h264"
 
 
@@ -55,6 +54,7 @@ def test_all_duplicates_are_reported(tmp_path):
             "20250618_rat_01_s1.rec",  # same epoch, different tag
             "20250618_rat_01_r1.2.h264",  # same epoch and tag, different camera
         ],
+        NOT_READ,
         # Trodes can leave both names, and the converter reads neither
         [
             "20250618_rat_01_r1.1.trackgeometry",
@@ -63,10 +63,10 @@ def test_all_duplicates_are_reported(tmp_path):
         # the conversion itself requires exactly one per session
         ["20250618_rat_metadata.yml", "20250618_rat_metadataOld.yml"],
     ],
-    ids=["unique", "trackgeometry", "metadata"],
+    ids=["unique", "not_read", "trackgeometry", "metadata"],
 )
 def test_files_that_do_not_conflict_pass(tmp_path, names):
-    _touch(tmp_path, SESSION_FILES)
+    _touch(tmp_path, SESSION_FILES + NOT_READ)
     _touch(tmp_path / "other", names)
 
     check_for_duplicate_files(get_file_info(tmp_path))

@@ -152,8 +152,14 @@ def drop_same_file_duplicates(file_info: pd.DataFrame) -> pd.DataFrame:
     return file_info[~file_info.full_path.isin(redundant)]
 
 
-# extensions whose files the converter never looks up by session key
-_NOT_CHECKED_FOR_DUPLICATES = [".yml", ".trackgeometry"]
+# extensions whose files the converter never looks up by session key; take one out
+# when a converter starts to read its files, or it would read every copy
+_NOT_CHECKED_FOR_DUPLICATES = [
+    ".yml",
+    ".trackgeometry",
+    ".stateScriptLog",
+    ".videoTimeStamps",
+]
 
 
 def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
@@ -165,10 +171,11 @@ def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
     epoch ``1`` and ``01``). The converters would then silently mix files from
     both. Metadata ``.yml`` files are excluded; their names do not encode a
     unique key, and exactly one per session is required during conversion.
-    ``.trackgeometry`` files are excluded too: the converter never reads them
-    from the session file list (optogenetics opens the geometry file named in
-    the metadata), and Trodes can leave both ``X.trackgeometry`` and
-    ``X.trackgeometry.trackgeometry``, which parse to the same key.
+    ``.stateScriptLog``, ``.videoTimeStamps`` and ``.trackgeometry`` files are
+    excluded too, as the converter never reads them from the session file list
+    (optogenetics opens the geometry file named in the metadata). Trodes can
+    leave both ``X.trackgeometry`` and ``X.trackgeometry.trackgeometry``, which
+    parse to the same key.
 
     Parameters
     ----------
