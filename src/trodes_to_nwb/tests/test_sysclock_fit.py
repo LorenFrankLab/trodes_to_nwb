@@ -6,13 +6,12 @@ clocks into the packets of a sample .rec and read it.
 
 import logging
 import re
-from pathlib import Path
 
 import numpy as np
 from pynwb.testing.mock.file import mock_NWBFile
 import pytest
 
-from trodes_to_nwb import convert_ephys, spike_gadgets_raw_io
+from trodes_to_nwb import convert_ephys, packet_times
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.convert_intervals import add_sample_count
 from trodes_to_nwb.packet_times import (
@@ -21,9 +20,9 @@ from trodes_to_nwb.packet_times import (
     WARN_CLOCK_FIT_ERROR_S,
 )
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
-from trodes_to_nwb.tests.utils import data_path, write_rec_with_clocks
+from trodes_to_nwb.tests.utils import data_path, open_rec, write_rec_with_clocks
 
-SAMPLE_REC = Path(data_path) / "behavior_only.rec"
+SAMPLE_REC = data_path / "behavior_only.rec"
 SECOND = 10**9  # ns
 # systemTimeAtCreation in the header of the sample .rec, where its clock starts
 CREATED = 1751195934811 * 10**6  # ns
@@ -32,30 +31,16 @@ N_PACKETS = 20 * CLOCK_CHECK_PACKETS
 MIDDLE = N_PACKETS // 2
 
 
-def open_rec(path: Path, **kwargs) -> SpikeGadgetsRawIO:
-    io = SpikeGadgetsRawIO(filename=str(path), **kwargs)
-    io.parse_header()
-    return io
-
-
 @pytest.fixture
 def fit(tmp_path):
     """Writes clocks into a .rec, reads it and returns its times."""
 
-    def write_and_fit(counter, sys_clock, **kwargs) -> np.ndarray:
+    def write_and_fit(counter, sys_clock) -> np.ndarray:
         path = tmp_path / "clocks.rec"
         write_rec_with_clocks(path, SAMPLE_REC, counter, sys_clock)
-        return open_rec(path, **kwargs).get_regressed_systime(0, None)
+        return open_rec(path).get_regressed_systime(0, None)
 
     return write_and_fit
-
-
-@pytest.fixture(scope="module")
-def sample_clocks() -> tuple[np.ndarray, np.ndarray]:
-    """The counter and the system clock (ns) of each packet of the sample .rec."""
-    io = open_rec(SAMPLE_REC)
-    counter = io.get_analogsignal_timestamps(0, None).astype(np.int64)
-    return counter, io.get_sys_clock(0, None)
 
 
 def make_clocks(
@@ -84,8 +69,10 @@ def test_sample_file_passes():
     assert len(open_rec(SAMPLE_REC).get_regressed_systime(0, None)) > 0
 
 
-def test_error_says_where_and_how_far(fit, sample_clocks):
-    counter, sys_clock = sample_clocks
+def test_error_says_where_and_how_far(fit):
+    io = open_rec(SAMPLE_REC)
+    counter = io.get_analogsignal_timestamps(0, None).astype(np.int64)
+    sys_clock = io.get_sys_clock(0, None)
     middle = len(counter) // 2
     sys_clock = sys_clock + (np.arange(len(counter)) >= middle) * 60 * SECOND
 
@@ -136,7 +123,7 @@ def test_error_says_where_and_how_far(fit, sample_clocks):
 )
 def test_error_names_the_clock_that_jumps(fit, monkeypatch, jumps, expected):
     # in a recording of 3 s the line mostly follows a jump of the counter
-    monkeypatch.setattr(spike_gadgets_raw_io, "MAX_CLOCK_FIT_ERROR_S", 0.1)
+    monkeypatch.setattr(packet_times, "MAX_CLOCK_FIT_ERROR_S", 0.1)
     counter, sys_clock = make_clocks(**jumps)
     # a packet far off on its own, as before some pauses, is not the jump
     sys_clock[N_PACKETS // 4] += 30 * SECOND

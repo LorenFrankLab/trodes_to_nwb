@@ -400,6 +400,122 @@ def describe_disagreement(
     )
 
 
+def check_fit(
+    counter: CounterRuns,
+    errors: np.ndarray,
+    slope: float,
+    intercept: float,
+    ns_per_count: float,
+    read_sys_clock: Callable[[int, int], np.ndarray],
+) -> str:
+    """Raises an error if the system clock is far from the line fitted to it.
+
+    Parameters
+    ----------
+    counter : CounterRuns
+        Trodes timestamp of each packet in the file, at least one.
+    errors : np.ndarray, shape (n_stretches,)
+        The system clock minus the line in seconds, at the packet that
+        `median_packets` chose for each stretch.
+    slope, intercept : float
+        The line, in ns.
+    ns_per_count : float
+        Time in which the counter goes up by one, from the sampling rate.
+    read_sys_clock : Callable
+        Gives the system clock in ns of the packets from a first one to before a
+        last one. It is called only for stretches near a limit, and to say why the
+        clocks disagree.
+
+    Returns
+    -------
+    str
+        A warning if the system clock is more than `WARN_CLOCK_FIT_ERROR_S` from the
+        line somewhere, or "".
+
+    Raises
+    ------
+    ValueError
+        If it is more than `MAX_CLOCK_FIT_ERROR_S` from the line somewhere, or
+        stands still, runs backward or runs at another rate.
+    """
+    n_packets = len(counter)
+    stretch_starts = np.arange(len(errors)) * CLOCK_CHECK_PACKETS
+    stretch_stops = np.minimum(stretch_starts + CLOCK_CHECK_PACKETS, n_packets)
+    # The packets were chosen with the sampling rate, not with the slope of the
+    # line. That can change the median by the difference over the stretch, which is
+    # a lot only if there is a long pause in it. Where it matters, take the median
+    # of all packets.
+    counts = np.abs(counter[stretch_stops - 1] - counter[stretch_starts])
+    uncertainty = counts * abs(slope - ns_per_count) / 1e9
+    limits = np.array([[WARN_CLOCK_FIT_ERROR_S], [MAX_CLOCK_FIT_ERROR_S]])
+    distance_to_limit = np.abs(np.abs(errors) - limits).min(axis=0)
+    errors = errors.copy()
+    for i in np.flatnonzero(distance_to_limit <= uncertainty):
+        start, stop = int(stretch_starts[i]), int(stretch_stops[i])
+        fitted = counter[start:stop] * slope + intercept
+        sys_clock = read_sys_clock(start, stop)
+        errors[i] = np.median(sys_clock - fitted) / 1e9
+
+    largest_error = np.abs(errors).max(initial=0)
+    description = ""
+    if largest_error > WARN_CLOCK_FIT_ERROR_S:
+        description = describe_fit_errors(counter, errors, ns_per_count, read_sys_clock)
+    if largest_error > MAX_CLOCK_FIT_ERROR_S:
+        raise ValueError(f"{description} See issue #260.")
+    # a clock that stands still or runs backward is on a straight line, too
+    rate_ratio = slope / ns_per_count
+    first, last = counter[np.array([0, n_packets - 1])].tolist()
+    counted_s = abs(last - first) * ns_per_count / 1e9
+    if (
+        not 1 / MAX_CLOCK_RATE_RATIO < rate_ratio < MAX_CLOCK_RATE_RATIO
+        and abs(rate_ratio - 1) * counted_s > MAX_CLOCK_FIT_ERROR_S
+    ):
+        raise ValueError(
+            f"The system clock advances {rate_ratio * counted_s:.1f} s while the "
+            f"Trodes counter advances {counted_s:.1f} s, so the times computed from "
+            "them would be wrong. See issue #260."
+        )
+    return description
+
+
+def describe_fit_errors(
+    counter: CounterRuns,
+    errors: np.ndarray,
+    ns_per_count: float,
+    read_sys_clock: Callable[[int, int], np.ndarray],
+) -> str:
+    """Says how far the system clock is from the fit, where, and why.
+
+    The parameters are those of `check_fit`.
+    """
+    worst = int(np.argmax(np.abs(errors)))
+    start = worst * CLOCK_CHECK_PACKETS
+    causes = "Causes can be"
+    if len(errors) > 1:
+        # read the two stretches between which the error changes most
+        changes = np.abs(np.diff(errors))
+        i = int(np.argmax(changes))
+        first = i * CLOCK_CHECK_PACKETS
+        last = first + 2 * CLOCK_CHECK_PACKETS
+        disagreement = describe_disagreement(
+            counter[first:last],
+            read_sys_clock(first, last),
+            first,
+            ns_per_count,
+            min_step_s=changes[i] / 2,
+        )
+        causes = f"{disagreement} Other causes can be"
+    return (
+        f"The system clock is {abs(errors[worst]):.2f} s off the straight line "
+        f"fitted to it and the Trodes counter (median over {CLOCK_CHECK_PACKETS} "
+        f"packets from packet {start}, {start / len(counter):.0%} into the "
+        f"file); the limit is {MAX_CLOCK_FIT_ERROR_S} s. The two clocks disagree in "
+        "part of the file, and as all times are computed from the line, they may be "
+        f"wrong anywhere in it. {causes} garbage packets at the end of the file "
+        "(#235) or single corrupt packets (#272)."
+    )
+
+
 class ClockBlock:
     """The counter runs and the fit sums of consecutive packets.
 
@@ -530,6 +646,32 @@ def join_clock_blocks(
             added_sums += FitSums(1, x, y, x * x, x * y)
         last, last_clock = block.last + shift, block.last_clock
     return counter, sums, sums + added_sums
+
+
+def join_median_packets(
+    blocks: list[ClockBlock],
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Joins the median packets of the blocks of a file, in order.
+
+    Every block but the last has a multiple of CLOCK_CHECK_PACKETS packets.
+
+    Returns
+    -------
+    packets, clocks : np.ndarray of int64, shape (n_stretches,), or None
+        The packet that stands for each stretch, numbered in the file, and its
+        system clock in ns, if there is one.
+    """
+    if not blocks or blocks[0].sums is None:
+        return None, None
+    first_rows = np.cumsum([0, *(len(block.counter) for block in blocks[:-1])])
+    packets = [
+        first + block.median_packets
+        for first, block in zip(first_rows, blocks, strict=True)
+    ]
+    return (
+        np.concatenate(packets),
+        np.concatenate([block.median_clocks for block in blocks]),
+    )
 
 
 class LazyConcatenation:
