@@ -52,6 +52,27 @@ def stop_after_iterator(monkeypatch, module: ModuleType) -> None:
     monkeypatch.setattr(module, "RecFileDataChunkIterator", build_then_stop)
 
 
+def open_rec(path: Path | str) -> SpikeGadgetsRawIO:
+    """A reader of a .rec file, with its header parsed."""
+    reader = SpikeGadgetsRawIO(filename=str(path))
+    reader.parse_header()
+    return reader
+
+
+def remove_system_clock(monkeypatch, file_name: str | None = None) -> None:
+    """Read `file_name`, or every rec file, as if it had no system clock column."""
+    parse_header = SpikeGadgetsRawIO._parse_header
+
+    def parse_header_without_system_clock(self):
+        parse_header(self)
+        if file_name is None or Path(self.filename).name == file_name:
+            self.sysClock_byte = False
+
+    monkeypatch.setattr(
+        SpikeGadgetsRawIO, "_parse_header", parse_header_without_system_clock
+    )
+
+
 def write_rec_with_clocks(
     path: Path, sample_rec: Path, counter: np.ndarray, sys_clock: np.ndarray
 ) -> None:
@@ -68,8 +89,7 @@ def write_rec_with_clocks(
     sys_clock : np.ndarray of int64, shape (n_packets,)
         System clock of each packet in ns.
     """
-    io = SpikeGadgetsRawIO(filename=str(sample_rec))
-    io.parse_header()
+    io = open_rec(sample_rec)
     packets = np.array(io._raw_memmap[: len(counter)])
     assert len(packets) == len(counter)
     for byte, values in [

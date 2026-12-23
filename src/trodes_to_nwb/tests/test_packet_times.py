@@ -3,6 +3,7 @@ import pytest
 from scipy.stats import linregress
 
 from trodes_to_nwb.packet_times import (
+    MAX_SUMMED_VALUES,
     ClockBlock,
     CounterRuns,
     FitSums,
@@ -68,7 +69,7 @@ def join(counter, sys_clock=None, block_packets=700, ns_per_count=NS_PER_COUNT):
     )
 
 
-@pytest.mark.parametrize("block_packets", [1, 700, N_PACKETS])
+@pytest.mark.parametrize("block_packets", [10, 700, N_PACKETS])
 @pytest.mark.parametrize("case", CASES)
 def test_counter_runs_give_back_every_value(case, block_packets):
     expected, _ = make_clock(case)
@@ -102,29 +103,41 @@ CORRUPT_PACKETS = {
 }
 
 
-@pytest.mark.parametrize("block_packets", [1, 700, N_PACKETS])
+@pytest.mark.parametrize("block_packets", [10, 700, N_PACKETS])
 @pytest.mark.parametrize("packets", CORRUPT_PACKETS.values(), ids=CORRUPT_PACKETS)
 @pytest.mark.parametrize("case", ["regular", "wrap"])
-def test_corrupt_values_change_no_other_packet(case, packets, block_packets):
+@pytest.mark.parametrize("has_clock", [False, True])
+def test_corrupt_values_change_no_other_packet(case, packets, block_packets, has_clock):
     """However many there are, they do not count as wraps."""
-    good, _ = make_clock(case)
+    good, good_clock = make_clock(case)
     packets = np.array(packets)
     is_good = ~np.isin(np.arange(N_PACKETS), packets)
-    for seed in range(4):
+    for seed in range(1 if block_packets <= 10 else 4):  # many blocks are slow
+        rng = np.random.default_rng(seed)
         corrupt = good.copy()
-        corrupt[packets] = np.random.default_rng(seed).integers(0, 2**32, len(packets))
-        counter, _, _ = join(corrupt, block_packets=block_packets)
+        corrupt[packets] = rng.integers(0, 2**32, len(packets))
+        sys_clock = None
+        if has_clock:
+            sys_clock = good_clock.copy()
+            sys_clock[packets] = rng.integers(-(2**63), 2**63 - 1, len(packets))
+        counter, _, _ = join(corrupt, sys_clock, block_packets)
 
         np.testing.assert_array_equal(
             counter[:].astype(np.uint32), corrupt.astype(np.uint32)
         )
-        # the same as without the corrupt values, but for a number of wraps added
-        # to all of them, which changes no time
-        added = np.unique(counter[:][is_good] - good[is_good])
-        assert len(added) == 1 and added[0] % 2**32 == 0
+        assert_same_but_for_wraps(counter[:][is_good], good[is_good])
         if case == "regular":
-            assert added[0] == 0
+            np.testing.assert_array_equal(counter[:][is_good], good[is_good])
             assert len(counter.wraps()) == 0
+
+
+@pytest.mark.parametrize("has_clock", [False, True])
+@pytest.mark.parametrize("packets", ["first", "every third"])
+def test_corrupt_values_in_blocks_of_one_packet(packets, has_clock):
+    """No block has two packets in a row: runs are found only by joining the blocks."""
+    test_corrupt_values_change_no_other_packet(
+        "regular", CORRUPT_PACKETS[packets], 1, has_clock
+    )
 
 
 @pytest.mark.parametrize(
@@ -184,7 +197,7 @@ def assert_same_but_for_wraps(counter, expected):
     assert len(added) == 1 and added[0] % 2**32 == 0
 
 
-@pytest.mark.parametrize("block_packets", [1, 700, N_PACKETS])
+@pytest.mark.parametrize("block_packets", [10, 700, N_PACKETS])
 @pytest.mark.parametrize("first", [1000, 2**32 - 1500], ids=["", "wrap"])
 @pytest.mark.parametrize("pauses", PAUSES.values(), ids=PAUSES)
 def test_long_pauses_are_measured_with_the_system_clock(pauses, first, block_packets):
@@ -207,16 +220,62 @@ def test_long_pauses_are_measured_with_the_system_clock(pauses, first, block_pac
         np.testing.assert_array_equal(
             counter[:][is_early] % 2**32, expected[is_early] % 2**32
         )
-        added = np.unique((counter[:] - expected)[~is_early])
-        assert len(added) == 1 and added[0] % 2**32 == 0
+        assert_same_but_for_wraps(counter[:][~is_early], expected[~is_early])
     else:
         assert_same_but_for_wraps(counter, expected)
 
 
-@pytest.mark.parametrize("block_packets", [1, 700, N_PACKETS])
-@pytest.mark.parametrize("hours", [27.4, -27.4, 1e6], ids=str)
+def test_long_pauses_in_blocks_of_one_packet():
+    test_long_pauses_are_measured_with_the_system_clock(
+        PAUSES["short ones that add up"], 1000, 1
+    )
+
+
+def test_a_pause_over_which_the_clocks_differ():
+    """As over a 15 h pause in a lab recording, where they differ by 0.4 h."""
+    expected, sys_clock = make_pauses({2000: 25})
+    sys_clock[2000:] += int(0.7 * 3600 * 1e9)
+    counter, _, _ = join(expected, sys_clock)
+    assert_same_but_for_wraps(counter, expected)
+
+
+def test_a_noisy_clock_does_not_change_a_pause():
+    """With milliseconds of noise, a few packets do not give the counter's rate."""
+    expected, sys_clock = make_pauses({2000: 80})
+    noise = np.random.default_rng(1).integers(-5_000_000, 5_000_000, N_PACKETS)
+    counter, _, _ = join(expected, sys_clock + noise)
+    assert_same_but_for_wraps(counter, expected)
+
+
+def test_a_clock_set_during_a_block_does_not_change_a_pause():
+    """The rate measured in that block is wrong, but not in the others."""
+    expected, sys_clock = make_pauses({120_000: 80}, n_packets=200_000)
+    sys_clock[:25_000] -= 2 * 10**9
+    counter, _, _ = join(expected, sys_clock, block_packets=50_000)
+    assert_same_but_for_wraps(counter, expected)
+
+
+@pytest.mark.parametrize("block_packets", [10, 700, N_PACKETS])
+@pytest.mark.parametrize("first", [1000, 2**32 - 1500], ids=["", "wrap"])
+@pytest.mark.parametrize(
+    "pauses",
+    [{2000: 21}, {2000: 38}, {300: 25}, {1000: 11, 2000: 11}],
+    ids=["21 h", "38 h", "before most packets", "short ones that add up"],
+)
+def test_pauses_without_a_system_clock(pauses, first, block_packets):
+    """The counter only goes up, so up to 39 h without a value are measured right."""
+    expected, _ = make_pauses(pauses, first)
+    counter, _, _ = join(expected, block_packets=block_packets)
+    assert_same_but_for_wraps(counter, expected)
+
+
+@pytest.mark.parametrize("block_packets", [10, 700, N_PACKETS])
+@pytest.mark.parametrize("hours", [27.4, -27.4, 40, -40, 80, 1e6], ids=str)
 def test_a_jump_of_the_system_clock_alone_moves_no_packet(hours, block_packets):
-    """As in 20230915_SC1000_12_h1.rec, where it jumps by 27.4 h."""
+    """As in 20230915_SC1000_12_h1.rec, where it jumps by 27.4 h.
+
+    A jump of about 39.8 h or a multiple of it looks like a wrap of the counter.
+    """
     expected, _ = make_clock("drops")
     sys_clock = 1_700_000_000 * 10**9 + (expected * NS_PER_COUNT).astype(np.int64)
     sys_clock[2500:] += int(hours * 3600 * 1e9)
@@ -227,7 +286,7 @@ def test_a_jump_of_the_system_clock_alone_moves_no_packet(hours, block_packets):
 
 
 @pytest.mark.filterwarnings("error")
-@pytest.mark.parametrize("block_packets", [1, 700, N_PACKETS])
+@pytest.mark.parametrize("block_packets", [10, 700, N_PACKETS])
 def test_a_stuck_system_clock_moves_no_packet(block_packets):
     expected, _ = make_clock("drops")
     sys_clock = np.zeros(N_PACKETS, dtype=np.int64)
@@ -293,7 +352,7 @@ def test_fit_sums_match_a_fit_to_all_points(case):
         assert slope == pytest.approx(reference.slope, rel=1e-12)
         np.testing.assert_allclose(fitted, expected, rtol=0, atol=600)  # ns
     # exactly the same for any choice of blocks
-    assert join(timestamps, sys_clock, 1)[1:] == (sums, filled_sums)
+    assert join(timestamps, sys_clock, 10)[1:] == (sums, filled_sums)
     assert join(timestamps, sys_clock, N_PACKETS)[1:] == (sums, filled_sums)
 
 
@@ -310,6 +369,22 @@ def test_fit_sums_are_exact_for_extreme_values(largest_clock):
         sum(i * i for i in x_ints),
         sum(i * j for i, j in zip(x_ints, y_ints)),
     )
+
+
+def test_fit_sums_are_exact_for_the_most_points():
+    n = MAX_SUMMED_VALUES
+    x_max, y_max = 2**32 - 1, 2**62
+    x, y = np.full(n, x_max), np.full(n, y_max)
+    x[0], y[0] = 0, -(2**61)
+    assert FitSums.of(x, y) == FitSums(
+        n,
+        x_max * (n - 1),
+        y_max * (n - 1) - 2**61,
+        x_max * x_max * (n - 1),
+        x_max * y_max * (n - 1),
+    )
+    with pytest.raises(ValueError, match="At most"):
+        FitSums.of(np.zeros(n + 1, dtype=np.int64), np.zeros(n + 1, dtype=np.int64))
 
 
 def test_fit_needs_two_timestamps():

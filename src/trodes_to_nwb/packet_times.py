@@ -21,6 +21,12 @@ MAX_CLOCK_DIFFERENCE = UINT32_WRAP // 16
 # Over more counts than this, 26 days at 30 kHz, the system clock is taken to be
 # wrong. The rate of the counter is not known well enough to compare the two there.
 MAX_CLOCK_COUNTS = 16 * UINT32_WRAP
+# If the counter went on to within this many counts, 35 s at 30 kHz, there was no
+# long pause, whatever the system clock says: it can jump by about a wrap itself.
+MAX_COUNTS_WITHOUT_PAUSE = 2**20
+# The counter only goes up, apart from corrupt values and steps back shorter than
+# this many counts, 9 min at 30 kHz.
+MAX_STEP_BACK = 2**24
 # Packets in a row from which the rate of the counter can be measured to a tenth:
 # about a second, as the system clock of a packet can be off by some milliseconds.
 MIN_RATE_PACKETS = 2**15
@@ -230,11 +236,14 @@ class FitSums:
         return slope, intercept
 
 
+def _from(offsets: np.ndarray, lowest: int | np.ndarray) -> np.ndarray:
+    """Adds to each offset the multiple of 2**32 that puts it in the 2**32 from `lowest`."""
+    return (offsets - lowest) % UINT32_WRAP + lowest
+
+
 def _nearest(offsets: np.ndarray, expected: int | np.ndarray) -> np.ndarray:
     """Adds to each offset the multiple of 2**32 that brings it nearest to another."""
-    return (offsets - expected + UINT32_WRAP // 2) % UINT32_WRAP + (
-        expected - UINT32_WRAP // 2
-    )
+    return _from(offsets, expected - UINT32_WRAP // 2)
 
 
 @dataclass(frozen=True)
@@ -260,16 +269,25 @@ class ClockPoint:
 
         A run of a uint32 counter belongs to one of many: the counter may have
         wrapped any number of times between it and the reference. Dropped packets
-        and pauses change the offset. As long as they add up to less than 2**31
-        counts, 19.9 h at 30 kHz, the offset nearest to that of the reference is the
-        right one. The system clock gives the right one for longer pauses too, but
-        it can be wrong itself, so it is used only where the counter agrees with it.
+        and pauses make the offset larger, the later the packet.
+
+        Without a system clock, the counter is taken to have gone up by less than
+        2**32 more than the packets, which is right if the pauses add up to less
+        than 39.6 h at 30 kHz.
+
+        The system clock gives the right offset for longer pauses too, but it can be
+        wrong itself, so it is used only where the counter agrees with it. Elsewhere
+        the offset nearest to that of the reference is taken, which is right up to
+        19.9 h and keeps corrupt values from bending the fit more than they must.
 
         This does not depend on the runs between the two, which may be corrupt values.
         """
-        nearest = _nearest(self.offset, reference.offset)
         if self.sys_clock is None:
-            return nearest
+            is_after = self.row >= reference.row
+            lowest = np.where(is_after, -MAX_STEP_BACK, MAX_STEP_BACK - UINT32_WRAP + 1)
+            return _from(self.offset, reference.offset + lowest)
+        nearest = _nearest(self.offset, reference.offset)
+        goes_on = np.abs(nearest - reference.offset) <= MAX_COUNTS_WITHOUT_PAUSE
         # as float64, as the difference of corrupt values may not fit in an int64
         elapsed = self.sys_clock.astype(np.float64) - float(reference.sys_clock)
         counts = elapsed / ns_per_count
@@ -278,7 +296,7 @@ class ClockPoint:
         expected = reference.offset + counts - (self.row - reference.row)
         unwrapped = _nearest(self.offset, expected)
         agrees = np.abs(unwrapped - expected) <= MAX_CLOCK_DIFFERENCE
-        return np.where(is_possible & agrees, unwrapped, nearest)
+        return np.where(is_possible & agrees & ~goes_on, unwrapped, nearest)
 
 
 def median_packets(
@@ -426,11 +444,12 @@ class ClockBlock:
         self.counter = CounterRuns(starts, offsets, n_packets)
         counter = self.counter[:]
         self.first, self.last = int(counter[0]), int(counter[-1])
-        self.sums = self.filled_sums = None
+        self.sums = self.added_sums = self.last_clock = None
         if sys_clock is not None:
             self.sums = FitSums.of(counter, sys_clock)
             after = self.counter.dropped_after
-            self.filled_sums = FitSums.of(counter[after] + 1, sys_clock[after])
+            # of the points that filling in the dropped packets adds
+            self.added_sums = FitSums.of(counter[after] + 1, sys_clock[after])
             self.last_clock = int(sys_clock[-1])
             self.median_packets = median_packets(counter, sys_clock, self.ns_per_count)
             self.median_clocks = sys_clock[self.median_packets]
@@ -454,8 +473,8 @@ def join_clock_blocks(
     if not blocks:
         no_runs = np.empty(0, dtype=np.int64)
         return CounterRuns(no_runs, no_runs, 0), None, None
-    *first_rows, n_rows = np.cumsum([0] + [len(block.counter) for block in blocks])
-    first_rows = np.array(first_rows)
+    edges = np.cumsum([0, *(len(block.counter) for block in blocks)])
+    first_rows, n_rows = edges[:-1], edges[-1]
     has_clock = blocks[0].sums is not None
     n_runs = [len(block.counter.starts) for block in blocks]
     starts = np.concatenate([block.counter.starts for block in blocks])
@@ -475,36 +494,37 @@ def join_clock_blocks(
     sys_clock = blocks[i].reference.sys_clock
     if row < run_starts[longest]:
         row = first_rows[i] + len(blocks[i].counter) - 1
-        sys_clock = blocks[i].last_clock if has_clock else None
+        sys_clock = blocks[i].last_clock
     reference = ClockPoint(
         int(row), int(offsets[~goes_on][longest]) % UINT32_WRAP, sys_clock
     )
-    points = ClockPoint(
-        first_rows + np.array([block.reference.row for block in blocks]),
-        np.array([block.reference.offset for block in blocks]) - first_rows,
-        (
-            np.array([block.reference.sys_clock for block in blocks])
-            if has_clock
-            else None
-        ),
-    )
     ns_per_count = np.median([block.ns_per_count for block in blocks])
-    shifts = points.unwrap(reference, ns_per_count) - points.offset
-    offsets += np.repeat(shifts, n_runs)
+    if has_clock:
+        # move each block as a whole, as its sums are of the counter within it
+        points = ClockPoint(
+            first_rows + np.array([block.reference.row for block in blocks]),
+            np.array([block.reference.offset for block in blocks]) - first_rows,
+            np.array([block.reference.sys_clock for block in blocks]),
+        )
+        shifts = points.unwrap(reference, ns_per_count) - points.offset
+        offsets += np.repeat(shifts, n_runs)
+    else:
+        offsets = ClockPoint(starts, offsets, None).unwrap(reference, ns_per_count)
 
     is_start = np.diff(offsets, prepend=offsets[0] - 1) != 0
     counter = CounterRuns(starts[is_start], offsets[is_start], int(n_rows))
     if not has_clock:
         return counter, None, None
-    sums = filled_sums = FitSums()
+    sums = added_sums = FitSums()
     last = last_clock = None  # counter and system clock of the packet before
     for block, shift in zip(blocks, shifts.tolist(), strict=True):
         sums += block.sums.shifted(shift, 0)
-        filled_sums += block.filled_sums.shifted(shift, 0)
+        added_sums += block.added_sums.shifted(shift, 0)
         if last is not None and block.first + shift - last == STEP_OVER_DROP:
-            filled_sums += FitSums.of(np.array([last + 1]), np.array([last_clock]))
+            x, y = last + 1, last_clock
+            added_sums += FitSums(1, x, y, x * x, x * y)
         last, last_clock = block.last + shift, block.last_clock
-    return counter, sums, sums + filled_sums
+    return counter, sums, sums + added_sums
 
 
 class LazyConcatenation:
