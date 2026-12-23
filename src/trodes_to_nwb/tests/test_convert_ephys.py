@@ -1,14 +1,73 @@
 import os
+from pathlib import Path
 
+import h5py
 import numpy as np
 import pynwb
+import pynwb.testing.mock.file
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
-from trodes_to_nwb.convert_ephys import add_raw_ephys
+from trodes_to_nwb.convert_ephys import (
+    DEFAULT_CHUNK_1D,
+    RecFileDataChunkIterator,
+    add_raw_ephys,
+    written_in_blocks,
+)
+from trodes_to_nwb.packet_times import LazyConcatenation
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
 
 MICROVOLTS_PER_VOLT = 1e6
+
+
+def nwbfile_with_electrodes(rec_file: Path) -> pynwb.NWBFile:
+    """An NWB file with the electrodes of the sample metadata, to add data to."""
+    metadata, probe_metadata = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml", [data_path / "tetrode_12.5.yml"]
+    )
+    rec_header = convert_rec_header.read_header(rec_file)
+    nwbfile = convert_yaml.initialize_nwb(metadata, rec_header)
+    spike_config = rec_header.find("SpikeConfiguration")
+    convert_yaml.add_electrode_groups(
+        nwbfile,
+        metadata,
+        probe_metadata,
+        convert_rec_header.make_hw_channel_map(metadata, spike_config),
+        convert_rec_header.make_ref_electrode_map(metadata, spike_config),
+    )
+    return nwbfile
+
+
+def test_lazy_arrays_are_written_in_blocks(tmp_path):
+    """They are stored whole, in chunks and without a filter; an empty one unchunked."""
+    timestamps = RecFileDataChunkIterator(
+        [data_path / "20230622_sample_01_a1.rec"], stream_id="trodes"
+    ).timestamps
+    assert isinstance(timestamps, LazyConcatenation)
+    assert len(timestamps) > DEFAULT_CHUNK_1D
+    empty = LazyConcatenation([], [], [], np.dtype("float64"))
+    nwbfile = pynwb.testing.mock.file.mock_NWBFile()
+    for name, values in (("times", timestamps), ("empty", empty)):
+        nwbfile.add_acquisition(
+            pynwb.TimeSeries(
+                name=name,
+                data=np.zeros(len(values), dtype=np.int8),
+                unit="n/a",
+                timestamps=written_in_blocks(values),
+            )
+        )
+    filename = tmp_path / "lazy.nwb"
+    with pynwb.NWBHDF5IO(filename, "w") as io:
+        io.write(nwbfile)
+
+    with h5py.File(filename, "r") as file:
+        stored = file["acquisition/times/timestamps"]
+        assert stored.dtype == np.float64
+        assert stored.chunks == (DEFAULT_CHUNK_1D,)
+        assert stored.id.get_create_plist().get_nfilters() == 0
+        np.testing.assert_array_equal(stored[:], timestamps[:])
+        assert file["acquisition/empty/timestamps"].shape == (0,)
+        assert file["acquisition/empty/timestamps"].chunks is None
 
 
 def test_add_raw_ephys_single_rec():

@@ -1,17 +1,16 @@
 """Recordings whose uint32 Trodes timestamps start again from 0 (#169)."""
 
 import logging
-from datetime import datetime, timezone
+from collections.abc import Callable
 
 import numpy as np
 import pytest
-from pynwb import NWBFile
+from pynwb.testing.mock.file import mock_NWBFile
 
 from trodes_to_nwb import convert_ephys, spike_gadgets_raw_io
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.convert_intervals import add_sample_count
-from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, open_rec, remove_system_clock
 
 REC_FILES = [
     str(data_path / "20230622_sample_01_a1.rec"),
@@ -29,23 +28,61 @@ def session(**kwargs) -> RecFileDataChunkIterator:
     return RecFileDataChunkIterator(REC_FILES, stream_id="trodes", **kwargs)
 
 
+def change_counter(monkeypatch, change: Callable[[np.ndarray], np.ndarray]) -> None:
+    """Reads the files with `change` applied to the uint32 counter of each block."""
+    packet_values = spike_gadgets_raw_io._packet_values
+
+    def changed_packet_values(packets, byte, dtype):
+        values = packet_values(packets, byte, dtype)
+        return change(values) if dtype is np.uint32 else values
+
+    monkeypatch.setattr(spike_gadgets_raw_io, "_packet_values", changed_packet_values)
+
+
 def wrap_counter(monkeypatch, packet: int, file: str = REC_FILES[0]) -> None:
     """Reads the files as if the counter of one wrapped at `packet`.
 
     Both files get the same number added.
     """
-    reader = SpikeGadgetsRawIO(filename=file)
-    reader.parse_header()
+    reader = open_rec(file)
     added = 2**32 - int(reader.get_analogsignal_timestamps(packet, packet + 1)[0])
-    packet_values = spike_gadgets_raw_io._packet_values
+    change_counter(monkeypatch, lambda values: values + np.uint32(added))
 
-    def shifted_packet_values(packets, byte, dtype):
-        values = packet_values(packets, byte, dtype)
-        if dtype is np.uint32:
-            values = values + np.uint32(added)
-        return values
 
-    monkeypatch.setattr(spike_gadgets_raw_io, "_packet_values", shifted_packet_values)
+@pytest.mark.parametrize("max_iterator_size", [PART_PACKETS, 10**9])
+def test_times_without_a_system_clock(monkeypatch, max_iterator_size):
+    """Over a range of more than 2**32 values, with two pauses of 25 h."""
+    reader = open_rec(REC_FILES[0])
+    first = int(reader.get_analogsignal_timestamps(0, 1)[0])
+    pauses = [80_000, 250_000]  # the longest run is between them
+    remove_system_clock(monkeypatch)
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+
+    def add_pauses(values):
+        n_pauses = np.searchsorted(pauses, values - first, "right").astype(np.uint32)
+        return values + n_pauses * np.uint32(25 * 3600 * 30_000)
+
+    change_counter(monkeypatch, add_pauses)
+
+    times = RecFileDataChunkIterator(REC_FILES[:1], stream_id="trodes").timestamps[:]
+
+    packets = np.arange(len(times))
+    seconds = packets / 30_000 + 25 * 3600 * np.searchsorted(pauses, packets, "right")
+    created = int(reader.system_time_at_creation) / 1000
+    np.testing.assert_allclose(times, created + seconds, rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize("fill_dropped", [False, True])
+def test_parts_without_a_system_clock_go_on_from_each_other(monkeypatch, fill_dropped):
+    """The time of a packet is counted from the start of its file, not of its part."""
+    remove_system_clock(monkeypatch)
+    expected = session(interpolate_dropped_packets=fill_dropped).timestamps[:]
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", PART_PACKETS)
+
+    rec_dci = session(interpolate_dropped_packets=fill_dropped)
+
+    assert len(rec_dci.neo_io) > len(REC_FILES)
+    np.testing.assert_array_equal(rec_dci.timestamps[:], expected)
 
 
 @pytest.mark.parametrize("max_iterator_size", [PART_PACKETS, 10**9])
@@ -57,15 +94,7 @@ def test_times_do_not_depend_on_a_wrap(
 ):
     monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
     if not has_system_clock:
-        parse_header = SpikeGadgetsRawIO._parse_header
-
-        def parse_header_without_system_clock(self):
-            parse_header(self)
-            self.sysClock_byte = False
-
-        monkeypatch.setattr(
-            SpikeGadgetsRawIO, "_parse_header", parse_header_without_system_clock
-        )
+        remove_system_clock(monkeypatch)
     expected = session(interpolate_dropped_packets=fill_dropped).timestamps[:]
     wrap_counter(monkeypatch, packet)
 
@@ -79,8 +108,7 @@ def test_times_do_not_depend_on_a_wrap(
 def test_times_go_on_during_a_long_pause(monkeypatch, max_iterator_size, packet):
     """Of 25 h, more than half the time in which the counter wraps."""
     monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
-    reader = SpikeGadgetsRawIO(filename=REC_FILES[0])
-    reader.parse_header()
+    reader = open_rec(REC_FILES[0])
     expected = reader.get_sys_clock(0, None) / 1e9
     expected[packet:] += 25 * 3600
     start = int(reader.get_analogsignal_timestamps(packet, packet + 1)[0])
@@ -109,7 +137,7 @@ def test_sample_count_records_the_wrap(monkeypatch, caplog, max_iterator_size, p
     monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
     wrap_counter(monkeypatch, packet)
     rec_dci = session()
-    nwbfile = NWBFile("test", "test", datetime(2023, 6, 22, tzinfo=timezone.utc))
+    nwbfile = mock_NWBFile()
 
     with caplog.at_level(logging.WARNING, logger="convert"):
         counts = add_sample_count(nwbfile, rec_dci)
@@ -127,14 +155,37 @@ def test_sample_count_records_the_wrap(monkeypatch, caplog, max_iterator_size, p
     assert "20230622_sample_01_a1.rec" in caplog.text
 
 
+def test_a_wrap_after_a_long_gap_may_be_a_restart(monkeypatch):
+    """A counter that starts again from 0 looks the same as one that wrapped."""
+    remove_system_clock(monkeypatch)
+    reader = open_rec(REC_FILES[0])
+    start = int(reader.get_analogsignal_timestamps(5000, 5001)[0])
+
+    def restart(values):
+        return np.where(values >= start, values - start, values).astype(np.uint32)
+
+    change_counter(monkeypatch, restart)
+    rec_dci = RecFileDataChunkIterator(REC_FILES[:1], stream_id="trodes")
+    nwbfile = mock_NWBFile()
+
+    add_sample_count(nwbfile, rec_dci)
+
+    hours = (2**32 - start) / 30_000 / 3600
+    description = nwbfile.processing["sample_count"]["sample_count"].description
+    assert "at packet(s) [5000]" in description
+    assert (
+        f"Up to {hours:.1f} h of counts are missing there. If the counter started "
+        "again from 0 instead, the times after it are too late"
+    ) in description
+
+
 def test_sample_count_records_a_wrap_in_the_second_file(monkeypatch):
     """Its packet is counted in the file, and its time is that of the packet."""
-    reader = SpikeGadgetsRawIO(filename=REC_FILES[0])
-    reader.parse_header()
+    reader = open_rec(REC_FILES[0])
     n_first = reader._raw_memmap.shape[0]
     wrap_counter(monkeypatch, 5000, file=REC_FILES[1])
     rec_dci = session()
-    nwbfile = NWBFile("test", "test", datetime(2023, 6, 22, tzinfo=timezone.utc))
+    nwbfile = mock_NWBFile()
 
     add_sample_count(nwbfile, rec_dci)
 
@@ -145,22 +196,19 @@ def test_sample_count_records_a_wrap_in_the_second_file(monkeypatch):
     assert f"at packet(s) [5000] (time(s) [{time:.6f}] s)" in description
 
 
-def test_repeated_times_warn(monkeypatch):
-    packet_values = spike_gadgets_raw_io._packet_values
-
-    def repeating_packet_values(packets, byte, dtype):
-        values = packet_values(packets, byte, dtype)
-        if dtype is np.uint32:
-            values[100] = values[99]
+@pytest.mark.parametrize("step", [0, -50], ids=["repeated", "backwards"])
+def test_times_that_do_not_increase_warn(monkeypatch, step):
+    def add_step(values):
+        values[100] = int(values[99]) + step
         return values
 
-    monkeypatch.setattr(spike_gadgets_raw_io, "_packet_values", repeating_packet_values)
+    change_counter(monkeypatch, add_step)
     with pytest.warns(UserWarning, match="Timestamps are not sequential"):
         session()
 
 
 def test_sample_count_without_a_wrap_says_nothing():
-    nwbfile = NWBFile("test", "test", datetime(2023, 6, 22, tzinfo=timezone.utc))
+    nwbfile = mock_NWBFile()
     add_sample_count(nwbfile, session())
     series = nwbfile.processing["sample_count"]["sample_count"]
     assert series.description == "acquisition system sample count"
