@@ -307,6 +307,25 @@ def test_interpolation_signal_size(raw_io, raw_io_interpolated):
         assert interpolated_size == original_size
 
 
+def test_inserted_memmap_slices_match_the_inserted_rows():
+    raw = np.arange(10, dtype=np.uint8).reshape(10, 1) * np.ones((1, 3), np.uint8)
+    # one gap filled before raw row 5, two before raw row 8
+    inserted = InsertedMemmap(raw, np.array([5, 8, 8]))
+    rows = raw[inserted.mapped_index]
+    assert inserted.shape == rows.shape == (13, 3)
+    # every slice, including those that stop or start on an inserted row, empty
+    # and open-ended ones
+    bounds = [None, *range(rows.shape[0] + 1)]
+    for start in bounds:
+        for stop in bounds:
+            np.testing.assert_array_equal(
+                inserted[start:stop], rows[start:stop], err_msg=f"{start}:{stop}"
+            )
+            np.testing.assert_array_equal(
+                inserted[start:stop, 1:], rows[start:stop, 1:]
+            )
+
+
 def test_interpolation_read_timestamps(raw_io_interpolated):
     """Test reading timestamps with interpolation enabled."""
     n_samples_to_read = 100
