@@ -66,7 +66,7 @@ def load_metadata(
     if metadata["associated_files"] is not None:
         for file in metadata["associated_files"]:
             file["task_epochs"] = [file["task_epochs"]]
-    if metadata["associated_video_files"] is not None:
+    if metadata.get("associated_video_files") is not None:
         for file in metadata["associated_video_files"]:
             file["task_epochs"] = [file["task_epochs"]]
     return metadata, device_metadata
