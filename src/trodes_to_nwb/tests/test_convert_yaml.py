@@ -3,6 +3,8 @@ import os
 import shutil
 from datetime import datetime
 
+import pytest
+import yaml
 from hdmf.common.table import DynamicTable, VectorData
 from ndx_franklab_novela import CameraDevice, Probe, Shank, ShanksElectrode
 from pynwb.file import ProcessingModule, Subject
@@ -398,3 +400,47 @@ def test_add_associated_video_files():
 
     # cleanup
     shutil.rmtree(video_directory)
+
+
+@pytest.mark.parametrize(
+    "videos",
+    [{"associated_video_files": []}, {"associated_video_files": None}, {}],
+    ids=["empty_list", "no_value", "no_key"],
+)
+def test_add_associated_video_files_no_videos(videos, tmp_path, caplog):
+    """No videos in the metadata: no video_files module, and a warning if the
+    session has video files."""
+    metadata = yaml.safe_load((data_path / "20230622_sample_metadata.yml").read_text())
+    del metadata["associated_video_files"]
+    metadata_path = tmp_path / "metadata.yml"
+    metadata_path.write_text(yaml.safe_dump(metadata | videos))
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    session_df = get_file_info(data_path)
+    session_df = session_df[session_df.animal == "sample"]
+    without_videos = session_df[session_df.file_extension != ".h264"]
+    caplog.set_level(logging.WARNING, logger="convert")
+    caplog.clear()
+
+    add_associated_video_files(nwbfile, metadata, without_videos, str(tmp_path))
+    assert caplog.text == ""
+    add_associated_video_files(nwbfile, metadata, session_df, str(tmp_path))
+    assert "20230622_sample_01_a1.1.h264" in caplog.text
+    assert "video_files" not in nwbfile.processing
+
+
+def test_add_associated_video_files_missing_video_raises(tmp_path):
+    """A video listed in the metadata but absent from the session is an error."""
+    metadata_path = data_path / "20230622_sample_metadata.yml"
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    convert_yaml.add_cameras(nwbfile, metadata)
+    path_df = get_file_info(data_path)
+    session_df = path_df[
+        (path_df.animal == "sample") & (path_df.file_extension != ".h264")
+    ]
+
+    with pytest.raises(FileNotFoundError, match="20230622_sample_01_a1.1.h264"):
+        add_associated_video_files(
+            nwbfile, metadata, session_df, video_directory=str(tmp_path)
+        )
