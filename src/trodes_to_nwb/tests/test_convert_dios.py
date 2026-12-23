@@ -1,7 +1,6 @@
 import copy
 import functools
 import os
-from pathlib import Path
 import threading
 
 import numpy as np
@@ -13,7 +12,7 @@ from trodes_to_nwb.convert_dios import add_dios
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, open_rec, remove_system_clock
 
 
 def test_add_dios_single_rec():
@@ -244,20 +243,6 @@ def assert_same_series(actual, expected):
         np.testing.assert_array_equal(actual[name][1], states)
 
 
-def remove_system_clock(monkeypatch, file_name: str | None = None) -> None:
-    """Read `file_name`, or every rec file, as if it had no system clock column."""
-    parse_header = SpikeGadgetsRawIO._parse_header
-
-    def parse_header_without_system_clock(self):
-        parse_header(self)
-        if file_name is None or Path(self.filename).name == file_name:
-            self.sysClock_byte = False
-
-    monkeypatch.setattr(
-        SpikeGadgetsRawIO, "_parse_header", parse_header_without_system_clock
-    )
-
-
 @pytest.mark.parametrize(
     "file_without_clock", ["none", "all", *(f.name for f in SAMPLE_REC_FILES)]
 )
@@ -267,17 +252,18 @@ def test_add_dios_times_are_those_of_the_packets(monkeypatch, file_without_clock
         remove_system_clock(
             monkeypatch, None if file_without_clock == "all" else file_without_clock
         )
-    first_state_times = []
+    first_state_times, packet_times = [], []
     for file in SAMPLE_REC_FILES:
-        io = SpikeGadgetsRawIO(filename=str(file))
-        io.parse_header()
+        io = open_rec(file)
         method = "get_regressed_systime"
         if not io.sysClock_byte:
             method = "get_systime_from_trodes_timestamps"
-        first_state_times.append(getattr(io, method)(0, None)[0])
+        packet_times.append(getattr(io, method)(0, None))
+        first_state_times.append(packet_times[-1][0])
 
     for times, _ in dio_series(SAMPLE_REC_FILES).values():
         assert np.all(np.isin(first_state_times, times))
+        assert np.all(np.isin(times, np.concatenate(packet_times)))
 
 
 def test_add_dios_reads_the_files_at_the_same_time(monkeypatch):
@@ -301,32 +287,12 @@ def test_add_dios_reads_the_files_at_the_same_time(monkeypatch):
 
 def test_add_dios_from_packet_headers():
     """The DIO data taken from headers in memory equal those read from the files."""
-    recfile = [
-        data_path / "20230622_sample_01_a1.rec",
-        data_path / "20230622_sample_02_a1.rec",
-    ]
     session = RecFileDataChunkIterator(
-        [str(path) for path in recfile], stream_id="trodes", keep_packet_headers=True
+        [str(path) for path in SAMPLE_REC_FILES],
+        stream_id="trodes",
+        keep_packet_headers=True,
     )
-    metadata, _ = convert_yaml.load_metadata(
-        data_path / "20230622_sample_metadata.yml", [data_path / "tetrode_12.5.yml"]
-    )
-    series = []
-    for packet_clocks in [None, session.packet_clocks]:
-        nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
-        add_dios(
-            nwbfile,
-            recfile,
-            metadata,
-            packet_clocks=packet_clocks,
-        )
-        events = nwbfile.processing["behavior"]["behavioral_events"]
-        series.append(events.time_series)
 
-    from_files, in_memory = series
-    assert from_files.keys() == in_memory.keys()
-    for name in from_files:
-        np.testing.assert_array_equal(in_memory[name].data, from_files[name].data)
-        np.testing.assert_array_equal(
-            in_memory[name].timestamps, from_files[name].timestamps
-        )
+    in_memory = dio_series(SAMPLE_REC_FILES, packet_clocks=session.packet_clocks)
+
+    assert_same_series(in_memory, dio_series(SAMPLE_REC_FILES))

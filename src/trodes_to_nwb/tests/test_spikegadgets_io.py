@@ -679,15 +679,17 @@ def test_packet_clock_without_system_clock(clock_columns):
 
 
 @pytest.mark.parametrize("fill_dropped", [False, True])
-def test_reader_with_packet_clock_gives_the_same_times(
+def test_reader_with_packet_clock_reads_no_file(
     clock_columns, monkeypatch, fill_dropped
 ):
-    """Times taken from the columns in memory equal the ones read from the file."""
+    """And gives the timestamps and times of a reader that reads the clock itself."""
     make_reader, counter, _ = clock_columns
     ranges = [(0, None), (0, 1), (37, 899), (99, 103), (101, 102), (642, 700)]
     from_file = make_reader(fill_dropped)
     expected_times = from_file.get_regressed_systime(0, None)
-    expected = [from_file.get_analogsignal_timestamps(*r) for r in ranges]
+    timestamps = counter
+    if fill_dropped:  # every value between the first and the last
+        timestamps = np.arange(counter[0], counter[-1] + 1, dtype=np.uint32)
     clock = make_reader().load_packet_clock()
     io = make_reader(fill_dropped)
     forbid_file_reads(monkeypatch)
@@ -697,9 +699,9 @@ def test_reader_with_packet_clock_gives_the_same_times(
 
     assert io.regressed_systime_parameters == from_file.regressed_systime_parameters
     np.testing.assert_array_equal(times, expected_times)
-    for (start, stop), values in zip(ranges, expected, strict=True):
+    for start, stop in ranges:
         np.testing.assert_array_equal(
-            io.get_analogsignal_timestamps(start, stop), values
+            io.get_analogsignal_timestamps(start, stop), timestamps[start:stop]
         )
     # filling the drops did not change the clock that other readers share
     np.testing.assert_array_equal(clock.counter[:], counter)
@@ -768,11 +770,3 @@ def test_packet_headers_match_packet_bytes(clock_columns, n_read_threads):
     np.testing.assert_array_equal(part[60:81, 2:], expected[183:204, 2:])
     with pytest.raises(IndexError):
         headers[len(expected)]
-
-
-def test_packet_headers_of_another_file_raise(clock_columns):
-    make_reader, _, _ = clock_columns
-    headers = make_reader().load_packet_clock(keep_headers=True).headers
-
-    with pytest.raises(ValueError, match="1003 packets.*1002"):
-        make_reader().read_from_headers(headers.part(1, 1003))

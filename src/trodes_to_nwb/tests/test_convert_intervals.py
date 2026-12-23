@@ -15,8 +15,7 @@ from trodes_to_nwb.convert_yaml import initialize_nwb, load_metadata
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.test_timestamp_wrap import ignore_system_clock
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, remove_system_clock
 
 NANOSECONDS_PER_SECOND = 1e9
 
@@ -74,7 +73,7 @@ def test_add_epochs_without_a_system_clock(
         io = SpikeGadgetsRawIO(filename=file)
         io.parse_header()
         clock_times.append(io.get_sys_clock(0, None)[[0, -1]] / NANOSECONDS_PER_SECOND)
-    ignore_system_clock(monkeypatch)
+    remove_system_clock(monkeypatch)
     monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
     rec_dci = RecFileDataChunkIterator(
         rec_files, stream_id="trodes", interpolate_dropped_packets=fill_dropped

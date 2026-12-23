@@ -6,6 +6,7 @@ import shutil
 from types import ModuleType
 
 from trodes_to_nwb.convert_ephys import MAX_READ_THREADS
+from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 yaml_path = Path(__file__).resolve().parent / "test_data"
 
@@ -47,3 +48,24 @@ def stop_after_iterator(monkeypatch, module: ModuleType) -> None:
         raise StopAfterIterator(real_iterator_class(*args, **kwargs).n_read_threads)
 
     monkeypatch.setattr(module, "RecFileDataChunkIterator", build_then_stop)
+
+
+def open_rec(path: Path | str) -> SpikeGadgetsRawIO:
+    """A reader of a .rec file, with its header parsed."""
+    reader = SpikeGadgetsRawIO(filename=str(path))
+    reader.parse_header()
+    return reader
+
+
+def remove_system_clock(monkeypatch, file_name: str | None = None) -> None:
+    """Read `file_name`, or every rec file, as if it had no system clock column."""
+    parse_header = SpikeGadgetsRawIO._parse_header
+
+    def parse_header_without_system_clock(self):
+        parse_header(self)
+        if file_name is None or Path(self.filename).name == file_name:
+            self.sysClock_byte = False
+
+    monkeypatch.setattr(
+        SpikeGadgetsRawIO, "_parse_header", parse_header_without_system_clock
+    )
