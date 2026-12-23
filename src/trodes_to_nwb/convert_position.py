@@ -77,8 +77,7 @@ FALLBACK_REASONS = (
 FRAME_GAP_INTERVALS = 1.5
 # How it is timed: "untimed" frames get no time (the camera file's video is
 # copied but not added to the NWB file, and its position leaves them out);
-# "ptp_unchecked" frames
-# keep their camera clock unchecked
+# "ptp_unchecked" frames keep their camera clock unchecked
 FALLBACK_METHODS = ("rec_time_plus_latency", "untimed", "ptp_unchecked")
 # Fewest frames and shortest span (seconds) of a camera clock segment to fit
 # its rate to the arrival times; see `_fit_camera_clock`
@@ -2363,8 +2362,9 @@ def _fallback_runs(
         (so with one reason), split where the camera has no frames; see
         ``CameraTiming.fallback_runs``.
     """
-    # runs of consecutive fallback frames within one segment, split where the camera has no frames (the frame times are more than
-    # FRAME_GAP_INTERVALS frame intervals apart), so a row does not cover a gap
+    # runs of consecutive fallback frames within one segment, split where the
+    # camera has no frames (the frame times are more than FRAME_GAP_INTERVALS
+    # frame intervals apart), so a row does not cover a gap
     frame_step = np.diff(frame_timestamps)
     is_gap_before = np.concatenate(
         ([False], frame_step > FRAME_GAP_INTERVALS * frame_interval[:-1])
@@ -2565,8 +2565,8 @@ def _get_ptp_frame_timestamps(
       the window) get their segment's line at their ``HWTimestamp``, plus the
       camera latency ``L``, the median de-jittered offset of the comparable
       frames on PTP time in the nearest segment that has enough of them
-      (:func:`_nearest_latency`; method ``"rec_time_plus_latency"``). The camera clock gives the frames'
-      spacing; the arrival times only the line's offset and rate, so one late
+      (:func:`_nearest_latency`; method ``"rec_time_plus_latency"``). The
+      camera clock gives the frames' spacing; the arrival times only the line's offset and rate, so one late
       frame does not move its time.
     - Unchecked frames (NaN offset: no .rec arrival time, or a late one; see
       :func:`compute_ptp_offsets`) keep their ``HWTimestamp`` unchecked
@@ -2947,7 +2947,8 @@ def add_camera_timing_fallback_intervals(
             f"{LATE_DELIVERY_MAX_S:g} s before or after the camera stops or "
             "restarts, where a camera clock that is behind would look the same, "
             "also keep their camera clock times ('ptp_unchecked'), unless the "
-            "camera clock itself steps next to them."
+            "camera clock itself steps after them or they are "
+            f"{MAX_LATENESS_S:g} s late or more: then the clock was wrong."
         ),
     )
     table.add_column(
@@ -2956,7 +2957,7 @@ def add_camera_timing_fallback_intervals(
     table.add_column(
         name="reason",
         description=(
-            "why the frames are timed from the .rec clock: 'clock_1970' = "
+            "why the frames are listed: 'clock_1970' = "
             "camera clock counting from power-on (time before 2000); "
             "'clock_offset' = camera clock outside the window in the table "
             "description; 'outside_rec' = no .rec arrival time to check the "
