@@ -21,6 +21,8 @@ from neo.rawio.baserawio import (  # TODO the import location was updated for th
 )
 from scipy.stats import linregress
 
+from trodes_to_nwb.convert_rec_header import EMPTY_REC_ADVICE, read_header_bytes
+
 INT_16_CONVERSION = 256
 BITS_PER_BYTE = 8
 TIMESTAMP_SIZE_BYTES = 4  # uint32
@@ -158,26 +160,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
             If the header XML is missing or invalid, or if the file holds no
             complete data packet after the header.
         """
-        # parse file until "</Configuration>"
-        header_size = None
-        with open(self.filename, mode="rb") as f:
-            while line := f.readline():
-                if b"</Configuration>" in line:
-                    header_size = f.tell()
-                    break
-
-            if header_size is None:
-                raise ValueError(
-                    "SpikeGadgets: the xml header does not contain '</Configuration>': "
-                    f"{self.filename}. The .rec is empty or its header is truncated, "
-                    "so it holds no readable data. Move it out of the data folder. "
-                    "If it is the epoch's only .rec, also move that epoch's other "
-                    "files (video, tracking, logs) and remove its videos from the "
-                    "metadata yml."
-                )
-
-            f.seek(0)
-            header_txt = f.read(header_size).decode("utf8")
+        header = read_header_bytes(self.filename)
+        header_size = len(header)
+        header_txt = header.decode("utf8")
 
         # explore xml header
         root = ElementTree.fromstring(header_txt)
@@ -238,10 +223,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
             raise ValueError(
                 f"SpikeGadgets: {self.filename} has no complete data packet after the "
                 f"xml header ({raw_memmap.size} bytes of data, packet size "
-                f"{packet_size} bytes), so it holds no data. Move it out of the data "
-                "folder. If it is the epoch's only .rec, also move that epoch's other "
-                "files (video, tracking, logs) and remove its videos from the "
-                "metadata yml."
+                f"{packet_size} bytes), so it holds no data. {EMPTY_REC_ADVICE}"
             )
         raw_memmap = raw_memmap[: num_packet * packet_size]
         self._raw_memmap = raw_memmap.reshape(-1, packet_size)

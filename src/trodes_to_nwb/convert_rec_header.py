@@ -10,6 +10,44 @@ from xml.etree import ElementTree
 from ndx_franklab_novela import HeaderDevice
 from pynwb import NWBFile
 
+# What to do with a .rec file that holds no data, for error messages.
+EMPTY_REC_ADVICE = (
+    "Move it out of the data folder. If it is the epoch's only .rec, also move that "
+    "epoch's other files (video, tracking, logs) and remove its videos from the "
+    "metadata yml."
+)
+
+
+def read_header_bytes(recfile: Path | str) -> bytes:
+    """Read the XML header of a rec file as bytes. The packets start right after it.
+
+    Parameters
+    ----------
+    recfile : Path or str
+        Path to rec file.
+
+    Returns
+    -------
+    bytes
+        The file up to and including the line with '</Configuration>'.
+
+    Raises
+    ------
+    ValueError
+        If the XML header does not contain '</Configuration>'.
+    """
+    with open(recfile, mode="rb") as f:
+        while line := f.readline():
+            if b"</Configuration>" in line:
+                header_size = f.tell()
+                f.seek(0)
+                return f.read(header_size)
+    raise ValueError(
+        "SpikeGadgets: the xml header does not contain '</Configuration>': "
+        f"{recfile}. The file is empty, truncated, or not a Trodes header. If it is a "
+        f"session .rec, it holds no readable data. {EMPTY_REC_ADVICE}"
+    )
+
 
 def read_header(recfile: Path | str) -> ElementTree.Element:
     """Read XML header from rec file.
@@ -29,29 +67,7 @@ def read_header(recfile: Path | str) -> ElementTree.Element:
     ValueError
         If the XML header does not contain '</Configuration>'.
     """
-    header_size = None
-    with open(recfile, mode="rb") as f:
-        line = f.readline()
-        while line:
-            if b"</Configuration>" in line:
-                header_size = f.tell()
-                break
-            line = f.readline()
-
-        if header_size is None:
-            raise ValueError(
-                "SpikeGadgets: the xml header does not contain '</Configuration>': "
-                f"{recfile}. The file is empty, truncated, or not a Trodes header. "
-                "If it is a session .rec, it holds no readable data: move it out of "
-                "the data folder. If it is the epoch's only .rec, also move that "
-                "epoch's other files (video, tracking, logs) and remove its videos "
-                "from the metadata yml."
-            )
-
-        f.seek(0)
-        header_txt = f.read(header_size).decode("utf8")
-
-    return ElementTree.fromstring(header_txt)
+    return ElementTree.fromstring(read_header_bytes(recfile).decode("utf8"))
 
 
 def add_header_device(nwbfile: NWBFile, rec_header: ElementTree.Element) -> None:

@@ -506,49 +506,28 @@ def test_parse_header_without_configuration_end_raises(tmp_path, content):
     assert str(rec_path) in result.stderr
 
 
-@pytest.fixture(scope="module")
-def sample_rec_header_bytes():
-    """Raw bytes of a real .rec header, up to and including '</Configuration>'."""
-    rec_file = data_path / "20230622_sample_01_a1.rec"
-    if not rec_file.exists():
-        pytest.skip(f"Test data file not found: {rec_file}")
-    header = b""
-    with open(rec_file, mode="rb") as f:
-        for line in f:
-            header += line
-            if b"</Configuration>" in line:
-                return header
-    raise AssertionError(f"{rec_file} has no '</Configuration>' line")
-
-
-@pytest.mark.parametrize(
-    "data", [b"", b"\x55" + bytes(6)], ids=["header_only", "partial_packet"]
-)
-def test_parse_header_without_complete_packet_raises(
-    tmp_path, sample_rec_header_bytes, data
-):
-    rec_path = tmp_path / "20250618_rat_01_r1.rec"
-    rec_path.write_bytes(sample_rec_header_bytes + data)
-    io = SpikeGadgetsRawIO(filename=str(rec_path))
-    with pytest.raises(
-        ValueError, match="(?s)no complete data packet.*holds no data. Move it out"
-    ) as excinfo:
-        io.parse_header()
-    assert str(rec_path) in str(excinfo.value)
-
-
-def test_parse_header_needs_one_complete_packet(tmp_path, sample_rec_header_bytes):
-    """One packet is enough; one byte less is not."""
-    sample_io = SpikeGadgetsRawIO(filename=str(data_path / "20230622_sample_01_a1.rec"))
+def test_parse_header_needs_one_complete_packet(tmp_path):
+    """One packet is enough; no data, or one byte less than a packet, is not."""
+    sample_path = data_path / "20230622_sample_01_a1.rec"
+    if not sample_path.exists():
+        pytest.skip(f"Test data file not found: {sample_path}")
+    sample_io = SpikeGadgetsRawIO(filename=str(sample_path))
     sample_io.parse_header()
-    packet = sample_io._raw_memmap[0].tobytes()
+    header_size = sample_io._raw_memmap.offset
+    packet_size = sample_io._raw_memmap.shape[1]
+    with open(sample_path, mode="rb") as f:
+        content = f.read(header_size + packet_size)
     rec_path = tmp_path / "20250618_rat_01_r1.rec"
 
-    rec_path.write_bytes(sample_rec_header_bytes + packet)
+    rec_path.write_bytes(content)
     io = SpikeGadgetsRawIO(filename=str(rec_path))
     io.parse_header()
     assert io.get_signal_size(0, 0, 0) == 1
 
-    rec_path.write_bytes(sample_rec_header_bytes + packet[:-1])
-    with pytest.raises(ValueError, match="no complete data packet"):
-        SpikeGadgetsRawIO(filename=str(rec_path)).parse_header()
+    for too_short in (content[:header_size], content[:-1]):
+        rec_path.write_bytes(too_short)
+        with pytest.raises(
+            ValueError, match="(?s)no complete data packet.*out of the data folder"
+        ) as excinfo:
+            SpikeGadgetsRawIO(filename=str(rec_path)).parse_header()
+        assert str(rec_path) in str(excinfo.value)
