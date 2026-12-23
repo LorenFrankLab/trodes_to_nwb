@@ -2565,17 +2565,18 @@ def _nearest_latency(
 def _offset_warning(
     summary: PTPOffsetSummary, is_good: np.ndarray, hw_timestamps: np.ndarray
 ) -> str:
-    """Warn about a camera clock that is within the window, but suspect.
+    """Warn about camera times that are within the window, but suspect.
 
-    The window allows for any camera's delay, so a clock can be off by up to its
-    width and count as on PTP time. Two signs of it are looked for in the
+    The window allows for any camera's delay, so the camera's or the recording
+    computer's clock can be off by up to its width. Two signs of it are looked for in the
     de-jittered offsets of the segments with at least ``MIN_FIT_SECONDS`` of
     frames on PTP time:
 
     - The offset shifts by more than ``MAX_OFFSET_SHIFT_S`` (20241002_SC80_08_h1,
-      camera 1: by 50 ms at frame 594). The delay can change too, above all with
-      the frame rate at a camera restart (20230910_SC1000_01_s1, camera 2), and
-      the arrival times do not tell which it was.
+      camera 1: the camera clock steps 50 ms at frame 594; 20260904_James_05_s5:
+      the recording computer's clock wanders by 150 ms over minutes). The delay
+      can change too, above all with the frame rate at a camera restart
+      (20230910_SC1000_01_s1, camera 2). The offset does not tell which it was.
     - The camera clock is later than the frames' arrival (20250820_SC123_01_s1:
       by 21 ms): frames cannot arrive before they are taken.
 
@@ -2620,13 +2621,13 @@ def _offset_warning(
         sentences.append(
             f"The camera clock minus the frames' arrival time shifts by "
             f"{high - low:.0f} ms within the file ({low:.0f} to {high:.0f} ms), "
-            f"{where}: the camera clock was off by as much for part of the file, or "
-            "the frames took longer to arrive."
+            f"{where}: the camera's or the recording computer's clock was off by as "
+            "much for part of the file, or the frames took longer to arrive."
         )
     if high > 0:
         sentences.append(
             f"The camera clock is up to {high:.0f} ms after the frames' arrival, so "
-            "it is off by at least that much."
+            "one of the two clocks is off by at least that much."
         )
     if sentences:
         sentences.append("The camera clock times are kept.")
@@ -2845,7 +2846,7 @@ _WHY_UNCHECKED = {
     ),
     "late_arrival": (
         "they arrived late just before or after the camera stopped or restarted, "
-        "and nothing else suggests that the camera clock was wrong"
+        "which does not show that the camera clock was wrong"
     ),
 }
 
@@ -3066,7 +3067,7 @@ def add_camera_timing_fallback_intervals(
             "'counter_restart' = the .rec counter restarts within a .rec file, "
             "so frames cannot be matched to packets; 'late_arrival' = the frames "
             "arrived late just before or after the camera stopped or restarted, "
-            "and nothing else suggests that the camera clock was wrong"
+            "which does not show that the camera clock was wrong"
         ),
     )
     table.add_column(
