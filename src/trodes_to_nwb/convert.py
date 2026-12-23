@@ -262,17 +262,18 @@ def create_nwbs(
         (PTP lock or unlock steps the clock, so the state can only change
         there), or where the difference steps by more than 30 ms and stays
         there for more than 5 s (a clock step hidden by an acquisition stall,
-        or a step of the .rec time base), and the difference is taken from a straight line fitted to
-        each segment's arrival times against its camera clock, robust to late
-        arrivals. Frames delivered late to the computer, or whose arrival
+        or a step of the .rec time base), and the difference is taken from a
+        straight line fitted to each segment's arrival times against its camera
+        clock, robust to late arrivals. Frames delivered late to the computer, or whose arrival
         time is unknown because the stream stopped or stalled (every frame of a
         run sharing one PosTimestamp, the first included), therefore do not
         count as off PTP time. Frames with no known arrival time (outside
         the .rec recording) keep their camera clock times unchecked, or, in
-        1970, get no times. Frames that are not on PTP time (camera clock
+        1970, get no times; so do frames that arrive late for up to 60 s until
+        the camera stops, or from its start. Frames that are not on PTP time (camera clock
         in 1970 or outside this window) are timed from the .rec clock: their
         segment's line plus the camera's latency (the median difference of
-        the file's frames on PTP time), typically within 1 ms and up to about
+        the frames on PTP time in the nearest segment), typically within 1 ms and up to about
         5 ms where the camera's latency drifts. A camera file with too few
         frames on PTP time to estimate its latency is untimed: by the line
         alone its frames would be 40-100 ms late, so its position is not
