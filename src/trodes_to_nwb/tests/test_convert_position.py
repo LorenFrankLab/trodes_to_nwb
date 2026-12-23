@@ -1401,7 +1401,7 @@ def test_ptp_missing_camera_timing_raises(ptp_session, tmp_path):
     nwbfile, rec_clock = _ptp_nwbfile(ptp_session)
     camera_timing = get_camera_timing(metadata, session_df, rec_clock)
     del camera_timing[_camera_file(session_df, 2)]
-    match = f"No PTP camera timing for .*{SAMPLE_HW_SYNC[2]}"
+    match = f"No camera timing for .*{SAMPLE_HW_SYNC[2]}"
     with pytest.raises(ValueError, match=match):
         add_position(nwbfile, metadata, session_df, camera_timing=camera_timing)
     with pytest.raises(ValueError, match=match):
@@ -1412,7 +1412,7 @@ def test_ptp_missing_camera_timing_raises(ptp_session, tmp_path):
             str(tmp_path),
             camera_timing=camera_timing,
         )
-    with pytest.raises(ValueError, match="No PTP camera timing"):
+    with pytest.raises(ValueError, match="No camera timing"):
         add_position(nwbfile, metadata, session_df)
 
 
@@ -2475,7 +2475,7 @@ def test_ptp_drifting_clock_crosses_window_edge():
 NO_DIO_STEM = "20250920_synth_01_s1"
 
 
-def _no_camera_dio_session(tmp_path, n_frames=300, *, with_rec=True):
+def _no_camera_dio_session(tmp_path, *, with_rec=True):
     """A non-PTP session with no camera DIO channel, in tmp_path.
 
     One epoch and one 30 Hz camera, 14 s behind the true time, with position
@@ -2488,6 +2488,7 @@ def _no_camera_dio_session(tmp_path, n_frames=300, *, with_rec=True):
     session's rec_clock as {"rec_clock": rec_clock} (see
     `_add_non_ptp_position`), and the NWB time of each packet.
     """
+    n_frames = 300
     truth = T0 + 1 + np.arange(n_frames) * FRAME_TICKS / FS
     hw_s = truth - 14.0
     packet_ticks = np.arange(0, round((truth[-1] + 1 - T0) * FS), PACKET_TICKS)
@@ -2598,6 +2599,37 @@ def test_non_ptp_no_camera_dio_untimed(tmp_path, caplog, with_rec):
         "video file is copied but not added to the NWB file. See "
         "intervals/camera_timing_fallback."
     ]
+
+
+@pytest.mark.parametrize("has_tracking", [True, False])
+def test_non_ptp_no_camera_dio_empty_camera_file(tmp_path, caplog, has_tracking):
+    """A camera file without frames is untimed like the session's others: no
+    position, no video series, one row and one warning."""
+    nwbfile, metadata, session_df, kwargs, nwb_time = _no_camera_dio_session(tmp_path)
+    camera_path = tmp_path / f"{NO_DIO_STEM}.1{HW_SYNC_SUFFIX}"
+    _write_camera_hw_sync(
+        data_path / SAMPLE_HW_SYNC[1],
+        camera_path,
+        _camera_frames(np.zeros(0), np.zeros(0, dtype=np.uint32)),
+    )
+    if not has_tracking:
+        session_df = session_df[session_df.file_extension != ".videoPositionTracking"]
+    video_dir = tmp_path / "videos"
+    video_dir.mkdir()
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        camera_timing = _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+        add_associated_video_files(
+            nwbfile, metadata, session_df, str(video_dir), camera_timing=camera_timing
+        )
+    assert "position" not in nwbfile.processing["behavior"].data_interfaces
+    assert "video_files" not in nwbfile.processing
+    assert [path.name for path in video_dir.iterdir()] == [f"{NO_DIO_STEM}.1.h264"]
+    add_camera_timing_fallback_intervals(nwbfile, camera_timing, WINDOW)
+    intervals = nwbfile.intervals[FALLBACK_TABLE].to_dataframe()
+    assert list(intervals.reason) == ["no_camera_dio"]
+    assert list(intervals.start_time) == [nwb_time[0]]
+    assert list(intervals.stop_time) == [nwb_time[-1]]
+    assert sum("no camera DIO channel" in line for line in caplog.messages) == 1
 
 
 def test_non_ptp_camera_dio_without_enough_ticks_raises(tmp_path):
