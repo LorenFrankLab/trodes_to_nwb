@@ -18,6 +18,7 @@ from trodes_to_nwb.convert_position import (
     DEFAULT_PTP_OFFSET_WINDOW_S,
     CameraTiming,
     RecClock,
+    _describe,
     _get_camera_timing,
     _get_epoch_filepaths,
     _get_position_filepaths,
@@ -2755,7 +2756,8 @@ def _shifted_session(case):
 def test_ptp_offset_shift_in_window_warns(caplog, case, expected):
     """Within the window, a shift is a wrong clock or a changed delay, and a
     camera time after the frame's arrival a wrong clock: the times are kept, with
-    a warning, and the summary does not say that all is well."""
+    a warning in the log and in the NWB file, and the summary does not say that
+    all is well."""
     with caplog.at_level(logging.INFO, logger="convert"):
         _, timing, _, hw_s, _ = _shifted_session(case)
         report_camera_timing({"a.cameraHWSync": timing}, logging.getLogger("convert"))
@@ -2767,6 +2769,8 @@ def test_ptp_offset_shift_in_window_warns(caplog, case, expected):
         assert expected in record.message
         assert "The camera clock times are kept." in record.message
         assert FALLBACK_TABLE not in record.message
+    # marked in the NWB file too, in the position and video series descriptions
+    assert _describe("Video", timing) == f"Video. {timing.offset_warning}"
     raise_on_ptp_mismatch({"a.cameraHWSync": timing})
 
 
@@ -2778,6 +2782,7 @@ def test_ptp_small_offset_shift_does_not_warn(shift_s):
     lag[3000:] += shift_s
     _, timing, _, _, _ = _synthetic_session(lag, truth=truth, frame_count=frame_count)
     assert timing.offset_warning == ""
+    assert _describe("Video", timing) == "Video"
 
 
 def test_ptp_frames_long_after_rec_not_compared():

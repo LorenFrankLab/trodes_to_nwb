@@ -144,7 +144,7 @@ Cameras often run before, after or without the `.rec` recording. Frames that arr
 
 Frames can also arrive late for a short time: when the recording computer falls behind, or for the first half second after a camera starts. If they are on time again within 60 s, they are only late and nothing changes. If instead the camera stops or restarts before they are on time again (or they are late from the camera's start), their arrival times look the same as those of a camera clock that is behind. Such frames, for up to 60 s, keep their camera clock times unchecked and are listed with reason `late_arrival` and method `ptp_unchecked`, unless the camera clock itself steps after them, or they are 10 s late or more, which shows that it was wrong.
 
-The window has to allow for any camera's delay, so a camera clock that is off by less than that counts as on PTP time. The log warns if the camera clock minus the arrival time:
+The window has to allow for any camera's delay, so a camera clock that is off by less than that counts as on PTP time. The log, and the descriptions of the camera's position and video series, warn if the camera clock minus the arrival time:
 
 - shifts by more than 30 ms within the file: either the camera clock was off for part of the file, or the frames took longer to arrive, as when the camera restarts at another frame rate; the arrival times do not tell which.
 - is above zero: frames cannot arrive before they are taken, so the camera clock is ahead by at least that much.

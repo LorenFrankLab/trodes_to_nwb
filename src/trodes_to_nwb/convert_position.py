@@ -2923,7 +2923,7 @@ def camera_timing_message(
 
 
 def _camera_timing_note(camera_timing: CameraTiming) -> str:
-    """Sentence for the description of a camera's position and video series.
+    """Sentences for the description of a camera's position and video series.
 
     Parameters
     ----------
@@ -2933,7 +2933,8 @@ def _camera_timing_note(camera_timing: CameraTiming) -> str:
     Returns
     -------
     str
-        The sentence, or "" if every frame is on PTP time.
+        The sentences, or "" if every frame is on PTP time and the camera clock
+        is not suspect.
     """
     clauses = []
     if camera_timing.has_fallback:
@@ -2954,9 +2955,12 @@ def _camera_timing_note(camera_timing: CameraTiming) -> str:
         clauses.append(
             f"{n_untimed} of this camera's frames have no times and are left out"
         )
-    if not clauses:
-        return ""
-    return f"{'. '.join(clauses)}; see {_FALLBACK_TABLE_PATH}."
+    sentences = []
+    if clauses:
+        sentences.append(f"{'. '.join(clauses)}; see {_FALLBACK_TABLE_PATH}.")
+    if camera_timing.offset_warning:
+        sentences.append(camera_timing.offset_warning)
+    return " ".join(sentences)
 
 
 def _describe(description: str, camera_timing: CameraTiming | None) -> str:
