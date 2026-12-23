@@ -2479,6 +2479,64 @@ def test_ptp_late_delivery_is_not_a_clock_step(late_s, is_gradual):
     np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
 
 
+@pytest.mark.parametrize(
+    "counter_start, camera_start_s",
+    [
+        # the counter wraps 1 s after the .rec's last packet
+        (2**32 - 61 * FS, 1.0),
+        # the camera starts before the .rec, whose counter wraps 30 s in
+        (2**32 - 30 * FS, -5.0),
+        # the counter wraps between the camera's start and the .rec's
+        (FS, -5.0),
+    ],
+)
+def test_ptp_frames_outside_rec_near_counter_wrap(counter_start, camera_start_s):
+    """Cameras run before and after the .rec. A frame outside it is timed from
+    the nearer end of the .rec, also if the counter wraps in between."""
+    ticks = np.arange(0, 60 * FS, PACKET_TICKS)
+    sample_count = ((ticks + counter_start) % 2**32).astype(np.uint32)
+    rec_clock = _fake_rec_clock({"a.rec": (sample_count, T0 + ticks / FS)})
+    truth = T0 + camera_start_s + np.arange(68 * 30) / 30
+    arrival_ticks = np.round((truth + CAMERA_LAG_S - T0) * FS).astype(np.int64)
+    summary, timing = _check_camera(
+        _camera_frames(truth, (arrival_ticks + counter_start) % 2**32),
+        rec_clock,
+        slice(0, len(ticks)),
+    )
+    np.testing.assert_allclose(
+        summary.rec_time, T0 + arrival_ticks / FS, rtol=0, atol=1e-5
+    )
+    assert timing.action == "none"
+
+
+def test_ptp_frames_outside_rec_ignore_counter_stops():
+    """The counter's rate, for frames after the last packet, leaves out the
+    times the counter stood still (10 s here, in a .rec pause)."""
+
+    def counter(time):
+        since_start = time - T0
+        return np.round((since_start - np.clip(since_start - 20, 0, 10)) * FS)
+
+    truth = T0 + 1 + np.arange(150 * 30) / 30
+    is_held = (truth > T0 + 19.8) & (truth < T0 + 30.2)
+    truth = truth[~is_held]
+    summary, timing, _, hw_s, _ = _synthetic_session(
+        CAMERA_LAG_S,
+        truth=truth,
+        frame_count=1 + np.round((truth - truth[0]) * 30).astype(int),
+        counter=counter,
+        # recorded except for the pause and after 60 s
+        packet_clock=lambda time: (
+            ((time < T0 + 20) | (time > T0 + 30)) & (time < T0 + 60),
+            time,
+        ),
+    )
+    np.testing.assert_allclose(
+        summary.rec_time, truth + CAMERA_LAG_S, rtol=0, atol=0.0015
+    )
+    assert timing.action == "none"
+
+
 def test_ptp_small_lasting_arrival_step_is_a_clock_step():
     """Real case: 20251114_SC131_05_s3, camera 1, frame 8377: frames arrive
     18 ms later, 35 ms a few seconds after, and stay late. Barely more than the

@@ -42,6 +42,11 @@ MIN_PTP_GOOD_FRAMES = 30
 # SysClock. Dropped packets leave gaps of a few ms; a wider gap is a .rec
 # pause, across which the interpolated arrival time is meaningless.
 MAX_INTERPOLATION_GAP_S = 0.010
+# SysClock per counter tick, for frames outside the .rec, is measured over this
+# many intervals of the .rec, without those whose rate differs from the median
+# by more than this fraction (the counter stood still in them)
+N_RATE_INTERVALS = 100
+MAX_RATE_DEVIATION = 0.01
 # Camera times before 2000 are from a camera clock counting from power-on
 YEAR_2000_S = datetime.datetime(2000, 1, 1, tzinfo=datetime.timezone.utc).timestamp()
 
@@ -1331,6 +1336,34 @@ def _arrival_times(
     return rec_time, is_in_rec_gap
 
 
+def _seconds_per_tick(ticks: np.ndarray, time: np.ndarray) -> float:
+    """SysClock seconds per tick of the Trodes counter while it runs.
+
+    The counter can stand still while SysClock runs on (a .rec pause or stall).
+    Intervals whose rate is more than ``MAX_RATE_DEVIATION`` off the median
+    are left out.
+
+    Parameters
+    ----------
+    ticks : np.ndarray of int, shape (n,)
+        Counter of packets spread over the recording, increasing.
+    time : np.ndarray, shape (n,)
+        Their SysClock, in seconds.
+
+    Returns
+    -------
+    float
+        Seconds per tick (NaN for fewer than two packets).
+    """
+    if len(ticks) < 2:
+        return np.nan
+    tick_step, time_step = np.diff(ticks), np.diff(time)
+    rate = time_step / tick_step
+    median_rate = np.median(rate)
+    is_running = np.abs(rate - median_rate) <= MAX_RATE_DEVIATION * median_rate
+    return float(time_step[is_running].sum() / tick_step[is_running].sum())
+
+
 def _run_arrival_times(
     pos_timestamps: np.ndarray, *, rec_clock: RecClock, run_slice: slice
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1364,50 +1397,60 @@ def _run_arrival_times(
     """
     run_sample_count = rec_clock.sample_count[run_slice]
     n_packets = len(run_sample_count)
-    # match the counter's dtype so searchsorted does not copy the counter
-    pos_timestamps = np.asarray(pos_timestamps).astype(run_sample_count.dtype)
-
     # Like `wrapped_digitize`, a counter that wraps once within the run is
     # searched in its two sorted parts.
     wrap_point = _find_counter_wrap(run_sample_count)
-    if wrap_point is None:
-        parts = [(0, n_packets)]
-        frame_part = np.zeros(len(pos_timestamps), dtype=int)
-    else:
-        parts = [(0, wrap_point), (wrap_point, n_packets)]
-        frame_part = (pos_timestamps < run_sample_count[0]).astype(int)
-    # packets at or after (after) and before (before) each frame's timestamp
-    after = np.zeros(len(pos_timestamps), dtype=np.int64)
-    before = np.zeros(len(pos_timestamps), dtype=np.int64)
-    for part, (start, stop) in enumerate(parts):
-        is_part = frame_part == part
-        ind = np.searchsorted(run_sample_count[start:stop], pos_timestamps[is_part])
-        after[is_part] = start + np.minimum(ind, stop - start - 1)
-        before[is_part] = start + np.maximum(ind - 1, 0)
-    if wrap_point is not None:
-        # a frame after the last packet before the wrap, or before the first
-        # packet after it, lies between those two packets
-        after[(frame_part == 0) & (before == wrap_point - 1)] = wrap_point
-        before[(frame_part == 1) & (after == wrap_point)] = wrap_point - 1
-    pos_ticks = _unwrapped_ticks(pos_timestamps, frame_part)
     # first packet after the wrap (n_packets: none)
     after_wrap = n_packets if wrap_point is None else wrap_point
-    before_ticks = _unwrapped_ticks(run_sample_count[before], before >= after_wrap)
-    after_ticks = _unwrapped_ticks(run_sample_count[after], after >= after_wrap)
 
-    longest_start, longest_stop = max(parts, key=lambda part: part[1] - part[0])
-    longest_ends = [longest_start, longest_stop - 1]
+    def packet_ticks(ind):
+        """Counter of these packets, counting on through the wrap."""
+        return _unwrapped_ticks(run_sample_count[ind], ind >= after_wrap)
+
+    first_tick, last_tick = packet_ticks(np.array([0, n_packets - 1])).tolist()
+    # Frames' ticks counted on from the first packet. A camera can run before
+    # and after the .rec: a frame outside it is nearer to one of its ends.
+    pos_ticks = (
+        first_tick
+        + (np.asarray(pos_timestamps).astype(np.int64) - first_tick)
+        % TRODES_COUNTER_PERIOD
+    )
+    is_before = (pos_ticks > last_tick) & (
+        first_tick + TRODES_COUNTER_PERIOD - pos_ticks < pos_ticks - last_tick
+    )
+    pos_ticks[is_before] -= TRODES_COUNTER_PERIOD
+
+    # packets at or after (after) and before (before) each frame's timestamp;
+    # the first or last packet for both outside the run
+    after = np.where(pos_ticks > last_tick, n_packets - 1, 0)
+    before = after.copy()
+    is_inside = (pos_ticks >= first_tick) & (pos_ticks <= last_tick)
+    is_wrapped = pos_ticks >= TRODES_COUNTER_PERIOD
+    for is_part, start, stop in (
+        (is_inside & ~is_wrapped, 0, after_wrap),
+        (is_inside & is_wrapped, after_wrap, n_packets),
+    ):
+        # match the counter's dtype so searchsorted does not copy the counter
+        values = (pos_ticks[is_part] % TRODES_COUNTER_PERIOD).astype(
+            run_sample_count.dtype
+        )
+        # (start or stop: between the packets on the two sides of the wrap)
+        after[is_part] = start + np.searchsorted(run_sample_count[start:stop], values)
+        before[is_part] = np.maximum(after[is_part] - 1, 0)
+    before_ticks, after_ticks = packet_ticks(before), packet_ticks(after)
+
+    rate_ind = np.unique(
+        np.linspace(0, n_packets - 1, N_RATE_INTERVALS + 1).astype(np.int64)
+    )
     # read each packet's SysClock once
     read_ind, read_inverse = np.unique(
-        np.concatenate((before, after, longest_ends)), return_inverse=True
+        np.concatenate((before, after, rate_ind)), return_inverse=True
     )
-    before_time, after_time, ends_time = np.split(
+    before_time, after_time, rate_time = np.split(
         rec_clock.host_time(run_slice.start + read_ind)[read_inverse],
         [len(before), len(before) + len(after)],
     )
-    seconds_per_tick = (ends_time[1] - ends_time[0]) / (
-        int(run_sample_count[longest_ends[1]]) - int(run_sample_count[longest_ends[0]])
-    )
+    seconds_per_tick = _seconds_per_tick(packet_ticks(rate_ind), rate_time)
     # dropped packet: interpolate between the packets before and after
     is_between = (before_ticks < pos_ticks) & (pos_ticks < after_ticks)
     between_fraction = (pos_ticks - before_ticks) / np.where(
@@ -1443,7 +1486,8 @@ def compute_ptp_offsets(
     the packets before and after it (a dropped packet; at a counter wrap, the
     last packet before the wrap and the first after it), or, before the first
     or after the last packet, the nearest packet's SysClock plus the tick
-    difference times the epoch's SysClock seconds per tick. Only the epoch's
+    difference times the SysClock seconds per tick of the running counter
+    (:func:`_seconds_per_tick`). Only the epoch's
     packets are searched, without copying them, and SysClock is read only at
     the packets used. Frames that arrived while the stream was stopped or
     stalled, or inside a gap of the .rec file, are not comparable; see
