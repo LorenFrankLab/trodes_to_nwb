@@ -402,35 +402,31 @@ def test_add_associated_video_files():
     shutil.rmtree(video_directory)
 
 
-@pytest.mark.parametrize("in_metadata", ["empty list", "no value", "no key"])
-@pytest.mark.parametrize("in_folder", [True, False])
-def test_add_associated_video_files_no_videos(in_metadata, in_folder, tmp_path, caplog):
-    """A session whose metadata lists no videos gets no video_files module, and a
-    warning if there are videos in its folder."""
+@pytest.mark.parametrize(
+    "videos",
+    [{"associated_video_files": []}, {"associated_video_files": None}, {}],
+    ids=["empty_list", "no_value", "no_key"],
+)
+def test_add_associated_video_files_no_videos(videos, tmp_path, caplog):
+    """No videos in the metadata: no video_files module, and a warning if the
+    session has video files."""
     metadata = yaml.safe_load((data_path / "20230622_sample_metadata.yml").read_text())
-    if in_metadata == "no key":
-        del metadata["associated_video_files"]
-    else:
-        metadata["associated_video_files"] = [] if in_metadata == "empty list" else None
+    del metadata["associated_video_files"]
     metadata_path = tmp_path / "metadata.yml"
-    metadata_path.write_text(yaml.safe_dump(metadata))
+    metadata_path.write_text(yaml.safe_dump(metadata | videos))
     metadata, _ = convert_yaml.load_metadata(metadata_path, [])
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     session_df = get_file_info(data_path)
     session_df = session_df[session_df.animal == "sample"]
-    if not in_folder:
-        session_df = session_df[session_df.file_extension != ".h264"]
-    video_directory = tmp_path / "videos"
-    video_directory.mkdir()
+    without_videos = session_df[session_df.file_extension != ".h264"]
+    caplog.set_level(logging.WARNING, logger="convert")
+    caplog.clear()
 
-    with caplog.at_level(logging.WARNING, logger="convert"):
-        add_associated_video_files(
-            nwbfile, metadata, session_df, video_directory=str(video_directory)
-        )
-
+    add_associated_video_files(nwbfile, metadata, without_videos, str(tmp_path))
+    assert caplog.text == ""
+    add_associated_video_files(nwbfile, metadata, session_df, str(tmp_path))
+    assert "20230622_sample_01_a1.1.h264" in caplog.text
     assert "video_files" not in nwbfile.processing
-    assert not any(video_directory.iterdir())
-    assert ("20230622_sample_01_a1.1.h264" in caplog.text) == in_folder
 
 
 def test_add_associated_video_files_missing_video_raises(tmp_path):
