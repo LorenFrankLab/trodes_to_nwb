@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 
@@ -473,3 +476,58 @@ def test_produce_ephys_channel_ids():
     with pytest.raises(ValueError) as excinfo:
         SpikeGadgetsRawIO._produce_ephys_channel_ids(64, 63, 16, ["1", "2", "3"])
     assert "hw_channels_recorded must be provided" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"<Configuration>\n<GlobalConfiguration/>\n"],
+    ids=["empty", "truncated_header"],
+)
+def test_parse_header_without_configuration_end_raises(tmp_path, content):
+    rec_path = tmp_path / "20250618_rat_01_r1.rec"
+    rec_path.write_bytes(content)
+    # run in a subprocess so a regression (reading past EOF forever) fails the
+    # test instead of hanging the test run
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from trodes_to_nwb.spike_gadgets_raw_io import "
+            "SpikeGadgetsRawIO; SpikeGadgetsRawIO(filename=sys.argv[1]).parse_header()",
+            str(rec_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0
+    assert "does not contain '</Configuration>'" in result.stderr
+    assert "out of the data folder" in result.stderr
+    assert str(rec_path) in result.stderr
+
+
+def test_parse_header_needs_one_complete_packet(tmp_path):
+    """One packet is enough; no data, or one byte less than a packet, is not."""
+    sample_path = data_path / "20230622_sample_01_a1.rec"
+    if not sample_path.exists():
+        pytest.skip(f"Test data file not found: {sample_path}")
+    sample_io = SpikeGadgetsRawIO(filename=str(sample_path))
+    sample_io.parse_header()
+    header_size = sample_io._raw_memmap.offset
+    packet_size = sample_io._raw_memmap.shape[1]
+    with open(sample_path, mode="rb") as f:
+        content = f.read(header_size + packet_size)
+    rec_path = tmp_path / "20250618_rat_01_r1.rec"
+
+    rec_path.write_bytes(content)
+    io = SpikeGadgetsRawIO(filename=str(rec_path))
+    io.parse_header()
+    assert io.get_signal_size(0, 0, 0) == 1
+
+    for too_short in (content[:header_size], content[:-1]):
+        rec_path.write_bytes(too_short)
+        with pytest.raises(
+            ValueError, match="(?s)no complete data packet.*out of the data folder"
+        ) as excinfo:
+            SpikeGadgetsRawIO(filename=str(rec_path)).parse_header()
+        assert str(rec_path) in str(excinfo.value)
