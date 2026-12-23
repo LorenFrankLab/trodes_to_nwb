@@ -112,6 +112,10 @@ LATE_DELIVERY_MAX_S = 60.0
 # late, the camera clock is behind (`_split_late_delivery`, `_late_segments`).
 # The latest frames in that scan were 8 s late (20230608_SC38_12_h1, camera 2).
 MAX_LATENESS_S = 10.0
+# A camera whose de-jittered offset shifts by more than this (seconds) within the
+# file, but stays in the window, is warned about. The delay of the lab's steady
+# cameras varies by up to about 12 ms within a file.
+MAX_OFFSET_SHIFT_S = 0.030
 # The Trodes counter (PosTimestamp, .rec sample count) is 32-bit
 TRODES_COUNTER_PERIOD = 2**32
 # accuracy of frame times from the .rec clock plus the camera latency, measured
@@ -1059,6 +1063,8 @@ class PTPOffsetSummary(NamedTuple):
     frame_period : np.ndarray, shape (n_frames,)
         Frame period (seconds) of the camera at each frame
         (:func:`_frame_periods`).
+    is_restart : np.ndarray of bool, shape (n_frames,)
+        First frames after a camera restart: the frame count does not go on.
     first_frame_after_pause : int or None
         Frame index of the first frame after the acquisition timing pause,
         found on ``rec_time`` (:func:`_first_frame_after_timing_pause`), or
@@ -1072,6 +1078,7 @@ class PTPOffsetSummary(NamedTuple):
     is_bad: np.ndarray
     is_late: np.ndarray
     frame_period: np.ndarray
+    is_restart: np.ndarray
     first_frame_after_pause: int | None
 
 
@@ -1631,6 +1638,7 @@ def compute_ptp_offsets(
         is_bad=is_bad,
         is_late=is_late,
         frame_period=frame_period,
+        is_restart=np.append(False, np.diff(_unwrap_frame_count(frame_count)) <= 0),
         first_frame_after_pause=first_frame_after_pause,
     )
 
@@ -2214,6 +2222,9 @@ class CameraTiming(NamedTuple):
         found on the frames' arrival times or, if no frame has one
         (``"not_checked"``), on the camera clock; None if there is no pause
         or no frame. Position drops the frames before it.
+    offset_warning : str
+        Sentences on a camera clock that is suspect although it is within the
+        window (:func:`_offset_warning`), or "". The frame times are kept.
     """
 
     frame_timestamps: np.ndarray
@@ -2223,6 +2234,7 @@ class CameraTiming(NamedTuple):
     fallback_seconds: float
     n_stretches: int
     first_frame_after_pause: int | None
+    offset_warning: str
 
     @property
     def has_fallback(self) -> bool:
@@ -2233,6 +2245,11 @@ class CameraTiming(NamedTuple):
     def is_untimed(self) -> bool:
         """Whether no frame has a time (position and video series not written)."""
         return self.action == "untimed"
+
+    @property
+    def needs_report(self) -> bool:
+        """Whether the file has rows in the fallback table or a suspect clock."""
+        return bool(len(self.fallback_runs) or self.offset_warning)
 
     @property
     def has_untimed_frames(self) -> bool:
@@ -2264,6 +2281,7 @@ def _unchecked_offsets(
         is_bad=np.zeros(n_frames, dtype=bool),
         is_late=np.zeros(n_frames, dtype=bool),
         frame_period=_frame_periods(hw_timestamps, frame_count),
+        is_restart=np.zeros(n_frames, dtype=bool),
         first_frame_after_pause=_first_frame_after_timing_pause(
             hw_timestamps, pos_timestamps
         ),
@@ -2544,6 +2562,77 @@ def _nearest_latency(
     return latency[nearest][segment]
 
 
+def _offset_warning(
+    summary: PTPOffsetSummary, is_good: np.ndarray, hw_timestamps: np.ndarray
+) -> str:
+    """Warn about a camera clock that is within the window, but suspect.
+
+    The window allows for any camera's delay, so a clock can be off by up to its
+    width and count as on PTP time. Two signs of it are looked for in the
+    de-jittered offsets of the segments with at least ``MIN_FIT_SECONDS`` of
+    frames on PTP time:
+
+    - The offset shifts by more than ``MAX_OFFSET_SHIFT_S`` (20241002_SC80_08_h1,
+      camera 1: by 50 ms at frame 594). The delay can change too, above all with
+      the frame rate at a camera restart (20230910_SC1000_01_s1, camera 2), and
+      the arrival times do not tell which it was.
+    - The camera clock is later than the frames' arrival (20250820_SC123_01_s1:
+      by 21 ms): frames cannot arrive before they are taken.
+
+    Parameters
+    ----------
+    summary : PTPOffsetSummary
+        Output of :func:`compute_ptp_offsets`.
+    is_good : np.ndarray of bool, shape (n_frames,)
+        Comparable frames on PTP time.
+    hw_timestamps : np.ndarray, shape (n_frames,)
+        Camera ``HWTimestamp`` of each frame, in seconds.
+
+    Returns
+    -------
+    str
+        One or two sentences, or "" if there is no sign of either.
+    """
+    good = np.flatnonzero(is_good)
+    if not len(good):
+        return ""
+    # first and last good frame of each segment: its line is lowest or highest there
+    is_first = np.diff(summary.segment[good], prepend=-1) != 0
+    first, last = good[is_first], good[np.append(is_first[1:], True)]
+    is_long = hw_timestamps[last] - hw_timestamps[first] >= MIN_FIT_SECONDS
+    first, last = first[is_long], last[is_long]
+    if not len(first):
+        return ""
+    offset_ms = summary.offset_s * 1e3
+    ends_ms = offset_ms[np.stack((first, last))]
+    low, high = ends_ms.min(), ends_ms.max()
+    sentences = []
+    if high - low > MAX_OFFSET_SHIFT_S * 1e3:
+        where = "gradually"
+        if len(first) > 1:
+            step_ms = np.abs(offset_ms[first[1:]] - offset_ms[last[:-1]])
+            largest = int(np.argmax(step_ms))
+            if step_ms[largest] > (high - low) / 2:
+                before, after = last[largest], first[largest + 1]
+                where = f"mostly at frame {after}"
+                if summary.is_restart[before + 1 : after + 1].any():
+                    where += ", where the camera restarted"
+        sentences.append(
+            f"The camera clock minus the frames' arrival time shifts by "
+            f"{high - low:.0f} ms within the file ({low:.0f} to {high:.0f} ms), "
+            f"{where}: the camera clock was off by as much for part of the file, or "
+            "the frames took longer to arrive."
+        )
+    if high > 0:
+        sentences.append(
+            f"The camera clock is up to {high:.0f} ms after the frames' arrival, so "
+            "it is off by at least that much."
+        )
+    if sentences:
+        sentences.append("The camera clock times are kept.")
+    return " ".join(sentences)
+
+
 def _get_ptp_frame_timestamps(
     camera_filepath: Path | str,
     summary: PTPOffsetSummary,
@@ -2711,8 +2800,11 @@ def _get_ptp_frame_timestamps(
         fallback_seconds=float(np.sum(frame_seconds[is_fallback])),
         n_stretches=label(is_fallback)[1],
         first_frame_after_pause=summary.first_frame_after_pause,
+        offset_warning=(
+            "" if is_untimed.all() else _offset_warning(summary, is_good, hw_timestamps)
+        ),
     )
-    if runs:
+    if camera_timing.needs_report:
         logger.warning(camera_timing_message(camera_filepath, camera_timing))
     else:
         n_segments = int(summary.segment[-1]) + 1
@@ -2761,15 +2853,15 @@ _WHY_UNCHECKED = {
 def camera_timing_message(
     camera_filepath: Path | str, camera_timing: CameraTiming
 ) -> str:
-    """One-line summary of a camera file whose frames are not all on PTP time.
+    """One-line summary of a camera file with frames off PTP time or suspect.
 
     Parameters
     ----------
     camera_filepath : Path or str
         The .cameraHWSync file; its name starts the line.
     camera_timing : CameraTiming
-        Timing of the file (:func:`_get_camera_timing`), with at least one
-        row in ``fallback_runs``.
+        Timing of the file (:func:`_get_camera_timing`), with
+        ``needs_report``.
 
     Returns
     -------
@@ -2823,7 +2915,11 @@ def camera_timing_message(
             "file is copied but not added to the NWB file, and its position "
             "leaves them out."
         )
-    return f"{name}: {' '.join(sentences)} See {_FALLBACK_TABLE_PATH}."
+    if sentences:
+        sentences.append(f"See {_FALLBACK_TABLE_PATH}.")
+    if camera_timing.offset_warning:
+        sentences.append(camera_timing.offset_warning)
+    return f"{name}: {' '.join(sentences)}"
 
 
 def _camera_timing_note(camera_timing: CameraTiming) -> str:
@@ -3041,6 +3137,7 @@ def _get_camera_timing(
             fallback_seconds=0.0,
             n_stretches=0,
             first_frame_after_pause=None,
+            offset_warning="",
         )
     pos_timestamps = np.asarray(camera_data["PosTimestamp"]).reshape(-1)
     frame_count = _frame_count(camera_data)
@@ -3114,13 +3211,13 @@ def report_camera_timing(
         Timing of each PTP camera file of the session, keyed by path.
     logger : logging.Logger
         Logger for the summary: one warning line per camera file with a row
-        in the fallback table (not on PTP time, unchecked or untimed), or one
-        info line if there are none.
+        in the fallback table (not on PTP time, unchecked or untimed) or a
+        suspect clock, or one info line if there are none.
     """
     lines = [
         camera_timing_message(path, timing)
         for path, timing in camera_timing.items()
-        if len(timing.fallback_runs)
+        if timing.needs_report
     ]
     for line in lines:
         logger.warning(f"Camera timing summary: {line}")

@@ -2719,6 +2719,67 @@ def test_ptp_frozen_frames_among_late_ones_are_one_row():
     _check_late_frames_keep_camera_clock(timing, hw_s, [(5100, 5999)])
 
 
+def _shifted_session(case):
+    """A camera whose clock, or delay, shifts within the valid window."""
+    n_frames = 6000
+    truth = T0 + 1 + np.arange(n_frames) / 30
+    lag, _ = _one_sided_lag(np.random.default_rng(80), n_frames, 0.1, 0.006)
+    offset, frame_count = np.zeros(n_frames), None
+    if case == "clock_step":  # 20241002_SC80_08_h1, camera 1: 50 ms at frame 594
+        offset[:1000] = -0.05
+    elif case == "restart":  # 20230910_SC1000_01_s1, camera 2
+        truth[1000:] += 5
+        lag[:1000] += 0.05
+        frame_count = np.concatenate((np.arange(1000), np.arange(5000))) + 1
+    elif case == "drift":
+        offset = np.linspace(0, -0.08, n_frames)
+    elif case == "ahead":  # 20250820_SC123_01_s1: 21 ms, all along
+        offset[:] = CAMERA_LAG_S + 0.021
+    return _synthetic_session(
+        lag, truth=truth, camera_offset_s=offset, frame_count=frame_count
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        (
+            "clock_step",
+            "shifts by 50 ms within the file (-102 to -52 ms), mostly at frame 1000",
+        ),
+        ("restart", "mostly at frame 1000, where the camera restarted"),
+        ("drift", "shifts by 80 ms within the file (-132 to -52 ms), gradually"),
+        ("ahead", "is up to 19 ms after the frames' arrival"),
+    ],
+)
+def test_ptp_offset_shift_in_window_warns(caplog, case, expected):
+    """Within the window, a shift is a wrong clock or a changed delay, and a
+    camera time after the frame's arrival a wrong clock: the times are kept, with
+    a warning, and the summary does not say that all is well."""
+    with caplog.at_level(logging.INFO, logger="convert"):
+        _, timing, _, hw_s, _ = _shifted_session(case)
+        report_camera_timing({"a.cameraHWSync": timing}, logging.getLogger("convert"))
+    np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
+    assert timing.action == "none"
+    assert timing.fallback_runs.empty
+    assert [r.levelname for r in caplog.records] == ["WARNING"] * 2
+    for record in caplog.records:
+        assert expected in record.message
+        assert "The camera clock times are kept." in record.message
+        assert FALLBACK_TABLE not in record.message
+    raise_on_ptp_mismatch({"a.cameraHWSync": timing})
+
+
+@pytest.mark.parametrize("shift_s", [0.0, 0.02])
+def test_ptp_small_offset_shift_does_not_warn(shift_s):
+    """Delays vary by some ms within a file, more after a restart, whose first
+    half second of frames is late."""
+    truth, lag, frame_count = _camera_restarts([3000, 6000], gap_s=4.0)
+    lag[3000:] += shift_s
+    _, timing, _, _, _ = _synthetic_session(lag, truth=truth, frame_count=frame_count)
+    assert timing.offset_warning == ""
+
+
 def test_ptp_frames_long_after_rec_not_compared():
     """A camera that runs on for hours after the .rec's last packet: the
     counter drifts from SysClock, so arrival times extrapolated that far say
@@ -2950,6 +3011,7 @@ def _timing(action, **kwargs):
         "fallback_seconds": 0.0,
         "n_stretches": 0,
         "first_frame_after_pause": None,
+        "offset_warning": "",
     }
     return CameraTiming(**(fields | kwargs))
 
