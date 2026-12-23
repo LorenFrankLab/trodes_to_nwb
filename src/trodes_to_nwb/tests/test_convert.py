@@ -1,13 +1,14 @@
 import logging
 import os
 import shutil
-from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import nwbinspector
-from pynwb import NWBHDF5IO, NWBFile, TimeSeries
+from pynwb import NWBHDF5IO
+from pynwb.testing.mock.base import mock_TimeSeries
+from pynwb.testing.mock.file import mock_NWBFile
 
 from unittest.mock import MagicMock
 
@@ -142,19 +143,9 @@ def test_convert_full_with_inspector_error(mocker):
 
 def test_inspect_nwb_skips_regular_timestamps_check(tmp_path, capsys):
     """The memory-heavy check_regular_timestamps is skipped; other checks still run."""
-    nwbfile = NWBFile(
-        session_description="test",
-        identifier="test",
-        session_start_time=datetime(2023, 6, 22).astimezone(),
-    )  # no Subject -> CRITICAL check_subject_exists
-    nwbfile.add_acquisition(
-        TimeSeries(
-            name="regular",
-            data=np.arange(10.0),
-            unit="m",
-            timestamps=np.arange(10) / 30.0,  # regular -> check_regular_timestamps
-        )
-    )
+    nwbfile = mock_NWBFile()  # no Subject -> CRITICAL check_subject_exists
+    # regular timestamps -> check_regular_timestamps
+    mock_TimeSeries(timestamps=np.arange(4) / 30.0, nwbfile=nwbfile)
     nwbfile_path = tmp_path / "test.nwb"
     with NWBHDF5IO(nwbfile_path, "w") as io:
         io.write(nwbfile)

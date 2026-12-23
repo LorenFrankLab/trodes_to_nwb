@@ -445,8 +445,7 @@ def _inspect_nwb(nwbfile_path: Path, logger: logging.Logger):
     # check_regular_timestamps loads every full timestamps array into memory
     # (about 20 B per sample per series, tens of GiB for multi-hour sessions). It
     # only suggests replacing regular timestamps with starting_time + rate, so
-    # skip it to keep the inspection's memory bounded. A name nwbinspector does
-    # not know is ignored without an error; a test checks that it knows this one.
+    # skip it to keep the inspection's memory bounded.
     messages = list(
         nwbinspector.inspect_nwbfile(
             nwbfile_path=nwbfile_path,
