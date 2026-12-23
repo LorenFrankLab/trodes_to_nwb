@@ -535,3 +535,20 @@ def test_parse_header_without_complete_packet_raises(
     ) as excinfo:
         io.parse_header()
     assert str(rec_path) in str(excinfo.value)
+
+
+def test_parse_header_needs_one_complete_packet(tmp_path, sample_rec_header_bytes):
+    """One packet is enough; one byte less is not."""
+    sample_io = SpikeGadgetsRawIO(filename=str(data_path / "20230622_sample_01_a1.rec"))
+    sample_io.parse_header()
+    packet = sample_io._raw_memmap[0].tobytes()
+    rec_path = tmp_path / "20250618_rat_01_r1.rec"
+
+    rec_path.write_bytes(sample_rec_header_bytes + packet)
+    io = SpikeGadgetsRawIO(filename=str(rec_path))
+    io.parse_header()
+    assert io.get_signal_size(0, 0, 0) == 1
+
+    rec_path.write_bytes(sample_rec_header_bytes + packet[:-1])
+    with pytest.raises(ValueError, match="no complete data packet"):
+        SpikeGadgetsRawIO(filename=str(rec_path)).parse_header()
