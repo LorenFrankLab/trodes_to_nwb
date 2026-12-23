@@ -2537,6 +2537,40 @@ def test_ptp_frames_outside_rec_ignore_counter_stops():
     assert timing.action == "none"
 
 
+@pytest.mark.parametrize("seed", range(3))
+def test_ptp_clock_rate_not_extrapolated_from_a_few_seconds(seed):
+    """Frames arrive for 2 s after a camera restart, then the stream stops for
+    an hour while the camera, on PTP time, runs on. The rate fitted to 2 s of
+    jittery arrival times is off by far more than two clocks differ, so it is
+    not used for the hour: every frame keeps its HWTimestamp."""
+    before = T0 + 1 + np.arange(1200) / 30
+    after = before[-1] + 1 + np.arange(3602 * 30) / 30
+    truth = np.concatenate((before, after))
+    lag, _ = _one_sided_lag(np.random.default_rng(seed), len(truth), 0.1, 0.030)
+    summary, timing, _, hw_s, _ = _synthetic_session(
+        lag,
+        truth=truth,
+        frame_count=np.concatenate((np.arange(1200), np.arange(len(after)) % 65535))
+        + 1,
+        # the counter stops with the stream
+        counter=lambda time: _true_counter(np.minimum(time, after[0] + 2)),
+        packet_clock=lambda time: (time < after[0] + 2, time),
+    )
+    np.testing.assert_allclose(summary.offset_s[-1], -CAMERA_LAG_S, atol=0.005)
+    assert timing.action == "none"
+    np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
+
+
+def test_ptp_camera_clock_at_zero_is_untimed():
+    """A camera that reports no HWTimestamp (0 for every frame) has no clock to
+    time its frames with: they get no times."""
+    _, timing, _, _, _ = _synthetic_session(
+        CAMERA_LAG_S, camera_offset_s=-(T0 + 1 + np.arange(3000) / 30)
+    )
+    assert timing.action == "untimed"
+    assert np.isnan(timing.frame_timestamps).all()
+
+
 def test_ptp_small_lasting_arrival_step_is_a_clock_step():
     """Real case: 20251114_SC131_05_s3, camera 1, frame 8377: frames arrive
     18 ms later, 35 ms a few seconds after, and stay late. Barely more than the

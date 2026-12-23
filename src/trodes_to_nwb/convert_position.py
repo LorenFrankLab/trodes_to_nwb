@@ -73,6 +73,10 @@ FALLBACK_METHODS = ("rec_time_plus_latency", "untimed", "ptp_unchecked")
 # its rate to the arrival times; see `_fit_camera_clock`
 MIN_FIT_FRAMES = 10
 MIN_FIT_SECONDS = 1.0
+# The fitted rate is used only if its standard error, over the time between the
+# segment's compared frames and its farthest other frame, moves that frame's
+# line by at most this (seconds); see `_fit_camera_clock`
+MAX_RATE_ERROR_S = 0.010
 # Arrival time residuals up to this (seconds) are never outliers of the fit
 MIN_OUTLIER_RESIDUAL_S = 1e-4
 _MAX_FIT_ITERATIONS = 10
@@ -1675,7 +1679,8 @@ def _camera_clock_segments(
         elif last < len(segment) - 1 and is_continuous[last]:
             is_split[last] = False
     segment = segment_of(is_split)
-    if is_one_frame.any():
+    # (False without a frame period, or if the camera reports no clock)
+    if frame_period > 0:
         # odd, so the medians are centred on frames
         window = int(np.ceil(ARRIVAL_STEP_WINDOW_S / frame_period)) // 2 * 2 + 1
         comparable = np.flatnonzero(is_comparable)
@@ -1897,7 +1902,13 @@ def _dejittered_offsets(
         if not is_fit.any():
             continue
         fit_hw = hw_timestamps[frames][is_fit]
-        intercept, slope = _fit_camera_clock(fit_hw, rec_time[frames][is_fit])
+        intercept, slope = _fit_camera_clock(
+            fit_hw,
+            rec_time[frames][is_fit],
+            extrapolate_s=max(
+                fit_hw[0] - hw_timestamps[start], hw_timestamps[stop - 1] - fit_hw[-1]
+            ),
+        )
         if slope <= 0:
             raise ValueError(
                 f"{Path(camera_filepath).name}: the arrival times of frames "
@@ -2204,7 +2215,7 @@ def _fallback_runs(
 
 
 def _fit_camera_clock(
-    hw_timestamps: np.ndarray, arrival_time: np.ndarray
+    hw_timestamps: np.ndarray, arrival_time: np.ndarray, *, extrapolate_s: float = 0.0
 ) -> tuple[float, float]:
     """Fit a frame's arrival time as a line in its camera clock time.
 
@@ -2230,7 +2241,11 @@ def _fit_camera_clock(
     ``MIN_FIT_SECONDS`` keeps slope 1 (the camera clock runs at the host
     clock's rate): the rates differ by parts per million, under 0.1 ms over
     1 s, while a slope fitted to a few jittery arrival times can be off by
-    much more. Only the offset is then estimated, the same way.
+    much more. Only the offset is then estimated, the same way. The same holds
+    if the line is used far from the compared frames (the stream stopped a few
+    seconds into the segment, and the camera ran on for an hour): the slope is
+    1 if its standard error times ``extrapolate_s`` is more than
+    ``MAX_RATE_ERROR_S``.
 
     Parameters
     ----------
@@ -2239,6 +2254,8 @@ def _fit_camera_clock(
         decreasing.
     arrival_time : np.ndarray, shape (n_frames,)
         Their arrival times (seconds) on the host clock.
+    extrapolate_s : float, optional
+        How far (seconds) from these frames the line is used, by default 0.
 
     Returns
     -------
@@ -2249,6 +2266,35 @@ def _fit_camera_clock(
     x = hw_timestamps - hw_timestamps[0]
     y = arrival_time - arrival_time[0]
     fit_slope = len(x) >= MIN_FIT_FRAMES and x[-1] >= MIN_FIT_SECONDS
+    intercept, slope, is_kept, spread = _fit_one_sided_line(x, y, fit_slope=fit_slope)
+    if fit_slope and extrapolate_s > 0:
+        slope_error = spread / (np.std(x[is_kept]) * np.sqrt(is_kept.sum()))
+        if slope_error * extrapolate_s > MAX_RATE_ERROR_S:
+            intercept, slope, _, _ = _fit_one_sided_line(x, y, fit_slope=False)
+    return float(arrival_time[0] + intercept), float(slope)
+
+
+def _fit_one_sided_line(
+    x: np.ndarray, y: np.ndarray, *, fit_slope: bool
+) -> tuple[float, float, np.ndarray, float]:
+    """Fit a line leaving out the points far above it (:func:`_fit_camera_clock`).
+
+    Parameters
+    ----------
+    x, y : np.ndarray, shape (n,)
+        Points to fit.
+    fit_slope : bool
+        False: the slope is 1 and only the intercept is fitted.
+
+    Returns
+    -------
+    intercept, slope : float
+        The line, through the kept points' median residual.
+    keep : np.ndarray of bool, shape (n,)
+        Points the line was fitted to.
+    spread : float
+        Scaled MAD of the kept points' residuals.
+    """
     keep = np.ones(len(x), dtype=bool)
     for _ in range(_MAX_FIT_ITERATIONS):
         if fit_slope:
@@ -2264,7 +2310,7 @@ def _fit_camera_clock(
             break
         keep = is_kept
     intercept += np.median(residual[keep])
-    return float(arrival_time[0] + intercept), float(slope)
+    return intercept, slope, keep, spread
 
 
 def _get_ptp_frame_timestamps(
