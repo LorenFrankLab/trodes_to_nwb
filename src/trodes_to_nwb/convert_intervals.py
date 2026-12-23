@@ -164,6 +164,25 @@ def _describe_counter_wraps(rec_dci: RecFileDataChunkIterator) -> str:
     return "".join(sentences)
 
 
+def _describe_clock_warnings(rec_dci: RecFileDataChunkIterator) -> str:
+    """Says in which files the two clocks disagree a little (#260).
+
+    Returns
+    -------
+    str
+        The warning for each such file, each on a new line, or "".
+    """
+    warnings = {io.filename: io.clock_warning for io in rec_dci.neo_io}
+    sentences = [
+        f"{Path(filename).name}: {warning}"
+        for filename, warning in warnings.items()
+        if warning
+    ]
+    for sentence in sentences:
+        logging.getLogger("convert").warning(sentence)
+    return "".join(f"\n{sentence}" for sentence in sentences)
+
+
 def add_sample_count(
     nwbfile: NWBFile,
     rec_dci: RecFileDataChunkIterator,
@@ -171,7 +190,8 @@ def add_sample_count(
     """add sample counts to nwbfile
 
     The stored sample counts are the counter as recorded, a uint32. If it wrapped,
-    the description of the series says at which packets and times.
+    the description of the series says at which packets and times. It also says in
+    which files the system clock and the counter disagree by 0.1 to 1 s.
 
     nwbfile : NWBFile
         nwbfle to add sample counts to
@@ -208,7 +228,8 @@ def add_sample_count(
         TimeSeries(
             name="sample_count",
             description="acquisition system sample count"
-            + _describe_counter_wraps(rec_dci),
+            + _describe_counter_wraps(rec_dci)
+            + _describe_clock_warnings(rec_dci),
             data=written_in_blocks(trodes_sample),
             timestamps=written_in_blocks(rec_dci.timestamps),
             unit="int64",

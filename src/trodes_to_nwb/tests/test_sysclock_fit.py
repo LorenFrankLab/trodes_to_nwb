@@ -4,15 +4,22 @@ The times come from one straight line through the two clocks. The tests write
 clocks into the packets of a sample .rec and read it.
 """
 
+import logging
 import re
 from pathlib import Path
 
 import numpy as np
+from pynwb.testing.mock.file import mock_NWBFile
 import pytest
 
 from trodes_to_nwb import convert_ephys, spike_gadgets_raw_io
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
-from trodes_to_nwb.packet_times import CLOCK_CHECK_PACKETS, MAX_CLOCK_FIT_ERROR_S
+from trodes_to_nwb.convert_intervals import add_sample_count
+from trodes_to_nwb.packet_times import (
+    CLOCK_CHECK_PACKETS,
+    MAX_CLOCK_FIT_ERROR_S,
+    WARN_CLOCK_FIT_ERROR_S,
+)
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 from trodes_to_nwb.tests.utils import data_path, write_rec_with_clocks
 
@@ -163,9 +170,79 @@ def test_the_limit(fit, factor, raises):
 def test_a_few_packets_far_off_pass(fit, n_packets):
     """At some pauses the packet before has the system clock from after it."""
     counter, sys_clock = make_clocks(n_packets=n_packets)
-    for packet in (n_packets // 4, MIDDLE, MIDDLE + 1, n_packets - 2, n_packets - 1):
+    # also the one in the middle of a stretch
+    for packet in (2048, n_packets // 4, MIDDLE, MIDDLE + 1, -2, -1):
         sys_clock[packet] += 60 * SECOND
     assert len(fit(counter, sys_clock)) == n_packets
+
+
+@pytest.mark.parametrize("rate", [0, -1, 0.4, 2.5])
+def test_a_clock_that_does_not_run_with_the_other_raises(fit, rate):
+    """It may stand still or run backward, and still be on a straight line."""
+    counter, sys_clock = make_clocks()
+    sys_clock = CREATED + (rate * (sys_clock - CREATED)).astype(np.int64)
+    with pytest.raises(ValueError, match=rf"clock advances {rate * 2.73:.1f} s while"):
+        fit(counter, sys_clock)
+
+
+def test_a_sampling_rate_1_5_times_too_high_passes(fit):
+    """As in the header of some lab files (#237)."""
+    counter, sys_clock = make_clocks()
+    sys_clock = CREATED + (sys_clock - CREATED) * 3 // 2
+    times = fit(counter, sys_clock)
+    np.testing.assert_allclose(times, sys_clock / SECOND, rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("n_packets", [1000, CLOCK_CHECK_PACKETS])
+def test_a_step_in_a_very_short_file_raises(fit, n_packets):
+    clocks = make_clocks(sys_clock_jumps_s=60, at=n_packets // 2, n_packets=n_packets)
+    with pytest.raises(ValueError, match="#260"):
+        fit(*clocks)
+
+
+def test_a_step_in_the_only_stretch_raises(fit):
+    n_packets = CLOCK_CHECK_PACKETS
+    clocks = make_clocks(sys_clock_jumps_s=60, at=n_packets // 4, n_packets=n_packets)
+    with pytest.raises(ValueError, match="s off the straight line .* Causes can be"):
+        fit(*clocks)
+
+
+def test_a_clock_that_stands_still_in_a_very_short_file_passes(fit):
+    """The times are off by less than the limit."""
+    counter, sys_clock = make_clocks(n_packets=1000)
+    assert len(fit(counter, np.full_like(sys_clock, CREATED))) == 1000
+
+
+def test_a_step_after_the_counter_wrapped_raises(fit):
+    """Packets are found by their counter, which goes on past 2**32."""
+    counter, sys_clock = make_clocks(sys_clock_jumps_s=60)
+    counter += 2**32 - 1000 - N_PACKETS // 4
+    with pytest.raises(ValueError, match=r"\+60\.0 s after packet 40959 while"):
+        fit(counter, sys_clock)
+
+
+@pytest.mark.parametrize("max_iterator_size", [30_000, 10**9])
+@pytest.mark.parametrize("factor, warns", [(1.8, False), (2.2, True)])
+def test_smaller_disagreement_is_logged_and_recorded(
+    monkeypatch, tmp_path, caplog, max_iterator_size, factor, warns
+):
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+    path = tmp_path / "clocks.rec"
+    jump_s = factor * WARN_CLOCK_FIT_ERROR_S
+    write_rec_with_clocks(path, SAMPLE_REC, *make_clocks(sys_clock_jumps_s=jump_s))
+    rec_dci = RecFileDataChunkIterator(
+        [str(path)], stream_id="ECU_analog", is_analog=True, behavior_only=True
+    )
+    nwbfile = mock_NWBFile()
+
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        add_sample_count(nwbfile, rec_dci)
+
+    description = nwbfile.processing["sample_count"]["sample_count"].description
+    assert description.startswith("acquisition system sample count")
+    for text in (caplog.text, description):
+        assert text.count("clocks.rec: The system clock is 0.1") == warns
+        assert text.count(f"jumps +{jump_s:.1f} s after packet 40959") == warns
 
 
 def test_a_step_in_the_last_packets_raises(fit):

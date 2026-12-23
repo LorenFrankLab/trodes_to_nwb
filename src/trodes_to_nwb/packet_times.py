@@ -35,11 +35,16 @@ MIN_RATE_PACKETS = 2**15
 MAX_RATE_DIFFERENCE = 0.1
 # Largest distance in seconds of the system clock from the line fitted to it, as the
 # median over each CLOCK_CHECK_PACKETS packets. Where the clocks of a lab recording
-# agree it is some milliseconds; where they do not, it is mostly seconds or more
-# (#260). The median leaves out single packets: at some pauses the packet before has
-# the system clock from after it.
+# agree it is some milliseconds. Of 5,349 recordings, 69 are over the first limit,
+# which gives a warning, and 31 over the second, which gives an error (#260). The
+# median leaves out single packets: at some pauses the packet before has the system
+# clock from after it.
+WARN_CLOCK_FIT_ERROR_S = 0.1
 MAX_CLOCK_FIT_ERROR_S = 1.0
 CLOCK_CHECK_PACKETS = 2**12
+# The rates of the clocks may differ by this factor. It leaves room for the 1.5 above,
+# and for a short file with a jump.
+MAX_CLOCK_RATE_RATIO = 2
 # To find the packet where the clocks part ways, the medians of this many packets on
 # each side are compared. A clock that advances less than MIN_CLOCK_JUMP_S over them
 # goes on without a jump.
@@ -305,8 +310,8 @@ def median_packets(
     """The packet with the median distance between the clocks, of each stretch.
 
     That packet stands for its stretch of CLOCK_CHECK_PACKETS packets when the line
-    is known: a line with another slope moves all of the 0.1 s by nearly the same. That
-    is not so if there is a long pause in the stretch.
+    is known: a line with another slope moves the whole short stretch by nearly the
+    same. That is not so if there is a long pause in it.
 
     Parameters
     ----------
@@ -361,7 +366,7 @@ def describe_disagreement(
     )
     medians = np.median(sides, axis=1)
     steps = np.abs(medians[CLOCK_STEP_PACKETS:] - medians[:-CLOCK_STEP_PACKETS])
-    if len(steps) == 0 or steps.max() < min_step_s:
+    if steps.max() < min_step_s:
         return "The two clocks ran at different rates over a stretch."
     # The medians place the step to within a few packets, and the clocks can jump one
     # packet after the other, so take how far each goes over the packets around it.
