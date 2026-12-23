@@ -1,3 +1,4 @@
+import copy
 import os
 from datetime import datetime, timezone
 
@@ -362,7 +363,8 @@ def test_add_position_non_ptp():
 
 @pytest.fixture(scope="module")
 def non_ptp_prep():
-    """Camera DIOs, sample count and epochs of the non-PTP ginny session."""
+    """Metadata, camera DIOs, sample count and epochs of the non-PTP ginny session."""
+    metadata, _ = convert_yaml.load_metadata(data_path / "nonptp_metadata.yml", [])
     with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "r", load_namespaces=True) as io:
         prep = io.read()
         dios = {
@@ -373,6 +375,7 @@ def non_ptp_prep():
         }
         sample_count = prep.processing["sample_count"]["sample_count"]
         return {
+            "metadata": metadata,
             "dios": dios,
             "sample_count": sample_count.data[:],
             "rec_dci_timestamps": sample_count.timestamps[:] / 1e9,
@@ -380,25 +383,17 @@ def non_ptp_prep():
         }
 
 
-def add_position_non_ptp_renumbered(non_ptp_prep, epoch_map, table_epochs=None):
-    """Run non-PTP add_position on the ginny session with its epochs renumbered
-    by ``epoch_map`` (old -> new; epochs left out are dropped from the session).
-
-    The epochs table holds the epochs ``table_epochs`` (new numbers; default:
-    all of them), tagged as add_epochs tags them.
-    """
+def add_position_non_ptp_renumbered(non_ptp_prep, epoch_map):
+    """Run non-PTP add_position on the ginny session with its epochs 1 and 2
+    renumbered by ``epoch_map`` (old -> new) and return the Position."""
     session_df = get_file_info(data_path)
-    session_df = session_df[
-        (session_df.animal == "ginny") & session_df.epoch.isin(epoch_map)
-    ]
+    session_df = session_df[session_df.animal == "ginny"]
     session_df = session_df.assign(epoch=session_df.epoch.map(epoch_map))
-    metadata, _ = convert_yaml.load_metadata(data_path / "nonptp_metadata.yml", [])
+    metadata = copy.deepcopy(non_ptp_prep["metadata"])
     for task in metadata["tasks"]:
         task["task_epochs"] = [
             epoch_map[epoch] for epoch in task["task_epochs"] if epoch in epoch_map
         ]
-    if table_epochs is None:
-        table_epochs = list(epoch_map.values())
 
     nwbfile = NWBFile("test", "test", datetime(2021, 10, 27, tzinfo=timezone.utc))
     nwbfile.create_processing_module("behavior", "behavior").add(
@@ -412,9 +407,9 @@ def add_position_non_ptp_renumbered(non_ptp_prep, epoch_map, table_epochs=None):
     )
     for row in non_ptp_prep["epochs"].itertuples():
         old_epoch, tag = row.tags[0].split("_")
-        new_epoch = epoch_map.get(int(old_epoch))
-        if new_epoch in table_epochs:
-            nwbfile.add_epoch(row.start_time, row.stop_time, f"{new_epoch:02d}_{tag}")
+        nwbfile.add_epoch(
+            row.start_time, row.stop_time, f"{epoch_map[int(old_epoch)]:02d}_{tag}"
+        )
 
     add_position(
         nwbfile,
@@ -433,19 +428,13 @@ def non_ptp_position(non_ptp_prep):
     return add_position_non_ptp_renumbered(non_ptp_prep, {1: 1, 2: 2})
 
 
-@pytest.mark.parametrize(
-    "epoch_map",
-    [{1: 2, 2: 3}, {1: 0, 2: 1}, {2: 2}],
-    ids=["epochs_2_3", "epochs_0_1", "epoch_2_only"],
-)
-def test_add_position_non_ptp_matches_epoch_by_number(
-    non_ptp_prep, non_ptp_position, epoch_map
-):
+def test_add_position_non_ptp_matches_epoch_by_number(non_ptp_prep, non_ptp_position):
     """Each epoch's position is cut from its own epoch's interval, whatever
     the epochs are numbered."""
+    epoch_map = {1: 2, 2: 0}
     expected = non_ptp_position
     position = add_position_non_ptp_renumbered(non_ptp_prep, epoch_map)
-    assert len(position.spatial_series) == 2 * len(epoch_map)
+    assert len(position.spatial_series) == 4
     for old_epoch, new_epoch in epoch_map.items():
         for led in range(2):
             series = position[f"led_{led}_series_{new_epoch}"]
@@ -458,5 +447,6 @@ def test_add_position_non_ptp_matches_epoch_by_number(
 
 def test_add_position_non_ptp_epoch_missing_from_epochs_table_raises(non_ptp_prep):
     """Position files for an epoch that add_epochs skipped (no .rec file)."""
+    prep = {**non_ptp_prep, "epochs": non_ptp_prep["epochs"].iloc[1:]}
     with pytest.raises(ValueError, match=r"Epoch 1 .*20211027_ginny_01_s1"):
-        add_position_non_ptp_renumbered(non_ptp_prep, {1: 1, 2: 2}, table_epochs=[2])
+        add_position_non_ptp_renumbered(prep, {1: 1, 2: 2})

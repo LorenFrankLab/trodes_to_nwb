@@ -1,8 +1,9 @@
 import os
+from datetime import datetime, timezone
 
 import numpy as np
 import pytest
-from pynwb import NWBHDF5IO
+from pynwb import NWBHDF5IO, NWBFile
 
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.convert_intervals import (
@@ -86,16 +87,15 @@ def test_add_sample_count():
 
 
 def test_get_epoch_row():
-    nwbfile = initialize_nwb(
-        load_metadata(data_path / "20230622_sample_metadata.yml", [])[0],
-        default_test_xml_tree(),
-    )
+    nwbfile = NWBFile("test", "test", datetime(2023, 6, 22, tzinfo=timezone.utc))
     with pytest.raises(ValueError, match="Epoch 2 .from opto.yaml. has no row"):
         get_epoch_row(nwbfile, 2, "opto.yaml")  # no epochs table yet
     nwbfile.add_epoch(1.0, 2.0, "03_a1")
     nwbfile.add_epoch(3.0, 4.0, "100_b1")
     nwbfile.add_epoch(5.0, 6.0, "00_c1")
     assert get_epoch_row(nwbfile, 100, "x").tags == ["100_b1"]
+    with pytest.raises(ValueError, match="Epoch 10 .from x. has no row"):
+        get_epoch_row(nwbfile, 10, "x")
     row = get_epoch_row(nwbfile, 0, "x")
     assert (row.start_time, row.stop_time, row.tags) == (5.0, 6.0, ["00_c1"])
     with pytest.raises(

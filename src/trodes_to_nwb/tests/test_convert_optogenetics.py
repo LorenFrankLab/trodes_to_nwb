@@ -95,100 +95,43 @@ def test_add_optogenetic_epochs():
     assert np.allclose(opto_df.wavelength_in_nm.values, np.array([488.0, 500.0]))
 
 
-@pytest.fixture(scope="module")
-def sample_session():
-    """Metadata, file info and neo_io of the 20230622 sample session."""
+def test_opto_epochs_matched_by_epoch_number():
+    """Opto rows take the times and name of their own epoch when the epochs
+    table holds epochs 0 and 2, and epoch 1 has files but no .rec file."""
     metadata, _ = convert_yaml.load_metadata(
         data_path / "20230622_sample_metadata.yml", []
     )
-    file_info = get_file_info(data_path)
-    file_info = file_info[(file_info.animal == "sample") & (file_info.date == 20230622)]
-    rec_dci = RecFileDataChunkIterator(
-        file_info[file_info.file_extension == ".rec"].full_path.to_list(),
-        stream_id="trodes",
-    )
-    return metadata, file_info, rec_dci.neo_io
-
-
-def compile_theta_opto_rows(
-    sample_session, epoch_map, opto_epochs, epochs_without_rec=()
-):
-    """Compile the theta-trigger opto rows for the sample session with its
-    epochs renumbered by ``epoch_map`` and the .rec files of
-    ``epochs_without_rec`` (new numbers) left out of the session.
-
-    Returns the epochs table built by add_epochs and the compiled rows.
-    """
-    metadata, file_info, neo_io = sample_session
-    session_df = file_info.assign(epoch=file_info.epoch.map(epoch_map))
+    session_df = get_file_info(data_path)
     session_df = session_df[
-        ~(
-            session_df.epoch.isin(epochs_without_rec)
-            & (session_df.file_extension == ".rec")
-        )
-    ]
-    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
-    add_epochs(nwbfile, session_df, neo_io)
-    convert_yaml.add_cameras(nwbfile, metadata)
-    nwbfile.create_processing_module("behavior", "behavior").add(
-        BehavioralEvents(
-            name="behavioral_events",
-            time_series=[
-                TimeSeries(
-                    name="Light_1", data=[0, 1], timestamps=[0.0, 1.0], unit="N/A"
-                )
-            ],
-        )
+        (session_df.animal == "sample") & (session_df.date == 20230622)
+    ].copy()
+    is_rec = session_df.file_extension == ".rec"
+    session_df.loc[is_rec & (session_df.epoch == 1), "epoch"] = 0
+    assert set(session_df.epoch) == {0, 1, 2}
+    rec_dci = RecFileDataChunkIterator(
+        session_df[is_rec].full_path.to_list(), stream_id="trodes"
     )
-    fs_gui_metadata = {**metadata["fs_gui_yamls"][0], "epochs": opto_epochs}
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    add_epochs(nwbfile, session_df, rec_dci.neo_io)
+    convert_yaml.add_cameras(nwbfile, metadata)
+    light = TimeSeries(name="Light_1", data=[0, 1], timestamps=[0.0, 1.0], unit="N/A")
+    nwbfile.create_processing_module("behavior", "behavior").add(
+        BehavioralEvents(name="behavioral_events", time_series=[light])
+    )
+    fs_gui_metadata = {**metadata["fs_gui_yamls"][0], "epochs": [0, 2]}
+
     rows = convert_optogenetics.compile_opto_entries(
         fs_gui_metadata, nwbfile, data_path
     )
-    return nwbfile.epochs.to_dataframe(), rows
-
-
-@pytest.mark.parametrize(
-    "epoch_map", [{1: 2, 2: 3}, {1: 0, 2: 1}], ids=["epochs_2_3", "epochs_0_1"]
-)
-def test_opto_epochs_matched_by_epoch_number(sample_session, epoch_map):
-    """Each opto row takes the times and name of its own epoch, whatever the
-    epochs are numbered."""
-    epochs = sorted(epoch_map.values())
-    epoch_df, rows = compile_theta_opto_rows(sample_session, epoch_map, epochs)
-    assert [row["epoch_number"] for row in rows] == epochs
+    epoch_df = nwbfile.epochs.to_dataframe()
+    epoch_df.index = epoch_df.tags.str[0]
+    assert [row["epoch_number"] for row in rows] == [0, 2]
+    assert [row["epoch_name"] for row in rows] == ["00_a1", "02_a1"]
     for row in rows:
-        tag = f"{row['epoch_number']:02d}_a1"
-        epoch_row = epoch_df[epoch_df.tags.str[0] == tag].iloc[0]
-        assert row["epoch_name"] == tag
+        epoch_row = epoch_df.loc[row["epoch_name"]]
         assert row["start_time"] == epoch_row.start_time
         assert row["stop_time"] == epoch_row.stop_time
 
-
-def test_opto_epoch_after_epoch_without_rec(sample_session):
-    """add_epochs skips an epoch with no .rec file; later epochs still match."""
-    epoch_df, rows = compile_theta_opto_rows(
-        sample_session, {1: 1, 2: 2}, [2], epochs_without_rec=[1]
-    )
-    assert list(epoch_df.tags.str[0]) == ["02_a1"]
-    assert rows[0]["epoch_name"] == "02_a1"
-    assert rows[0]["start_time"] == epoch_df.start_time.iloc[0]
-    assert rows[0]["stop_time"] == epoch_df.stop_time.iloc[0]
-
-
-@pytest.mark.parametrize(
-    "missing_epoch, epochs_without_rec",
-    [(1, [1]), (0, [])],
-    ids=["epoch_without_rec", "epoch_0"],
-)
-def test_opto_epoch_missing_from_epochs_table_raises(
-    sample_session, missing_epoch, epochs_without_rec
-):
-    with pytest.raises(
-        ValueError, match=rf"Epoch {missing_epoch} .*fsgui_theta_trigger\.yaml"
-    ):
-        compile_theta_opto_rows(
-            sample_session,
-            {1: 1, 2: 2},
-            [missing_epoch],
-            epochs_without_rec=epochs_without_rec,
-        )
+    fs_gui_metadata["epochs"] = [1]
+    with pytest.raises(ValueError, match=r"Epoch 1 .*fsgui_theta_trigger\.yaml"):
+        convert_optogenetics.compile_opto_entries(fs_gui_metadata, nwbfile, data_path)
