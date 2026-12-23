@@ -163,16 +163,17 @@ def test_sample_count_records_a_wrap_in_the_second_file(monkeypatch):
     assert f"at packet(s) [5000] (time(s) [{time:.6f}] s)" in description
 
 
-def test_repeated_times_warn(monkeypatch):
+@pytest.mark.parametrize("step", [0, -50], ids=["repeated", "backwards"])
+def test_times_that_do_not_increase_warn(monkeypatch, step):
     packet_values = spike_gadgets_raw_io._packet_values
 
-    def repeating_packet_values(packets, byte, dtype):
+    def stepping_packet_values(packets, byte, dtype):
         values = packet_values(packets, byte, dtype)
         if dtype is np.uint32:
-            values[100] = values[99]
+            values[100] = int(values[99]) + step
         return values
 
-    monkeypatch.setattr(spike_gadgets_raw_io, "_packet_values", repeating_packet_values)
+    monkeypatch.setattr(spike_gadgets_raw_io, "_packet_values", stepping_packet_values)
     with pytest.warns(UserWarning, match="Timestamps are not sequential"):
         session()
 
