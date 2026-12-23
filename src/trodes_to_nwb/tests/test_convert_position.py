@@ -3880,6 +3880,68 @@ def test_ptp_clock_step_hidden_by_acquisition_stall():
     ]
 
 
+def _late_delivery_session(late_s, *, is_gradual):
+    """10 min of a 12.6 Hz PTP camera whose frames arrive late for ``late_s``.
+
+    Real case: 20230609_SC38_10_h1, camera 2, from frames 602756 and 603183.
+    The recording computer stalls 2 s, drops 21 frames, and receives the next
+    ones 0.25 s late, until it catches up, at once or gradually.
+    """
+    frame_s, first_late = 0.0792246, 3000
+    frame_count = np.arange(7600)
+    frame_count[first_late + 6 :] += 21  # dropped by the recording computer
+    truth = T0 + 1 + frame_count * frame_s
+    lag, _ = _one_sided_lag(
+        np.random.default_rng(38), len(truth), 0.1, 0.006, base_s=0.094
+    )
+    stall = slice(first_late, first_late + 6)
+    lag[stall] += 2.0 - np.arange(6) * frame_s
+    since_stall = truth - truth[first_late]
+    is_late = (since_stall > 0) & (since_stall < late_s)
+    is_late[stall] = False
+    lag[is_late] += 0.25 * (1 - since_stall[is_late] / late_s if is_gradual else 1.0)
+    return truth, lag, is_late, frame_count
+
+
+@pytest.mark.parametrize("is_gradual", [False, True])
+@pytest.mark.parametrize("late_s", [8.0, 24.0])
+def test_ptp_late_delivery_is_not_a_clock_step(late_s, is_gradual):
+    """Frames that arrive late for seconds, then on time again, as after a
+    stall of the recording computer that also drops frames, are not a step of
+    the camera clock: it advances by the frame period times the frame count
+    throughout. Every frame keeps its HWTimestamp. 24 s is the longest late
+    delivery in the lab's PTP camera files (20250829_SC115_07_s4)."""
+    truth, lag, is_late, frame_count = _late_delivery_session(
+        late_s, is_gradual=is_gradual
+    )
+    summary, timing, _, hw_s, _ = _synthetic_session(
+        lag, truth=truth, frame_count=frame_count
+    )
+    # late enough to be off PTP time if taken for a clock step
+    raw_offset = hw_s - summary.rec_time
+    assert np.median(raw_offset[is_late][:20]) < WINDOW[0]
+    assert not summary.segment.any()
+    assert not summary.is_bad.any()
+    assert timing.action == "none"
+    np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
+
+
+def test_ptp_small_lasting_arrival_step_is_a_clock_step():
+    """Real case: 20251114_SC131_05_s3, camera 1, frame 8377: frames arrive
+    18 ms later, 35 ms a few seconds after, and stay late. Barely more than the
+    smallest step looked for, but the arrival times never return to their level,
+    so it is not late delivery and the segment is split there."""
+    n_frames, first_rise, second_rise = 9000, 4500, 4680  # 6 s apart
+    rng = np.random.default_rng(131)
+    lag = CAMERA_LAG_S + rng.uniform(0, 0.002, n_frames)
+    lag[first_rise:] += 0.018
+    lag[second_rise:] += 0.017
+    summary, timing, _, _, _ = _synthetic_session(lag, n_frames)
+    (split,) = np.flatnonzero(np.diff(summary.segment)) + 1
+    assert first_rise <= split <= second_rise
+    assert timing.action == "none"
+
+
 def test_ptp_arrival_time_step_splits_slewed_clock():
     """Real case: 20250923_SC127 epoch 4 (non-PTP, the same signature):
     the .rec time base steps by 0.1 s where the Trodes counter advances
