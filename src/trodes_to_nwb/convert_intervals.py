@@ -19,6 +19,8 @@ from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 MILLISECONDS_PER_SECOND = 1e3
 NANOSECONDS_PER_SECOND = 1e9
+# with more missing at a wrap, say that the counter may have been restarted instead
+MAX_HOURS_MISSING_AT_WRAP = 1 / 60
 
 
 def add_epochs(
@@ -133,6 +135,7 @@ def _describe_counter_wraps(rec_dci: RecFileDataChunkIterator) -> str:
         One sentence for each file with wraps, each on a new line, or "".
     """
     logger = logging.getLogger("convert")
+    sampling_rate = rec_dci.neo_io[0]._sampling_rate
     # a file read in parts has several readers in a row
     filenames = dict.fromkeys(neo_io.filename for neo_io in rec_dci.neo_io)
     first_packet = 0
@@ -148,6 +151,13 @@ def _describe_counter_wraps(rec_dci: RecFileDataChunkIterator) -> str:
                 f"{len(packets)} time(s) and was unwrapped (2**32 added) to compute "
                 f"the times, at packet(s) {packets.tolist()} (time(s) [{times}] s)"
             )
+            missing = clock.counter[packets] - clock.counter[packets - 1] - 1
+            hours = missing.max() / sampling_rate / 3600
+            if hours > MAX_HOURS_MISSING_AT_WRAP:
+                sentence += (
+                    f". Up to {hours:.1f} h of counts are missing there. If the counter "
+                    "started again from 0 instead, the times after it are too late"
+                )
             logger.warning(sentence)
             sentences.append(f"\n{sentence}.")
         first_packet += len(clock.counter)

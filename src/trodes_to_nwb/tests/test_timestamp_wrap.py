@@ -145,6 +145,33 @@ def test_sample_count_records_the_wrap(monkeypatch, caplog, max_iterator_size, p
     assert "20230622_sample_01_a1.rec" in caplog.text
 
 
+def test_a_wrap_after_a_long_gap_may_be_a_restart(monkeypatch):
+    """A counter that starts again from 0 looks the same as one that wrapped."""
+    ignore_system_clock(monkeypatch)
+    reader = SpikeGadgetsRawIO(filename=REC_FILES[0])
+    reader.parse_header()
+    start = int(reader.get_analogsignal_timestamps(5000, 5001)[0])
+    packet_values = spike_gadgets_raw_io._packet_values
+
+    def restarted_packet_values(packets, byte, dtype):
+        values = packet_values(packets, byte, dtype)
+        return np.where(values >= start, values - start, values).astype(dtype)
+
+    monkeypatch.setattr(spike_gadgets_raw_io, "_packet_values", restarted_packet_values)
+    rec_dci = RecFileDataChunkIterator(REC_FILES[:1], stream_id="trodes")
+    nwbfile = NWBFile("test", "test", datetime(2023, 6, 22, tzinfo=timezone.utc))
+
+    add_sample_count(nwbfile, rec_dci)
+
+    hours = (2**32 - start) / 30_000 / 3600
+    description = nwbfile.processing["sample_count"]["sample_count"].description
+    assert "at packet(s) [5000]" in description
+    assert (
+        f"Up to {hours:.1f} h of counts are missing there. If the counter started "
+        "again from 0 instead, the times after it are too late"
+    ) in description
+
+
 def test_sample_count_records_a_wrap_in_the_second_file(monkeypatch):
     """Its packet is counted in the file, and its time is that of the packet."""
     reader = SpikeGadgetsRawIO(filename=REC_FILES[0])
