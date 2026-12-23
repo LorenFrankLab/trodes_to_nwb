@@ -44,18 +44,17 @@ DIGITAL_BLOCK_PACKETS = 2**20
 COLUMN_BLOCK_PACKETS = 2**18
 
 
-def _copy_columns(columns: list[np.ndarray], n_threads: int) -> list[np.ndarray]:
-    """Copies values that each packet holds out of a .rec file, in one pass.
+def _copy_column(column: np.ndarray, n_threads: int) -> np.ndarray:
+    """Copies one value of each packet out of a .rec file, in one pass.
 
     A column of a memory-mapped file is a view: each use of its values goes through
     all of the packets again, on one thread. For a file that is not in memory, that
-    is a read of the whole file from storage. For the same reason the columns are
-    copied together, block by block, and not one after the other.
+    is a read of the whole file from storage.
 
     Parameters
     ----------
-    columns : list[np.ndarray], each of shape (n_packets,)
-        Views of one value of each packet, all of the same packets.
+    column : np.ndarray, shape (n_packets,)
+        View of one value of each packet.
     n_threads : int
         Number of threads that copy when there is more than one block. On the lab's
         network storage, eight read a file that is not in memory about twice as
@@ -63,17 +62,16 @@ def _copy_columns(columns: list[np.ndarray], n_threads: int) -> list[np.ndarray]
 
     Returns
     -------
-    list[np.ndarray], each of shape (n_packets,)
+    np.ndarray, shape (n_packets,)
         The values, in memory.
     """
-    copies = [np.empty_like(column) for column in columns]
+    values = np.empty_like(column)
 
     def copy_block(block: slice) -> None:
-        for values, column in zip(copies, columns, strict=True):
-            values[block] = column[block]
+        values[block] = column[block]
 
-    _for_each_block(copy_block, len(columns[0]), n_threads)
-    return copies
+    _for_each_block(copy_block, len(column), n_threads)
+    return values
 
 
 def _packet_values(packets: np.ndarray, byte: int, dtype: type) -> np.ndarray:
@@ -731,7 +729,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         # initialize interpolate index as none so can check if it has been set in a trodes timestamps call
         self.interpolate_index = None
 
-        # initialize systime parameters as empty dict so can check if they have been set in a get_regressed_systime call
+        # initialize systime parameters as empty dict so can check if they have been set in a fit_regressed_systime call
         self.regressed_systime_parameters = {}
 
         self._generate_minimal_annotations()
@@ -872,10 +870,15 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """
         if self._packet_clock is None and not self.interpolate_dropped_packets:
             # without a read of the whole file
-            return _copy_columns(
-                [self._timestamp_column(i_start, i_stop)], self.n_read_threads
-            )[0]
+            return _copy_column(
+                self._timestamp_column(i_start, i_stop), self.n_read_threads
+            )
         return self.trodes_timestamps(slice(i_start, i_stop))
+
+    @property
+    def packet_clock(self) -> PacketClock:
+        """The clock of the packets, read from the file on the first use."""
+        return self._packet_clock or self.load_packet_clock()
 
     @property
     def counter(self) -> CounterRuns:
@@ -986,14 +989,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
             )
         return PacketClock(*join_clock_blocks(clock_blocks), headers)
 
-    def read_from_headers(self, headers: PacketHeaders) -> None:
-        """Reads everything but ephys samples from memory from now on."""
-        if headers.shape[0] != self._raw_memmap.shape[0]:
-            raise ValueError(
-                f"{self.filename} has {self._raw_memmap.shape[0]} packets, but the "
-                f"headers given for it are of {headers.shape[0]}"
-            )
-        self._raw_memmap = headers
+    def read_from_headers(self) -> None:
+        """Reads all but ephys samples from memory, if the clock has the headers."""
+        if self._packet_clock is not None and self._packet_clock.headers is not None:
+            self._raw_memmap = self._packet_clock.headers
 
     def get_sys_clock(self, i_start: int, i_stop: int) -> np.ndarray:
         """Get system clock data from the raw memory map.
@@ -1014,9 +1013,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
             raise ValueError("sysClock not available")
         if i_stop is None:
             i_stop = self._raw_memmap.shape[0]
-        return _copy_columns(
-            [self._sys_clock_column(i_start, i_stop)], self.n_read_threads
-        )[0]
+        return _copy_column(
+            self._sys_clock_column(i_start, i_stop), self.n_read_threads
+        )
 
     def get_analogsignal_multiplexed(
         self,
@@ -1425,7 +1424,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
     def times_from_creation(self, rows: slice | np.ndarray) -> np.ndarray:
         """The time of some packets, counted from the file's creation, in seconds."""
-        n_samples = self.counter[rows] - self._packet_clock.first_count
+        n_samples = self.counter[rows] - self.packet_clock.first_count
         return (
             n_samples * (1.0 / self._sampling_rate)
             + int(self.system_time_at_creation) / MILLISECONDS_PER_SECOND
@@ -1460,7 +1459,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         Reads the clock of the whole file if it is not in memory.
         """
         if not self.regressed_systime_parameters:
-            clock = self._packet_clock or self.load_packet_clock()
+            clock = self.packet_clock
             try:
                 self.regressed_systime_parameters = clock.fit(
                     fill_dropped=self.interpolate_dropped_packets
@@ -1664,12 +1663,8 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
             self._raw_memmap = self._raw_memmap.part(start_index, stop_index)
         else:
             self._raw_memmap = self._raw_memmap[start_index:stop_index]
-        self._packet_clock = None
-        self._counter = None
         # from the whole file, so that the counter goes on from the parts before
-        if full_io._packet_clock is None:
-            full_io.load_packet_clock()
-        self.load_packet_clock(full_io._packet_clock.part(start_index, stop_index))
+        self.load_packet_clock(full_io.packet_clock.part(start_index, stop_index))
         if full_io.sysClock_byte:
             full_io.fit_regressed_systime()
         self.regressed_systime_parameters = full_io.regressed_systime_parameters

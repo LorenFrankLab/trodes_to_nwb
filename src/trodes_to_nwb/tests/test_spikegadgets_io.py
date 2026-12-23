@@ -768,11 +768,3 @@ def test_packet_headers_match_packet_bytes(clock_columns, n_read_threads):
     np.testing.assert_array_equal(part[60:81, 2:], expected[183:204, 2:])
     with pytest.raises(IndexError):
         headers[len(expected)]
-
-
-def test_packet_headers_of_another_file_raise(clock_columns):
-    make_reader, _, _ = clock_columns
-    headers = make_reader().load_packet_clock(keep_headers=True).headers
-
-    with pytest.raises(ValueError, match="1003 packets.*1002"):
-        make_reader().read_from_headers(headers.part(1, 1003))
