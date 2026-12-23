@@ -30,13 +30,14 @@ The first line names the record. Each line after it is a `key: value` pair.
 | `version` | version string | The version the package was installed with. |
 | `commit` | full git sha | The commit of the checkout that ran. |
 | `commit_date` | ISO 8601 time | When that commit was made. The time the conversion ran is the file's `file_create_date`. |
-| `working_tree` | `clean` or `modified` | `modified` means a tracked file differed from `commit` when the conversion ran, so the commit alone does not identify the code. Untracked files are not counted. |
+| `working_tree` | `clean` or `modified` | `modified` means a tracked file differed from `commit` when the package was imported, so the commit alone does not identify the code. Untracked files are not counted. |
 | `provenance_format` | integer | The format of this record. Currently `1`. It goes up if a key changes meaning. |
 
 `commit`, `commit_date` and `working_tree` are written only when the package
 runs from a git checkout, which is the case for an editable install
-(`pip install -e .`). They are read when the file is written. A package
-installed from PyPI writes `version` and `provenance_format` only, and there
+(`pip install -e .`). They are read once, when the package is imported, so they
+name the code that ran even if the checkout is updated while a notebook stays
+open. A package installed from PyPI writes `version` and `provenance_format` only, and there
 the version identifies the code.
 
 For an editable install, trust `commit` over `version`. The version is fixed
@@ -63,7 +64,8 @@ update_inputs: 20230622_sample_01_a1.rec, 20230622_sample_02_a1.rec
 lists the names of the files the change was computed from. Directories are not
 recorded. The `update_version`, `update_commit`, `update_commit_date` and
 `update_working_tree` keys describe the code that made the change, with the
-same meanings as in the table above. A file updated twice has two blocks, in
+same meanings as in the table above. `update_analog_data` writes its block before
+the data, so the block does not prove that the update finished. A file updated twice has two blocks, in
 the order the updates ran.
 
 ## Reading the record in code

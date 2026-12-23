@@ -12,8 +12,8 @@ every line after that is a ``key: value`` pair::
 
 ``commit``, ``commit_date`` and ``working_tree`` are written only when the
 package runs from a git checkout (an editable install, or a checkout on
-``PYTHONPATH``). They are read when the file is written, so they name the code
-that ran. ``version`` is the version the package was installed with: an
+``PYTHONPATH``). They are read once, when the package is imported, so they name
+the code that ran, even if the checkout has moved since. ``version`` is the version the package was installed with: an
 editable install keeps reporting the version from when it was set up, however
 far the checkout has moved since, so for a checkout ``commit`` is what
 identifies the code. ``working_tree`` is ``modified`` when any tracked file
@@ -36,6 +36,7 @@ record existed carry the single line ``trodes_to_nwb <version>`` instead.
 """
 
 import logging
+import os
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -55,11 +56,18 @@ logger = logging.getLogger("convert")
 
 def _run_git(directory: Path, *arguments: str) -> str | None:
     """Run a git command in ``directory``; return its output, or None if it fails."""
+    # The messages in English, for the check below, and the repository that holds
+    # `directory`, not one that the environment names.
+    env = {**os.environ, "LC_ALL": "C"}
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        env.pop(name, None)
     try:
         result = subprocess.run(
             ["git", "-C", str(directory), *arguments],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
             timeout=30,
             check=False,
         )
@@ -80,12 +88,12 @@ def _run_git(directory: Path, *arguments: str) -> str | None:
     return result.stdout.strip()
 
 
-def describe_git_checkout(package_dir: Path = _PACKAGE_DIR) -> dict[str, str]:
-    """Describe the git checkout the package runs from.
+def describe_git_checkout(package_dir: Path) -> dict[str, str]:
+    """Describe the git checkout that holds a package.
 
     Parameters
     ----------
-    package_dir : Path, optional
+    package_dir : Path
         Directory holding the package's ``__init__.py``.
 
     Returns
@@ -107,7 +115,10 @@ def describe_git_checkout(package_dir: Path = _PACKAGE_DIR) -> dict[str, str]:
     if commit is None:
         return {}
     keys = {"commit": commit}
-    commit_date = _run_git(package_dir, "show", "-s", "--format=%cI", "HEAD")
+    # without --no-show-signature, a user's settings can add who signed the commit
+    commit_date = _run_git(
+        package_dir, "show", "-s", "--no-show-signature", "--format=%cI", "HEAD"
+    )
     if commit_date is not None:
         keys["commit_date"] = commit_date
     # Untracked files are left out: they include the outputs a conversion writes.
@@ -117,41 +128,25 @@ def describe_git_checkout(package_dir: Path = _PACKAGE_DIR) -> dict[str, str]:
     return keys
 
 
-def describe_code(package_dir: Path = _PACKAGE_DIR) -> dict[str, str]:
-    """Describe the code that is running: installed version, plus git state.
-
-    Parameters
-    ----------
-    package_dir : Path, optional
-        Directory holding the package's ``__init__.py``.
-
-    Returns
-    -------
-    dict[str, str]
-        ``version``, followed by the keys of :func:`describe_git_checkout`.
-    """
-    return {"version": __version__, **describe_git_checkout(package_dir)}
+# The code that is running: installed version, plus git state. Read at import, as
+# the checkout can move (git pull) while a notebook keeps running the old code.
+_CODE = {"version": __version__, **describe_git_checkout(_PACKAGE_DIR)}
 
 
 def _render(keys: dict[str, str]) -> str:
     return "\n".join(f"{key}: {value}" for key, value in keys.items())
 
 
-def conversion_record(package_dir: Path = _PACKAGE_DIR) -> str:
+def conversion_record() -> str:
     """Build the record a conversion writes to ``general/source_script``.
-
-    Parameters
-    ----------
-    package_dir : Path, optional
-        Directory holding the package's ``__init__.py``.
 
     Returns
     -------
     str
-        The header line, the keys of :func:`describe_code`, then
-        ``provenance_format``.
+        The header line, ``version``, the keys of :func:`describe_git_checkout`,
+        then ``provenance_format``.
     """
-    keys = {**describe_code(package_dir), "provenance_format": str(PROVENANCE_FORMAT)}
+    keys = {**_CODE, "provenance_format": str(PROVENANCE_FORMAT)}
     return f"{PROVENANCE_HEADER}\n{_render(keys)}"
 
 
@@ -159,7 +154,6 @@ def append_update_record(
     nwb_file: h5py.File,
     function_name: str,
     input_paths: list[str | Path],
-    package_dir: Path = _PACKAGE_DIR,
 ) -> None:
     """Append a record of an in-place change to an open NWB file.
 
@@ -172,13 +166,11 @@ def append_update_record(
     input_paths : list[str | Path]
         The files the change was computed from. Only their names are recorded,
         never their directories.
-    package_dir : Path, optional
-        Directory holding the package's ``__init__.py``.
     """
     keys = {
         "update": function_name,
         "update_date": datetime.now().astimezone().isoformat(timespec="seconds"),
-        **{f"update_{key}": value for key, value in describe_code(package_dir).items()},
+        **{f"update_{key}": value for key, value in _CODE.items()},
         "update_inputs": ", ".join(Path(path).name for path in input_paths),
     }
     block = _render(keys)

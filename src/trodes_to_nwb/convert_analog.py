@@ -172,10 +172,11 @@ def update_analog_data(
                 f"re-read data has shape {expected_shape}. "
                 "Ensure the same rec files and settings are used."
             )
+        # Before the data, so that an interrupted update leaves a record too
+        append_update_record(f, "update_analog_data", rec_file_path)
         # Write data chunk-by-chunk to avoid loading the full dataset into memory
         for chunk in rec_dci:
             dataset[chunk.selection] = chunk.data
-        append_update_record(f, "update_analog_data", rec_file_path)
 
 
 def __merge_row_description(row_ids: list[str]) -> str:

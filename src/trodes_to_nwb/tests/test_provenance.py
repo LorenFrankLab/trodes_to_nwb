@@ -1,11 +1,13 @@
 import re
 import subprocess
+import sys
 from datetime import datetime
+from pathlib import Path
 
 import h5py
 import pytest
 
-from trodes_to_nwb import __version__
+from trodes_to_nwb import __version__, provenance
 from trodes_to_nwb.provenance import (
     PROVENANCE_HEADER,
     SOURCE_SCRIPT_PATH,
@@ -62,6 +64,17 @@ def checkout(tmp_path):
     return repo, package_dir
 
 
+@pytest.fixture
+def running_from(monkeypatch):
+    """Make the records describe a given package directory, as if imported from it."""
+
+    def _running_from(package_dir):
+        code = {"version": __version__, **describe_git_checkout(package_dir)}
+        monkeypatch.setattr(provenance, "_CODE", code)
+
+    return _running_from
+
+
 def test_checkout_is_described_by_its_head_commit(checkout):
     repo, package_dir = checkout
     keys = describe_git_checkout(package_dir)
@@ -70,8 +83,7 @@ def test_checkout_is_described_by_its_head_commit(checkout):
     assert datetime.fromisoformat(keys["commit_date"]).tzinfo is not None
 
 
-def test_record_follows_the_checkout_to_a_new_commit(checkout):
-    """The installed version stays the same when a checkout moves; the commit must not."""
+def test_new_commit_is_described(checkout):
     repo, package_dir = checkout
     first = describe_git_checkout(package_dir)["commit"]
     (package_dir / "module.py").write_text("x = 1\n")
@@ -80,7 +92,59 @@ def test_record_follows_the_checkout_to_a_new_commit(checkout):
     second = describe_git_checkout(package_dir)["commit"]
     assert second != first
     assert second == _git(repo, "rev-parse", "HEAD")
-    assert f"commit: {second}" in conversion_record(package_dir).split("\n")
+
+
+def test_record_names_the_imported_code(checkout):
+    """The checkout moves while the package is imported; the old code still runs."""
+    repo, package_dir = checkout
+    source = Path(provenance.__file__).read_text()
+    (package_dir / "provenance.py").write_text(source)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "--quiet", "-m", "second")
+    imported = _git(repo, "rev-parse", "HEAD")
+    script = (
+        "import subprocess, sys; from package.provenance import conversion_record; "
+        "subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', "
+        "'-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'third'], "
+        "check=True); print(conversion_record())"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=package_dir.parent,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert _git(repo, "rev-parse", "HEAD") != imported
+    assert f"commit: {imported}" in result.stdout.split("\n")
+
+
+def test_commit_date_is_when_the_commit_was_made(checkout, monkeypatch):
+    """The committer's date, which a rebase or cherry-pick updates."""
+    repo, package_dir = checkout
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2020-01-01T00:00:00+00:00")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2021-01-01T00:00:00+00:00")
+    _git(repo, "commit", "--quiet", "--allow-empty", "-m", "second")
+    commit_date = describe_git_checkout(package_dir)["commit_date"]
+    assert datetime.fromisoformat(commit_date).year == 2021
+
+
+def test_environment_does_not_choose_the_repository(checkout, tmp_path, monkeypatch):
+    repo, package_dir = checkout
+    commit = _git(repo, "rev-parse", "HEAD")
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "other" / ".git"))
+    assert describe_git_checkout(package_dir)["commit"] == commit
+
+
+@pytest.mark.parametrize(
+    "error", [FileNotFoundError("git"), subprocess.TimeoutExpired("git", 30)]
+)
+def test_no_git_keys_when_git_cannot_run(checkout, monkeypatch, error):
+    def fail(command, **kwargs):
+        raise error
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    assert describe_git_checkout(checkout[1]) == {}
 
 
 def test_changed_tracked_file_marks_the_tree_modified(checkout):
@@ -127,9 +191,9 @@ def test_unreadable_checkout_warns_and_has_no_git_keys(checkout, monkeypatch, ca
     assert str(package_dir) in caplog.text
 
 
-def test_conversion_record_format(checkout):
-    _, package_dir = checkout
-    header, pairs = _parse(conversion_record(package_dir))
+def test_conversion_record_format(checkout, running_from):
+    running_from(checkout[1])
+    header, pairs = _parse(conversion_record())
     assert header == PROVENANCE_HEADER
     assert [key for key, _ in pairs] == [
         "version",
@@ -142,13 +206,17 @@ def test_conversion_record_format(checkout):
     assert dict(pairs)["provenance_format"] == "1"
 
 
-def test_conversion_record_without_a_checkout(tmp_path):
-    _, pairs = _parse(conversion_record(tmp_path))
+def test_conversion_record_without_a_checkout(tmp_path, running_from):
+    running_from(tmp_path)
+    _, pairs = _parse(conversion_record())
     assert pairs == [("version", __version__), ("provenance_format", "1")]
 
 
-def test_update_record_is_appended_after_the_existing_text(tmp_path, checkout):
+def test_update_record_is_appended_after_the_existing_text(
+    tmp_path, checkout, running_from
+):
     repo, package_dir = checkout
+    running_from(package_dir)
     path = tmp_path / "file.nwb"
     original = "trodes_to_nwb 0.1.4"
     with h5py.File(path, "w") as f:
@@ -158,10 +226,8 @@ def test_update_record_is_appended_after_the_existing_text(tmp_path, checkout):
         dataset.attrs["file_name"] = "convert.py"
 
     with h5py.File(path, "r+") as f:
-        append_update_record(
-            f, "update_analog_data", ["/data/a/one.rec", "two.rec"], package_dir
-        )
-        append_update_record(f, "update_electrodes_from_config", [], package_dir)
+        append_update_record(f, "update_analog_data", ["/data/a/one.rec", "two.rec"])
+        append_update_record(f, "update_electrodes_from_config", [])
 
     with h5py.File(path, "r") as f:
         text = f[SOURCE_SCRIPT_PATH][()].decode()
@@ -191,7 +257,7 @@ def test_update_record_on_a_file_with_no_source_script(tmp_path):
     path = tmp_path / "file.nwb"
     with h5py.File(path, "w") as f:
         f.create_group("general")
-        append_update_record(f, "update_analog_data", ["one.rec"], tmp_path)
+        append_update_record(f, "update_analog_data", ["one.rec"])
     with h5py.File(path, "r") as f:
         header, pairs = _parse(f[SOURCE_SCRIPT_PATH][()].decode())
         assert f[SOURCE_SCRIPT_PATH].attrs["file_name"] == "trodes_to_nwb"
