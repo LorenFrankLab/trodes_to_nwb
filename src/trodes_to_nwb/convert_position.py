@@ -2160,9 +2160,6 @@ class CameraTiming(NamedTuple):
         .rec file or the .rec counter restarts within it; the camera clock is
         used unchecked). Unchecked frames of a checked file are only in
         ``fallback_runs``.
-    latency : float
-        Median de-jittered offset (seconds; see :class:`PTPOffsetSummary`) of
-        the comparable frames on PTP time; NaN if there are none.
     n_bad : int
         Number of frames whose camera clock is not on PTP time.
     fallback_fraction : float
@@ -2184,7 +2181,6 @@ class CameraTiming(NamedTuple):
     frame_timestamps: np.ndarray
     fallback_runs: pd.DataFrame
     action: str
-    latency: float
     n_bad: int
     fallback_fraction: float
     fallback_seconds: float
@@ -2636,7 +2632,6 @@ def _get_ptp_frame_timestamps(
     n_frames = len(hw_timestamps)
     is_good = summary.is_comparable & ~summary.is_bad & ~np.isnan(summary.offset_s)
     n_bad, n_good = int(summary.is_bad.sum()), int(is_good.sum())
-    latency = float(np.median(summary.offset_s[is_good])) if n_good else np.nan
     is_1970 = hw_timestamps < YEAR_2000_S
     is_unchecked = np.isnan(summary.offset_s)
 
@@ -2719,7 +2714,6 @@ def _get_ptp_frame_timestamps(
             else fallback_runs
         ),
         action=action,
-        latency=latency,
         n_bad=n_bad,
         fallback_fraction=float(is_fallback.mean()),
         fallback_seconds=fallback_seconds,
@@ -2791,6 +2785,7 @@ def camera_timing_message(
         The summary line.
     """
     name = Path(camera_filepath).name
+    runs = camera_timing.fallback_runs
     sentences = []
     if camera_timing.is_untimed and camera_timing.n_bad:
         sentences.append(
@@ -2808,17 +2803,20 @@ def camera_timing_message(
             "file is copied but not added to the NWB file."
         )
     elif camera_timing.has_fallback:
-        latency_ms = camera_timing.latency * 1e3
-        sign = "minus" if latency_ms <= 0 else "plus"
+        # one latency per camera clock segment
+        latency_ms = np.unique(np.round(runs.latency.dropna() * 1e3))[[0, -1]]
+        latency_text = " to ".join(
+            f"{'minus' if ms <= 0 else 'plus'} {abs(ms):.0f}"
+            for ms in np.unique(latency_ms)
+        )
         sentences.append(
             "camera clock not on PTP time for "
             f"{camera_timing.fallback_seconds:.1f} s "
             f"({camera_timing.fallback_fraction:.1%} of frames, "
             f"{_stretches(camera_timing.n_stretches)}); those frames are timed "
-            f"from the .rec clock {sign} {abs(latency_ms):.0f} ms camera latency "
+            f"from the .rec clock {latency_text} ms camera latency "
             f"({REC_TIME_PLUS_LATENCY_ACCURACY})."
         )
-    runs = camera_timing.fallback_runs
     for reason, why in _WHY_UNCHECKED.items():
         n_unchecked = _n_frames(
             runs[(runs.method == "ptp_unchecked") & (runs.reason == reason)]
@@ -3056,7 +3054,6 @@ def _get_camera_timing(
             frame_timestamps=hw_timestamps,
             fallback_runs=pd.DataFrame(columns=_FALLBACK_RUN_COLUMNS),
             action="none",
-            latency=np.nan,
             n_bad=0,
             fallback_fraction=0.0,
             fallback_seconds=0.0,

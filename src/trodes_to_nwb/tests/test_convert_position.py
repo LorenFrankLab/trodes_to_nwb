@@ -1059,7 +1059,6 @@ def test_ptp_fallback(ptp_session, tmp_path, bad_frames, shift_ns, reason):
     frame_ind, timestamps = _frame_times(nwbfile)
     np.testing.assert_array_equal(timestamps, times[frame_ind])
     assert timing.action == "partial_fallback"
-    assert timing.latency == latency
     assert timing.n_bad == is_bad.sum()
     assert timing.n_stretches == 1
     frame_interval = np.median(
@@ -1896,7 +1895,7 @@ def test_ptp_split_epoch_counter_restart_camera_across_files():
         camera_data=_camera_frames(hw_s, pos),
     )
     assert timing.action == "partial_fallback"
-    assert timing.latency == pytest.approx(-0.05, abs=1e-3)
+    np.testing.assert_allclose(timing.fallback_runs.latency, -0.05, atol=1e-3)
     runs = timing.fallback_runs
     assert list(zip(runs.reason, runs.method)) == [
         ("clock_1970", "rec_time_plus_latency")
@@ -2659,7 +2658,7 @@ def test_ptp_late_frames_after_restart_do_not_tilt_the_line():
     np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
 
 
-def test_ptp_latency_from_nearest_run_on_ptp_time():
+def test_ptp_latency_from_nearest_run_on_ptp_time(caplog):
     """The camera's latency changes when it restarts (from 104 to 52 ms). The
     frames in 1970 before it locks to PTP time get the latency of the run they
     are in, not the file's median, which would put them after the first frames
@@ -2668,9 +2667,11 @@ def test_ptp_latency_from_nearest_run_on_ptp_time():
     lag[:3000] += 0.052
     offset = np.zeros(len(truth))
     offset[:1000] = 100.0 - T0
-    _, timing, _, _, _ = _synthetic_session(
-        lag, truth=truth, frame_count=frame_count, camera_offset_s=offset
-    )
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        _, timing, _, _, _ = _synthetic_session(
+            lag, truth=truth, frame_count=frame_count, camera_offset_s=offset
+        )
+    assert "from the .rec clock minus 102 ms camera latency" in caplog.text
     assert timing.n_bad == 1000
     np.testing.assert_allclose(timing.frame_timestamps, truth, rtol=0, atol=0.002)
     np.testing.assert_allclose(timing.fallback_runs.latency, -0.102, atol=0.002)
@@ -2959,7 +2960,7 @@ def test_add_camera_timing_fallback_intervals_sorted():
     ]
 
 
-def _runs(method, reason, n_frames=3):
+def _runs(method, reason, n_frames=3, latency=np.nan):
     """One fallback table row of `n_frames` frames."""
     return pd.DataFrame(
         {
@@ -2967,6 +2968,7 @@ def _runs(method, reason, n_frames=3):
             "stop_frame": [n_frames - 1],
             "reason": [reason],
             "method": [method],
+            "latency": [latency],
         }
     )
 
@@ -2976,7 +2978,6 @@ def _timing(action, **kwargs):
         "frame_timestamps": np.zeros(3),
         "fallback_runs": pd.DataFrame(columns=["start_frame", "stop_frame", "method"]),
         "action": action,
-        "latency": -0.1041,
         "n_bad": 0,
         "fallback_fraction": 0.0,
         "fallback_seconds": 0.0,
@@ -2989,7 +2990,7 @@ def _timing(action, **kwargs):
 def test_report_camera_timing(caplog):
     partial = _timing(
         "partial_fallback",
-        fallback_runs=_runs("rec_time_plus_latency", "clock_1970"),
+        fallback_runs=_runs("rec_time_plus_latency", "clock_1970", latency=-0.1041),
         n_bad=4,
         fallback_fraction=0.081,
         fallback_seconds=206.04,
@@ -2999,12 +3000,10 @@ def test_report_camera_timing(caplog):
         "untimed",
         frame_timestamps=np.full(3, np.nan),
         fallback_runs=_runs("untimed", "clock_1970"),
-        latency=np.nan,
         n_bad=3,
     )
     not_checked = _timing(
         "not_checked",
-        latency=np.nan,
         fallback_runs=_runs("ptp_unchecked", "outside_rec"),
     )
     timing = {
