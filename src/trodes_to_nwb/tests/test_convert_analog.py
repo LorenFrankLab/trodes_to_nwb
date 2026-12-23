@@ -4,6 +4,7 @@ import shutil
 import h5py
 import numpy as np
 import pynwb
+import pytest
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_analog import (
@@ -12,6 +13,7 @@ from trodes_to_nwb.convert_analog import (
     update_analog_data,
 )
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
+from trodes_to_nwb.provenance import conversion_record
 from trodes_to_nwb.tests.utils import data_path
 
 
@@ -80,7 +82,7 @@ def test_add_analog_data():
     # os.remove(filename)
 
 
-def test_update_analog_data():
+def test_update_analog_data(monkeypatch):
     """Test that update_analog_data correctly overwrites data in an existing NWB file."""
     rec_files = [
         data_path / "20230622_sample_01_a1.rec",
@@ -133,6 +135,28 @@ def test_update_analog_data():
     # compare one non-zero multiplexed channel across all timepoints
     test_index = 14
     assert (correct_data[:, test_index] == updated_data[:, test_index]).all()
+
+    # the update is recorded after the conversion's own record, which is kept
+    assert correct_nwbfile.source_script == conversion_record()
+    update_lines = updated_nwbfile.source_script.removeprefix(
+        conversion_record() + "\n"
+    ).split("\n")
+    assert update_lines[0] == "update: update_analog_data"
+    assert (
+        update_lines[-1]
+        == "update_inputs: 20230622_sample_01_a1.rec, 20230622_sample_02_a1.rec"
+    )
+
+    # an update that is interrupted has changed data too, so it leaves a record
+    def interrupt(self):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(RecFileDataChunkIterator, "__next__", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        update_analog_data(buggy_filename, rec_files)
+    with h5py.File(buggy_filename, "r") as f:
+        record = f["general/source_script"][()].decode()
+    assert record.count("update: update_analog_data") == 2
 
     # cleanup
     os.remove(buggy_filename)

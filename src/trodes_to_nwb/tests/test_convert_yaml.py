@@ -11,6 +11,7 @@ from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import add_associated_video_files
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
+from trodes_to_nwb.provenance import conversion_record
 from trodes_to_nwb.tests.utils import data_path
 
 
@@ -28,6 +29,7 @@ def test_initial_nwb_creation():
     assert nwb_file.experiment_description == "Test Conversion"
     assert nwb_file.institution == "UCSF"
     assert isinstance(nwb_file.identifier, str)
+    assert nwb_file.source_script == conversion_record()
     # confirm that undefined fields are empty
     assert nwb_file.electrodes is None
     assert len(nwb_file.acquisition) == 0

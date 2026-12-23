@@ -10,6 +10,7 @@ from pynwb import NWBFile
 
 from trodes_to_nwb import convert_rec_header
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
+from trodes_to_nwb.provenance import append_update_record
 
 DEFAULT_CHUNK_TIME_DIM = 16384
 DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
@@ -120,6 +121,9 @@ def update_analog_data(
     was corrected (where ``interleavedDataIDByte`` was not offset by the device
     start byte, causing multiplexed channels to be read incorrectly).
 
+    The update is recorded in the file's ``general/source_script`` (see
+    :mod:`trodes_to_nwb.provenance`).
+
     Parameters
     ----------
     nwb_file_path : str
@@ -168,6 +172,8 @@ def update_analog_data(
                 f"re-read data has shape {expected_shape}. "
                 "Ensure the same rec files and settings are used."
             )
+        # Before the data, so that an interrupted update leaves a record too
+        append_update_record(f, "update_analog_data", rec_file_path)
         # Write data chunk-by-chunk to avoid loading the full dataset into memory
         for chunk in rec_dci:
             dataset[chunk.selection] = chunk.data
