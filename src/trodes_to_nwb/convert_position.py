@@ -83,7 +83,7 @@ FALLBACK_METHODS = ("rec_time_plus_latency", "untimed", "ptp_unchecked")
 # Fewest frames and shortest span (seconds) of a camera clock segment to fit
 # its rate to the arrival times; see `_fit_camera_clock`
 MIN_FIT_FRAMES = 10
-MIN_FIT_SECONDS = 1.0
+MIN_FIT_SECONDS = 10.0
 # The fitted rate is used only if its standard error, over the time between the
 # segment's compared frames and its farthest other frame, moves that frame's
 # line by at most this (seconds); see `_fit_camera_clock`
@@ -1722,7 +1722,10 @@ def _camera_clock_segments(
         elif last < len(segment) - 1 and is_continuous[last]:
             is_split[last] = False
     segment = segment_of(is_split)
-    is_clock_step = np.concatenate(([False], is_split & (count_step > 0)))
+    # (by the count as read: when unwrapped, a camera restart after more than
+    # half of the counter's values looks like a wrap)
+    is_count_up = np.diff(np.asarray(frame_count).astype(np.int64)) > 0
+    is_clock_step = np.concatenate(([False], is_split & is_count_up))
     is_late = np.zeros(len(hw_timestamps), dtype=bool)
     # (False without a frame period, or if the camera reports no clock)
     if frame_period > 0:
@@ -2386,14 +2389,16 @@ def _fit_camera_clock(
     then the line is moved so that the kept frames' median residual is 0, the
     typical arrival time. The camera clock minus this line is each frame's
     de-jittered offset (:func:`compute_ptp_offsets`); the camera latency, the
-    median de-jittered offset of the file's frames on PTP time, is added to
+    median de-jittered offset of nearby frames on PTP time, is added to
     the line to time frames that are not.
 
     A segment with fewer than ``MIN_FIT_FRAMES`` frames or shorter than
     ``MIN_FIT_SECONDS`` keeps slope 1 (the camera clock runs at the host
-    clock's rate): the rates differ by parts per million, under 0.1 ms over
-    1 s, while a slope fitted to a few jittery arrival times can be off by
-    much more. Only the offset is then estimated, the same way. The same holds
+    clock's rate): the rates differ by parts per million (up to 390 on lab
+    data, 4 ms over 10 s), while a slope fitted to a few arrival times can be
+    off by much more: in a camera run of up to 2 s, it follows the late frames
+    after the camera's start (20240613_SC72_02_r1, camera 1, frame 27010: by
+    0.3 s). Only the offset is then estimated, the same way. The same holds
     if the line is used far from the compared frames (the stream stopped a few
     seconds into the segment, and the camera ran on for an hour): the slope is
     1 if its standard error times ``extrapolate_s`` is more than
@@ -2899,7 +2904,8 @@ def add_camera_timing_fallback_intervals(
         name="latency",
         description=(
             "seconds added to the fitted arrival time: the median camera clock minus "
-            "segment line of this camera file's frames on PTP time (negative: "
+            "segment line of the frames on PTP time in the nearest camera clock "
+            "segment (negative: "
             "frames are exposed before they arrive); NaN if no latency was added"
         ),
     )

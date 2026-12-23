@@ -2613,11 +2613,14 @@ def _camera_restarts(n_frames_per_run, gap_s, burst_s=0.45):
     return tuple(np.concatenate(x) for x in (truth, lag, frame_count))
 
 
-def test_ptp_short_camera_restarts_keep_camera_clock():
+@pytest.mark.parametrize("first_count", [1, 40_000])
+def test_ptp_short_camera_restarts_keep_camera_clock(first_count):
     """Two camera restarts 13 frames apart: each run holds only the frames that
     arrive late after a start, so all of it is late. Real case:
-    20230909_SC1000_01_s1, camera 2, frames 39595-39620."""
+    20230909_SC1000_01_s1, camera 2, frames 39595-39620. A restart after more
+    than half of the 16-bit frame counter's values is not one of its wraps."""
     truth, lag, frame_count = _camera_restarts([3000, 13, 13, 3000], gap_s=5.0)
+    frame_count[:3000] += first_count - 1
     _, timing, _, hw_s, _ = _synthetic_session(
         lag, truth=truth, frame_count=frame_count
     )
@@ -2638,6 +2641,21 @@ def test_ptp_short_wrong_clock_before_a_clock_step_is_fallback():
     )
     assert timing.n_bad == n_wrong
     np.testing.assert_allclose(timing.frame_timestamps, truth, rtol=0, atol=0.002)
+
+
+def test_ptp_late_frames_after_restart_do_not_tilt_the_line():
+    """In a camera run of 1.3 s, the late frames after the restart are a good
+    part of all: a line with a free slope follows them, and puts frames that
+    arrived on time off PTP time. Real case: 20240613_SC72_02_r1, camera 1,
+    frames 27010-27087."""
+    truth, lag, frame_count = _camera_restarts([3000, 40, 3000], gap_s=4.0)
+    lag += np.random.default_rng(72).uniform(0, 0.004, len(lag))
+    summary, timing, _, hw_s, _ = _synthetic_session(
+        lag, truth=truth, frame_count=frame_count
+    )
+    np.testing.assert_allclose(summary.offset_s, -CAMERA_LAG_S, atol=0.010)
+    assert timing.action == "none"
+    np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
 
 
 def test_ptp_short_run_far_behind_is_not_late():
