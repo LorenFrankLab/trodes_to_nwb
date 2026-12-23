@@ -19,8 +19,9 @@ from trodes_to_nwb.convert_position import (
     CameraTiming,
     RecClock,
     _get_camera_timing,
-    _get_epoch_rec_filepaths,
+    _get_epoch_filepaths,
     get_position_timestamps,
+    read_trodes_datafile,
 )
 from trodes_to_nwb.convert_rec_header import detect_ptp_from_header, read_header
 from trodes_to_nwb.data_scanner import get_file_info
@@ -302,8 +303,8 @@ def check_camera_timing(
             timing, error, position_frames = None, session_error, None
             if not session_error:
                 try:
-                    epoch_rec_filepaths = _get_epoch_rec_filepaths(
-                        session_df, camera.epoch
+                    epoch_rec_filepaths = _get_epoch_filepaths(
+                        session_df, camera.epoch, ".rec"
                     )
                     if epoch_rec_filepaths and camera.epoch != clock_epoch:
                         # free the previous epoch's clock before reading the next
@@ -315,6 +316,7 @@ def check_camera_timing(
                     # without a .rec file keeps the camera clock unchecked) ...
                     timing = _get_camera_timing(
                         camera.full_path,
+                        read_trodes_datafile(camera.full_path)["data"],
                         rec_clock=rec_clock,
                         epoch_slice=(
                             rec_clock.epoch_slice(epoch_rec_filepaths)
