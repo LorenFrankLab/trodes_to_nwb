@@ -213,7 +213,10 @@ def test_array_is_compressed_a_buffer_at_a_time(tmp_path, monkeypatch):
 
     # the chunks of a buffer are compressed only after the buffers before it
     # are stored, so compressed chunks do not pile up in memory
-    assert sorted(stored_at_compress) == [0, 0, 2, 2, 4, 4]
+    assert len(stored_at_compress) == 6
+    # the first chunk of a buffer may be stored before its second is compressed
+    for chunk, n_stored in enumerate(sorted(stored_at_compress)):
+        assert n_stored >= chunk // 2 * 2, stored_at_compress
 
 
 @pytest.mark.parametrize("dtype", ["int16", "int32"])
