@@ -2741,6 +2741,15 @@ def test_ptp_far_behind_until_camera_stops_is_not_late():
     np.testing.assert_allclose(timing.frame_timestamps, truth, rtol=0, atol=0.002)
 
 
+def test_ptp_frozen_frames_among_late_ones_are_one_row():
+    """Frames without an own arrival time (repeated ``PosTimestamp``) among
+    late ones are late too: they do not split the table's row."""
+    lag = np.full(6000, CAMERA_LAG_S)
+    lag[-900:] += 0.4
+    _, timing, _, hw_s, _ = _synthetic_session(lag, 6000, frozen=range(5200, 5900, 100))
+    _check_late_frames_keep_camera_clock(timing, hw_s, [(5100, 5999)])
+
+
 def test_ptp_frames_long_after_rec_not_compared():
     """A camera that runs on for hours after the .rec's last packet: the
     counter drifts from SysClock, so arrival times extrapolated that far say

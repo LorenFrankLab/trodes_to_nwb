@@ -1739,7 +1739,8 @@ def _camera_clock_segments(
         # odd, so the medians are centred on frames
         window = int(np.ceil(ARRIVAL_STEP_WINDOW_S / period)) // 2 * 2 + 1
         arrival_minus_hw = rec_time[frames] - hw_timestamps[frames]
-        stop = np.searchsorted(segment, segment[frames[0]] + 1)
+        # the segment's frames, comparable or not, are first to stop - 1
+        first, stop = np.searchsorted(segment, segment[frames[0]] + np.array([0, 1]))
         steps, late_until, late_from = _split_late_delivery(
             _arrival_steps(arrival_minus_hw, window, ARRIVAL_STEP_MIN_S),
             arrival_minus_hw,
@@ -1748,8 +1749,10 @@ def _camera_clock_segments(
             offset_window,
             is_end_stepped=stop < len(segment) and is_clock_step[stop],
         )
-        is_late[frames[:late_until]] = True
-        is_late[frames[late_from:]] = True
+        if late_until > 0:
+            is_late[first : frames[late_until]] = True
+        if late_from < len(frames):
+            is_late[frames[late_from] : stop] = True
         is_split[frames[steps] - 1] = True
     return segment_of(is_split), is_clock_step, is_late
 
