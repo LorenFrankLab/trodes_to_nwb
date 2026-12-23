@@ -396,7 +396,7 @@ class _DataEnd:
         """
         end = self._last_run_end(self.n_packets)
         if end is None:
-            raise _too_much_garbage_error(self.filename, self.n_packets)
+            raise _too_much_garbage_error(self.filename)
         # Go back from run to run until one is in place, or to the first.
         run_end = end
         while not self._is_in_place(run_end):
@@ -415,12 +415,12 @@ class _DataEnd:
         return end + 1
 
 
-def _too_much_garbage_error(filename: str, n_packets: int) -> ValueError:
+def _too_much_garbage_error(filename: str) -> ValueError:
     """The error for a file whose invalid data is not a short garbage tail."""
     return ValueError(
         f"{filename}: no run of {MIN_VALID_RUN_PACKETS} valid packets with live "
-        f"channels in the last {MAX_GARBAGE_TAIL_FRACTION:.0%} of its {n_packets} "
-        "packets, so the invalid data is not a garbage tail. Inspect the file before "
+        f"channels in the last {MAX_GARBAGE_TAIL_FRACTION:.0%} of its packets, "
+        "so the invalid data is not a garbage tail. Inspect the file before "
         "converting it."
     )
 
@@ -484,7 +484,7 @@ def find_valid_packet_count(
         filename=filename,
     ).find()
     if n_packets - n_valid > MAX_GARBAGE_TAIL_FRACTION * n_packets:
-        raise _too_much_garbage_error(filename, n_packets)
+        raise _too_much_garbage_error(filename)
     return n_valid
 
 
@@ -581,7 +581,7 @@ def find_frozen_end(
         n_live += (int(agreeing_blocks[-1]) + 1) * MIN_VALID_RUN_PACKETS
     if n_packets - n_live > MAX_GARBAGE_TAIL_FRACTION * n_packets:
         raise ValueError(
-            f"{filename}: more than {MAX_GARBAGE_TAIL_FRACTION:.0%} of its {n_packets} "
+            f"{filename}: more than {MAX_GARBAGE_TAIL_FRACTION:.0%} of its "
             "packets, at its end, repeat one sample of every channel while SysClock "
             "runs ahead of the Trodes counter. Inspect the file before converting it."
         )
@@ -632,7 +632,7 @@ def find_garbage_tail(
         )
     if n_packets - n_kept > MAX_GARBAGE_TAIL_FRACTION * n_packets:
         # each of the two is below the limit, but not both together
-        raise _too_much_garbage_error(filename, n_packets)
+        raise _too_much_garbage_error(filename)
     if n_kept == n_packets:
         return None
     _, last_timestamp, last_sysclock = _read_packet_fields(
