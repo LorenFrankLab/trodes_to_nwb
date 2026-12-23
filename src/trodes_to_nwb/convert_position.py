@@ -81,14 +81,20 @@ _MAX_FIT_ITERATIONS = 10
 # camera clock of the comparable frames in ARRIVAL_STEP_WINDOW_S after a
 # frame differs from that of the same time before it by more than
 # ARRIVAL_STEP_MIN_S (see `_arrival_steps`). A shift must last more than
-# half the window, 5 s, about 20 times the longest delivery stall seen on
-# lab data (0.27 s); the one hidden camera clock step seen lasted 208 s.
+# half the window, 5 s, to be found; one that ends within
+# LATE_DELIVERY_MAX_S is late delivery, not a clock step.
 # The smallest step is 3 times below the 0.1 s steps of the .rec time base
 # seen on lab data (SC127 20250923 epoch 4) and about 8 times above what a
 # camera clock slewed by 390 ppm (slopes 0.99977-1.00039 there) drifts in
 # 10 s, 3.9 ms.
 ARRIVAL_STEP_WINDOW_S = 10.0
 ARRIVAL_STEP_MIN_S = 0.030
+# Frames that arrive late for up to this long (seconds), then on time again,
+# were delivered late (`_drop_late_delivery_steps`). In a scan of the lab's
+# 5,280 PTP camera files the longest late delivery lasted 24 s
+# (20250829_SC115_07_s4); the one hidden camera clock step known (20240823_SC79
+# epoch 9) lasted 208 s.
+LATE_DELIVERY_MAX_S = 60.0
 # The Trodes counter (PosTimestamp, .rec sample count) is 32-bit
 TRODES_COUNTER_PERIOD = 2**32
 # accuracy of frame times from the .rec clock plus the camera latency, measured
@@ -1567,7 +1573,9 @@ def _camera_clock_segments(
       the clock stepped while acquisition stalled by as much, so its step
       per frame looks normal (20240823_SC79 epoch 9, camera 1: back 0.27 s
       at frame 19153, under a 0.27 s stall), or the arrival times' clock
-      stepped.
+      stepped. Frames that arrive late for up to ``LATE_DELIVERY_MAX_S`` and
+      then on time again were only delivered late, and do not split it
+      (:func:`_drop_late_delivery_steps`).
 
     The frame period is the median camera clock step over steps of one
     frame. A segment with no comparable frame (all arrived while the stream
@@ -1638,6 +1646,12 @@ def _camera_clock_segments(
         for seg in np.unique(comparable_segment):
             is_seg = comparable_segment == seg
             steps = _arrival_steps(arrival_minus_hw[is_seg], window, ARRIVAL_STEP_MIN_S)
+            steps = _drop_late_delivery_steps(
+                steps,
+                arrival_minus_hw[is_seg],
+                hw_timestamps[comparable[is_seg]],
+                window,
+            )
             is_split[comparable[is_seg][steps] - 1] = True
         segment = segment_of(is_split)
     return segment
@@ -1660,8 +1674,8 @@ def _arrival_steps(
     move either median, a drift moves them apart by its rate times the
     window, and a step that lasts more than half the window moves them
     apart by its size, at the ``window`` frames around it. Each run of
-    frames whose medians differ by more than ``min_step`` is one step. It
-    is placed by fitting two levels with a step between them to the frames
+    frames whose medians differ by more than ``min_step`` in one direction is
+    one step. It is placed by fitting two levels with a step between them to the frames
     within ``window`` of the run's middle, by least absolute deviation,
     starting from the two medians there and alternating between placing
     the step and taking each side's median. Frames only arrive late, so
@@ -1703,12 +1717,13 @@ def _arrival_steps(
     centred = median_filter(arrival_minus_hw, size=window, mode="nearest")
     ind = np.arange(window, n_frames - window + 1)
     after, before = centred[ind + half], centred[ind - half - 1]
-    is_step = np.abs(after - before) > min_step
-    edges = np.diff(np.concatenate(([0], is_step.astype(np.int8), [0])))
+    # 1 where the level steps up, -1 where it steps down
+    direction = np.where(np.abs(after - before) > min_step, np.sign(after - before), 0)
+    edges = np.flatnonzero(np.diff(direction, prepend=0, append=0))
     steps = []
-    for start, stop in zip(
-        np.flatnonzero(edges == 1), np.flatnonzero(edges == -1), strict=True
-    ):
+    for start, stop in zip(edges[:-1], edges[1:], strict=True):
+        if not direction[start]:
+            continue
         middle = (start + stop - 1) // 2
         first = max(ind[middle] - window, 0)
         values = arrival_minus_hw[first : ind[middle] + window]
@@ -1739,6 +1754,65 @@ def _arrival_steps(
     steps = np.unique(np.asarray(steps, dtype=int))
     # a run broken by noise is one step, placed at nearly the same frame
     return steps[np.diff(steps, prepend=-MIN_FIT_FRAMES) >= MIN_FIT_FRAMES]
+
+
+def _drop_late_delivery_steps(
+    steps: np.ndarray,
+    arrival_minus_hw: np.ndarray,
+    hw_timestamps: np.ndarray,
+    window: int,
+) -> np.ndarray:
+    """Remove the arrival steps around frames that were only delivered late.
+
+    After a stall of the recording computer, frames can arrive late for
+    seconds until it catches up, at once or gradually (20230609_SC38_10_h1,
+    camera 2: 1.6 s of stall and 21 dropped frames, then frames 0.2 s late,
+    back on time over 25 s). Their arrival minus camera clock steps up and then
+    returns to its level. A step of the camera clock, or of the .rec time base,
+    stays. So a step to later arrival is removed if, within
+    ``LATE_DELIVERY_MAX_S``, the median of ``window`` frames is back within
+    half of ``ARRIVAL_STEP_MIN_S`` of the level before the step, and with it
+    the steps up to the middle of those frames. (All of ``ARRIVAL_STEP_MIN_S``
+    would also remove a lasting step barely larger than it.)
+
+    Parameters
+    ----------
+    steps : np.ndarray of int, shape (n_steps,)
+        Position in ``arrival_minus_hw`` of the first frame after each step
+        (:func:`_arrival_steps`).
+    arrival_minus_hw : np.ndarray, shape (n_comparable,)
+        Arrival time minus camera clock (seconds) of the segment's comparable
+        frames, in frame order.
+    hw_timestamps : np.ndarray, shape (n_comparable,)
+        Camera clock (seconds) of the same frames.
+    window : int
+        Number of frames whose median is a level, odd.
+
+    Returns
+    -------
+    np.ndarray of int, shape (n_kept,)
+        The steps that are kept.
+    """
+    half = window // 2
+    kept = []
+    on_time_from = 0  # frames before it were compared with an earlier level
+    for step in steps:
+        if step <= on_time_from:
+            continue
+        level = np.median(arrival_minus_hw[max(step - window, 0) : step])
+        n_near = np.searchsorted(
+            hw_timestamps[step:], hw_timestamps[step] + LATE_DELIVERY_MAX_S, "right"
+        )
+        # lateness[k]: median of the window frames from step + k, minus the level
+        after = arrival_minus_hw[step : step + n_near]
+        lateness = median_filter(after, size=window, mode="nearest")[half:-half] - level
+        is_back = np.abs(lateness) <= ARRIVAL_STEP_MIN_S / 2
+        first_back = int(np.argmax(is_back)) if is_back.any() else 0
+        if is_back.any() and np.all(lateness[:first_back] > 0):
+            on_time_from = step + first_back + half
+        else:
+            kept.append(step)
+    return np.asarray(kept, dtype=int)
 
 
 def _dejittered_offsets(
