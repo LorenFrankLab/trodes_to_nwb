@@ -42,7 +42,7 @@ Developers should install from source.
 
 ## Usage
 
-1. Place your files in a folder. Subfolders are okay. The files with the following extensions should be in your directory:
+1. Place your files in a folder. Subfolders are okay, but the folder is searched recursively, so each recording, video and position file name must be unique within it; a session with duplicates fails before any of its files are read, and the error lists them. Keep `video_directory` outside the data folder so copied videos aren't picked up on a rerun. Every `.rec` file with the session's date and animal is added to the session's recording, and an epoch spans all `.rec` files with its epoch number (for recordings split across files). So move an aborted or unrelated recording out of the data folder; renaming its tag does not exclude it. The files with the following extensions should be in your directory:
     + `.rec`: binary file containing the ephys recording, accelerometer, gyroscope, magnetometer, DIO data, header
     + `.videoPositionTracking`:  trodes tracked position (optional)
     + `.h264`: video file

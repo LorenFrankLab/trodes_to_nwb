@@ -38,7 +38,11 @@ from trodes_to_nwb.convert_yaml import (
     initialize_nwb,
     load_metadata,
 )
-from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.data_scanner import (
+    check_for_duplicate_files,
+    drop_same_file_duplicates,
+    get_file_info,
+)
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 NANOSECONDS_PER_SECOND = 1e9
@@ -303,6 +307,9 @@ def _create_nwb(
     disable_ptp: bool = False,
     behavior_only: bool = False,
 ):
+    # before any .rec is read
+    session_df = drop_same_file_duplicates(session_df)
+    check_for_duplicate_files(session_df)
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
 
