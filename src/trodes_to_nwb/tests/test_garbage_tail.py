@@ -25,16 +25,18 @@ N_CLEAN = 20_000
 RNG_SEED = 235
 
 
-def _header(with_sysclock: bool) -> bytes:
+def _header(with_sysclock: bool, n_channels: int = 0) -> bytes:
     device = (
         '<Device name="SysClock" numBytes="8" available="1"/>' if with_sysclock else ""
     )
+    channels = "".join(f'<SpikeChannel hwChan="{i}"/>' for i in range(n_channels))
+    ntrodes = f'<SpikeNTrode id="1">{channels}</SpikeNTrode>' if n_channels else ""
     return (
         '<?xml version="1.0"?>\n<Configuration>\n'
         f'<GlobalConfiguration systemTimeAtCreation="{CREATION_MS}" timestampAtCreation="0"/>\n'
-        f'<HardwareConfiguration samplingRate="{SAMPLING_RATE:.0f}" numChannels="0">'
-        f"{device}</HardwareConfiguration>\n"
-        "<SpikeConfiguration/>\n</Configuration>\n"
+        f'<HardwareConfiguration samplingRate="{SAMPLING_RATE:.0f}" '
+        f'numChannels="{n_channels}">{device}</HardwareConfiguration>\n'
+        f"<SpikeConfiguration>{ntrodes}</SpikeConfiguration>\n</Configuration>\n"
     ).encode()
 
 
@@ -331,6 +333,119 @@ def test_too_much_garbage_raises(tmp_path):
         tmp_path / "mostly_garbage.rec", clean, _sc157_tail(N_CLEAN).tobytes()
     )
     with pytest.raises(ValueError, match="mostly_garbage.rec"):
+        _read(path)
+
+
+N_CHANNELS = 32
+
+
+def _frozen_session(
+    *, n_frozen: int, clock_ratio: float = 35.0, with_sysclock: bool = True
+) -> tuple[np.ndarray, np.ndarray]:
+    """Packets with channels, whose last ``n_frozen`` repeat one sample.
+
+    As in 20260908_ST17_01: in the frozen packets the counter still goes up by one
+    per packet, and SysClock ``clock_ratio`` times as fast.
+
+    Returns the clean packets' counter and SysClock fields and all packets with
+    their samples.
+    """
+    n_packets = N_CLEAN + n_frozen
+    fields = _clean_packets(n_packets, with_sysclock=with_sysclock)
+    if with_sysclock:
+        ticks = np.arange(1, n_frozen + 1)
+        fields["sysclock"][N_CLEAN:] = int(fields["sysclock"][N_CLEAN - 1]) + (
+            ticks * NS_PER_TICK * clock_ratio
+        ).astype(np.int64)
+    packets = np.zeros(
+        n_packets, dtype=fields.dtype.descr + [("ephys", "<i2", (N_CHANNELS,))]
+    )
+    for name in fields.dtype.names:
+        packets[name] = fields[name]
+    packets["ephys"] = np.random.default_rng(RNG_SEED).integers(
+        -200, 200, (n_packets, N_CHANNELS)
+    )
+    packets["ephys"][N_CLEAN:] = packets["ephys"][N_CLEAN]
+    return packets[:N_CLEAN], packets
+
+
+def _write_with_channels(path: Path, packets: np.ndarray, garbage: bytes = b"") -> Path:
+    header = _header("sysclock" in packets.dtype.names, N_CHANNELS)
+    path.write_bytes(header + packets.tobytes() + garbage)
+    return path
+
+
+@pytest.mark.parametrize("n_garbage", [0, 3_000])
+@pytest.mark.parametrize("n_frozen", [MIN_VALID_RUN_PACKETS, 4_321])
+def test_frozen_end_is_dropped(tmp_path, caplog, n_frozen, n_garbage):
+    clean, packets = _frozen_session(n_frozen=n_frozen)
+    garbage = bytes(n_garbage * packets.dtype.itemsize)
+    path = _write_with_channels(tmp_path / "frozen.rec", packets, garbage)
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        io = _read(path)
+    assert io._raw_memmap.shape[0] == N_CLEAN
+    assert io.garbage_tail.n_packets_kept == N_CLEAN
+    assert io.garbage_tail.n_packets_in_file == N_CLEAN + n_frozen + n_garbage
+    assert io.garbage_tail.n_frozen_packets == n_frozen
+    assert io.garbage_tail.last_kept_sysclock_ns == clean["sysclock"][-1]
+    assert f"{n_frozen} of the dropped packets repeat one sample" in caplog.text
+    # the times are those of the file without its frozen end
+    alone = _read(_write_with_channels(tmp_path / "alone.rec", clean))
+    assert alone.garbage_tail is None
+    np.testing.assert_array_equal(
+        io.get_regressed_systime(0, None), alone.get_regressed_systime(0, None)
+    )
+
+
+def _no_change(packets):
+    pass
+
+
+def _one_live_byte(packets):
+    """As in 20230915_SC1000_12_h1: the headstage stops, the inputs go on."""
+    packets["ephys"][N_CLEAN + 1 :: 50, 0] += 1
+
+
+@pytest.mark.parametrize(
+    "kwargs, change",
+    [
+        # a silent or unplugged headstage, but the clocks agree
+        (dict(n_frozen=4_000, clock_ratio=1.0), _no_change),
+        (dict(n_frozen=4_000, with_sysclock=False), _no_change),
+        (dict(n_frozen=MIN_VALID_RUN_PACKETS - 1), _no_change),
+        (dict(n_frozen=4_000), _one_live_byte),
+    ],
+    ids=["clocks agree", "no SysClock", "too short", "a channel is live"],
+)
+def test_other_repeated_samples_are_kept(tmp_path, kwargs, change):
+    _, packets = _frozen_session(**kwargs)
+    change(packets)
+    io = _read(_write_with_channels(tmp_path / "kept.rec", packets))
+    assert io.garbage_tail is None
+    assert io._raw_memmap.shape[0] == len(packets)
+
+
+def test_event_in_frozen_end_is_kept(tmp_path):
+    """The cut starts after the last packet that differs, even a single one."""
+    _, packets = _frozen_session(n_frozen=6_000)
+    packets["ephys"][N_CLEAN + 2_345, 0] += 1
+    io = _read(_write_with_channels(tmp_path / "event.rec", packets))
+    assert io._raw_memmap.shape[0] == N_CLEAN + 2_346
+
+
+def test_earlier_repeated_samples_are_kept(tmp_path):
+    """Only the last stretch of repeated samples is cut, not one before live data
+    that happens to repeat the same sample."""
+    _, packets = _frozen_session(n_frozen=4_000)
+    packets["ephys"][5_000:9_000] = packets["ephys"][-1]
+    io = _read(_write_with_channels(tmp_path / "two.rec", packets))
+    assert io._raw_memmap.shape[0] == N_CLEAN
+
+
+def test_too_long_frozen_end_raises(tmp_path):
+    _, packets = _frozen_session(n_frozen=N_CLEAN)
+    path = _write_with_channels(tmp_path / "mostly_frozen.rec", packets)
+    with pytest.raises(ValueError, match="mostly_frozen.rec.*repeat one sample"):
         _read(path)
 
 

@@ -29,6 +29,7 @@
 - Count the times of a `.rec` without a system clock from the start of the file. In files of more than 30 min they started again every 30 min #308
 - Unwrap the uint32 Trodes timestamp counter, so that timestamps stay correct past its wrap after 39.8 h, also for a `.rec` read in parts and for one without a system clock. Each wrap is recorded in the description of the `sample_count` series, with the file, packet and time, and in a warning. Corrupt counter values are not taken for wraps. After a pause of more than half the time in which the counter wraps (19.9 h at 30 kHz), the system clock tells how often it wrapped; without one, pauses that add up to less than 39.6 h are measured right #169
 - Drop garbage packets at the end of `.rec` files before conversion, so they no longer corrupt the data or the SysClock time fit; log a warning naming the file and record the truncation in the `sample_count` series description. Raise if more than 25% of a file would be dropped, or if the packets after the cut are well-formed data on a restarted Trodes counter (files joined, or a hardware/MCU reset) #235
+- Also drop the end of a `.rec` file where every channel repeats one sample while the system clock runs more than twice as fast as the Trodes counter, which made the times of the rest of the file wrong (20260908_ST17 epoch 1: 35 times as fast for the last 0.1% of the packets, times up to 0.67 s off before them) #235
 
 ### Optogenetics
 

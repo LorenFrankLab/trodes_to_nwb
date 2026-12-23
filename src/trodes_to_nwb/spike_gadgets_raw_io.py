@@ -274,11 +274,21 @@ MAX_GARBAGE_TAIL_FRACTION = 0.25
 # The tail scan reads one packet every MIN_VALID_RUN_PACKETS, at most this many
 # per block, doubling from one.
 MAX_TAIL_SCAN_SAMPLES = 4096
+# Some files end in packets that repeat one sample of every channel while
+# SysClock runs ahead of the counter: 35 times faster in the lab files that have
+# them (20260908_ST17_01, 20260421_ST13_01, 20260423_ST16_01), so any limit well
+# above 1 finds them. Repeated samples with clocks that agree are kept.
+MIN_FROZEN_CLOCK_RATIO = 2.0
+# Number of packets read at a time to find where the repeated sample starts.
+FROZEN_BLOCK_PACKETS = 50_000
 
 
 @dataclass(frozen=True)
 class GarbageTail:
     """Where the valid data of a .rec file ends, when it ends in garbage packets.
+
+    The garbage packets are invalid (see `find_valid_packet_count`), or repeat one
+    sample while the clocks disagree (see `find_frozen_end`).
 
     Attributes
     ----------
@@ -290,12 +300,31 @@ class GarbageTail:
         Trodes counter of the last kept packet.
     last_kept_sysclock_ns : int or None
         SysClock of the last kept packet (Unix ns), or None without SysClock.
+    n_frozen_packets : int
+        How many of the dropped packets repeat one sample while SysClock runs
+        ahead of the counter (see `find_frozen_end`); they come first.
     """
 
     n_packets_in_file: int
     n_packets_kept: int
     last_kept_trodes_timestamp: int
     last_kept_sysclock_ns: int | None
+    n_frozen_packets: int = 0
+
+    def describe_frozen_packets(self) -> str:
+        """Describe the dropped packets that repeat one sample.
+
+        Returns
+        -------
+        str
+            A clause that starts with "; ", or "" if there are none.
+        """
+        if not self.n_frozen_packets:
+            return ""
+        return (
+            f"; {self.n_frozen_packets} of the dropped packets repeat one sample of "
+            "every channel while SysClock runs ahead of the Trodes counter"
+        )
 
     def describe_last_kept_packet(self) -> str:
         """Describe the counter and SysClock of the last kept packet.
@@ -915,6 +944,100 @@ def find_valid_packet_count(
     return n_valid
 
 
+def find_frozen_end(
+    packets: np.ndarray,
+    *,
+    timestamp_byte: int,
+    sysclock_byte: int | bool,
+    ns_per_count: float,
+    filename: str,
+) -> int:
+    """Count the packets of a .rec file that come before a frozen end.
+
+    In a frozen end, every byte of the packets but the Trodes counter and SysClock
+    stays the same to the end of the file, and SysClock advances more than
+    `MIN_FROZEN_CLOCK_RATIO` times as fast as the counter. No channel holds data
+    there, and the clocks no longer agree, so the packets would only move the
+    times of the rest of the file. A file is left alone if it has no SysClock, no
+    channels, fewer than `MIN_VALID_RUN_PACKETS` frozen packets, or clocks that
+    agree over them.
+
+    Reads two packets of a file whose clocks agree at its end, and otherwise every
+    packet of the frozen end.
+
+    Parameters
+    ----------
+    packets : np.ndarray, shape (n_packets, packet_size)
+        The packets of the file as uint8, without a garbage tail (see
+        `find_valid_packet_count`).
+    timestamp_byte, sysclock_byte : int
+        See `_read_packet_fields`.
+    ns_per_count : float
+        Time in which the counter goes up by one, from the sampling rate.
+    filename : str
+        Name of the file, for the error message.
+
+    Returns
+    -------
+    n_live : int
+        Number of packets to keep; `n_packets` if the file has no frozen end.
+
+    Raises
+    ------
+    ValueError
+        If more than `MAX_GARBAGE_TAIL_FRACTION` of the packets are frozen.
+    """
+    n_packets, packet_size = packets.shape
+    is_channel_byte = np.ones(packet_size, dtype=bool)
+    is_channel_byte[0] = False  # the sync byte
+    is_channel_byte[timestamp_byte : timestamp_byte + TIMESTAMP_SIZE_BYTES] = False
+    if sysclock_byte:
+        is_channel_byte[sysclock_byte : sysclock_byte + SYSCLOCK_SIZE_BYTES] = False
+    if (
+        not sysclock_byte
+        or not is_channel_byte.any()
+        or n_packets < MIN_VALID_RUN_PACKETS
+    ):
+        return n_packets
+
+    def is_clock_ahead(start: int) -> bool:
+        _, counter, sysclock = _read_packet_fields(
+            packets, np.array([start, n_packets - 1]), timestamp_byte, sysclock_byte
+        )
+        counter_ns = ((counter[1] - counter[0]) % UINT32_WRAP) * ns_per_count
+        return sysclock[1] - sysclock[0] > MIN_FROZEN_CLOCK_RATIO * counter_ns
+
+    if not is_clock_ahead(n_packets - MIN_VALID_RUN_PACKETS):
+        return n_packets
+
+    # read every packet back to the last one that differs, so that no event, however
+    # short, is dropped
+    last_sample = np.asarray(packets[-1])[is_channel_byte]
+    n_live = n_packets
+    n_read = MIN_VALID_RUN_PACKETS
+    while n_live > 0:
+        start = max(n_live - n_read, 0)
+        samples = np.asarray(packets[start:n_live])[:, is_channel_byte]
+        (live,) = np.nonzero((samples != last_sample).any(axis=1))
+        if len(live):
+            n_live = start + int(live[-1]) + 1
+            break
+        n_live = start
+        if n_packets - n_live > MAX_GARBAGE_TAIL_FRACTION * n_packets:
+            break
+        n_read = FROZEN_BLOCK_PACKETS
+    n_frozen = n_packets - n_live
+    if n_frozen < MIN_VALID_RUN_PACKETS or not is_clock_ahead(n_live):
+        return n_packets
+    if n_frozen > MAX_GARBAGE_TAIL_FRACTION * n_packets:
+        raise ValueError(
+            f"{filename}: more than {MAX_GARBAGE_TAIL_FRACTION:.0%} of its {n_packets} "
+            "packets, at its end, repeat one sample of every channel while SysClock "
+            "runs ahead of the Trodes counter. Inspect the file before converting it."
+        )
+    return n_live
+
+
 class SpikeGadgetsRawIO(BaseRawIO):
     extensions = ["rec"]
     rawmode = "one-file"
@@ -1141,6 +1264,15 @@ class SpikeGadgetsRawIO(BaseRawIO):
             ns_per_count=NANOSECONDS_PER_SECOND / self._sampling_rate,
             filename=self.filename,
         )
+        num_live_packet = find_frozen_end(
+            self._raw_memmap[:num_valid_packet],
+            timestamp_byte=self._timestamp_byte,
+            sysclock_byte=self.sysClock_byte,
+            ns_per_count=NANOSECONDS_PER_SECOND / self._sampling_rate,
+            filename=self.filename,
+        )
+        num_frozen_packet = num_valid_packet - num_live_packet
+        num_valid_packet = num_live_packet
         if num_valid_packet < num_packet:
             self._raw_memmap = self._raw_memmap[:num_valid_packet]
             _, last_timestamp, last_sysclock = _read_packet_fields(
@@ -1156,15 +1288,17 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 last_kept_sysclock_ns=(
                     None if last_sysclock is None else int(last_sysclock[0])
                 ),
+                n_frozen_packets=num_frozen_packet,
             )
             logging.getLogger("convert").warning(
                 "%s ends in %d garbage packets; keeping the first %d of %d packets "
-                "(%s).",
+                "(%s%s).",
                 self.filename,
                 num_packet - num_valid_packet,
                 num_valid_packet,
                 num_packet,
                 self.garbage_tail.describe_last_kept_packet(),
+                self.garbage_tail.describe_frozen_packets(),
             )
 
         # create signal channels - parallel lists
