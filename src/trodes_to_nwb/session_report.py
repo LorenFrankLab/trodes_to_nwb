@@ -4,7 +4,11 @@ from pathlib import Path
 
 import pandas as pd
 
-from trodes_to_nwb.data_scanner import get_session_files
+from trodes_to_nwb.data_scanner import (
+    check_for_duplicate_files,
+    drop_same_file_duplicates,
+    get_file_info,
+)
 
 
 def describe_sessions(
@@ -17,8 +21,9 @@ def describe_sessions(
     session is added to its recording, and an epoch spans all of its `.rec`
     files. Check the result before converting, for example for a stray or
     aborted recording in a subfolder. Files are found exactly as in
-    `create_nwbs`: links to a file already listed are dropped, and the same
-    error is raised for files that map to the same session file.
+    `create_nwbs`: links to a file already listed are dropped, and files that
+    map to the same session file raise the same error. Here the error lists
+    those of every session; `create_nwbs` checks one session at a time.
 
     Parameters
     ----------
@@ -47,7 +52,11 @@ def describe_sessions(
         If two or more files map to the same session file, as in `create_nwbs`.
     """
     root = Path(path).absolute()
-    file_info = get_session_files(root, query_expression)
+    file_info = get_file_info(root)
+    if query_expression is not None:
+        file_info = file_info.query(query_expression)
+    file_info = drop_same_file_duplicates(file_info)
+    check_for_duplicate_files(file_info)
     file_info = file_info.assign(
         file=[str(Path(p).relative_to(root)) for p in file_info.full_path],
         folder=[str(Path(p).parent) for p in file_info.full_path],
