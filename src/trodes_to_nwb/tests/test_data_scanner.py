@@ -24,67 +24,43 @@ def _touch(directory: Path, names: list[str]) -> None:
         (directory / name).touch()
 
 
-def test_duplicate_files_in_subdirectory_raise(tmp_path):
-    _touch(tmp_path, SESSION_FILES)
-    _touch(tmp_path / "aborted_attempt", ["20250618_rat_01_r1.rec"])
-
-    with pytest.raises(ValueError, match="aborted_attempt") as excinfo:
-        check_for_duplicate_files(get_file_info(tmp_path))
-
-    message = str(excinfo.value)
-    assert str(tmp_path / "20250618_rat_01_r1.rec") in message
-    assert str(tmp_path / "aborted_attempt" / "20250618_rat_01_r1.rec") in message
-    # files that are not duplicated are not reported
-    assert "h264" not in message
-
-
-def test_duplicate_trackgeometry_files_pass(tmp_path):
-    # Trodes can leave both names; they parse to the same session key, but the
-    # converter never reads .trackgeometry files from the session file list
-    _touch(
-        tmp_path,
-        SESSION_FILES
-        + [
-            "20250618_rat_01_r1.1.trackgeometry",
-            "20250618_rat_01_r1.1.trackgeometry.trackgeometry",
-        ],
-    )
-
-    check_for_duplicate_files(get_file_info(tmp_path))
-
-
-def test_all_duplicate_groups_are_reported(tmp_path):
+def test_all_duplicates_are_reported(tmp_path):
     duplicated = ["20250618_rat_01_r1.rec", "20250618_rat_01_r1.1.h264"]
-    _touch(tmp_path / "a", duplicated)
-    _touch(tmp_path / "b", duplicated)
+    _touch(tmp_path, SESSION_FILES)
+    _touch(tmp_path / "aborted_attempt", duplicated)
 
     with pytest.raises(ValueError) as excinfo:
         check_for_duplicate_files(get_file_info(tmp_path))
 
     message = str(excinfo.value)
-    for folder in ["a", "b"]:
+    for folder in [tmp_path, tmp_path / "aborted_attempt"]:
         for name in duplicated:
-            assert str(tmp_path / folder / name) in message
+            assert str(folder / name) in message
+    # files that are not duplicated are not reported
+    assert "stateScriptLog" not in message
 
 
-def test_unique_files_pass(tmp_path):
-    _touch(tmp_path, SESSION_FILES)
-    _touch(
-        tmp_path / "other",
+@pytest.mark.parametrize(
+    "names",
+    [
         [
             "20250618_rat_02_r1.rec",  # same tag, different epoch
             "20250618_rat_01_s1.rec",  # same epoch, different tag
             "20250618_rat_01_r1.2.h264",  # same epoch and tag, different camera
         ],
-    )
-
-    check_for_duplicate_files(get_file_info(tmp_path))
-
-
-def test_metadata_yml_files_are_not_checked(tmp_path):
-    # metadata files are checked separately (exactly one per session) during
-    # conversion, and their names do not map to a unique key here
-    _touch(tmp_path, ["20250618_rat_metadata.yml", "20250618_rat_metadataOld.yml"])
+        # Trodes can leave both names, and the converter reads neither
+        [
+            "20250618_rat_01_r1.1.trackgeometry",
+            "20250618_rat_01_r1.1.trackgeometry.trackgeometry",
+        ],
+        # the conversion itself requires exactly one per session
+        ["20250618_rat_metadata.yml", "20250618_rat_metadataOld.yml"],
+    ],
+    ids=["unique", "trackgeometry", "metadata"],
+)
+def test_files_that_do_not_conflict_pass(tmp_path, names):
+    _touch(tmp_path, SESSION_FILES)
+    _touch(tmp_path / "other", names)
 
     check_for_duplicate_files(get_file_info(tmp_path))
 

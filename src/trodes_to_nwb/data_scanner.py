@@ -194,6 +194,7 @@ def check_for_duplicate_files(file_info: pd.DataFrame) -> None:
         "animal, epoch, tag, tag index and extension). The data folder is "
         "scanned recursively, including subfolders. Move or remove the extra "
         "copies. If they are parts of one recording, number them .1.rec, .2.rec and "
-        "so on (a name without a number counts as .1). If a copy is a video from an earlier conversion, set "
-        "`video_directory` to a folder outside the data folder.\n" + groups
+        "so on (a name without a number counts as .1). If a copy is a video from an "
+        "earlier conversion, set `video_directory` to a folder outside the data "
+        "folder.\n" + groups
     )

@@ -246,8 +246,6 @@ def create_nwbs(
     if query_expression is not None:
         file_info = file_info.query(query_expression)
 
-    file_info = drop_same_file_duplicates(file_info)
-
     if n_workers > 1:
 
         def pass_func(args):
@@ -310,6 +308,7 @@ def _create_nwb(
     behavior_only: bool = False,
 ):
     # before any .rec is read
+    session_df = drop_same_file_duplicates(session_df)
     check_for_duplicate_files(session_df)
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
