@@ -8,13 +8,10 @@ array, or a plain Blosc2 super-chunk for a 1-D dataset), so the datasets are
 read back through that filter like any other.
 """
 
-from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from functools import partial
 import logging
 import os
-import threading
 
 import blosc2
 import h5py
@@ -22,6 +19,7 @@ import hdf5plugin
 from hdmf.data_utils import GenericDataChunkIterator
 import numpy as np
 
+from .blosc2_threads import releasing_gil
 from .packet_times import LazyConcatenation
 
 # largest block of a chunk in bytes; the filter lays out a 1 MB chunk as two
@@ -31,30 +29,6 @@ MAX_COMPRESSION_THREADS = 8
 # rows of an in-memory array are compressed this many bytes at a time, which
 # bounds the compressed chunks that wait to be stored
 ARRAY_BUFFER_BYTES = 2**27
-
-# blosc2's setting to release the GIL is process-wide, and conversions under
-# Dask run in several threads of one process: it is put back only when the last
-# use of it ends
-_releasegil_lock = threading.Lock()
-_n_uses_releasing_gil = 0
-_gil_was_released = False
-
-
-@contextmanager
-def releasing_gil() -> Generator[None, None, None]:
-    """Lets blosc2 compress and decompress without the GIL while any use is running."""
-    global _n_uses_releasing_gil, _gil_was_released
-    with _releasegil_lock:
-        if _n_uses_releasing_gil == 0:
-            _gil_was_released = blosc2.set_releasegil(True)
-        _n_uses_releasing_gil += 1
-    try:
-        yield
-    finally:
-        with _releasegil_lock:
-            _n_uses_releasing_gil -= 1
-            if _n_uses_releasing_gil == 0:
-                blosc2.set_releasegil(_gil_was_released)
 
 
 def _blosc2_cparams(dataset: h5py.Dataset) -> blosc2.CParams:

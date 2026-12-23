@@ -22,13 +22,13 @@ from neo.rawio.baserawio import (  # TODO the import location was updated for th
     _spike_channel_dtype,
 )
 
+from .blosc2_threads import releasing_gil
 from .packet_times import (
     ClockBlock,
     CounterRuns,
     FitSums,
     join_clock_blocks,
 )
-from .parallel_compression import releasing_gil
 
 BITS_PER_BYTE = 8
 TIMESTAMP_SIZE_BYTES = 4  # uint32
