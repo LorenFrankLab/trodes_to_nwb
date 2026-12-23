@@ -342,7 +342,7 @@ def _make_mock_io(start_ns, end_ns, filename="file.rec", sys_clock=True):
     mock_io._raw_memmap.shape = (100, 1)
     mock_io._raw_memmap.filename = filename
     mock_io.sysClock_byte = sys_clock
-    mock_io.system_time_at_creation = start_ns / 1e6  # in milliseconds
+    mock_io.first_time_from_creation.return_value = start_ns / 1e9
     return mock_io
 
 

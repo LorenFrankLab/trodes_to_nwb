@@ -32,7 +32,7 @@ def session(**kwargs) -> RecFileDataChunkIterator:
 def wrap_counter(monkeypatch, packet: int, file: str = REC_FILES[0]) -> None:
     """Reads the files as if the counter of one wrapped at `packet`.
 
-    Both files get the same number added.
+    Both files get the same number added, also to the timestamp in their headers.
     """
     reader = SpikeGadgetsRawIO(filename=file)
     reader.parse_header()
@@ -45,7 +45,16 @@ def wrap_counter(monkeypatch, packet: int, file: str = REC_FILES[0]) -> None:
             values = values + np.uint32(added)
         return values
 
+    parse_header = SpikeGadgetsRawIO._parse_header
+
+    def parse_shifted_header(self):
+        parse_header(self)
+        self.timestamp_at_creation = str(
+            (int(self.timestamp_at_creation) + added) % 2**32
+        )
+
     monkeypatch.setattr(spike_gadgets_raw_io, "_packet_values", shifted_packet_values)
+    monkeypatch.setattr(SpikeGadgetsRawIO, "_parse_header", parse_shifted_header)
 
 
 def ignore_system_clock(monkeypatch) -> None:

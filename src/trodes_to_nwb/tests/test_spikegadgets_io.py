@@ -180,11 +180,13 @@ def test_get_systime_from_trodes_timestamps(raw_io):
     assert np.all(systime_s >= 0)
     assert np.all(np.diff(systime_s) >= -1e-9)  # Allow for small float inaccuracies
 
-    # Check if start time roughly matches systemTimeAtCreation from header
-    expected_start_s = float(raw_io.system_time_at_creation) / 1000.0
-    assert systime_s[0] == pytest.approx(
-        expected_start_s, abs=1.0
-    )  # Allow some tolerance
+    # systemTimeAtCreation is the time at timestampAtCreation, not at the first packet
+    first_timestamp = int(raw_io.get_analogsignal_timestamps(0, 1)[0])
+    expected_start_s = (
+        float(raw_io.system_time_at_creation) / 1000.0
+        + (first_timestamp - int(raw_io.timestamp_at_creation)) / raw_io._sampling_rate
+    )
+    assert systime_s[0] == pytest.approx(expected_start_s, abs=1e-6)
 
 
 # --- Data Chunk Tests ---
