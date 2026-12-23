@@ -182,8 +182,7 @@ def _describe_garbage_tails(neo_io: list[SpikeGadgetsRawIO]) -> str:
     tails = {io.filename: io.garbage_tail for io in neo_io if io.garbage_tail}
     return "".join(
         f"\nGarbage tail dropped from {Path(filename).name}: kept {tail.n_packets_kept}"
-        f" of {tail.n_packets_in_file} packets; {tail.describe_last_kept_packet()}"
-        f"{tail.describe_frozen_packets()}."
+        f" of {tail.n_packets_in_file} packets; {tail.describe()}."
         for filename, tail in tails.items()
     )
 

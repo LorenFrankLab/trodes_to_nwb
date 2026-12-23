@@ -476,13 +476,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
             self._raw_memmap = self._raw_memmap[:n_kept]
             logging.getLogger("convert").warning(
                 "%s ends in %d garbage packets; keeping the first %d of %d packets "
-                "(%s%s).",
+                "(%s).",
                 self.filename,
                 num_packet - n_kept,
                 n_kept,
                 num_packet,
-                self.garbage_tail.describe_last_kept_packet(),
-                self.garbage_tail.describe_frozen_packets(),
+                self.garbage_tail.describe(),
             )
 
         # create signal channels - parallel lists

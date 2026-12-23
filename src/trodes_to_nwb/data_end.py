@@ -76,39 +76,23 @@ class GarbageTail:
     last_kept_sysclock_ns: int | None
     n_frozen_packets: int = 0
 
-    def describe_frozen_packets(self) -> str:
-        """Describe the dropped packets that repeat one sample.
-
-        Returns
-        -------
-        str
-            A clause that starts with "; ", or "" if there are none.
-        """
-        if not self.n_frozen_packets:
-            return ""
-        return (
-            f"; {self.n_frozen_packets} of the dropped packets repeat one sample of "
-            "every channel while SysClock runs ahead of the Trodes counter"
-        )
-
-    def describe_last_kept_packet(self) -> str:
-        """Describe the counter and SysClock of the last kept packet.
-
-        Returns
-        -------
-        str
-            "last kept packet: Trodes timestamp <t>, SysClock <ns> ns", or ending
-            in "SysClock not recorded" without SysClock.
-        """
+    def describe(self) -> str:
+        """The clocks of the last kept packet, and the dropped frozen packets if any."""
         sysclock = (
             "not recorded"
             if self.last_kept_sysclock_ns is None
             else f"{self.last_kept_sysclock_ns} ns"
         )
-        return (
+        description = (
             f"last kept packet: Trodes timestamp {self.last_kept_trodes_timestamp}, "
             f"SysClock {sysclock}"
         )
+        if self.n_frozen_packets:
+            description += (
+                f"; {self.n_frozen_packets} of the dropped packets repeat one sample "
+                "of every channel while SysClock runs ahead of the Trodes counter"
+            )
+        return description
 
 
 def _read_packet_fields(
@@ -173,25 +157,6 @@ def _is_forward_step(counter_step: np.ndarray) -> np.ndarray:
     return (counter_step >= 1) & (counter_step < UINT32_HALF_PERIOD)
 
 
-def _in_sysclock_bounds(
-    sysclock: np.ndarray, sysclock_bounds_ns: tuple[int, int]
-) -> np.ndarray:
-    """Whether each SysClock value lies within inclusive bounds.
-
-    Parameters
-    ----------
-    sysclock : np.ndarray, shape (n,)
-        SysClock values, Unix ns.
-    sysclock_bounds_ns : tuple of int
-        Inclusive (low, high) bounds, Unix ns.
-
-    Returns
-    -------
-    in_bounds : np.ndarray of bool, shape (n,)
-    """
-    return (sysclock >= sysclock_bounds_ns[0]) & (sysclock <= sysclock_bounds_ns[1])
-
-
 class _DataEnd:
     """Finds where the data end in the packets of a .rec file.
 
@@ -238,7 +203,8 @@ class _DataEnd:
         )
         is_possible = sync == SYNC_BYTE
         if sysclock is not None:
-            is_possible &= _in_sysclock_bounds(sysclock, self.sysclock_bounds_ns)
+            low, high = self.sysclock_bounds_ns
+            is_possible &= (sysclock >= low) & (sysclock <= high)
         return is_possible, counter, sysclock
 
     def _n_wraps(self, step: np.ndarray, elapsed_ns: np.ndarray) -> np.ndarray:
@@ -271,12 +237,12 @@ class _DataEnd:
         first = max(start - 2, 0)
         is_possible, counter, sysclock = self._read(slice(first, stop))
         step = np.diff(counter) % UINT32_WRAP
-        goes_on = np.zeros(len(step), dtype=bool)
         if sysclock is None:
             goes_on = _is_forward_step(step)
             if no_jumps:
                 goes_on &= step * self.ns_per_count <= NANOSECONDS_PER_SECOND
-        elif len(step):
+        else:
+            goes_on = np.zeros(len(step), dtype=bool)
             # as float, as garbage can be out of the range of int64
             sysclock = sysclock.astype(np.float64) - float(sysclock[0])
             from_last = np.diff(sysclock)
@@ -315,25 +281,22 @@ class _DataEnd:
                     min(int(sample) + 2 * spacing, stop),
                 )
                 if end is not None:
-                    return self._without_jumps_at_end(end)
+                    return end
             last = int(samples[0]) // spacing
             n_samples = min(2 * n_samples, MAX_TAIL_SCAN_SAMPLES)
-        end = self._run_end_within(0, min(spacing, stop))
-        return None if end is None else self._without_jumps_at_end(end)
+        return self._run_end_within(0, min(spacing, stop))
 
     def _run_end_within(self, start: int, stop: int) -> int | None:
-        """The last packet that ends a run within some consecutive packets."""
+        """The last packet that ends a run within some packets, or None."""
         goes_on = self._goes_on(start, stop)
         n_breaks = np.cumsum(~goes_on)
         n_steps = MIN_VALID_RUN_PACKETS - 1
         is_end = np.zeros(stop - start, dtype=bool)
-        is_end[n_steps:] = (
-            n_breaks[n_steps:] == n_breaks[: max(len(n_breaks) - n_steps, 0)]
-        )
+        is_end[n_steps:] = n_breaks[n_steps:] == n_breaks[:-n_steps]
         if start == 0:
             is_end |= n_breaks == 0
         (ends,) = np.nonzero(is_end)
-        return start + int(ends[-1]) if len(ends) else None
+        return self._without_jumps_at_end(start + int(ends[-1])) if len(ends) else None
 
     def _without_jumps_at_end(self, end: int) -> int:
         """The last packet up to `end` that the counter does not jump to."""
@@ -364,12 +327,11 @@ class _DataEnd:
         distance = MIN_VALID_RUN_PACKETS * 2 ** np.arange(
             max(packet // MIN_VALID_RUN_PACKETS, 1).bit_length()
         )
-        rows = np.append(np.maximum(packet - distance, 0), packet)
-        _, counter, sysclock = self._read(np.append(0, rows))
-        n_since = packet - np.append(0, rows)[:-1]
+        n_since = np.append(packet, np.minimum(distance, packet))
+        _, counter, sysclock = self._read(packet - np.append(n_since, 0))
         step = (counter[-1] - counter[:-1]) % UINT32_WRAP
-        is_in_place = (step - n_since + MIN_VALID_RUN_PACKETS) % UINT32_WRAP
-        is_in_place = is_in_place < UINT32_HALF_PERIOD
+        n_ahead = (step - n_since + MIN_VALID_RUN_PACKETS) % UINT32_WRAP
+        is_in_place = n_ahead < UINT32_HALF_PERIOD
         if sysclock is not None:  # it shows pauses that are longer than that
             elapsed_ns = float(sysclock[-1]) - sysclock[:-1].astype(np.float64)
             n_counts = step + self._n_wraps(step, elapsed_ns) * UINT32_WRAP
@@ -432,9 +394,11 @@ class _DataEnd:
         Reads about 2 * `MIN_VALID_RUN_PACKETS` packets of a file without garbage.
         """
         end = self._last_run_end(self.n_packets)
+        if end is None:
+            raise _too_much_garbage_error(self.filename, self.n_packets)
         # Go back from run to run until one is in place, or to the first.
         run_end = end
-        while run_end is not None and not self._is_in_place(run_end):
+        while not self._is_in_place(run_end):
             start = self._run_start(run_end)
             if start == 0:
                 break
@@ -447,8 +411,6 @@ class _DataEnd:
             if not self._is_after(start, run_end, before):
                 end = before
             run_end = before
-        if end is None:
-            raise _too_much_garbage_error(self.filename, self.n_packets)
         return end + 1
 
 
@@ -520,7 +482,7 @@ def find_valid_packet_count(
         ns_per_count=ns_per_count,
         filename=filename,
     ).find()
-    if n_valid < n_packets - int(MAX_GARBAGE_TAIL_FRACTION * n_packets):
+    if n_packets - n_valid > MAX_GARBAGE_TAIL_FRACTION * n_packets:
         raise _too_much_garbage_error(filename, n_packets)
     return n_valid
 
@@ -574,16 +536,13 @@ def find_frozen_end(
         If more than `MAX_GARBAGE_TAIL_FRACTION` of the packets are frozen.
     """
     n_packets, packet_size = packets.shape
+    if not sysclock_byte or n_packets < MIN_VALID_RUN_PACKETS:
+        return n_packets
     is_channel_byte = np.ones(packet_size, dtype=bool)
     is_channel_byte[0] = False  # the sync byte
     is_channel_byte[timestamp_byte : timestamp_byte + TIMESTAMP_SIZE_BYTES] = False
-    if sysclock_byte:
-        is_channel_byte[sysclock_byte : sysclock_byte + SYSCLOCK_SIZE_BYTES] = False
-    if (
-        not sysclock_byte
-        or not is_channel_byte.any()
-        or n_packets < MIN_VALID_RUN_PACKETS
-    ):
+    is_channel_byte[sysclock_byte : sysclock_byte + SYSCLOCK_SIZE_BYTES] = False
+    if not is_channel_byte.any():
         return n_packets
 
     def is_clock_ahead(start: int) -> np.ndarray:
@@ -593,7 +552,7 @@ def find_frozen_end(
         )
         counter_ns = (np.diff(counter) % UINT32_WRAP) * ns_per_count
         is_ahead = np.diff(sysclock) > MIN_FROZEN_CLOCK_RATIO * counter_ns
-        n_blocks = max(len(counter) // MIN_VALID_RUN_PACKETS, 1)
+        n_blocks = len(counter) // MIN_VALID_RUN_PACKETS
         edges = np.arange(1, n_blocks) * MIN_VALID_RUN_PACKETS
         return np.array([block.mean() > 0.5 for block in np.split(is_ahead, edges)])
 
@@ -602,27 +561,24 @@ def find_frozen_end(
 
     # read every packet back to the last one that differs, so that no event, however
     # short, is dropped
-    last_sample = np.asarray(packets[-1])[is_channel_byte]
+    last_packet = np.asarray(packets[-1])
     n_live = n_packets
     n_read = MIN_VALID_RUN_PACKETS
-    while n_live > 0:
+    while n_packets - n_live <= MAX_GARBAGE_TAIL_FRACTION * n_packets:
         start = max(n_live - n_read, 0)
-        samples = np.asarray(packets[start:n_live])[:, is_channel_byte]
-        (live,) = np.nonzero((samples != last_sample).any(axis=1))
+        differs = (packets[start:n_live] != last_packet) & is_channel_byte
+        (live,) = np.nonzero(differs.any(axis=1))
         if len(live):
             n_live = start + int(live[-1]) + 1
             break
         n_live = start
-        if n_packets - n_live > MAX_GARBAGE_TAIL_FRACTION * n_packets:
-            break
         n_read = FROZEN_BLOCK_PACKETS
     if n_packets - n_live < MIN_VALID_RUN_PACKETS:
         return n_packets
     (agreeing_blocks,) = np.nonzero(~is_clock_ahead(n_live))
     if len(agreeing_blocks):
         n_live += (int(agreeing_blocks[-1]) + 1) * MIN_VALID_RUN_PACKETS
-    n_frozen = n_packets - n_live
-    if n_frozen > MAX_GARBAGE_TAIL_FRACTION * n_packets:
+    if n_packets - n_live > MAX_GARBAGE_TAIL_FRACTION * n_packets:
         raise ValueError(
             f"{filename}: more than {MAX_GARBAGE_TAIL_FRACTION:.0%} of its {n_packets} "
             "packets, at its end, repeat one sample of every channel while SysClock "
@@ -673,7 +629,7 @@ def find_garbage_tail(
             system_time_at_creation_ms=system_time_at_creation_ms,
             **fields,
         )
-    if n_kept < n_packets - int(MAX_GARBAGE_TAIL_FRACTION * n_packets):
+    if n_packets - n_kept > MAX_GARBAGE_TAIL_FRACTION * n_packets:
         # each of the two is below the limit, but not both together
         raise _too_much_garbage_error(filename, n_packets)
     if n_kept == n_packets:
