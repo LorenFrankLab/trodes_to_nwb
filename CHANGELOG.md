@@ -24,6 +24,7 @@
 - Raise an error naming the file and channel when a `.rec` header places an analog channel's bytes outside its device, or gives two analog channels the same byte, instead of reading samples from the wrong bytes or failing with an unrelated NumPy error #245
 - Read and scale the e-series samples with several threads (by default up to 8; set with `create_nwbs(n_read_threads=...)`), with identical output #301
 - Read the analog data with several threads too (`n_read_threads` now sets both, and `update_analog_data` takes it as well) and without one extra copy of each buffer, with identical output #306
+- Read the packet timestamps and system clock of the `.rec` files with the same threads (`create_nwbs(n_read_threads=...)`), with identical output #307
 
 ### Optogenetics
 

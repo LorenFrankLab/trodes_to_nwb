@@ -11,6 +11,7 @@ Intended as a temporary solution until official support is available in Neo.
 import contextlib
 import functools
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from xml.etree import ElementTree
 
 import numpy as np
@@ -36,6 +37,111 @@ DIGITAL_BLOCK_PACKETS = 2**20
 # threads reading several files need no more memory for those times than
 # reading the files one after another, instead of one array per thread.
 _OWN_PACKET_TIMES_LOCK = threading.Lock()
+# Packets each thread copies a column from at a time (148 MB of file at 566 bytes
+# per packet)
+COLUMN_BLOCK_PACKETS = 2**18
+
+
+def _copy_columns(columns: list[np.ndarray], n_threads: int) -> list[np.ndarray]:
+    """Copies values that each packet holds out of a .rec file, in one pass.
+
+    A column of a memory-mapped file is a view: each use of its values goes through
+    all of the packets again, on one thread. For a file that is not in memory, that
+    is a read of the whole file from storage. For the same reason the columns are
+    copied together, block by block, and not one after the other.
+
+    Parameters
+    ----------
+    columns : list[np.ndarray], each of shape (n_packets,)
+        Views of one value of each packet, all of the same packets.
+    n_threads : int
+        Number of threads that copy when there is more than one block. On the lab's
+        network storage, eight read a file that is not in memory about twice as
+        fast as one.
+
+    Returns
+    -------
+    list[np.ndarray], each of shape (n_packets,)
+        The values, in memory.
+    """
+    copies = [np.empty_like(column) for column in columns]
+    block_starts = range(0, len(columns[0]), COLUMN_BLOCK_PACKETS)
+
+    def copy_block(start: int) -> None:
+        block = slice(start, start + COLUMN_BLOCK_PACKETS)
+        for values, column in zip(copies, columns, strict=True):
+            values[block] = column[block]
+
+    if n_threads == 1 or len(block_starts) <= 1:
+        for start in block_starts:
+            copy_block(start)
+        return copies
+    # numpy releases the GIL while it copies, so the threads wait for storage together
+    with ThreadPoolExecutor(min(n_threads, len(block_starts))) as pool:
+        list(pool.map(copy_block, block_starts))  # list() raises if a copy failed
+    return copies
+
+
+class PacketClock:
+    """The packet timestamps and system clock of one .rec file, in memory.
+
+    Readers of the same file share it, so that the file is read once for them.
+
+    Attributes
+    ----------
+    timestamps : np.ndarray, shape (n_packets,)
+        Trodes timestamp of each packet in the file, read-only.
+    sys_clock : np.ndarray, shape (n_packets,), or None
+        System clock of each packet in ns. None if the file has none, and once no
+        fit can need it any more: it is two thirds of the memory.
+    """
+
+    def __init__(
+        self, timestamps: np.ndarray, sys_clock: np.ndarray | None = None
+    ) -> None:
+        self.timestamps = timestamps.view()
+        self.timestamps.flags.writeable = False
+        self.sys_clock = sys_clock
+        self._fits = {}
+
+    @functools.cached_property
+    def dropped_after(self) -> np.ndarray:
+        """Indices of the packets that a single dropped packet follows."""
+        return np.where(np.diff(self.timestamps) == EXPECTED_TIMESTAMP_DIFF_DROP)[0]
+
+    def fit(self, fill_dropped: bool) -> dict[str, float]:
+        """Fits the system clock to the Trodes timestamps.
+
+        Parameters
+        ----------
+        fill_dropped : bool
+            Whether to fit with the single dropped packets filled in, as readers
+            with `interpolate_dropped_packets` see the file.
+
+        Returns
+        -------
+        dict[str, float]
+            The "slope" and "intercept" of the fit.
+        """
+        # without dropped packets the two fits are the same
+        fill_dropped = fill_dropped and len(self.dropped_after) > 0
+        if fill_dropped not in self._fits:
+            timestamps, sys_clock = self.timestamps, self.sys_clock
+            if fill_dropped:
+                after = self.dropped_after
+                timestamps = np.insert(timestamps, after + 1, timestamps[after] + 1)
+                sys_clock = np.insert(sys_clock, after + 1, sys_clock[after])
+            slope, intercept, _, _, _ = linregress(
+                timestamps.astype(np.float64), sys_clock
+            )
+            self._fits[fill_dropped] = {"slope": slope, "intercept": intercept}
+            if len(self.dropped_after) == 0 or len(self._fits) == 2:
+                self.sys_clock = None
+        return self._fits[fill_dropped]
+
+    def part(self, start: int, stop: int) -> "PacketClock":
+        """The timestamps of some of the packets, without a copy."""
+        return PacketClock(self.timestamps[start:stop])
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -47,6 +153,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         filename: str = "",
         selected_streams: list[str] | str | None = None,
         interpolate_dropped_packets: bool = False,
+        n_read_threads: int = 1,
     ):
         """
         Initializes the SpikeGadgetsRawIO class for reading SpikeGadgets .rec files.
@@ -60,8 +167,13 @@ class SpikeGadgetsRawIO(BaseRawIO):
             If a list, loads multiple specified streams.
         interpolate_dropped_packets : bool, optional
             If True, enables interpolation for dropped packets in analog data. Default is False.
+        n_read_threads : int, optional
+            Number of threads that read the packet timestamps and the system clock. Default is 1.
         """
         BaseRawIO.__init__(self)
+        self.n_read_threads = n_read_threads
+        # the clock columns in memory, once load_packet_clock was called
+        self._packet_clock = None
         self.filename = filename
         self.selected_streams = selected_streams
         self.interpolate_dropped_packets = interpolate_dropped_packets
@@ -660,47 +772,89 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """
         if not self.interpolate_dropped_packets:
             # no interpolation
-            raw_uint8 = self._raw_memmap[
-                i_start:i_stop,
-                self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES,
-            ]
-            raw_uint32 = (
-                raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
-            )
-            return raw_uint32
+            return self._read_packet_timestamps(i_start, i_stop)
 
         if self.interpolate_dropped_packets and self.interpolate_index is None:
             # first call in a interpolation iterator, needs to find the dropped packets
             # has to run through the entire file to find missing packets
-            raw_uint8 = self._raw_memmap[
-                :, self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES
-            ]
-            raw_uint32 = (
-                raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
-            )
-            self.interpolate_index = np.where(
-                np.diff(raw_uint32) == EXPECTED_TIMESTAMP_DIFF_DROP
-            )[
-                0
-            ]  # find locations of single dropped packets
-            self._interpolate_raw_memmap()  # interpolates in the memmap
+            self._find_dropped_packets()
 
         # subsequent calls in a interpolation iterator don't remake the interpolated memmap, start here
         if i_stop is None:
             i_stop = self._raw_memmap.shape[0]
-        raw_uint8 = self._raw_memmap[
-            i_start:i_stop,
-            self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES,
-        ]
-        raw_uint32 = raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
+        raw_uint32 = self._read_packet_timestamps(i_start, i_stop)
         # add +1 to the inserted locations
         inserted_locations = np.array(self._raw_memmap.inserted_locations) - i_start + 1
         inserted_locations = inserted_locations[
             (inserted_locations >= 0) & (inserted_locations < i_stop - i_start)
         ]
         if len(inserted_locations) != 0:
+            raw_uint32 = raw_uint32.copy()  # other readers may share these
             raw_uint32[inserted_locations] += 1
         return raw_uint32
+
+    def _read_packet_timestamps(self, i_start: int, i_stop: int | None) -> np.ndarray:
+        """The timestamps as stored; a filled-in packet repeats the one before it."""
+        if self._packet_clock is not None:
+            rows = slice(i_start, i_stop)
+            if isinstance(self._raw_memmap, InsertedMemmap):
+                rows = self._raw_memmap.access_coordinates(rows)
+            return self._packet_clock.timestamps[rows]
+        return _copy_columns(
+            [self._timestamp_column(i_start, i_stop)], self.n_read_threads
+        )[0]
+
+    def _timestamp_column(self, i_start: int, i_stop: int | None) -> np.ndarray:
+        """View of the packets' Trodes timestamps, shape (n_samples,)."""
+        raw_uint8 = self._raw_memmap[
+            i_start:i_stop,
+            self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES,
+        ]
+        return raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
+
+    def _sys_clock_column(self, i_start: int, i_stop: int | None) -> np.ndarray:
+        """View of the packets' system clock, shape (n_samples,)."""
+        raw_uint8 = self._raw_memmap[
+            i_start:i_stop,
+            self.sysClock_byte : self.sysClock_byte + SYSCLOCK_SIZE_BYTES,
+        ]
+        return raw_uint8.view(dtype=np.int64).reshape(-1)
+
+    def _find_dropped_packets(self) -> None:
+        """Finds the single dropped packets and fills them in `_raw_memmap`."""
+        clock = self._packet_clock or PacketClock(self._read_packet_timestamps(0, None))
+        self.interpolate_index = clock.dropped_after
+        self._interpolate_raw_memmap()
+
+    def load_packet_clock(self, clock: PacketClock | None = None) -> PacketClock:
+        """Takes the timestamps from memory from now on, and the clock fit.
+
+        Call it on a reader of a whole file, before its first read.
+
+        Parameters
+        ----------
+        clock : PacketClock, optional
+            The clock columns that another reader of the same file loaded. By
+            default they are read from the file.
+
+        Returns
+        -------
+        PacketClock
+            The clock columns, to give to other readers of the file.
+        """
+        n_packets = self._raw_memmap.shape[0]
+        if clock is None:
+            columns = [self._timestamp_column(0, None)]
+            if self.sysClock_byte:
+                columns.append(self._sys_clock_column(0, None))
+            clock = PacketClock(*_copy_columns(columns, self.n_read_threads))
+        elif len(clock.timestamps) != n_packets:
+            raise ValueError(
+                f"{self.filename} has {n_packets} packets, but the clock given for "
+                f"it has {len(clock.timestamps)}"
+            )
+        self._packet_clock = clock
+        return clock
 
     def get_sys_clock(self, i_start: int, i_stop: int) -> np.ndarray:
         """Get system clock data from the raw memory map.
@@ -721,12 +875,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
             raise ValueError("sysClock not available")
         if i_stop is None:
             i_stop = self._raw_memmap.shape[0]
-        raw_uint8 = self._raw_memmap[
-            i_start:i_stop,
-            self.sysClock_byte : self.sysClock_byte + SYSCLOCK_SIZE_BYTES,
-        ]
-        raw_uint64 = raw_uint8.view(dtype=np.int64).reshape(-1)
-        return raw_uint64
+        return _copy_columns(
+            [self._sys_clock_column(i_start, i_stop)], self.n_read_threads
+        )[0]
 
     def get_analogsignal_multiplexed(
         self,
@@ -1013,43 +1164,6 @@ class SpikeGadgetsRawIO(BaseRawIO):
             A `SpikeGadgetsRawIOPartial` leaves out the first entry of both.
         """
         return self.get_digitalsignals(stream_id, [channel_id])[0]
-        # stream_id = self.header["signal_streams"][stream_index]["id"]
-
-        # for now, allow only reading the entire dataset
-        i_start = 0
-        i_stop = None
-
-        channel_index = -1
-        for i, chan_id in enumerate(self._mask_channels_ids[stream_id]):
-            if chan_id == channel_id:
-                channel_index = i
-                break
-        assert (
-            channel_index >= 0
-        ), f"channel_id {channel_id} not found in stream {stream_id}"
-
-        # this copies the data from the memmap into memory
-        byte_mask = self._mask_channels_bytes[stream_id][channel_index]
-        raw_packets_masked = self._raw_memmap[i_start:i_stop, byte_mask]
-
-        bit_mask = self._mask_channels_bits[stream_id][channel_index]
-        continuous_dio = np.unpackbits(raw_packets_masked, axis=1)[:, bit_mask].reshape(
-            -1
-        )
-        change_dir = np.diff(continuous_dio).astype(
-            np.int8
-        )  # possible values: [-1, 0, 1]
-        change_dir_trim = change_dir[change_dir != 0]  # keeps -1 and 1
-        change_dir_trim[change_dir_trim == -1] = 0  # change -1 to 0
-        # resulting array has 1 when there is a change from 0 to 1,
-        # 0 when there is change from 1 to 0
-
-        # track the timestamps when there is a change from 0 to 1 or 1 to 0
-        if self.sysClock_byte:
-            timestamps = self.get_regressed_systime(i_start, i_stop)
-        else:
-            timestamps = self.get_systime_from_trodes_timestamps(i_start, i_stop)
-        dio_change_times = timestamps[np.where(change_dir)[0] + 1]
 
     def get_digitalsignals(
         self,
@@ -1187,10 +1301,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
             A NumPy array containing the adjusted system timestamps.
         """
         NANOSECONDS_PER_SECOND = 1e9
-        # get trodes timestamp values
-        trodestime = self.get_analogsignal_timestamps(i_start, i_stop)
-        # Convert
-        trodestime_index = np.asarray(trodestime, dtype=np.float64)
+        if i_start == 0 and i_stop is None and self._packet_clock is not None:
+            self.fit_regressed_systime()
+        # get trodes timestamp values, keeping only the converted array
+        trodestime_index = np.asarray(
+            self.get_analogsignal_timestamps(i_start, i_stop), dtype=np.float64
+        )
         if not self.regressed_systime_parameters:
             # get raw systime values
             systime_seconds = self.get_sys_clock(i_start, i_stop)
@@ -1205,6 +1321,17 @@ class SpikeGadgetsRawIO(BaseRawIO):
             intercept = self.regressed_systime_parameters["intercept"]
         adjusted_timestamps = intercept + slope * trodestime_index
         return (adjusted_timestamps) / NANOSECONDS_PER_SECOND
+
+    def fit_regressed_systime(self) -> None:
+        """Fits the system clock of the whole file, if that was not done yet.
+
+        Loads the clock columns if they are not in memory.
+        """
+        if not self.regressed_systime_parameters:
+            clock = self._packet_clock or self.load_packet_clock()
+            self.regressed_systime_parameters = clock.fit(
+                fill_dropped=self.interpolate_dropped_packets
+            )
 
     @functools.lru_cache(maxsize=1)
     def get_systime_from_trodes_timestamps(
@@ -1389,6 +1516,7 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self.timestamp_at_creation = full_io.timestamp_at_creation
         self._sampling_rate = full_io._sampling_rate
         self.sysClock_byte = full_io.sysClock_byte
+        self.n_read_threads = full_io.n_read_threads
         self._timestamp_byte = full_io._timestamp_byte
         self._mask_channels_ids = full_io._mask_channels_ids
         self._mask_channels_bytes = full_io._mask_channels_bytes
@@ -1418,20 +1546,12 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         else:
             self._raw_memmap = full_io._raw_memmap
         self._raw_memmap = self._raw_memmap[start_index:stop_index]
+        self._packet_clock = None
+        if full_io._packet_clock is not None:
+            self._packet_clock = full_io._packet_clock.part(start_index, stop_index)
         # ensure interpolation
         if self.interpolate_dropped_packets and self.interpolate_index is None:
-            raw_uint8 = self._raw_memmap[
-                :, self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES
-            ]
-            raw_uint32 = (
-                raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
-            )
-            self.interpolate_index = np.where(
-                np.diff(raw_uint32) == EXPECTED_TIMESTAMP_DIFF_DROP
-            )[
-                0
-            ]  # find locations of single dropped packets
-            self._interpolate_raw_memmap()
+            self._find_dropped_packets()
 
     def _multiplexed_start_values(self, channel_names: list[str]) -> np.ndarray:
         """
