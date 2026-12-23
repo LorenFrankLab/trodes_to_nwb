@@ -228,9 +228,12 @@ def test_pauses_without_a_system_clock(pauses, first, block_packets):
 
 
 @pytest.mark.parametrize("block_packets", [1, 700, N_PACKETS])
-@pytest.mark.parametrize("hours", [27.4, -27.4, 1e6], ids=str)
+@pytest.mark.parametrize("hours", [27.4, -27.4, 40, -40, 80, 1e6], ids=str)
 def test_a_jump_of_the_system_clock_alone_moves_no_packet(hours, block_packets):
-    """As in 20230915_SC1000_12_h1.rec, where it jumps by 27.4 h."""
+    """As in 20230915_SC1000_12_h1.rec, where it jumps by 27.4 h.
+
+    A jump of about 39.8 h or a multiple of it looks like a wrap of the counter.
+    """
     expected, _ = make_clock("drops")
     sys_clock = 1_700_000_000 * 10**9 + (expected * NS_PER_COUNT).astype(np.int64)
     sys_clock[2500:] += int(hours * 3600 * 1e9)
