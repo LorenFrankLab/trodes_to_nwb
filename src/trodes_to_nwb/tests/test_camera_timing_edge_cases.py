@@ -12,8 +12,6 @@ from trodes_to_nwb.convert_position import (
     RecClock,
     _find_counter_wrap,
     _get_camera_timing,
-    add_associated_video_files,
-    add_position,
     compute_ptp_offsets,
     get_camera_timing,
     raise_on_ptp_mismatch,
@@ -29,6 +27,8 @@ from trodes_to_nwb.tests.test_convert_position import (
     T0,
     TRUTH,
     WINDOW,
+    _add_position,
+    _add_videos,
     _camera_file,
     _camera_frames,
     _check_camera,
@@ -177,21 +177,12 @@ def test_ptp_two_cameras_in_one_epoch_use_their_own_clock(
         ]
     }
 
-    camera_timing = get_camera_timing(metadata, session_df, rec_clock)
-    add_position(nwbfile, metadata, session_df, camera_timing=camera_timing)
-    video_directory = tmp_path / "videos"
-    video_directory.mkdir()
-    add_associated_video_files(
-        nwbfile,
-        metadata,
-        session_df,
-        str(video_directory),
-        camera_timing=camera_timing,
-    )
+    camera_timing = _add_position(nwbfile, metadata, session_df, rec_clock)
+    videos = _add_videos(nwbfile, metadata, session_df, tmp_path, camera_timing)
     second_times = data["HWTimestamp"][:, 0] / 1e9
     frame_ind, timestamps = _frame_times(nwbfile)
     np.testing.assert_array_equal(timestamps, second_times[frame_ind])
-    series = nwbfile.processing["video_files"]["video"].time_series
+    series = videos.time_series
     np.testing.assert_array_equal(series[f"{stem}.h264"].timestamps, second_times)
     np.testing.assert_array_equal(
         series["20230622_sample_01_a1.1.h264"].timestamps, TRUTH
@@ -237,8 +228,7 @@ def test_ptp_position_leaves_out_frames_without_times(
     session_df = session_df[
         ~((session_df.epoch == 1) & (session_df.file_extension == ".rec"))
     ]
-    camera_timing = get_camera_timing(metadata, session_df, rec_clock)
-    add_position(nwbfile, metadata, session_df, camera_timing=camera_timing)
+    _add_position(nwbfile, metadata, session_df, rec_clock)
     frame_ind, timestamps = _frame_times(nwbfile)
     assert frame_ind[0] == lock
     np.testing.assert_array_equal(timestamps, TRUTH[frame_ind])

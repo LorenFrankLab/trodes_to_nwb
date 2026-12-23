@@ -19,6 +19,7 @@ from trodes_to_nwb.convert_position import (
     CameraTiming,
     RecClock,
     _get_camera_timing,
+    _get_epoch_filepaths,
     _get_position_filepaths,
     _untimed_runs,
     add_camera_timing_fallback_intervals,
@@ -811,10 +812,7 @@ def _add_position(nwbfile, metadata, session_df, rec_clock, offset_window=WINDOW
 
 
 def _epoch_slice(session_df, rec_clock, epoch):
-    rec_files = session_df[
-        (session_df.epoch == epoch) & (session_df.file_extension == ".rec")
-    ].full_path
-    return rec_clock.epoch_slice(rec_files)
+    return rec_clock.epoch_slice(_get_epoch_filepaths(session_df, epoch, ".rec"))
 
 
 def _camera_data(path):
@@ -831,9 +829,6 @@ def _first_after_pause(hw_ns):
 
 
 HW_NS, POS = _camera_data(data_path / SAMPLE_HW_SYNC[1])
-COUNT = read_trodes_datafile(data_path / SAMPLE_HW_SYNC[1])["data"]["HWframeCount"][
-    :, 0
-]
 FIRST = _first_after_pause(HW_NS)  # first frame kept for position
 FRAME_INTERVAL = np.median(np.diff(HW_NS.astype(np.int64))) / 1e9
 
@@ -857,20 +852,6 @@ def _perturbed_session(session_df, tmp_path, perturb, epoch=1):
     data = read_trodes_datafile(data_path / SAMPLE_HW_SYNC[epoch])["data"].copy()
     perturb(data["HWTimestamp"][:, 0], data["PosTimestamp"][:, 0])
     return _write_camera_file(session_df, tmp_path, data, epoch)
-
-
-def _sample_rec_time(session_df, rec_clock):
-    """Arrival time and raw offset (camera clock minus arrival) of each frame
-    of the unmodified epoch 1 camera file."""
-    summary = compute_ptp_offsets(
-        HW_NS / 1e9,
-        POS,
-        COUNT,
-        camera_filepath=SAMPLE_HW_SYNC[1],
-        rec_clock=rec_clock,
-        epoch_slice=_epoch_slice(session_df, rec_clock, 1),
-    )
-    return summary.rec_time, HW_NS / 1e9 - summary.rec_time
 
 
 def _summary(session_df, rec_clock, epoch=1):
@@ -952,15 +933,8 @@ def test_ptp_all_good_unchanged(ptp_session, tmp_path):
     session_df, metadata, _ = ptp_session
     nwbfile, rec_clock = _ptp_nwbfile(ptp_session)
     for epoch, name in SAMPLE_HW_SYNC.items():
-        hw_ns, pos = _camera_data(data_path / name)
-        summary = compute_ptp_offsets(
-            hw_ns / 1e9,
-            pos,
-            read_trodes_datafile(data_path / name)["data"]["HWframeCount"][:, 0],
-            camera_filepath=name,
-            rec_clock=rec_clock,
-            epoch_slice=_epoch_slice(session_df, rec_clock, epoch),
-        )
+        hw_ns, _ = _camera_data(data_path / name)
+        summary = _summary(session_df, rec_clock, epoch)
         raw_offset = hw_ns / 1e9 - summary.rec_time
         print(
             f"epoch {epoch}: {summary.is_comparable.sum()} of {len(hw_ns)} "
@@ -1037,7 +1011,6 @@ def test_ptp_fallback(ptp_session, tmp_path, bad_frames, shift_ns, reason):
     session_df = _perturbed_session(session_df, tmp_path, perturb)
     camera_timing = _add_position(nwbfile, metadata, session_df, rec_clock)
 
-    sample_rec_time, sample_offset = _sample_rec_time(session_df, rec_clock)
     is_bad = np.zeros(len(HW_NS), dtype=bool)
     is_bad[bad_frames] = True
     summary = _summary(session_df, rec_clock)
@@ -1047,15 +1020,7 @@ def test_ptp_fallback(ptp_session, tmp_path, bad_frames, shift_ns, reason):
     timing = camera_timing[_camera_file(session_df)]
     times = timing.frame_timestamps
     np.testing.assert_array_equal(times[~is_bad], TRUTH[~is_bad])
-    fit_error = _max_error(times, is_bad)
-    per_frame_error = _max_error(
-        sample_rec_time + np.median(sample_offset[~is_bad]), is_bad
-    )
-    print(
-        f"max error: fit {fit_error * 1e3:.2f} ms, per-frame arrival + latency "
-        f"{per_frame_error * 1e3:.2f} ms"
-    )
-    assert fit_error < SAMPLE_FIT_TOLERANCE
+    assert _max_error(times, is_bad) < SAMPLE_FIT_TOLERANCE
 
     frame_ind, timestamps = _frame_times(nwbfile)
     np.testing.assert_array_equal(timestamps, times[frame_ind])
@@ -1529,6 +1494,23 @@ def test_ptp_camera_epoch_without_rec(ptp_session, tmp_path, caplog, in_1970):
     assert video.description == f"video of animal behavior from epoch. {note}"
 
 
+def _camera_restart_after_rec_stops():
+    """A .rec of 60 s, and a camera with 1470 frames in it that restarts 10 s
+    after it for 300 more. Returns the RecClock and the frames' true times,
+    PosTimestamps and frame counts."""
+    packet_ticks = np.arange(0, 60 * FS, PACKET_TICKS)
+    sample_count = (packet_ticks + 1000).astype(np.uint32)
+    rec_clock = _fake_rec_clock({"a.rec": (sample_count, T0 + packet_ticks / FS)})
+    frame_s = FRAME_TICKS / FS
+    truth = T0 + np.concatenate(
+        (1 + np.arange(1470) * frame_s, 70 + np.arange(300) * frame_s)
+    )
+    arrival_ticks = np.ceil((truth - T0 + CAMERA_LAG_S) * FS / PACKET_TICKS)
+    pos = np.minimum(arrival_ticks * PACKET_TICKS, packet_ticks[-1]) + 1000
+    frame_count = np.concatenate((np.arange(1, 1471), np.arange(1, 301)))
+    return rec_clock, truth, pos.astype(np.uint32), frame_count
+
+
 def test_ptp_camera_restart_after_rec_stops(caplog):
     """A PTP camera that restarts (frame counter from 1, clock 20 s on) after
     the .rec stopped: its later frames all repeat the last packet's
@@ -1536,22 +1518,14 @@ def test_ptp_camera_restart_after_rec_stops(caplog):
     restart, so they cannot join the checked frames. They keep their camera
     clock times unchecked, as one 'outside_rec' / 'ptp_unchecked' row, with
     one warning; the frames before are checked and on PTP time."""
-    packet_ticks = np.arange(0, 60 * FS, PACKET_TICKS)  # .rec: 60 s
-    sample_count = (packet_ticks + 1000).astype(np.uint32)
-    rec_clock = _fake_rec_clock({"a.rec": (sample_count, T0 + packet_ticks / FS)})
-    frame_s = FRAME_TICKS / FS
-    truth = T0 + np.concatenate(
-        (1 + np.arange(1470) * frame_s, 70 + np.arange(300) * frame_s)
-    )
+    rec_clock, truth, pos, frame_count = _camera_restart_after_rec_stops()
     n_first = 1470
-    arrival_ticks = np.ceil((truth - T0 + CAMERA_LAG_S) * FS / PACKET_TICKS)
-    pos = np.minimum(arrival_ticks * PACKET_TICKS, packet_ticks[-1]) + 1000
-    frame_count = np.concatenate((np.arange(1, n_first + 1), np.arange(1, 301)))
+    frame_s = FRAME_TICKS / FS
     with caplog.at_level(logging.WARNING, logger="convert"):
         summary, timing = _check_camera(
-            _camera_frames(truth, pos.astype(np.uint32), frame_count),
+            _camera_frames(truth, pos, frame_count),
             rec_clock,
-            slice(0, len(sample_count)),
+            slice(0, len(rec_clock.sample_count)),
         )
     assert summary.is_comparable[:n_first].all()
     assert not summary.is_comparable[n_first:].any()
@@ -1573,16 +1547,7 @@ def test_ptp_camera_restart_after_rec_stops_clock_behind_raises():
     """As above, but the restarted camera's clock comes back 120 s behind: its
     unchecked frames would go backwards from the checked ones. This raises,
     naming the frames, instead of writing times that go backwards."""
-    packet_ticks = np.arange(0, 60 * FS, PACKET_TICKS)
-    sample_count = (packet_ticks + 1000).astype(np.uint32)
-    rec_clock = _fake_rec_clock({"a.rec": (sample_count, T0 + packet_ticks / FS)})
-    frame_s = FRAME_TICKS / FS
-    truth = T0 + np.concatenate(
-        (1 + np.arange(1470) * frame_s, 70 + np.arange(300) * frame_s)
-    )
-    arrival_ticks = np.ceil((truth - T0 + CAMERA_LAG_S) * FS / PACKET_TICKS)
-    pos = np.minimum(arrival_ticks * PACKET_TICKS, packet_ticks[-1]) + 1000
-    frame_count = np.concatenate((np.arange(1, 1471), np.arange(1, 301)))
+    rec_clock, truth, pos, frame_count = _camera_restart_after_rec_stops()
     hw_s = truth.copy()
     hw_s[1470:] -= 120
     with pytest.raises(
@@ -1591,9 +1556,9 @@ def test_ptp_camera_restart_after_rec_stops_clock_behind_raises():
         r"be checked .* at 1 frame\(s\), first from frame 1469 to 1470 ",
     ):
         _check_camera(
-            _camera_frames(hw_s, pos.astype(np.uint32), frame_count),
+            _camera_frames(hw_s, pos, frame_count),
             rec_clock,
-            slice(0, len(sample_count)),
+            slice(0, len(rec_clock.sample_count)),
         )
 
 
@@ -1861,9 +1826,7 @@ def test_ptp_split_epoch_counter_restart_camera_in_second_file(caplog):
         )
     assert timing.action == "none"
     assert timing.fallback_runs.empty
-    np.testing.assert_array_equal(
-        timing.frame_timestamps, np.round(hw_s * 1e9).astype(np.uint64) / 1e9
-    )
+    np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
     assert caplog.messages == []
 
 
@@ -1904,7 +1867,7 @@ def test_ptp_split_epoch_counter_restart_camera_across_files():
     np.testing.assert_allclose(timing.frame_timestamps, ptp_s, atol=1e-3)
     np.testing.assert_array_equal(
         timing.frame_timestamps[~is_1970],
-        np.round(hw_s[~is_1970] * 1e9).astype(np.uint64) / 1e9,
+        _hw_read_back(hw_s[~is_1970]),
     )
 
 
@@ -1991,9 +1954,7 @@ def test_ptp_counter_restart_within_rec_file(caplog):
     assert timing.action == "not_checked"
     # no timing pause on this camera clock
     assert timing.first_frame_after_pause is None
-    np.testing.assert_array_equal(
-        timing.frame_timestamps, np.round(hw_s * 1e9).astype(np.uint64) / 1e9
-    )
+    np.testing.assert_array_equal(timing.frame_timestamps, _hw_read_back(hw_s))
     runs = timing.fallback_runs
     assert list(zip(runs.reason, runs.method)) == [("counter_restart", "ptp_unchecked")]
     assert caplog.messages == [
@@ -2088,50 +2049,30 @@ def _synthetic_session(
     return summary, timing, truth, hw_s, pos
 
 
-def _synthetic_camera(lag_s, n_frames=3000, bad=slice(600, None), frozen=()):
-    """`_synthetic_session` with the camera clock on PTP time (the true time)
-    except for `bad` frames, whose clock counts from 1970. Also returns the
-    times of the per-frame method this replaces."""
-    camera_offset_s = np.zeros(n_frames)
-    camera_offset_s[bad] = 3600.0 - T0
-    _, timing, truth, hw_s, pos = _synthetic_session(
-        lag_s, n_frames, camera_offset_s=camera_offset_s, frozen=frozen
-    )
-    # the per-frame method this replaces: arrival time plus latency, frames
-    # that arrived in the previous frame's packet following the camera clock
-    # from it
-    arrival = T0 + (pos.astype(np.int64) - 1000) / FS
-    is_bad = np.zeros(n_frames, dtype=bool)
-    is_bad[bad] = True
-    is_comparable = np.concatenate(([True], pos[1:] != pos[:-1]))
-    latency = np.median((hw_s - arrival)[~is_bad & is_comparable])
-    per_frame = np.where(is_bad, arrival + latency, hw_s)
-    for frame in frozen:
-        per_frame[frame] = per_frame[frame - 1] + hw_s[frame] - hw_s[frame - 1]
-    return timing, truth, per_frame, is_bad
+def _clock_in_1970(n_frames, bad):
+    """Camera clock minus true time (seconds): 0, but for the `bad` frames, whose
+    clock counts from 1970."""
+    offset = np.zeros(n_frames)
+    offset[bad] = 3600.0 - T0
+    return offset
 
 
 def test_ptp_fallback_late_frame_then_frozen_frame():
     """A frame that arrives 73.8 ms late, then a frame in the same packet (two
     frames in one packet), inside a 1970 stretch (real case: frame 4333 of
-    20251115_SC131_08_r4.1): the per-frame method puts the second frame after
-    the next one; the fitted line keeps every frame in order and near its
+    20251115_SC131_08_r4.1): timed by their own arrival, the second would come
+    after the next one; the fitted line keeps every frame in order and near its
     true time."""
     late = 1500
     lag = np.full(3000, CAMERA_LAG_S)
     lag[late] += 0.0738
-    timing, truth, per_frame, is_bad = _synthetic_camera(lag, frozen=[late + 1])
-    assert np.any(np.diff(per_frame) <= 0)  # the bug this fixes
-    times = timing.frame_timestamps
-    assert np.all(np.diff(times) > 0)
-    fit_error = np.max(np.abs(times - truth)[is_bad])
-    per_frame_error = np.max(np.abs(per_frame - truth)[is_bad])
-    print(
-        f"max error: fit {fit_error * 1e3:.3f} ms, per-frame "
-        f"{per_frame_error * 1e3:.3f} ms"
+    _, timing, truth, _, _ = _synthetic_session(
+        lag,
+        camera_offset_s=_clock_in_1970(3000, slice(600, None)),
+        frozen=[late + 1],
     )
-    assert fit_error < FRAME_TICKS / FS
-    assert fit_error < 0.001
+    assert np.all(np.diff(timing.frame_timestamps) > 0)
+    np.testing.assert_allclose(timing.frame_timestamps, truth, rtol=0, atol=0.001)
     assert timing.action == "partial_fallback"
     assert len(timing.fallback_runs) == 1
 
@@ -2148,23 +2089,19 @@ def _one_sided_lag(rng, n_frames, late_fraction, max_late_s, base_s=CAMERA_LAG_S
 
 def test_ptp_fallback_one_sided_jitter():
     """Arrival times with heavy one-sided jitter (30% of frames 0-60 ms late):
-    the fitted times are within 1 ms of the truth, the per-frame arrival times
-    plus latency tens of ms off. A camera never on PTP time gets no times."""
-    lag, is_late = _one_sided_lag(np.random.default_rng(263), 3000, 0.3, 0.060)
-
-    timing, truth, per_frame, is_bad = _synthetic_camera(lag)
-    assert timing.action == "partial_fallback"
-    fit_error = np.max(np.abs(timing.frame_timestamps - truth)[is_bad])
-    per_frame_error = np.max(np.abs(per_frame - truth)[is_bad])
-    print(
-        f"partial: max error fit {fit_error * 1e3:.3f} ms, per-frame "
-        f"{per_frame_error * 1e3:.3f} ms"
+    the fitted times are within 1 ms of the truth. A camera never on PTP time
+    gets no times."""
+    lag, _ = _one_sided_lag(np.random.default_rng(263), 3000, 0.3, 0.060)
+    _, timing, truth, _, _ = _synthetic_session(
+        lag, camera_offset_s=_clock_in_1970(3000, slice(600, None))
     )
-    assert fit_error < 0.001
-    assert per_frame_error > 0.02
+    assert timing.action == "partial_fallback"
+    np.testing.assert_allclose(timing.frame_timestamps, truth, rtol=0, atol=0.001)
 
     # with no frame on PTP time there is no latency: no times
-    timing, _, _, _ = _synthetic_camera(lag, bad=slice(None))
+    _, timing, _, _, _ = _synthetic_session(
+        lag, camera_offset_s=_clock_in_1970(3000, slice(None))
+    )
     assert timing.action == "untimed"
     assert np.isnan(timing.frame_timestamps).all()
 
@@ -2613,8 +2550,8 @@ def test_position_tracking_without_camera_file():
 
 def _camera_restarts(n_frames_per_run, gap_s, burst_s=0.45):
     """A 30 Hz camera that restarts, `gap_s` after each run of frames. The
-    first frames after each start arrive 2 ms apart, `burst_s` late at first. Returns the frames' times, lags and counts.
-    """
+    first frames after each start arrive 2 ms apart, `burst_s` late at first.
+    Returns the frames' times, lags and counts."""
     truth, lag, frame_count = [], [], []
     start = T0 + 1
     for n_frames in n_frames_per_run:
