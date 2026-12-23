@@ -313,6 +313,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             raise FileNotFoundError("Must provide at least one rec file path")
         logger = logging.getLogger("convert")
         self.conversion = conversion
+        self.rec_file_path = rec_file_path
         self.is_analog = is_analog
         self.n_read_threads = read_thread_count(n_read_threads)
         self.neo_io = [
@@ -329,14 +330,14 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         logger.info("Parsing header COMPLETE")
         # Read the clock of each file once, for this iterator and for others given
         # its packet_clocks.
-        if packet_clocks is None and timestamps is None:
+        if packet_clocks is not None:
+            for neo_io, clock in zip(self.neo_io, packet_clocks, strict=True):
+                neo_io.load_packet_clock(clock)
+        elif timestamps is None:
             packet_clocks = [
                 neo_io.load_packet_clock(keep_headers=keep_packet_headers)
                 for neo_io in self.neo_io
             ]
-        elif packet_clocks is not None:
-            for neo_io, clock in zip(self.neo_io, packet_clocks, strict=True):
-                neo_io.load_packet_clock(clock)
         self.packet_clocks = packet_clocks
         # for now, make sure that there is only one block, one segment, and four streams:
         # Controller_DIO_digital
@@ -375,10 +376,9 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             )
         self.stream_id = stream_id
         self.stream_index = stream_index
-        if stream_id != "trodes" and packet_clocks is not None:
-            for neo_io, clock in zip(self.neo_io, packet_clocks, strict=True):
-                if clock.headers is not None:
-                    neo_io.read_from_headers(clock.headers)
+        if stream_id != "trodes":
+            for neo_io in self.neo_io:
+                neo_io.read_from_headers()
 
         # check that all files have the same number of channels.
         if (
@@ -471,10 +471,10 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             )
 
         logger.info("Reading timestamps COMPLETE")
-        is_timestamps_sequential = np.all(distinct_steps(self.timestamps))
+        is_timestamps_sequential = np.all(distinct_steps(self.timestamps) > 0)
         if not is_timestamps_sequential:
             warn(
-                "Timestamps are not sequential. This may cause problems with some software or data analysis.",
+                "Timestamps are not sequential: some repeat or go backwards. This may cause problems with some software or data analysis.",
                 stacklevel=2,
             )
 

@@ -108,8 +108,7 @@ def add_dios(
     if packet_clocks is not None:
         for io, clock in zip(neo_io, packet_clocks, strict=True):
             io.load_packet_clock(clock)
-            if clock.headers is not None:
-                io.read_from_headers(clock.headers)
+            io.read_from_headers()
 
     # Make a processing module for behavior and add to the nwbfile
     if "behavior" not in nwbfile.processing:

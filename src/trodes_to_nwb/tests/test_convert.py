@@ -592,21 +592,11 @@ def test_conversion_reads_packet_headers_once(tmp_path, monkeypatch, max_iterato
         return values
 
     monkeypatch.setattr(CounterRuns, "__getitem__", recording_read_counter)
-    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
-    create_nwbs(
-        path=data_path,
-        device_metadata_paths=get_included_device_metadata_paths(),
-        output_dir=str(tmp_path),
-        video_directory=str(tmp_path),
-        fs_gui_dir=data_path,
-        n_workers=1,
-        query_expression=(
-            f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
-        ),
-    )
+
+    nwb_path = convert_sample_session(tmp_path)
 
     assert max(counter_reads) <= 2 * convert_ephys.DEFAULT_CHUNK_1D
-    with NWBHDF5IO(tmp_path / "sample20230622.nwb") as io:
+    with NWBHDF5IO(nwb_path) as io:
         n_packets = len(io.read().processing["sample_count"]["sample_count"].data)
     # the checks of the start and end of each epoch read single packets
     assert sum(n for n in packets_read if n > 1) == n_packets
