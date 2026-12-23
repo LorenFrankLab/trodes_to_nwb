@@ -1305,10 +1305,7 @@ def compute_ptp_offsets(
 
     # every frame of a run sharing one PosTimestamp, the first included: the
     # counter froze before the next frame, so it may have frozen before this one
-    is_repeat = pos_timestamps[1:] == pos_timestamps[:-1]
-    is_frozen = np.concatenate(([False], is_repeat)) | np.concatenate(
-        (is_repeat, [False])
-    )
+    is_frozen = _repeats_neighbour(pos_timestamps)
     is_comparable = ~is_frozen & ~is_arrival_unknown
     # the timing pause, found on the arrival times; position drops the frames
     # before it
@@ -1424,6 +1421,12 @@ def _camera_clock_segments(
             is_split[stop - 1] = False
     is_clock_step = np.append(False, is_split & _is_count_up(frame_count))
     return _segment_of(is_split), is_clock_step
+
+
+def _repeats_neighbour(values: np.ndarray) -> np.ndarray:
+    """Whether each value equals the one before or after it."""
+    is_repeat = values[1:] == values[:-1]
+    return np.append(False, is_repeat) | np.append(is_repeat, False)
 
 
 def _segment_of(is_split: np.ndarray) -> np.ndarray:
@@ -2008,6 +2011,12 @@ def _unchecked_offsets(
     )
 
 
+def _true_runs(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """First and last index of each run of consecutive True values."""
+    edges = np.diff(np.concatenate(([0], mask.astype(np.int8), [0])))
+    return np.flatnonzero(edges == 1), np.flatnonzero(edges == -1) - 1
+
+
 def _untimed_runs(
     frame_timestamps: np.ndarray,
     is_untimed: np.ndarray,
@@ -2039,9 +2048,7 @@ def _untimed_runs(
     pd.DataFrame, shape (n_runs, 7)
         One ``"untimed"`` row per run; see ``CameraTiming.fallback_runs``.
     """
-    edges = np.diff(np.concatenate(([0], is_untimed.astype(np.int8), [0])))
-    run_first = np.flatnonzero(edges == 1)
-    run_last = np.flatnonzero(edges == -1) - 1
+    run_first, run_last = _true_runs(is_untimed)
     padded = np.concatenate(([epoch_span[0]], frame_timestamps, [epoch_span[1]]))
     # the frame before the run (padded index run_first) and after it
     # (padded index run_last + 2)
@@ -2060,6 +2067,30 @@ def _untimed_runs(
             "latency": np.nan,
         },
     )
+
+
+def _fallback_extent(
+    frame_timestamps: np.ndarray, frame_interval: np.ndarray, is_fallback: np.ndarray
+) -> tuple[float, int]:
+    """How long the fallback frames last, and in how many stretches.
+
+    Parameters
+    ----------
+    frame_timestamps, frame_interval : np.ndarray, shape (n_frames,)
+        Time and frame interval (seconds) of each frame. A frame lasts until
+        the next one, at most one frame interval.
+    is_fallback : np.ndarray of bool, shape (n_frames,)
+        The fallback frames.
+
+    Returns
+    -------
+    seconds : float
+        Total time of the fallback frames.
+    n_stretches : int
+        Number of runs of consecutive fallback frames.
+    """
+    frame_seconds = np.fmin(np.diff(frame_timestamps, append=np.inf), frame_interval)
+    return float(np.sum(frame_seconds[is_fallback])), label(is_fallback)[1]
 
 
 def _fallback_runs(
@@ -2482,7 +2513,9 @@ def _get_ptp_frame_timestamps(
     frame_interval = np.where(
         np.isnan(summary.frame_period), median_step, summary.frame_period
     )
-    frame_seconds = np.fmin(np.diff(frame_timestamps, append=np.inf), frame_interval)
+    fallback_seconds, n_stretches = _fallback_extent(
+        frame_timestamps, frame_interval, is_fallback
+    )
     fallback_runs = _fallback_runs(
         frame_timestamps,
         frame_interval,
@@ -2522,8 +2555,8 @@ def _get_ptp_frame_timestamps(
         ),
         action=action,
         n_bad=n_bad,
-        fallback_seconds=float(np.sum(frame_seconds[is_fallback])),
-        n_stretches=label(is_fallback)[1],
+        fallback_seconds=fallback_seconds,
+        n_stretches=n_stretches,
         first_frame_after_pause=summary.first_frame_after_pause,
         offset_warning=(
             "" if is_untimed.all() else _offset_warning(summary, is_good, hw_timestamps)
@@ -3756,7 +3789,7 @@ class DioMatch(NamedTuple):
         Pulse time minus the time predicted for the frame from its camera
         clock (seconds); NaN if it has no pulse.
     frame_period : float
-        Median camera clock step (seconds) between consecutive frames.
+        Camera clock time (seconds) per frame count.
     latency : float
         Median arrival time minus pulse time (seconds) of the matched
         frames whose arrival time is known.
@@ -3938,8 +3971,10 @@ def _nearest(sorted_values: np.ndarray, values: np.ndarray) -> np.ndarray:
     return np.where(is_before, before, after)
 
 
-def _pulse_line(hw: np.ndarray, pulse_time: np.ndarray) -> tuple[float, float, float]:
-    """Least-squares line of pulse time on camera clock time.
+def _pulse_line(
+    hw: np.ndarray, pulse_time: np.ndarray, at: np.ndarray | float
+) -> np.ndarray | float:
+    """Pulse times predicted by the least-squares line on camera clock time.
 
     Fewer than ``MIN_FIT_FRAMES`` frames, or less than ``MIN_FIT_SECONDS``
     of camera clock, keep slope 1: the clocks' rates differ by parts per
@@ -3951,11 +3986,13 @@ def _pulse_line(hw: np.ndarray, pulse_time: np.ndarray) -> tuple[float, float, f
         Camera clock time (seconds) of matched frames, increasing.
     pulse_time : np.ndarray, shape (n,)
         Their pulse times (seconds).
+    at : np.ndarray, shape (m,), or float
+        Camera clock times (seconds) to predict the pulse times at.
 
     Returns
     -------
-    hw0, intercept, slope : float
-        ``pulse_time ≈ intercept + slope * (hw - hw0)``.
+    np.ndarray, shape (m,), or float
+        The line's pulse time (seconds) at each.
     """
     x = hw - hw[0]
     y = pulse_time - pulse_time[0]
@@ -3963,7 +4000,7 @@ def _pulse_line(hw: np.ndarray, pulse_time: np.ndarray) -> tuple[float, float, f
         slope, intercept = np.polyfit(x, y, 1)
     else:
         slope, intercept = 1.0, float(np.median(y - x))
-    return float(hw[0]), float(pulse_time[0] + intercept), float(slope)
+    return float(pulse_time[0] + intercept) + float(slope) * (at - float(hw[0]))
 
 
 def _frame_count_runs(
@@ -4035,8 +4072,8 @@ def _frame_count_runs(
         np.abs(hw_step - wrapped_step * median_period) <= median_period / 2
     )
     is_restart = (count_step <= 0) & ~is_wrap
-    run = np.concatenate(([0], np.cumsum(is_restart)))
-    n_wraps = np.concatenate(([0], np.cumsum(is_wrap)))
+    run = _segment_of(is_restart)
+    n_wraps = np.append(0, np.cumsum(is_wrap))
     run_start = np.flatnonzero(np.concatenate(([True], is_restart)))
     count += FRAME_COUNT_PERIOD * (n_wraps - n_wraps[run_start][run])
     # within a run, the camera clock advances by the frame count step times
@@ -4138,9 +4175,9 @@ def _match_clock_segment(
             return pulse_ind, residual, is_anchored
         is_anchored[:first] = True
         pulse_ind[:first] = anchored_pulse[:first]
-        hw0, intercept, slope = _pulse_line(hw[:first], pulses[pulse_ind[:first]])
-        residual[:first] = pulses[pulse_ind[:first]] - (
-            intercept + slope * (hw[:first] - hw0)
+        anchored_time = pulses[pulse_ind[:first]]
+        residual[:first] = anchored_time - _pulse_line(
+            hw[:first], anchored_time, hw[:first]
         )
     segment_pulses = pulses[pulse_range]
     if not len(segment_pulses):
@@ -4149,8 +4186,7 @@ def _match_clock_segment(
         carry_stop = int(
             np.searchsorted(hw, carried[0][-1] + MAX_LINE_CARRY_S, side="right")
         )
-        hw0, intercept, slope = _pulse_line(*carried)
-        predicted = intercept + slope * (hw[:carry_stop] - hw0)
+        predicted = _pulse_line(*carried, hw[:carry_stop])
         nearest = _nearest(segment_pulses, predicted)
         difference = segment_pulses[nearest] - predicted
         is_match = np.abs(difference) <= frame_period / 2
@@ -4172,14 +4208,13 @@ def _match_clock_segment(
         # frames off their line (in a stretch that will be left unmatched,
         # or that raises) do not move it
         is_good = (pulse_ind[:first] >= 0) & (
-            np.abs(np.nan_to_num(residual[:first])) <= frame_period / 4
+            np.abs(residual[:first]) <= frame_period / 4
         )
         # (if none is, the anchored frames disagree with their own line, and
         # the residual check raises)
         good = np.flatnonzero(is_good if is_good.any() else pulse_ind[:first] >= 0)
         fit = good[hw[good] >= hw[good[-1]] - DIO_FIT_S]
-        hw0, intercept, slope = _pulse_line(hw[fit], pulses[pulse_ind[fit]])
-        predicted = intercept + slope * (hw[first:block_stop] - hw0)
+        predicted = _pulse_line(hw[fit], pulses[pulse_ind[fit]], hw[first:block_stop])
         nearest = _nearest(segment_pulses, predicted)
         difference = segment_pulses[nearest] - predicted
         is_match = np.abs(difference) <= frame_period / 2
@@ -4318,8 +4353,7 @@ def _count_off_carried_line(
         with the pulses and the arrival times, and the count is right.
     """
     hw, arrival = run
-    hw0, intercept, slope = _pulse_line(*before)
-    offset = anchor_pulse - (intercept + slope * (anchor_hw - hw0))
+    offset = anchor_pulse - _pulse_line(*before, anchor_hw)
     n_off = round(offset / frame_period)
     if not n_off or abs(offset - n_off * frame_period) > frame_period / 4:
         return 0
@@ -4369,8 +4403,7 @@ def _offset_across_pause(
     hw_before = hw_before[hw_before >= hw_before[-1] - PAUSE_OFFSET_SPAN_S]
     is_near = hw_after <= hw_after[0] + PAUSE_OFFSET_SPAN_S
     hw_after, pulses_after = hw_after[is_near], pulses_after[is_near]
-    hw0, intercept, slope = _pulse_line(hw_after, pulses_after)
-    line = intercept + slope * (hw_before - hw0)
+    line = _pulse_line(hw_after, pulses_after, hw_before)
     line = line[
         (line >= pulses_before[0] - frame_period / 2)
         & (line <= pulses_before[-1] + frame_period / 2)
@@ -4378,6 +4411,39 @@ def _offset_across_pause(
     if not len(line):
         return np.nan
     return float(np.median(pulses_before[_nearest(pulses_before, line)] - line))
+
+
+def _times_between_matched(hw: np.ndarray, pulse_time: np.ndarray) -> np.ndarray:
+    """Time the frames without a pulse on the line of the frames around them.
+
+    Parameters
+    ----------
+    hw : np.ndarray, shape (n_frames,)
+        Camera clock time (seconds) of the frames, increasing.
+    pulse_time : np.ndarray, shape (n_frames,)
+        Their pulse times (seconds), NaN if none; at least one is known.
+
+    Returns
+    -------
+    np.ndarray, shape (n_frames,)
+        For each frame without a pulse, the time on the line through the pulse
+        times of the last ``DIO_FIT_S`` of matched frames before its stretch
+        of such frames and the first ``DIO_FIT_S`` after it; NaN for the
+        others.
+    """
+    is_matched = ~np.isnan(pulse_time)
+    times = np.full(len(hw), np.nan)
+    for first, last in zip(*_true_runs(~is_matched), strict=True):
+        # (the frames next to the stretch are matched)
+        is_near = np.zeros(len(hw), dtype=bool)
+        if first > 0:
+            is_near |= (hw >= hw[first - 1] - DIO_FIT_S) & (hw <= hw[first - 1])
+        if last < len(hw) - 1:
+            is_near |= (hw >= hw[last + 1]) & (hw <= hw[last + 1] + DIO_FIT_S)
+        near = is_near & is_matched
+        stretch = slice(first, last + 1)
+        times[stretch] = _pulse_line(hw[near], pulse_time[near], hw[stretch])
+    return times
 
 
 def _match_frames_to_dio_pulses(
@@ -4682,8 +4748,7 @@ def _match_frames_to_dio_pulses(
         # the matched frames before the run, whose camera clock line can be
         # carried across the restart: the last DIO_FIT_S of them
         good = np.flatnonzero(
-            (pulse_ind[:start] >= 0)
-            & (np.abs(np.nan_to_num(residual[:start])) <= frame_period / 4)
+            (pulse_ind[:start] >= 0) & (np.abs(residual[:start]) <= frame_period / 4)
         )
         fit = good[hw[good] >= hw[good[-1]] - DIO_FIT_S] if len(good) else good
         # whether that line may be late itself (and by how many pulses)
@@ -4809,26 +4874,27 @@ def _match_frames_to_dio_pulses(
             is_anchored[first:last] = anchored
 
     pause_offset = np.nan
-    if first_run and anchor[1]:
+    if first_run:
         # the frames counted from the gap, before any step of the camera clock
+        after_pause = run_start[1]
         segment_stop = np.append(np.flatnonzero(is_segment_start), n_frames)
-        stop = segment_stop[segment_stop > run_start[1]][0]
-        after = run_start[1] + np.flatnonzero(is_anchored[run_start[1] : stop])
+        stop = segment_stop[segment_stop > after_pause][0]
+        after = after_pause + np.flatnonzero(is_anchored[after_pause:stop])
         pause_offset = _offset_across_pause(
-            hw[: run_start[1]],
+            hw[:after_pause],
             clock_pulses[: anchor[1]],
             hw[after],
             clock_pulses[pulse_ind[after]],
             frame_period,
         )
-    pause_s = hw[run_start[first_run]] - hw[max(run_start[first_run] - 1, 0)]
-    if abs(pause_offset) > MAX_PAUSE_OFFSET_S + MAX_CLOCK_DRIFT * pause_s:
-        raise OtherCameraPulsesError(
-            name,
-            f"across the acquisition timing pause, they are "
-            f"{pause_offset * 1e3:+.1f} ms from the times its camera clock gives "
-            "(at most 0.5 ms for a camera's own pulses on lab data)",
-        )
+        pause_s = hw[after_pause] - hw[after_pause - 1]
+        if abs(pause_offset) > MAX_PAUSE_OFFSET_S + MAX_CLOCK_DRIFT * pause_s:
+            raise OtherCameraPulsesError(
+                name,
+                "across the acquisition timing pause, they are "
+                f"{pause_offset * 1e3:+.1f} ms from the times its camera clock gives "
+                "(at most 0.5 ms for a camera's own pulses on lab data)",
+            )
 
     # A pulse more than a quarter of a frame period off the line: the camera
     # clock and the pulses disagree. In a short stretch of the pulse train
@@ -4840,10 +4906,10 @@ def _match_frames_to_dio_pulses(
     # has at most MAX_UNTRUSTED_STRETCH_FRAMES frames over at most
     # MAX_UNTRUSTED_STRETCH_S. A longer stretch, or anywhere else, raises.
     segment = np.cumsum(is_segment_start) - 1
-    stretch = np.concatenate(([0], np.cumsum(is_gap_after[:-1])))
+    stretch = _segment_of(is_gap_after[:-1])
     is_matched = pulse_ind >= 0
     frame_stretch = stretch[np.maximum(pulse_ind, 0)]
-    is_off = is_matched & (np.abs(np.nan_to_num(residual)) > frame_period / 4)
+    is_off = is_matched & (np.abs(residual) > frame_period / 4)
     groups = (
         pd.DataFrame(
             {
@@ -4916,9 +4982,7 @@ def _match_frames_to_dio_pulses(
     # stretch, or for a run anchored on a carried line, with the frames the
     # line was carried from.
     is_matched = pulse_ind >= 0
-    latency_s = np.where(
-        is_matched, arrival_time - pulses[np.maximum(pulse_ind, 0)], np.nan
-    )
+    latency_s = np.where(is_matched, arrival_time - pulses[pulse_ind], np.nan)
     for r in range(first_run, len(run_start)):
         start, stop = run_start[r], run_stop[r]
         frames = pd.DataFrame(
@@ -4955,39 +5019,24 @@ def _match_frames_to_dio_pulses(
                 f"{UNEXPECTED_DIO_TIMING}"
             )
 
-    # times: the pulse, or the line through the matched frames around
-    frame_timestamps = np.where(is_matched, pulses[np.maximum(pulse_ind, 0)], np.nan)
-    # per camera clock segment; run 0 before the pause continues run 1's
-    # first segment, and a run anchored on a carried line the segment it was
+    # times: the pulse, or the line through the matched frames around, per
+    # camera clock segment; run 0 before the pause continues run 1's first
+    # segment, and a run anchored on a carried line the segment it was
     # carried from
     continuing = list(carried_from) + ([1] if first_run else [])
     is_group_start = is_segment_start.copy()
     is_group_start[run_start[continuing]] = False
     group_start = np.flatnonzero(is_group_start)
-    group_stop = np.append(group_start[1:], n_frames)
-    for start, stop in zip(group_start, group_stop, strict=True):
-        h = hw[start:stop]
-        is_group_matched = is_matched[start:stop]
-        edges = np.diff(np.concatenate(([0], (~is_group_matched).astype(np.int8), [0])))
-        for first, last in zip(
-            np.flatnonzero(edges == 1), np.flatnonzero(edges == -1) - 1, strict=True
-        ):
-            # the last DIO_FIT_S of matched frames before the stretch and the
-            # first DIO_FIT_S after it (the frames next to it are matched)
-            is_near = np.zeros(len(h), dtype=bool)
-            if first > 0:
-                is_near |= (h >= h[first - 1] - DIO_FIT_S) & (h <= h[first - 1])
-            if last < len(h) - 1:
-                is_near |= (h >= h[last + 1]) & (h <= h[last + 1] + DIO_FIT_S)
-            near = np.flatnonzero(is_near & is_group_matched)
-            hw0, intercept, slope = _pulse_line(
-                h[near], clock_pulses[pulse_ind[start + near]]
-            )
-            line = intercept + slope * (h[first : last + 1] - hw0)
-            # back on the pulses' time base, past the steps before each frame
-            for (_, size), clock_time in zip(pulse_shifts, clock_step_time):
-                line[line >= clock_time] += size
-            frame_timestamps[start + first : start + last + 1] = line
+    line_time = np.full(n_frames, np.nan)
+    for group in map(slice, group_start, np.append(group_start[1:], n_frames)):
+        line_time[group] = _times_between_matched(
+            hw[group],
+            np.where(is_matched[group], clock_pulses[pulse_ind[group]], np.nan),
+        )
+    # back on the pulses' time base, past the steps before each frame
+    for (_, size), clock_time in zip(pulse_shifts, clock_step_time):
+        line_time[line_time >= clock_time] += size
+    frame_timestamps = np.where(is_matched, pulses[pulse_ind], line_time)
 
     is_backwards = np.diff(frame_timestamps) <= 0
     if is_backwards.any():
@@ -5160,11 +5209,8 @@ def _dio_arrival_times(
     ind = np.clip(
         wrapped_digitize(pos_timestamps, epoch_samples), 0, len(epoch_samples) - 1
     )
-    is_repeat = pos_timestamps[1:] == pos_timestamps[:-1]
-    is_known = (
-        (epoch_samples[ind] == pos_timestamps)
-        & ~np.concatenate(([False], is_repeat))
-        & ~np.concatenate((is_repeat, [False]))
+    is_known = (epoch_samples[ind] == pos_timestamps) & ~_repeats_neighbour(
+        pos_timestamps
     )
     return np.where(is_known, np.asarray(rec_dci_timestamps)[start + ind], np.nan)
 
@@ -5433,16 +5479,13 @@ def _get_camera_dio_timing(
     )
     # without a counter restart, the camera started after the timing pause
     has_pause = match.run[-1] > 0
-    first_frame_after_pause = int(np.argmax(match.run > 0)) if has_pause else 0
+    first_frame_after_pause = int(np.argmax(match.run > 0))
     is_fallback = (match.pulse_ind < 0) & (
         np.arange(len(hw_timestamps)) >= first_frame_after_pause
     )
-    frame_interval = np.full(
-        len(hw_timestamps),
-        np.median(np.diff(hw_timestamps)) if len(hw_timestamps) > 1 else 0.0,
-    )
-    frame_seconds = np.fmin(
-        np.diff(match.frame_timestamps, append=np.inf), frame_interval
+    frame_interval = np.full(len(hw_timestamps), np.median(np.diff(hw_timestamps)))
+    fallback_seconds, n_stretches = _fallback_extent(
+        match.frame_timestamps, frame_interval, is_fallback
     )
     fallback_runs = _fallback_runs(
         match.frame_timestamps,
@@ -5463,8 +5506,8 @@ def _get_camera_dio_timing(
         fallback_runs=fallback_runs,
         action="camera_dio",
         n_bad=int(is_fallback.sum()),
-        fallback_seconds=float(np.sum(frame_seconds[is_fallback])),
-        n_stretches=label(is_fallback)[1],
+        fallback_seconds=fallback_seconds,
+        n_stretches=n_stretches,
         first_frame_after_pause=first_frame_after_pause,
         offset_warning=match.lost_pulse_warning,
     )
