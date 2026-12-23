@@ -165,14 +165,16 @@ class PacketHeaders:
         # packets counted from the start of the first block
         start, stop = start + self._first_packet, stop + self._first_packet
         position = start
-        while position < stop:
-            i_block, offset = divmod(position, self._block_packets)
-            block = np.frombuffer(
-                blosc2.decompress2(self._blocks[i_block], nthreads=1), dtype=np.uint8
-            ).reshape(-1, self.shape[1])
-            block = block[offset : offset + stop - position, columns]
-            values[position - start : position - start + len(block)] = block
-            position += len(block)
+        with releasing_gil():  # so that threads decompress at the same time
+            while position < stop:
+                i_block, offset = divmod(position, self._block_packets)
+                block = np.frombuffer(
+                    blosc2.decompress2(self._blocks[i_block], nthreads=1),
+                    dtype=np.uint8,
+                ).reshape(-1, self.shape[1])
+                block = block[offset : offset + stop - position, columns]
+                values[position - start : position - start + len(block)] = block
+                position += len(block)
         return values
 
 
