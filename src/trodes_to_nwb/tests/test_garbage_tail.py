@@ -702,6 +702,7 @@ def test_garbage_before_a_frozen_end_is_dropped(tmp_path, n_garbage):
     io = _read(_write_with_channels(tmp_path / "between.rec", packets))
     assert io._raw_memmap.shape[0] == N_CLEAN - n_garbage
     assert io.garbage_tail.n_packets_in_file == len(packets)
+    assert io.garbage_tail.n_frozen_packets == 4_000
 
 
 def _no_change(packets):

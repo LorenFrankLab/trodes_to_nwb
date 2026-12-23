@@ -67,7 +67,8 @@ class GarbageTail:
         SysClock of the last kept packet (Unix ns), or None without SysClock.
     n_frozen_packets : int
         How many of the dropped packets repeat one sample while SysClock runs
-        ahead of the counter (see `find_frozen_end`); they come first.
+        ahead of the counter (see `find_frozen_end`). Garbage can come before and
+        after them.
     """
 
     n_packets_in_file: int
@@ -621,11 +622,11 @@ def find_garbage_tail(
     n_valid = find_valid_packet_count(
         packets, system_time_at_creation_ms=system_time_at_creation_ms, **fields
     )
-    n_kept = find_frozen_end(packets[:n_valid], **fields)
-    if n_kept < n_valid:
+    n_kept = n_live = find_frozen_end(packets[:n_valid], **fields)
+    if n_live < n_valid:
         # there can be garbage between the data and the frozen packets
         n_kept = find_valid_packet_count(
-            packets[:n_kept],
+            packets[:n_live],
             system_time_at_creation_ms=system_time_at_creation_ms,
             **fields,
         )
@@ -644,5 +645,5 @@ def find_garbage_tail(
         last_kept_sysclock_ns=(
             None if last_sysclock is None else int(last_sysclock[0])
         ),
-        n_frozen_packets=n_valid - n_kept,
+        n_frozen_packets=n_valid - n_live,
     )
