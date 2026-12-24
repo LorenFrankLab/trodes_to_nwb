@@ -20,7 +20,9 @@ import numpy as np
 ANALOG_PATH = "processing/analog/analog/analog"
 DIO_PATH = "processing/behavior/behavioral_events"
 VIDEO_PATH = "processing/video_files/video"
+POSITION_PATH = "processing/behavior/position"
 ESERIES_TIMESTAMPS_PATH = "acquisition/e-series/timestamps"
+SAMPLE_COUNT_TIMESTAMPS_PATH = "processing/sample_count/sample_count/timestamps"
 
 # Correctly decoded multiplexed channels hold each value until the next update, so they
 # almost never step from a non-zero value to exactly 0. In a scan of the lab's NWB files,
@@ -80,7 +82,7 @@ def check_nwb(
     with h5py.File(nwb_path, "r") as nwb:
         defects += _check_multiplexed_demux(nwb, n_rows)
         defects += _check_duplicate_dio(nwb)
-        defects += _check_video_epoch_time(nwb)
+        defects += _check_camera_epoch_time(nwb)
         if check_timestamps:
             defects += _check_backward_timestamps(nwb)
     return defects
@@ -160,35 +162,53 @@ def _check_duplicate_dio(nwb: h5py.File) -> list[NwbDefect]:
     return defects
 
 
-def _check_video_epoch_time(nwb: h5py.File) -> list[NwbDefect]:
-    """#221: video timestamps on the camera's own clock (around 1970), not Unix time."""
-    if VIDEO_PATH not in nwb or ESERIES_TIMESTAMPS_PATH not in nwb:
+def _recording_timestamps(nwb: h5py.File) -> h5py.Dataset | None:
+    """Timestamps of the recording's samples: the e-series', or without ephys those of
+    the sample counts, which are on the same clock. None if the file has neither."""
+    for path in (ESERIES_TIMESTAMPS_PATH, SAMPLE_COUNT_TIMESTAMPS_PATH):
+        if path in nwb:
+            return nwb[path]
+    return None
+
+
+def _check_camera_epoch_time(nwb: h5py.File) -> list[NwbDefect]:
+    """#221, #263: video or position timestamps on the camera's own clock (around 1970),
+    not Unix time."""
+    recording_t = _recording_timestamps(nwb)
+    if (
+        recording_t is None
+        or recording_t.shape[0] == 0
+        or float(recording_t[0]) < UNIX_TIME_2000
+    ):
         return []
-    ephys_t = nwb[ESERIES_TIMESTAMPS_PATH]
-    if ephys_t.shape[0] == 0 or float(ephys_t[0]) < UNIX_TIME_2000:
-        return []
-    on_camera_clock = [
-        name
-        for name, series in nwb[VIDEO_PATH].items()
-        if "timestamps" in series
-        and series["timestamps"].shape[0] > 0
-        and float(series["timestamps"][0]) < UNIX_TIME_2000
-    ]
-    if not on_camera_clock:
-        return []
-    return [
-        NwbDefect(
-            issue="#221",
-            location=VIDEO_PATH,
-            message=(
-                f"{len(on_camera_clock)} of {len(nwb[VIDEO_PATH])} video series have "
-                "timestamps before 2000 while the ephys starts at "
-                f"{float(ephys_t[0]):.3f} s (Unix time): {', '.join(on_camera_clock)}. "
-                "Their timestamps are on the camera's own clock and can't be aligned "
-                "with the ephys."
-            ),
-        )
-    ]
+    defects = []
+    for issue, location in (("#221", VIDEO_PATH), ("#263", POSITION_PATH)):
+        # a camera can lose PTP partway through a file, so look at every frame
+        series_timestamps = {
+            name: series["timestamps"][:]
+            for name, series in nwb.get(location, {}).items()
+            if "timestamps" in series
+        }
+        on_camera_clock = [
+            name
+            for name, timestamps in series_timestamps.items()
+            if (timestamps < UNIX_TIME_2000).any()
+        ]
+        if on_camera_clock:
+            defects.append(
+                NwbDefect(
+                    issue=issue,
+                    location=location,
+                    message=(
+                        f"{len(on_camera_clock)} of {len(series_timestamps)} series "
+                        "have timestamps before 2000 while the recording starts at "
+                        f"{float(recording_t[0]):.3f} s (Unix time): "
+                        f"{', '.join(on_camera_clock)}. Those timestamps are on the "
+                        "camera's own clock and can't be aligned with the recording."
+                    ),
+                )
+            )
+    return defects
 
 
 def _check_backward_timestamps(nwb: h5py.File) -> list[NwbDefect]:

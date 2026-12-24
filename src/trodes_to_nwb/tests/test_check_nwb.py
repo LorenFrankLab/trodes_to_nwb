@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import h5py
 import numpy as np
 import pytest
@@ -14,13 +12,13 @@ ANALOG_NAMES = ["ECU_Ain1", *SENSOR_NAMES]
 T0 = 1_700_000_000.0
 
 
-def _multiplexed_stream(seed: int = 0):
+def _multiplexed_stream():
     """Raw packets of a headstage that sends accel and gyro on the same bytes.
 
-    Returns the raw int16 value bytes (n_packets, 3), the update flags of accel (ID bit
-    3) and gyro (ID bit 2), and the true accel/gyro values (n_packets, 3) each.
+    Returns the raw int16 value bytes (n_packets, 3), and the update flags of accel (ID
+    bit 3) and gyro (ID bit 2).
     """
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(0)
     accel_upd = np.zeros(N_PACKETS, bool)
     gyro_upd = np.zeros(N_PACKETS, bool)
     accel_upd[::UPDATE_PERIOD] = True
@@ -61,12 +59,24 @@ def _demux_bug_analog():
     return _analog(np.concatenate([accel, raw], 1))
 
 
-def _write_nwb(path, *, analog=None, names=ANALOG_NAMES, dio=None, video=None, ts=None):
+def _write_nwb(
+    path,
+    *,
+    analog=None,
+    names=ANALOG_NAMES,
+    dio=None,
+    video=None,
+    position=None,
+    ts=None,
+    has_ephys=True,
+):
     """Write an HDF5 file with the trodes_to_nwb paths the checks read."""
     if ts is None:
         ts = T0 + np.arange(N_PACKETS) / 30_000
     with h5py.File(path, "w") as f:
-        f[cn.ESERIES_TIMESTAMPS_PATH] = ts
+        f[cn.SAMPLE_COUNT_TIMESTAMPS_PATH] = ts
+        if has_ephys:
+            f[cn.ESERIES_TIMESTAMPS_PATH] = ts
         if analog is not None:
             group = f.create_group(cn.ANALOG_PATH)
             group["data"] = analog
@@ -77,6 +87,8 @@ def _write_nwb(path, *, analog=None, names=ANALOG_NAMES, dio=None, video=None, t
             group.attrs["description"] = f"{channel}, input=0 (digital output)"
         for name, t in (video or {}).items():
             f[f"{cn.VIDEO_PATH}/{name}/timestamps"] = t
+        for name, t in (position or {}).items():
+            f[f"{cn.POSITION_PATH}/{name}/timestamps"] = t
     return path
 
 
@@ -151,17 +163,27 @@ def test_identical_dio_not_reported_without_changes_or_known_pair(tmp_path):
     assert cn.check_nwb(path) == []
 
 
-def test_video_on_camera_clock_is_reported(tmp_path):
+@pytest.mark.parametrize("has_ephys", [True, False], ids=["ephys", "behavior_only"])
+@pytest.mark.parametrize(
+    ("argument", "location", "issue"),
+    [("video", cn.VIDEO_PATH, "#221"), ("position", cn.POSITION_PATH, "#263")],
+    ids=["video", "position"],
+)
+def test_series_on_camera_clock_is_reported(
+    tmp_path, argument, location, issue, has_ephys
+):
+    camera_clock = 12.5 + np.arange(5.0)
+    partly = T0 + np.arange(5.0)
+    partly[2:] = camera_clock[2:]  # the camera restarted without PTP
+    series = {"good": T0 + np.arange(5.0), "all_1970": camera_clock, "partly": partly}
     path = _write_nwb(
-        tmp_path / "video.nwb",
-        video={"ok.h264": T0 + np.arange(5.0), "cam.h264": 12.5 + np.arange(5.0)},
+        tmp_path / "camera.nwb", has_ephys=has_ephys, **{argument: series}
     )
     (defect,) = cn.check_nwb(path)
-    assert defect.issue == "#221"
-    assert defect.location == cn.VIDEO_PATH
-    assert "1 of 2 video series" in defect.message
-    assert "cam.h264" in defect.message
-    assert "ok.h264" not in defect.message
+    assert (defect.issue, defect.location) == (issue, location)
+    assert "2 of 3 series" in defect.message
+    assert "all_1970, partly" in defect.message
+    assert "good" not in defect.message
 
 
 def test_backward_timestamps_are_reported_across_chunks(tmp_path, monkeypatch):
@@ -212,6 +234,5 @@ def test_command_line_timestamp_scan_is_opt_in(tmp_path):
     assert cn.main(["--timestamps", path]) == 1
 
 
-@pytest.mark.skipif(data_path is None, reason="test data not downloaded")
 def test_sample_nwb_has_no_defects():
-    assert cn.check_nwb(Path(data_path) / "minirec20230622.nwb") == []
+    assert cn.check_nwb(data_path / "minirec20230622.nwb") == []
