@@ -154,17 +154,20 @@ def check_sample_nwb_file(output_file_path: Path, compress: bool) -> None:
 
 
 @pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
-def test_failed_write_leaves_no_output_file(tmp_path, mocker, caplog, error):
-    """A write that stops while the compressed datasets are filled removes the file.
+def test_failed_write_keeps_an_earlier_output_file(tmp_path, mocker, caplog, error):
+    """An incomplete file never has the output file's name, and is removed.
 
-    The file would otherwise open as a complete NWB file and read zeros where
-    the datasets were not filled. The log names the dataset that failed and
-    holds the traceback.
+    It would open as a complete NWB file and read zeros where the datasets were
+    not filled. The log names the dataset that failed and holds the traceback.
     """
+    output_path = tmp_path / "sample20230622.nwb"
+    output_path.write_bytes(b"an earlier conversion")
     write_compressed_chunks = parallel_compression.write_compressed_chunks
     filled = []
 
     def failing_write_compressed_chunks(dataset, data):
+        # what is left if the process is killed now
+        assert output_path.read_bytes() == b"an earlier conversion"
         if len(filled) == 2:
             raise error("the .rec file could not be read")
         write_compressed_chunks(dataset, data)
@@ -180,7 +183,8 @@ def test_failed_write_leaves_no_output_file(tmp_path, mocker, caplog, error):
 
     # the failure came after some datasets were filled
     assert len(filled) == 2
-    assert not (tmp_path / "sample20230622.nwb").exists()
+    assert output_path.read_bytes() == b"an earlier conversion"
+    assert not list(tmp_path.glob(".*.partial"))
     messages = [record.getMessage() for record in caplog.records]
     fills = [message for message in messages if message.startswith("FILLING")]
     # the e-series data and timestamps, then the analog data, which failed
