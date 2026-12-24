@@ -1712,6 +1712,24 @@ def test_ptp_camera_restart_after_rec_stops_clock_behind_raises():
         )
 
 
+def test_ptp_no_arrival_times_before_pause(ptp_session, tmp_path):
+    """The frames before the timing pause all have the same old PosTimestamp, so
+    their arrival times do not show the pause: it is found on the camera clock."""
+    session_df, metadata, _ = ptp_session
+    nwbfile, rec_clock = _ptp_nwbfile(ptp_session)
+
+    def stale_before_pause(hw_ns, pos):
+        pos[:FIRST] = 1000
+
+    session_df = _perturbed_session(session_df, tmp_path, stale_before_pause)
+    camera_timing = _add_position(nwbfile, metadata, session_df, rec_clock)
+    assert camera_timing[_camera_file(session_df)].first_frame_after_pause == FIRST
+    frame_ind, timestamps = _frame_times(nwbfile)
+    # (the restarted frame count drops FIRST with the repeated PosTimestamps)
+    assert frame_ind[0] == FIRST + 1
+    assert np.array_equal(timestamps, TRUTH[frame_ind])
+
+
 def test_ptp_no_timing_pause_raises(ptp_session, tmp_path):
     session_df, metadata, _ = ptp_session
     nwbfile, rec_clock = _ptp_nwbfile(ptp_session)
