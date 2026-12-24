@@ -133,18 +133,23 @@ TRACKING_DTYPE = [
 ]
 
 
-def test_get_position_timestamps_merges_tracking(tmp_path, ptp_camera_hwsync):
+def test_get_position_timestamps_merges_tracking(tmp_path, ptp_camera_hwsync, caplog):
     hwsync_path, pos_timestamp = ptp_camera_hwsync
-    rows = np.zeros(pos_timestamp.size, dtype=TRACKING_DTYPE)
-    rows["time"], rows["xloc"] = pos_timestamp, np.arange(pos_timestamp.size) + 10
+    is_tracked = np.arange(pos_timestamp.size) >= 20  # tracking started late
+    rows = np.zeros(is_tracked.sum(), dtype=TRACKING_DTYPE)
+    rows["time"] = pos_timestamp[is_tracked]
+    rows["xloc"] = np.flatnonzero(is_tracked) + 10
     tracking_path = tmp_path / "s.1.videoPositionTracking"
     _write_trodes_datafile(tracking_path, rows)
 
-    position_df = get_position_timestamps(hwsync_path, tracking_path)
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        position_df = get_position_timestamps(hwsync_path, tracking_path)
 
     # frames 0-4 precede the acquisition pause and are dropped
-    assert np.array_equal(position_df.xloc, np.arange(5, pos_timestamp.size) + 10)
     assert np.array_equal(position_df.video_frame_ind, np.arange(5, pos_timestamp.size))
+    expected = np.where(is_tracked, np.arange(pos_timestamp.size) + 10.0, np.nan)[5:]
+    np.testing.assert_array_equal(position_df.xloc, expected)
+    assert not caplog.records
 
 
 @pytest.mark.parametrize(
