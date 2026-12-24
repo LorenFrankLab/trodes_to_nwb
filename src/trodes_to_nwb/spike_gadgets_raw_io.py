@@ -10,6 +10,7 @@ Intended as a temporary solution until official support is available in Neo.
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+import logging
 from xml.etree import ElementTree
 
 import blosc2
@@ -23,6 +24,12 @@ from neo.rawio.baserawio import (  # TODO the import location was updated for th
 )
 
 from .blosc2_threads import releasing_gil
+from .data_end import (
+    NANOSECONDS_PER_SECOND,
+    SYSCLOCK_SIZE_BYTES,
+    TIMESTAMP_SIZE_BYTES,
+    find_garbage_tail,
+)
 from .packet_times import (
     ClockBlock,
     CounterRuns,
@@ -31,10 +38,7 @@ from .packet_times import (
 )
 
 BITS_PER_BYTE = 8
-TIMESTAMP_SIZE_BYTES = 4  # uint32
-SYSCLOCK_SIZE_BYTES = 8  # int64
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
-NANOSECONDS_PER_SECOND = 1e9
 MILLISECONDS_PER_SECOND = 1e3
 # packets read at a time when looking for multiplexed channel updates
 MULTIPLEXED_BLOCK_PACKETS = 2**20
@@ -456,6 +460,29 @@ class SpikeGadgetsRawIO(BaseRawIO):
         num_packet = raw_memmap.size // packet_size
         raw_memmap = raw_memmap[: num_packet * packet_size]
         self._raw_memmap = raw_memmap.reshape(-1, packet_size)
+
+        # Drop a garbage tail here, so that every reader of the file (ephys, DIO,
+        # analog, timestamps, SysClock regression) sees the same packets (#235).
+        self.garbage_tail = find_garbage_tail(
+            self._raw_memmap,
+            timestamp_byte=self._timestamp_byte,
+            sysclock_byte=self.sysClock_byte,
+            system_time_at_creation_ms=int(self.system_time_at_creation),
+            ns_per_count=NANOSECONDS_PER_SECOND / self._sampling_rate,
+            filename=self.filename,
+        )
+        if self.garbage_tail is not None:
+            n_kept = self.garbage_tail.n_packets_kept
+            self._raw_memmap = self._raw_memmap[:n_kept]
+            logging.getLogger("convert").warning(
+                "%s ends in %d garbage packets; keeping the first %d of %d packets "
+                "(%s).",
+                self.filename,
+                num_packet - n_kept,
+                n_kept,
+                num_packet,
+                self.garbage_tail.describe(),
+            )
 
         # create signal channels - parallel lists
         stream_ids = []
@@ -1641,6 +1668,7 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self.multiplexed_channel_xml = full_io.multiplexed_channel_xml
         self._multiplexed_byte_start = full_io._multiplexed_byte_start
         self.selected_streams = full_io.selected_streams
+        self.garbage_tail = full_io.garbage_tail
         self._generate_minimal_annotations()
 
         # crop key information to range of interest

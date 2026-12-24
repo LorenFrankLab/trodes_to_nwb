@@ -164,6 +164,29 @@ def _describe_counter_wraps(rec_dci: RecFileDataChunkIterator) -> str:
     return "".join(sentences)
 
 
+def _describe_garbage_tails(neo_io: list[SpikeGadgetsRawIO]) -> str:
+    """Describe each .rec file whose garbage tail was dropped (#235).
+
+    Parameters
+    ----------
+    neo_io : list[SpikeGadgetsRawIO]
+        Readers of the session's rec files; a file split into partial readers
+        appears several times.
+
+    Returns
+    -------
+    str
+        One sentence per truncated file, each starting with a newline, or "" if
+        no file was truncated.
+    """
+    tails = {io.filename: io.garbage_tail for io in neo_io if io.garbage_tail}
+    return "".join(
+        f"\nGarbage tail dropped from {Path(filename).name}: kept {tail.n_packets_kept}"
+        f" of {tail.n_packets_in_file} packets; {tail.describe()}."
+        for filename, tail in tails.items()
+    )
+
+
 def add_sample_count(
     nwbfile: NWBFile,
     rec_dci: RecFileDataChunkIterator,
@@ -172,6 +195,11 @@ def add_sample_count(
 
     The stored sample counts are the counter as recorded, a uint32. If it wrapped,
     the description of the series says at which packets and times.
+
+    If a rec file ended in garbage packets, which were dropped when it was read,
+    the description of the sample_count series records the file name, the
+    original and kept packet counts, and the Trodes timestamp and SysClock of the
+    last kept packet.
 
     nwbfile : NWBFile
         nwbfle to add sample counts to
@@ -208,6 +236,7 @@ def add_sample_count(
         TimeSeries(
             name="sample_count",
             description="acquisition system sample count"
+            + _describe_garbage_tails(rec_dci.neo_io)
             + _describe_counter_wraps(rec_dci),
             data=written_in_blocks(trodes_sample),
             timestamps=written_in_blocks(rec_dci.timestamps),
