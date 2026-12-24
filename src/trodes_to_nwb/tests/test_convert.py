@@ -755,6 +755,29 @@ def test_unconverted_camera_files_lists_second_tracking_file(tmp_path, first_has
     assert dict(zip(names, skipped.reason)) == expected
 
 
+def test_create_nwbs_keeps_camera_1_when_camera_10_is_left_out(tmp_path):
+    # camera 1's name is part of camera 10's, whose sync file is missing
+    data_dir = sample_session_dir(tmp_path)
+    _link(data_dir, "20230622_sample_02_a1.10.h264", "20230622_sample_02_a1.1.h264")
+    metadata_path = data_dir / "20230622_sample_metadata.yml"
+    metadata = yaml.safe_load(metadata_path.read_text())
+    videos = metadata["associated_video_files"]
+    names = [video["name"] for video in videos]
+    videos.append({**videos[-1], "name": "20230622_sample_02_a1.10.h264"})
+    metadata_path.write_text(yaml.safe_dump(metadata))
+
+    with (
+        patch(
+            "trodes_to_nwb.convert.add_tasks", side_effect=RuntimeError("stop here")
+        ) as add_tasks,
+        pytest.raises(RuntimeError, match="stop here"),
+    ):
+        _create_sample_nwbs(data_dir, tmp_path)
+
+    listed = add_tasks.call_args.args[1]["associated_video_files"]
+    assert [video["name"] for video in listed] == names
+
+
 def test_create_nwbs_raises_for_missing_listed_video(tmp_path):
     data_dir = sample_session_dir(tmp_path)
     (data_dir / "20230622_sample_02_a1.1.h264").unlink()

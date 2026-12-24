@@ -244,20 +244,20 @@ def find_unconverted_camera_files(
     return rows.assign(reason=rows.full_path.map(reasons))
 
 
-def _drop_listed_videos(metadata: dict, skipped_files: pd.DataFrame) -> None:
-    """Remove the videos in ``skipped_files`` from ``associated_video_files``."""
+def _drop_listed_videos(
+    metadata: dict, session_df: pd.DataFrame, skipped_files: pd.DataFrame
+) -> None:
+    """Remove the videos in ``skipped_files`` from ``associated_video_files``.
 
-    def is_skipped(name: str) -> bool:
-        try:
-            find_associated_video(skipped_files, name)
-        except FileNotFoundError:
-            return False
-        return True
-
+    Each video is looked up in all of the session's files, ``session_df``, as it
+    is when it is converted; among the skipped files alone, camera 1's name also
+    matches camera 10's file.
+    """
+    skipped_paths = set(skipped_files.full_path)
     metadata["associated_video_files"] = [
         video
         for video in metadata.get("associated_video_files") or []
-        if not is_skipped(video["name"])
+        if find_associated_video(session_df, video["name"]) not in skipped_paths
     ]
 
 
@@ -584,6 +584,7 @@ def _create_nwb(
     # first, so a session with bad inputs fails before any .rec file is read
     video_only = find_video_only_epochs(session, session_df, all_files)
     check_session_inputs(session, session_df)
+    session_files = session_df
     session_df = session_df[~session_df.full_path.isin(video_only.full_path)]
 
     # create loggers
@@ -600,9 +601,9 @@ def _create_nwb(
         metadata_filepath, device_metadata_paths=device_metadata_paths
     )
     _warn_task_epochs_without_rec(metadata, session_df, video_only, logger)
-    _drop_listed_videos(metadata, video_only)
+    _drop_listed_videos(metadata, session_files, video_only)
     unconverted = find_unconverted_camera_files(session_df, metadata)
-    _drop_listed_videos(metadata, unconverted)
+    _drop_listed_videos(metadata, session_df, unconverted)
     session_df = session_df[~session_df.full_path.isin(unconverted.full_path)]
     skipped_files = pd.concat([video_only, unconverted])
 
