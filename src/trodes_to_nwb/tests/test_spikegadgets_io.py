@@ -389,33 +389,15 @@ def test_produce_ephys_channel_ids():
     for n_total in (128, 64, 32):
         result = SpikeGadgetsRawIO._produce_ephys_channel_ids(n_total, n_total)
         assert result == _trodes_channel_order(n_total)
-    assert SpikeGadgetsRawIO._produce_ephys_channel_ids(128, 128)[:8] == [
-        0,
-        32,
-        64,
-        96,
-        1,
-        33,
-        65,
-        97,
-    ]
-    assert SpikeGadgetsRawIO._produce_ephys_channel_ids(32, 32) == list(range(32))
+    ids = SpikeGadgetsRawIO._produce_ephys_channel_ids(128, 128)
+    assert ids[:8] == [0, 32, 64, 96, 1, 33, 65, 97]
 
     # Not all channels recorded
-    n_total_5 = 128
-    missing_hw_channel = 2
-    full_expected_5 = [
-        x for x in _trodes_channel_order(n_total_5) if x != missing_hw_channel
-    ]
-    hw_channels_recorded_5 = [
-        str(x) for x in np.arange(n_total_5) if x != missing_hw_channel
-    ]
-    result_5 = SpikeGadgetsRawIO._produce_ephys_channel_ids(
-        n_total_5,
-        n_total_5 - 1,
-        hw_channels_recorded=hw_channels_recorded_5,
+    recorded = [x for x in range(128) if x != 2]
+    ids = SpikeGadgetsRawIO._produce_ephys_channel_ids(
+        128, 127, hw_channels_recorded=[str(x) for x in recorded]
     )
-    assert result_5 == full_expected_5
+    assert ids == [x for x in _trodes_channel_order(128) if x in recorded]
 
     # --- Edge Cases ---
     assert SpikeGadgetsRawIO._produce_ephys_channel_ids(0, 0) == []
@@ -431,106 +413,6 @@ def test_produce_ephys_channel_ids():
 
 
 # --- Channel order from the header (#280) ---
-
-CHANNEL_ORDER_REC_FILE = data_path / "20230622_sample_01_a1.rec"
-N_PACKETS_COPIED = 200
-
-
-@pytest.fixture(scope="module")
-def channel_order_source():
-    """Header text, packet bytes and parsed reader of a real 128-channel file.
-
-    The file is Trodes 2.4.0 with ``device="intan" chanPerChip="32"``.
-    """
-    if not CHANNEL_ORDER_REC_FILE.exists():
-        pytest.skip(f"Test data file not found: {CHANNEL_ORDER_REC_FILE}")
-    with open(CHANNEL_ORDER_REC_FILE, "rb") as f:
-        head = f.read(2_000_000)
-    end = head.index(b"</Configuration>") + len(b"</Configuration>")
-    end = head.index(b"\n", end) + 1  # the header ends with its line
-    header = head[:end].decode("utf8")
-    assert '<SpikeConfiguration device="intan" chanPerChip="32"' in header
-    io = SpikeGadgetsRawIO(filename=str(CHANNEL_ORDER_REC_FILE))
-    io._parse_header()
-    packet_size = io._raw_memmap.shape[1]
-    with open(CHANNEL_ORDER_REC_FILE, "rb") as f:
-        f.seek(end)
-        packets = f.read(packet_size * N_PACKETS_COPIED)
-    return header, packets, io
-
-
-def _write_rec(path, header: str, packets: bytes) -> SpikeGadgetsRawIO:
-    path.write_bytes(header.encode("utf8") + packets)
-    io = SpikeGadgetsRawIO(filename=str(path))
-    io._parse_header()
-    return io
-
-
-def _ephys(io: SpikeGadgetsRawIO) -> tuple[list[str], np.ndarray]:
-    stream_index = io.get_stream_index_from_id("trodes")
-    channels = io.header["signal_channels"]
-    ids = channels[channels["stream_id"] == "trodes"]["id"].tolist()
-    data = io._get_analogsignal_chunk(0, 0, 0, N_PACKETS_COPIED, stream_index, None)
-    return ids, data
-
-
-@pytest.mark.parametrize(
-    "spike_conf",
-    [
-        '<SpikeConfiguration device="intan" chanPerChip="64"',
-        '<SpikeConfiguration device="intan" chanPerChip="1541263592"',
-        '<SpikeConfiguration chanPerChip="64"',  # missing device: Trodes default
-    ],
-)
-def test_channel_order_ignores_chan_per_chip(
-    channel_order_source, tmp_path, spike_conf
-):
-    """chanPerChip does not change the channel order; Trodes uses 32-channel cards."""
-    header, packets, original = channel_order_source
-    io = _write_rec(
-        tmp_path / "chan_per_chip.rec",
-        header.replace(
-            '<SpikeConfiguration device="intan" chanPerChip="32"', spike_conf
-        ),
-        packets,
-    )
-    ids, data = _ephys(io)
-    assert ids == [str(x) for x in _trodes_channel_order(128)]
-    original_ids, original_data = _ephys(original)
-    assert ids == original_ids
-    np.testing.assert_array_equal(data, original_data)
-
-
-def test_channel_order_non_intan_device(channel_order_source, tmp_path):
-    """A non-Intan ephys device raises naming the file."""
-    header, packets, _ = channel_order_source
-    path = tmp_path / "neuropixels.rec"
-    with pytest.raises(
-        ValueError, match=re.escape(f'{path}: ephys device "neuropixels1"')
-    ):
-        _write_rec(
-            path,
-            header.replace(
-                '<SpikeConfiguration device="intan"',
-                '<SpikeConfiguration device="neuropixels1"',
-            ),
-            packets,
-        )
-
-
-def test_channel_order_rejects_non_multiple_of_32(channel_order_source, tmp_path):
-    """Intan numChannels that is not a multiple of 32 raises naming the file."""
-    header, packets, _ = channel_order_source
-    assert 'numChannels="128"' in header
-    path = tmp_path / "bad_num_channels.rec"
-    path.write_bytes(
-        header.replace('numChannels="128"', 'numChannels="144"').encode("utf8")
-        + packets
-    )
-    io = SpikeGadgetsRawIO(filename=str(path))
-    with pytest.raises(ValueError, match=r"bad_num_channels\.rec.*multiple of 32"):
-        io._parse_header()
-
 
 # --- Known value per hardware channel ---
 
@@ -549,7 +431,8 @@ def _write_synthetic_rec(
     written: list[int],
     save_displayed_chan_only: str | None = "1",
     device: str = '<Device name="Controller_DIO" numBytes="1"/>',
-    spike_device: str = "intan",
+    spike_attrs: str = 'device="intan"',
+    num_channels: int = N_SYNTHETIC_CHANNELS,
 ) -> SpikeGadgetsRawIO:
     """Write a .rec with ``hw_chans`` configured and ``written`` in its packets.
 
@@ -567,9 +450,9 @@ def _write_synthetic_rec(
     header = (
         "<Configuration>"
         f'<GlobalConfiguration systemTimeAtCreation="0" timestampAtCreation="0" {flag}/>'
-        f'<HardwareConfiguration samplingRate="30000" numChannels="{N_SYNTHETIC_CHANNELS}">'
+        f'<HardwareConfiguration samplingRate="30000" numChannels="{num_channels}">'
         f"{device}</HardwareConfiguration>"
-        f'<SpikeConfiguration device="{spike_device}">{ntrodes}</SpikeConfiguration>\n'
+        f"<SpikeConfiguration {spike_attrs}>{ntrodes}</SpikeConfiguration>\n"
         "</Configuration>\n"
     )
     packets = np.zeros(
@@ -584,7 +467,20 @@ def _write_synthetic_rec(
     packets["sync"] = 0x55
     packets["timestamp"] = np.arange(N_SYNTHETIC_PACKETS)
     packets["ephys"] = _synthetic_values(written)
-    return _write_rec(path, header, packets.tobytes())
+    path.write_bytes(header.encode("utf8") + packets.tobytes())
+    io = SpikeGadgetsRawIO(filename=str(path))
+    io._parse_header()
+    return io
+
+
+def _ephys(io: SpikeGadgetsRawIO, channel_ids=None) -> tuple[list[str], np.ndarray]:
+    stream_index = io.get_stream_index_from_id("trodes")
+    channels = io.header["signal_channels"]
+    ids = channels[channels["stream_id"] == "trodes"]["id"].tolist()
+    data = io.get_analogsignal_chunk(
+        0, 0, 0, N_SYNTHETIC_PACKETS, stream_index, channel_ids=channel_ids
+    )
+    return ids, data
 
 
 def _shuffled_hw_chans(n_channels: int) -> list[int]:
@@ -616,22 +512,12 @@ def test_each_hw_channel_reads_its_own_samples(
         tmp_path / "synthetic.rec", hw_chans, written, save_displayed_chan_only
     )
 
-    stream_index = io.get_stream_index_from_id("trodes")
-    channels = io.header["signal_channels"]
-    ids = channels[channels["stream_id"] == "trodes"]["id"].tolist()
+    ids, data = _ephys(io)
     assert ids == [str(hw) for hw in written]
-    data = io.get_analogsignal_chunk(0, 0, 0, N_SYNTHETIC_PACKETS, stream_index)
     np.testing.assert_array_equal(data, _synthetic_values(written))
 
     # a few channels, in the order of the configuration rather than the packet
-    data = io.get_analogsignal_chunk(
-        0,
-        0,
-        0,
-        N_SYNTHETIC_PACKETS,
-        stream_index,
-        channel_ids=[str(hw) for hw in hw_chans[3:10]],
-    )
+    _, data = _ephys(io, channel_ids=[str(hw) for hw in hw_chans[3:10]])
     np.testing.assert_array_equal(data, _synthetic_values(hw_chans[3:10]))
 
 
@@ -650,17 +536,53 @@ def test_unusable_hw_channel_raises(tmp_path, bad_hw_chan, n_configured):
         _write_synthetic_rec(path, hw_chans, hw_chans)
 
 
-def test_neuropixels_nric_raises_as_unsupported(tmp_path):
-    """Its ephys devices have no numBytes; the error names the device, not that."""
-    hw_chans = _shuffled_hw_chans(128)
-    path = tmp_path / "nric.rec"
+@pytest.mark.parametrize(
+    "spike_attrs",
+    [
+        'device="intan" chanPerChip="64"',
+        'device="intan" chanPerChip="1541263592"',
+        'chanPerChip="64"',  # missing device: Trodes default
+    ],
+)
+def test_channel_order_ignores_chan_per_chip(tmp_path, spike_attrs):
+    """chanPerChip does not change the channel order; Trodes uses 32-channel cards."""
+    written = _trodes_channel_order(N_SYNTHETIC_CHANNELS)
+    io = _write_synthetic_rec(
+        tmp_path / "chan_per_chip.rec", written, written, spike_attrs=spike_attrs
+    )
+    ids, data = _ephys(io)
+    assert ids == [str(hw) for hw in written]
+    np.testing.assert_array_equal(data, _synthetic_values(written))
+
+
+def test_channel_order_rejects_non_multiple_of_32(tmp_path):
+    """Intan numChannels that is not a multiple of 32 raises naming the file."""
+    hw_chans = list(range(16))
+    with pytest.raises(ValueError, match=r"bad_num_channels\.rec.*multiple of 32"):
+        _write_synthetic_rec(
+            tmp_path / "bad_num_channels.rec", hw_chans, hw_chans, num_channels=144
+        )
+
+
+@pytest.mark.parametrize(
+    "spike_device, device",
+    [
+        ("neuropixels1", '<Device name="Controller_DIO" numBytes="1"/>'),
+        # its ephys devices have no numBytes; the error names the device, not that
+        ("neuropixelsNRIC", '<Device name="NeuroPixelsNRIC"/>'),
+    ],
+)
+def test_non_intan_device_raises(tmp_path, spike_device, device):
+    """A non-Intan ephys device raises naming the file."""
+    hw_chans = list(range(N_SYNTHETIC_CHANNELS))
+    path = tmp_path / "neuropixels.rec"
     with pytest.raises(
-        ValueError, match=re.escape(f'{path}: ephys device "neuropixelsNRIC"')
+        ValueError, match=re.escape(f'{path}: ephys device "{spike_device}"')
     ):
         _write_synthetic_rec(
             path,
             hw_chans,
             hw_chans,
-            device='<Device name="NeuroPixelsNRIC"/>',
-            spike_device="neuropixelsNRIC",
+            device=device,
+            spike_attrs=f'device="{spike_device}"',
         )
