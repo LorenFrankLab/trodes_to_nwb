@@ -917,3 +917,14 @@ def test_two_hw_sync_files_raise_before_rec_reads(tmp_path):
     shutil.copy(data_dir / name, data_dir / "aborted" / name)
     with _no_rec_reads(), pytest.raises(ValueError, match="(?s)Found 2 files.*aborted"):
         _create_sample_nwbs(data_dir, tmp_path)
+
+
+def test_parts_of_an_epoch_are_in_name_order(tmp_path, monkeypatch):
+    """r1a and r1b have the same number, so without the tag in the sort their
+    order would be the one in which the disk lists them."""
+    for tag in ("r1a", "r1b"):
+        (tmp_path / f"20230101_rat_01_{tag}.rec").touch()
+    real_glob = Path.glob
+    for order in (sorted, lambda files: sorted(files, reverse=True)):
+        monkeypatch.setattr(Path, "glob", lambda self, p: order(real_glob(self, p)))
+        assert list(get_file_info(tmp_path).tag) == ["r1a", "r1b"]
