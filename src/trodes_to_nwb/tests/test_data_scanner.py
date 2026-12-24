@@ -122,6 +122,16 @@ def test_directory_with_a_trodes_extension_is_ignored(tmp_path):
     assert {Path(p).name for p in df.full_path} == {"20230622_sample_01_a1.rec"}
 
 
+@pytest.mark.parametrize("name", ["02_a1.rec", "01_a1.part2.rec", "01_a1.1.h264"])
+def test_link_to_a_missing_file_is_kept(name, tmp_path):
+    # As with raw data on a disk that is not mounted. Left out of the scan, the
+    # epoch would be missing from the NWB file; kept, opening the file fails.
+    (tmp_path / "20230622_sample_01_a1.rec").touch()
+    link = tmp_path / f"20230622_sample_{name}"
+    link.symlink_to(tmp_path / "not_mounted" / link.name)
+    assert str(link) in set(get_file_info(tmp_path).full_path)
+
+
 def test_auxiliary_and_botched_yaml_are_skipped_not_raised(tmp_path, caplog):
     # yaml is a lenient extension (shared with probe/device configs), so a
     # non-conforming yml -- even a date-prefixed, botched *metadata* file -- is

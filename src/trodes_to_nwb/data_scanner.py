@@ -206,9 +206,13 @@ def get_file_info(path: Path) -> pd.DataFrame:
 
     # Walk the tree once and keep files whose final extension is recognised,
     # rather than globbing the whole tree once per extension.
+    # A link to a missing file (as on a disk that is not mounted) is kept: opening
+    # it fails, whereas leaving it out would drop its epoch without a word.
     valid_extensions = set(VALID_FILE_EXTENSIONS)
     paths = [
-        p for p in path.rglob("*") if p.suffix[1:] in valid_extensions and p.is_file()
+        p
+        for p in path.rglob("*")
+        if p.suffix[1:] in valid_extensions and not p.is_dir()
     ]
 
     parsed = []
