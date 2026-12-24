@@ -234,11 +234,16 @@ def find_unconverted_camera_files(
         chosen += paths
         if len(paths) > 1 and not ptp_enabled:
             needs_ptp += paths
-    chosen_files = {Path(path).resolve() for path in chosen}
+    # a link under a chosen file's name is the same file
+    chosen_files = {(Path(path).name, Path(path).resolve()): path for path in chosen}
+    chosen_as = {
+        path: chosen_files.get((Path(path).name, Path(path).resolve()))
+        for path in tracking.full_path
+    }
     reasons = {
         path: "position is converted from one camera per epoch"
-        for path in tracking.full_path
-        if Path(path).resolve() not in chosen_files  # a link is the same file
+        for path, chosen_path in chosen_as.items()
+        if chosen_path is None
     }
     videos = [
         find_video_file(session_df, video["name"])
@@ -253,6 +258,9 @@ def find_unconverted_camera_files(
             reasons[path] = "no matching .cameraHWSync file"
     for path in needs_ptp:
         reasons[path] = "position of an epoch in several .rec files needs PTP"
+    for path, chosen_path in chosen_as.items():
+        if chosen_path in reasons:
+            reasons[path] = reasons[chosen_path]
     rows = session_df[session_df.full_path.isin(reasons.keys())]
     return rows.assign(reason=rows.full_path.map(reasons))
 

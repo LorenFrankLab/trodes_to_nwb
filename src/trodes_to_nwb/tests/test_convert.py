@@ -785,6 +785,37 @@ def test_unconverted_camera_files_of_split_epoch(tmp_path, ptp_enabled):
     )
 
 
+@pytest.mark.parametrize("problem", ["none", "no sync file", "split without PTP"])
+def test_link_to_a_tracking_file_is_treated_as_that_file(tmp_path, problem):
+    # e.g. a DeepLabCut project's folder of links to the raw files. A link left
+    # behind would be used in place of the skipped file.
+    data_dir = sample_session_dir(tmp_path)
+    if problem == "split without PTP":
+        _split_epoch_2(data_dir)
+    tracking = sorted(data_dir.glob("*_02_*.videoPositionTracking"))
+    (data_dir / "dlc").mkdir()
+    for path in tracking:
+        _link(data_dir, f"dlc/{path.name}", path.name)
+    if problem == "no sync file":
+        (data_dir / "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync").unlink()
+    session_df, metadata = _sample_files_and_metadata(data_dir)
+    metadata["associated_video_files"] = None
+
+    skipped = find_unconverted_camera_files(
+        session_df, metadata, ptp_enabled=problem != "split without PTP"
+    )
+
+    reason = {
+        "no sync file": "no matching .cameraHWSync file",
+        "split without PTP": "position of an epoch in several .rec files needs PTP",
+    }
+    expected = [] if problem == "none" else tracking
+    links = [data_dir / "dlc" / path.name for path in expected]
+    assert dict(zip(skipped.full_path, skipped.reason)) == {
+        str(path): reason[problem] for path in [*expected, *links]
+    }
+
+
 def test_create_nwbs_keeps_camera_1_when_camera_10_is_left_out(tmp_path):
     # camera 1's name is part of camera 10's, whose sync file is missing
     data_dir = sample_session_dir(tmp_path)
