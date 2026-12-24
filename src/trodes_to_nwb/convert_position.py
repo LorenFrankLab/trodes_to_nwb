@@ -916,18 +916,16 @@ def _get_position_timestamps_ptp(
     position_columns = [
         c for c in ("xloc", "yloc", "xloc2", "yloc2") if c in video_timestamps.columns
     ]
-    is_matched = video_timestamps[position_columns].notna().any(axis=1).to_numpy()
-    if is_matched.any():
-        first_matched, last_matched = np.flatnonzero(is_matched)[[0, -1]]
-        n_leading = int(first_matched)
-        n_trailing = len(is_matched) - 1 - int(last_matched)
+    matched = np.flatnonzero(video_timestamps[position_columns].notna().any(axis=1))
+    if len(matched):
+        n_leading, n_trailing = matched[0], len(video_timestamps) - 1 - matched[-1]
         if n_leading or n_trailing:
             logger.warning(
                 f"Trimming {n_leading} leading and {n_trailing} trailing PTP video "
                 "frame(s) with no matching position tracking from "
                 f"{camera_filepath}."
             )
-        video_timestamps = video_timestamps.iloc[first_matched : last_matched + 1]
+        video_timestamps = video_timestamps.iloc[matched[0] : matched[-1] + 1]
 
     return video_timestamps
 
