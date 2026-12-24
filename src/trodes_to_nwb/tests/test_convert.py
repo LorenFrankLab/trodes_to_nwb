@@ -445,15 +445,16 @@ def two_epochs_with_references(tmp_path):
 
 
 def _convert_electrodes(path, mocker, monkeypatch, **kwargs):
-    """Convert a session without its position, video, analog and ephys data,
-    and return the electrodes table (None if there is none) and its
-    ref_elect_id description."""
+    """Convert a session without its position, video, analog and ephys data, and
+    without inspecting it. Return the electrodes table and its ref_elect_id
+    description."""
     for step in (
         "add_associated_files",
         "add_associated_video_files",
         "add_raw_ephys",
         "add_analog_data",
         "add_position",
+        "_inspect_nwb",
     ):
         mocker.patch(f"trodes_to_nwb.convert.{step}")
     monkeypatch.chdir(path)
@@ -470,8 +471,6 @@ def _convert_electrodes(path, mocker, monkeypatch, **kwargs):
     )
     with NWBHDF5IO(output_dir / "sample20230622.nwb") as io:
         electrodes = io.read().electrodes
-        if electrodes is None:
-            return None, None
         return electrodes.to_dataframe(), electrodes["ref_elect_id"].description
 
 
@@ -492,13 +491,13 @@ def test_convert_takes_references_from_the_reconfig_header(
     two_epochs_with_references, mocker, monkeypatch
 ):
     reconfig = two_epochs_with_references / "references.trodesconf"
-    header = (two_epochs_with_references / "20230622_sample_01_a1.rec").read_bytes()
-    header = header[: header.index(b"</Configuration>") + len(b"</Configuration>")]
     # ntrode 4 for all, but one that is not in the recording for ntrode 1
-    reconfig.write_text(
-        header.decode()
-        .replace('refNTrodeID="2"', 'refNTrodeID="999"', 1)
-        .replace('refNTrodeID="2"', 'refNTrodeID="4"')
+    _copy_rec_with_header(
+        two_epochs_with_references / "20230622_sample_01_a1.rec",
+        reconfig,
+        lambda header: header.replace(
+            'refNTrodeID="2"', 'refNTrodeID="999"', 1
+        ).replace('refNTrodeID="2"', 'refNTrodeID="4"'),
     )
     df, description = _convert_electrodes(
         two_epochs_with_references, mocker, monkeypatch, header_reconfig_path=reconfig

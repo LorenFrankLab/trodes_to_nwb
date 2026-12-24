@@ -44,7 +44,7 @@ UPDATABLE_COLUMNS = _VALUE_COLUMNS + ["ref_elect_id"]
 
 # Coercions applied to specific columns when reading the corrected electrode
 # table, so the returned mapping holds clean Python scalars. Columns in
-# UPDATABLE_COLUMNS that are not listed here are passed through unchanged.
+# _VALUE_COLUMNS that are not listed here are passed through unchanged.
 _COLUMN_COERCIONS = {
     "group_name": str,
     "rel_x": float,
@@ -134,11 +134,9 @@ def build_electrodes_from_config(
     -------
     dict
         A dictionary mapping a canonical hwChan key (str) to a dict of electrode
-        metadata fields. Each value contains ``hwChan``; the columns
-        ``group_name``, ``location``, ``rel_x``, ``rel_y``, ``rel_z``,
-        ``ntrode_id``, ``channel_id``, ``bad_channel``, ``probe_shank`` and
-        ``probe_electrode``, with string, float, and bool coercions applied as
-        appropriate; ``ref_hwChan``, the canonical hwChan of the electrode's
+        metadata fields. Each value contains ``hwChan``; every column in
+        ``UPDATABLE_COLUMNS`` except ``ref_elect_id``, with string, float, and
+        bool coercions applied as appropriate; ``ref_hwChan``, the canonical hwChan of the electrode's
         reference electrode (None if it has none); and ``probe_type``, which is
         used only for device-change detection and is never written back to the
         file.
@@ -381,6 +379,7 @@ def update_electrodes_from_config(
         # Build new column data arrays, keyed by hwChan, in existing row order.
         new_data = {col: [] for col in UPDATABLE_COLUMNS}
         existing_id = dict(zip(existing_hw_chans, electrodes_group["id"][:]))
+        existing_id[None] = -1  # no reference
         # probe_type is not an updatable column, but is needed for the
         # device-change check below.
         new_data["probe_type"] = []
@@ -394,14 +393,12 @@ def update_electrodes_from_config(
             for col in _VALUE_COLUMNS:
                 new_data[col].append(meta[col])
             ref_hw_chan = meta["ref_hwChan"]
-            if ref_hw_chan is not None and ref_hw_chan not in existing_id:
+            if ref_hw_chan not in existing_id:
                 raise KeyError(
                     f"The reference electrode (hwChan {ref_hw_chan}) of hardware "
                     f"channel {hw_chan} is not in the existing NWB file."
                 )
-            new_data["ref_elect_id"].append(
-                -1 if ref_hw_chan is None else existing_id[ref_hw_chan]
-            )
+            new_data["ref_elect_id"].append(existing_id[ref_hw_chan])
             new_data["probe_type"].append(meta["probe_type"])
 
         # Refuse to silently move an electrode to a different probe device.

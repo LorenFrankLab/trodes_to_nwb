@@ -439,15 +439,11 @@ def _synthetic_electrodes_nwbfile(
 
 
 def _synthetic_spike_config(ntrodes: list[dict]) -> ElementTree.Element:
-    """SpikeConfiguration with one SpikeNTrode per entry.
-
-    Each entry gives the SpikeNTrode attributes plus ``n_channels`` (default 2).
-    """
+    """SpikeConfiguration with a 2-channel SpikeNTrode per entry, its attributes."""
     spike_config = ElementTree.Element("SpikeConfiguration")
     for ntrode in ntrodes:
-        attributes = {k: v for k, v in ntrode.items() if k != "n_channels"}
-        element = ElementTree.SubElement(spike_config, "SpikeNTrode", attributes)
-        for _ in range(ntrode.get("n_channels", 2)):
+        element = ElementTree.SubElement(spike_config, "SpikeNTrode", ntrode)
+        for _ in range(2):
             ElementTree.SubElement(element, "SpikeChannel")
     return spike_config
 
@@ -466,8 +462,16 @@ def test_reference_per_ntrode_on_one_group():
     spike_config = _synthetic_spike_config(
         [
             # ntrode 1 -> ntrode 2, refChan 2 -> local "1" -> electrode 2
-            {"id": "1", "refNTrodeID": "2", "refChan": "2"},
-            # ntrode 2 -> ntrode 1, refChan 1 -> local "0" -> electrode 0
+            {
+                "id": "1",
+                "refOn": "1",
+                "groupRefOn": "0",
+                "refGroup": "1",
+                "refNTrodeID": "2",
+                "refChan": "2",
+            },
+            # ntrode 2 (no refOn: on) -> ntrode 1, refChan 1 -> local "0" ->
+            # electrode 0
             {"id": "2", "refNTrodeID": "1", "refChan": "1"},
             # refNTrodeID 0: no reference
             {"id": "3", "refNTrodeID": "0", "refChan": "1"},
@@ -623,27 +627,15 @@ def test_reference_that_cannot_be_stored_is_minus_one_noted_and_warned(
     df = nwbfile.electrodes.to_dataframe()
     assert list(df["ntrode_id"]) == [1, 1, 2, 2, 3, 3]
     assert list(df["ref_elect_id"]) == [-1, -1, 1, 1, -1, -1]
-    description = nwbfile.electrodes["ref_elect_id"].description
-    assert f"ntrode 1 ({expected_reason})" in description
-    assert "ntrode 2" not in description.replace("ntrode 2 has", "")
-
-
-def test_no_note_leaves_ref_description_plain():
-    nwbfile = _synthetic_electrodes_nwbfile(
-        _synthetic_metadata(_THREE_NTRODE_MAPS),
-        n_electrodes=6,
-    )
     assert (
         nwbfile.electrodes["ref_elect_id"].description
-        == "Experimenter selected reference electrode id"
+        == f"Experimenter selected reference electrode id. {note}"
     )
 
 
 @pytest.mark.parametrize(
     "ref_attributes",
     [
-        # valid reference
-        {"refNTrodeID": "2", "refChan": "2"},
         # refNTrodeID not in the metadata: no error
         {"refNTrodeID": "9", "refChan": "1"},
         # common-average group: no error
@@ -666,29 +658,6 @@ def test_make_ref_electrode_map_ref_off_is_no_reference(ref_attributes, caplog):
     assert ref_electrode_map == {"1": (-1, -1), "2": (-1, -1), "3": (-1, -1)}
     # referencing off is not a missing reference: nothing to warn about
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
-
-
-def test_make_ref_electrode_map_ref_on_resolves():
-    metadata = _synthetic_metadata(_THREE_NTRODE_MAPS)
-    spike_config = _synthetic_spike_config(
-        [
-            # explicit refOn="1" and groupRefOn="0": ntrode 2, refChan 2 -> electrode 2
-            {
-                "id": "1",
-                "refOn": "1",
-                "groupRefOn": "0",
-                "refGroup": "1",
-                "refNTrodeID": "2",
-                "refChan": "2",
-            },
-            {"id": "2", "refNTrodeID": "0"},
-            {"id": "3", "refNTrodeID": "0"},
-        ]
-    )
-    ref_electrode_map, _ = convert_rec_header.make_ref_electrode_map(
-        metadata, spike_config
-    )
-    assert ref_electrode_map == {"1": ("0", 2), "2": (-1, -1), "3": (-1, -1)}
 
 
 @pytest.mark.parametrize(

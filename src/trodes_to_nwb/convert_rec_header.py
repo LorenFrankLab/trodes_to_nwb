@@ -5,6 +5,7 @@ electrode mappings, and other essential metadata.
 
 import logging
 from pathlib import Path
+from typing import NamedTuple
 from xml.etree import ElementTree
 
 from ndx_franklab_novela import HeaderDevice
@@ -221,13 +222,8 @@ def make_ref_electrode_map(
       ``"1"`` with ``refGroup`` > 0), a ``refNTrodeID`` > 0 that is not one of
       the header's ntrodes (e.g. a workspace subset that left out the reference
       ntrode), or a ``refChan`` outside the reference ntrode's channels (e.g.
-      a workspace whose reference ntrode was later shrunk). Trodes itself does
-      not check ``refChan``: it indexes the reference ntrode's ``hw_chan``
-      list (a ``QList``) with it unchecked, which is undefined behaviour
-      (``Trodes/src-threads/streamProcessorThread.cpp``,
-      ``refOfIndex(nt)->hw_chan[...->refChan]``, at Release_2.4.0 499429f3 and
-      Release_2.5.3 295ecadb, the builds of the lab headers with such a
-      ``refChan``), so there is no Trodes behaviour to follow.
+      a workspace whose reference ntrode was later shrunk; Trodes does
+      not check ``refChan`` either, so it has no behaviour to follow).
 
     Expects a header and metadata already checked by
     ``validate_yaml_header_electrode_map``, so every header ntrode has a
@@ -272,26 +268,25 @@ def make_ref_electrode_map(
         reference = _header_reference(group)
         if reference is None:
             continue
-        if not _spike_band_referenced(group):
-            left_out[ntrode_id] = reference
+        if reference.only_bands:
+            left_out[ntrode_id] = str(reference)
             continue
-        if _common_average_group(group) is not None:
+        if reference.common_average_group is not None:
             left_out[ntrode_id] = f"{reference}: not a single electrode"
             continue
-        ref_ntrode_id = group.attrib["refNTrodeID"]
         # every header ntrode has a metadata entry, so a missing one is not
         # in the recording
-        ref_channel_map = channel_maps.get(ref_ntrode_id)
+        ref_channel_map = channel_maps.get(reference.ntrode_id)
         if ref_channel_map is None:
             left_out[ntrode_id] = (
-                f"{reference}: ntrode {ref_ntrode_id} is not in this recording"
+                f"{reference}: ntrode {reference.ntrode_id} is not in this recording"
             )
             continue
         # refChan is 1-based; map keys are 0-based ntrode-local channels
-        ref_channel = str(int(group.attrib.get("refChan", "1")) - 1)
+        ref_channel = str(int(reference.channel) - 1)
         if ref_channel not in ref_channel_map["map"]:
             left_out[ntrode_id] = (
-                f"{reference}: ntrode {ref_ntrode_id} has channels 1 to "
+                f"{reference}: ntrode {reference.ntrode_id} has channels 1 to "
                 f"{len(ref_channel_map['map'])}"
             )
             continue
@@ -332,7 +327,7 @@ def note_other_references(rec_filepaths: list[str | Path]) -> str:
     """
     first, *others = [
         {
-            group.attrib["id"]: _header_reference(group) or "no reference"
+            group.attrib["id"]: str(_header_reference(group) or "no reference")
             for group in read_header(path).find("SpikeConfiguration")
         }
         for path in rec_filepaths
@@ -361,57 +356,53 @@ def note_other_references(rec_filepaths: list[str | Path]) -> str:
     return note
 
 
-def _common_average_group(group: ElementTree.Element) -> str | None:
-    """Common-average reference group of one SpikeNTrode, or None if it uses none."""
-    ref_group = group.attrib.get("refGroup", "0")
-    if group.attrib.get("groupRefOn") == "1" and int(ref_group) > 0:
-        return ref_group
-    return None
+class _Reference(NamedTuple):
+    """Reference that Trodes applied to one SpikeNTrode, as the header gives it."""
+
+    # common-average reference group, or None if the reference is one channel
+    common_average_group: str | None
+    # reference ntrode and its 1-based channel, or None for a common average
+    ntrode_id: str | None
+    channel: str | None
+    # the bands it was used for if the spike band is not one of them
+    only_bands: tuple[str, ...]
+
+    def __str__(self) -> str:
+        """e.g. ``"refNTrodeID 2, refChan 1, used for the LFP band only"``."""
+        if self.common_average_group is not None:
+            text = f"common-average reference group {self.common_average_group}"
+        else:
+            text = f"refNTrodeID {self.ntrode_id}, refChan {self.channel}"
+        if self.only_bands:
+            plural = "s" if len(self.only_bands) > 1 else ""
+            text += f", used for the {' and '.join(self.only_bands)} band{plural} only"
+        return text
 
 
-def _spike_band_referenced(group: ElementTree.Element) -> bool:
-    """Whether one SpikeNTrode's spike band is referenced (on if missing, as in Trodes)."""
-    return group.attrib.get("refOn") != "0"
-
-
-def _header_reference(group: ElementTree.Element) -> str | None:
-    """Reference that Trodes applied to one SpikeNTrode as text, or None.
+def _header_reference(group: ElementTree.Element) -> _Reference | None:
+    """Reference that Trodes applied to one SpikeNTrode, or None.
 
     Trodes subtracts the same reference from each band whose switch is on:
-    ``refOn`` (spike), ``lfpRefOn`` and ``rawRefOn``.
-
-    Parameters
-    ----------
-    group : xml.etree.ElementTree.Element
-        The ntrode's ``SpikeNTrode`` element.
-
-    Returns
-    -------
-    str or None
-        ``"common-average reference group G"`` or ``"refNTrodeID N, refChan C"``,
-        with e.g. ``", used for the LFP band only"`` if the spike band is not
-        referenced.
+    ``refOn`` (spike; on if missing), ``lfpRefOn`` and ``rawRefOn``.
     """
-    only = ""
-    if not _spike_band_referenced(group):
-        bands = [
+    attributes = group.attrib
+    only_bands = ()
+    if attributes.get("refOn") == "0":
+        only_bands = tuple(
             band
             for band, switch in (("LFP", "lfpRefOn"), ("raw", "rawRefOn"))
-            if group.attrib.get(switch) == "1"
-        ]
-        if not bands:
+            if attributes.get(switch) == "1"
+        )
+        if not only_bands:
             return None
-        plural = "s" if len(bands) > 1 else ""
-        only = f", used for the {' and '.join(bands)} band{plural} only"
-    ref_group = _common_average_group(group)
-    if ref_group is not None:
-        return f"common-average reference group {ref_group}{only}"
-    ref_ntrode_id = group.attrib.get("refNTrodeID")
+    ref_group = attributes.get("refGroup", "0")
+    if attributes.get("groupRefOn") == "1" and int(ref_group) > 0:
+        return _Reference(ref_group, None, None, only_bands)
+    ref_ntrode_id = attributes.get("refNTrodeID")
     # no reference, or reference defined on the null ntrode
     if ref_ntrode_id is None or int(ref_ntrode_id) <= 0:
         return None
-    ref_chan = group.attrib.get("refChan", "1")
-    return f"refNTrodeID {ref_ntrode_id}, refChan {ref_chan}{only}"
+    return _Reference(None, ref_ntrode_id, attributes.get("refChan", "1"), only_bands)
 
 
 def _list_by_ntrode(text_by_ntrode: dict[str, str]) -> str:
