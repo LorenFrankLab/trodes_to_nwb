@@ -587,8 +587,9 @@ def compile_opto_entries(
                 condition_dict["speed_filter_on_above_threshold"] = condition_metadata[
                     "threshold_above"
                 ]
+        # the script's own folder: the metadata may give its full path
         geometry_dict = compile_geometry_filters(
-            geometry_filter_metadata_list, file_dir
+            geometry_filter_metadata_list, fs_gui_path.parent
         )
 
         # add camera information if speed or spatial filter is on

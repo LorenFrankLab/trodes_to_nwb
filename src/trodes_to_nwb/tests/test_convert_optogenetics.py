@@ -17,6 +17,7 @@ from ndx_optogenetics import (
     OptogeneticVirusInjections,
 )
 from pynwb import TimeSeries
+from pynwb.behavior import BehavioralEvents
 
 from trodes_to_nwb import convert, convert_optogenetics, convert_yaml
 from trodes_to_nwb.convert_dios import add_dios
@@ -124,6 +125,39 @@ def test_geometry_file_is_found_next_to_fs_gui_yaml(tmp_path):
         [_geometry_filter(f"/not/on/this/computer/{name}")], tmp_path
     )["spatial_filter_region_node_coordinates_in_pixels"]
     np.testing.assert_allclose(nodes, [[[10, 5], [20, 6], [30, 7]]])
+
+
+def _nwbfile_with_epochs(metadata, n_epochs):
+    """An NWB file with the metadata's cameras, ``n_epochs`` epochs and the DIO
+    channel that the sample's stimulation scripts drive."""
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    for epoch in range(1, n_epochs + 1):
+        nwbfile.add_epoch(float(epoch), epoch + 0.5, [f"{epoch:02d}"])
+    light = TimeSeries(name="Light_1", data=[1], unit="N/A", timestamps=[1.0])
+    behavior = nwbfile.create_processing_module("behavior", "behavior")
+    behavior.add(BehavioralEvents(name="behavioral_events", time_series=light))
+    convert_yaml.add_cameras(nwbfile, metadata)
+    return nwbfile
+
+
+def _sample_metadata():
+    return convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml",
+        convert.get_included_device_metadata_paths(),
+    )
+
+
+def test_geometry_file_is_found_next_to_fs_gui_yaml_outside_file_dir(tmp_path):
+    """The metadata may give the yaml's full path, in a folder of its own."""
+    metadata, _ = _sample_metadata()
+    script = metadata["fs_gui_yamls"][1] | {
+        "name": str(data_path / "fsgui_ripple_trigger.yaml")
+    }
+    (row,) = convert_optogenetics.compile_opto_entries(
+        script, _nwbfile_with_epochs(metadata, 2), file_dir=tmp_path
+    )
+    nodes = row["spatial_filter_region_node_coordinates_in_pixels"]
+    assert nodes.shape == (3, 4, 2)
 
 
 def test_missing_geometry_file_names_directory(tmp_path):
