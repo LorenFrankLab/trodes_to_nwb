@@ -196,15 +196,16 @@ def find_video_only_epochs(
 
 
 def find_unconverted_camera_files(
-    session_df: pd.DataFrame, metadata: dict
+    session_df: pd.DataFrame, metadata: dict, ptp_enabled: bool
 ) -> pd.DataFrame:
-    """Find camera files that would be converted but for a missing sync file.
+    """Find the camera files that cannot be converted, or that are not used.
 
     A ``.videoPositionTracking`` file, or a video that the metadata lists, gets
     its times from its ``.cameraHWSync`` file and cannot be converted without
     it. The tracking of an epoch's other cameras is not converted either; it is
     left out here so that it does not take the place of the first camera's if
-    that has no times.
+    that has no times. Without PTP, the position of an epoch in several ``.rec``
+    files is not converted.
 
     Parameters
     ----------
@@ -213,6 +214,8 @@ def find_unconverted_camera_files(
         epochs that have no ``.rec`` file (see `find_video_only_epochs`).
     metadata : dict
         Session metadata; only ``associated_video_files`` is used.
+    ptp_enabled : bool
+        Whether the cameras' times are PTP times.
 
     Returns
     -------
@@ -228,11 +231,13 @@ def find_unconverted_camera_files(
         position tracking.
     """
     tracking = session_df[session_df.file_extension == ".videoPositionTracking"]
-    chosen = [
-        path
-        for epoch in tracking.epoch.unique()
-        for path in find_position_tracking_files(session_df, epoch)
-    ]
+    chosen = []
+    needs_ptp = []
+    for epoch in tracking.epoch.unique():
+        paths = find_position_tracking_files(session_df, epoch)
+        chosen += paths
+        if len(paths) > 1 and not ptp_enabled:
+            needs_ptp += paths
     chosen_files = {Path(path).resolve() for path in chosen}
     reasons = {
         path: "position is converted from one camera per epoch"
@@ -248,6 +253,8 @@ def find_unconverted_camera_files(
             find_camera_hw_sync(session_df, path)
         except FileNotFoundError:
             reasons[path] = "no matching .cameraHWSync file"
+    for path in needs_ptp:
+        reasons[path] = "position of an epoch in several .rec files needs PTP"
     rows = session_df[session_df.full_path.isin(reasons.keys())]
     return rows.assign(reason=rows.full_path.map(reasons))
 
@@ -609,7 +616,9 @@ def _create_nwb(
     )
     _warn_task_epochs_without_rec(metadata, session_df, video_only, logger)
     _drop_listed_videos(metadata, session_files, video_only)
-    unconverted = find_unconverted_camera_files(session_df, metadata)
+    rec_header = read_header(rec_filepaths[0])
+    ptp_enabled = False if disable_ptp else detect_ptp_from_header(rec_header)
+    unconverted = find_unconverted_camera_files(session_df, metadata, ptp_enabled)
     _drop_listed_videos(metadata, session_df, unconverted)
     session_df = session_df[~session_df.full_path.isin(unconverted.full_path)]
     skipped_files = pd.concat([video_only, unconverted])
@@ -628,7 +637,6 @@ def _create_nwb(
         rec_dci.timestamps
     )  # pass these when creating other non-interpolated rec iterators to save time
 
-    rec_header = read_header(rec_filepaths[0])
     reconfig_header = rec_header
     if header_reconfig_path is not None:
         reconfig_header = read_header(header_reconfig_path)
@@ -697,7 +705,6 @@ def _create_nwb(
     add_optogenetic_epochs(nwb_file, metadata, fs_gui_dir)
     logger.info("ADDING POSITION")
     # add position
-    ptp_enabled = False if disable_ptp else detect_ptp_from_header(rec_header)
     if ptp_enabled:
         add_position(
             nwb_file,

@@ -739,7 +739,7 @@ def test_unconverted_camera_files_lists_second_tracking_file(tmp_path, first_has
     session_df, metadata = _sample_files_and_metadata(data_dir)
     metadata["associated_video_files"] = None  # blank in the .yml
 
-    skipped = find_unconverted_camera_files(session_df, metadata)
+    skipped = find_unconverted_camera_files(session_df, metadata, True)
 
     expected = {
         "20230622_sample_02_a1.2.videoPositionTracking": (
@@ -752,6 +752,37 @@ def test_unconverted_camera_files_lists_second_tracking_file(tmp_path, first_has
         )
     names = [Path(path).name for path in skipped.full_path]
     assert dict(zip(names, skipped.reason)) == expected
+
+
+def _split_epoch_2(data_dir):
+    """Rename epoch 2's files as part b1 and add a part b2 with copies of them."""
+    for path in list(data_dir.glob("20230622_sample_02_a1.*")):
+        target = path.resolve()
+        path.unlink()
+        for tag in ("b1", "b2"):
+            (data_dir / path.name.replace("_a1.", f"_{tag}.")).symlink_to(target)
+
+
+@pytest.mark.parametrize("ptp_enabled", [True, False])
+def test_unconverted_camera_files_of_split_epoch(tmp_path, ptp_enabled):
+    # with PTP every part's tracking is converted; without it, none is
+    data_dir = sample_session_dir(tmp_path)
+    _split_epoch_2(data_dir)
+    session_df, metadata = _sample_files_and_metadata(data_dir)
+    metadata["associated_video_files"] = None
+
+    skipped = find_unconverted_camera_files(session_df, metadata, ptp_enabled)
+
+    reason = "position of an epoch in several .rec files needs PTP"
+    names = [Path(path).name for path in skipped.full_path]
+    assert dict(zip(names, skipped.reason)) == (
+        {}
+        if ptp_enabled
+        else {
+            f"20230622_sample_02_{tag}.1.videoPositionTracking": reason
+            for tag in ("b1", "b2")
+        }
+    )
 
 
 def test_create_nwbs_keeps_camera_1_when_camera_10_is_left_out(tmp_path):
@@ -819,7 +850,9 @@ def test_unconverted_camera_files_ignores_unlisted_video(tmp_path):
     # so it needs no .cameraHWSync file
     data_dir = sample_session_dir(tmp_path)
     _link(data_dir, "20230622_sample_02_a1.2.h264", "20230622_sample_02_a1.1.h264")
-    assert find_unconverted_camera_files(*_sample_files_and_metadata(data_dir)).empty
+    assert find_unconverted_camera_files(
+        *_sample_files_and_metadata(data_dir), True
+    ).empty
 
 
 def test_hw_sync_without_video_timestamps_name_matches(tmp_path):
@@ -828,7 +861,9 @@ def test_hw_sync_without_video_timestamps_name_matches(tmp_path):
     data_dir = sample_session_dir(tmp_path)
     sync = data_dir / "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync"
     sync.rename(data_dir / "20230622_sample_02_a1.1.cameraHWSync")
-    assert find_unconverted_camera_files(*_sample_files_and_metadata(data_dir)).empty
+    assert find_unconverted_camera_files(
+        *_sample_files_and_metadata(data_dir), True
+    ).empty
 
 
 def test_hw_sync_of_another_tag_does_not_match(tmp_path):
@@ -836,7 +871,7 @@ def test_hw_sync_of_another_tag_does_not_match(tmp_path):
     data_dir = sample_session_dir(tmp_path)
     sync = data_dir / "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync"
     sync.rename(data_dir / "20230622_sample_02_b1.1.videoTimeStamps.cameraHWSync")
-    skipped = find_unconverted_camera_files(*_sample_files_and_metadata(data_dir))
+    skipped = find_unconverted_camera_files(*_sample_files_and_metadata(data_dir), True)
     assert {Path(path).name for path in skipped.full_path} == {
         "20230622_sample_02_a1.1.h264",
         "20230622_sample_02_a1.1.videoPositionTracking",
