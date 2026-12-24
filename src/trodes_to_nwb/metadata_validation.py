@@ -4,10 +4,10 @@ a predefined JSON schema to ensure completeness and correctness before NWB conve
 
 import copy
 import datetime
+import json
 from pathlib import Path
 
 import jsonschema
-import yaml
 
 
 def _get_nwb_json_schema_path() -> str:
@@ -21,19 +21,16 @@ def _get_nwb_json_schema_path() -> str:
     return str((Path(__file__).parent / "nwb_schema.json").resolve())
 
 
-def _get_json_schema() -> str:
+def _get_json_schema() -> dict:
     """Get JSON Schema
 
     Returns
     -------
-    str
+    dict
         JSON Schema content
     """
-    json_schema = None
-    json_schema_path = _get_nwb_json_schema_path()
-    with open(json_schema_path) as stream:
-        json_schema = yaml.safe_load(stream)
-    return json_schema
+    with open(_get_nwb_json_schema_path(), encoding="utf-8") as stream:
+        return json.load(stream)
 
 
 def validate(metadata: dict) -> tuple:
