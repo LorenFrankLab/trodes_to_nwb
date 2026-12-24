@@ -605,6 +605,12 @@ def compile_opto_entries(
             # the spatial filter
             elif trigger_metadata["type_id"] == "geometry-filter-type":
                 geometry_filter_metadata_list.append(trigger_metadata)
+            else:
+                logging.getLogger("convert").warning(
+                    f"{fs_gui_path}: the stimulation is triggered by a "
+                    f"{trigger_metadata['type_id']!r}, which cannot be recorded; epoch "
+                    f"{epoch} is written without its trigger"
+                )
         else:
             print("WARNING: Trigger info can not be pulled from statescript")
 

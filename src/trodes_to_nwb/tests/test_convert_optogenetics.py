@@ -350,6 +350,11 @@ def test_zone_that_is_not_in_the_geometry_file_raises(tmp_path):
         convert_optogenetics.compile_geometry_filters([zone_99], tmp_path)
 
 
+def test_trigger_that_cannot_be_recorded_warns(tmp_path, write_script, caplog):
+    _written_epochs(tmp_path, [write_script("speed.yaml", trigger="speed")])
+    assert "'speed-filter-type', which cannot be recorded" in caplog.text
+
+
 def test_epochs_without_filters_have_no_filter_columns(tmp_path, write_script):
     epochs = _written_epochs(tmp_path, [write_script("none.yaml")])
     assert not [name for name in epochs if name.startswith(("speed", "spatial"))]
