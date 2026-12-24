@@ -1,3 +1,4 @@
+import functools
 import os
 import re
 import shutil
@@ -30,6 +31,7 @@ from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path, session_data_path
 
 MICROVOLTS_PER_VOLT = 1e6
+SPLIT_BASE = "20230622_sample_01_a1"  # the recording that the tests split
 
 
 def test_get_file_info():
@@ -152,6 +154,13 @@ def test_convert_full_with_inspector_error(mocker):
     shutil.rmtree(video_directory)
 
 
+def _open_rec(path: Path) -> SpikeGadgetsRawIO:
+    """A reader of a .rec file, with its header parsed."""
+    io = SpikeGadgetsRawIO(filename=str(path))
+    io.parse_header()
+    return io
+
+
 def _write_trodes_split(
     rec_path: Path, out_dir: Path, n_first: int, n_gap: int = 0
 ) -> None:
@@ -175,21 +184,13 @@ def _write_trodes_split(
         directly continue ``<base>.rec``. By default 0 (a Trodes split).
 
     """
-    io = SpikeGadgetsRawIO(filename=str(rec_path))
-    io.parse_header()
-    n_packets, packet_size = io._raw_memmap.shape
-    with open(rec_path, "rb") as f:
-        while b"</Configuration>" not in f.readline():
-            pass
-        header_size = f.tell()
-        f.seek(0)
-        header = f.read(header_size).decode()
-        first = f.read(n_first * packet_size)
-        f.seek(n_gap * packet_size, os.SEEK_CUR)
-        rest = f.read()
-    # Both files hold whole packets only (the recording has no partial tail).
+    io = _open_rec(rec_path)
+    packets = io._raw_memmap
     n_second_start = n_first + n_gap
-    assert len(rest) == (n_packets - n_second_start) * packet_size
+    # Both files hold whole packets only (the recording has no partial tail).
+    assert packets.offset + packets.nbytes == rec_path.stat().st_size
+    with open(rec_path, "rb") as f:
+        header = f.read(packets.offset).decode()
 
     timestamp = int(
         io.get_analogsignal_timestamps(n_second_start, n_second_start + 1)[0]
@@ -208,16 +209,30 @@ def _write_trodes_split(
     assert n_timestamp == n_system_time == 1
 
     base = rec_path.name.removesuffix(".rec")
-    (out_dir / f"{base}.rec").write_bytes(header.encode() + first)
-    (out_dir / f"{base}.part2.rec").write_bytes(part2_header.encode() + rest)
+    (out_dir / f"{base}.rec").write_bytes(header.encode() + packets[:n_first].tobytes())
+    (out_dir / f"{base}.part2.rec").write_bytes(
+        part2_header.encode() + packets[n_second_start:].tobytes()
+    )
 
 
-def test_convert_split_recording_matches_unsplit(tmp_path):
+@pytest.fixture(scope="module")
+def split_rec(tmp_path_factory):
+    """Splits the first sample .rec after `n_first` packets, each split only once."""
+
+    @functools.cache
+    def split(n_first: int, n_gap: int = 0) -> list[Path]:
+        out_dir = tmp_path_factory.mktemp("split")
+        _write_trodes_split(data_path / f"{SPLIT_BASE}.rec", out_dir, n_first, n_gap)
+        return [out_dir / f"{SPLIT_BASE}.rec", out_dir / f"{SPLIT_BASE}.part2.rec"]
+
+    return split
+
+
+def test_convert_split_recording_matches_unsplit(tmp_path, split_rec):
     """A recording Trodes split in two converts to the same NWB as unsplit."""
-    base = "20230622_sample_01_a1"
+    base = SPLIT_BASE
     rec_path = data_path / f"{base}.rec"
-    rec_io = SpikeGadgetsRawIO(filename=str(rec_path))
-    rec_io.parse_header()
+    rec_io = _open_rec(rec_path)
     n_first = rec_io._raw_memmap.shape[0] // 2
     sampling_rate = rec_io._sampling_rate
     # The two files' times come from separate sysclock regressions (one per
@@ -254,10 +269,8 @@ def test_convert_split_recording_matches_unsplit(tmp_path):
             ".1.videoTimeStamps.cameraHWSync",
         ]:
             (session_dir / f"{base}{suffix}").symlink_to(data_path / f"{base}{suffix}")
-        if layout == "unsplit":
-            (session_dir / f"{base}.rec").symlink_to(rec_path)
-        else:
-            _write_trodes_split(rec_path, session_dir, n_first)
+        for rec in [rec_path] if layout == "unsplit" else split_rec(n_first):
+            (session_dir / rec.name).symlink_to(rec)
         output_dir = tmp_path / layout / "nwb"
         output_dir.mkdir()
         video_dir = tmp_path / layout / "video"
@@ -354,26 +367,21 @@ def _read_multiplexed(rec_files: list[Path]) -> np.ndarray:
 )
 @pytest.mark.parametrize("n_gap", [0, 100])
 def test_multiplexed_analog_carries_into_continuing_file_only(
-    tmp_path, n_gap, max_iterator_size
+    split_rec, n_gap, max_iterator_size
 ):
     """Part 2 holds part 1's last multiplexed values only if it continues it."""
-    base = "20230622_sample_01_a1"
-    rec_io = SpikeGadgetsRawIO(filename=str(data_path / f"{base}.rec"))
-    rec_io.parse_header()
+    rec_io = _open_rec(data_path / f"{SPLIT_BASE}.rec")
     n_first = rec_io._raw_memmap.shape[0] // 2
-    _write_trodes_split(data_path / f"{base}.rec", tmp_path, n_first, n_gap)
-    part2_path = tmp_path / f"{base}.part2.rec"
+    part_paths = split_rec(n_first, n_gap)
     unsplit = rec_io.get_analogsignal_multiplexed()[n_first + n_gap :]
-    part2_io = SpikeGadgetsRawIO(filename=str(part2_path))
-    part2_io.parse_header()
-    restarted = part2_io.get_analogsignal_multiplexed()
+    restarted = _open_rec(part_paths[1]).get_analogsignal_multiplexed()
     # Holding the values and restarting them give different part 2 data.
     assert (unsplit != restarted).any()
 
     with patch(
         "trodes_to_nwb.convert_ephys.MAXIMUM_ITERATOR_SIZE", new=max_iterator_size
     ):
-        multiplexed = _read_multiplexed([tmp_path / f"{base}.rec", part2_path])
+        multiplexed = _read_multiplexed(part_paths)
 
     np.testing.assert_array_equal(
         multiplexed[:n_first], rec_io.get_analogsignal_multiplexed()[:n_first]
@@ -401,17 +409,15 @@ def _read_dios(rec_files: list[Path]) -> dict[str, tuple[np.ndarray, np.ndarray]
     "cut, n_gap",
     [("middle", 0), ("at_light_2_change", 0), ("middle", 100)],
 )
-def test_dio_first_state_of_continuing_file(tmp_path, cut, n_gap):
+def test_dio_first_state_of_continuing_file(split_rec, cut, n_gap):
     """Part 2's first DIO state is an entry unless it continues part 1's state.
 
     Directly after part 1 it is an entry only if it differs from the state
     part 1 ended on (a change at the boundary packet); after a gap it is
     always one, as the start of a new recording.
     """
-    base = "20230622_sample_01_a1"
-    rec_path = data_path / f"{base}.rec"
-    rec_io = SpikeGadgetsRawIO(filename=str(rec_path))
-    rec_io.parse_header()
+    rec_path = data_path / f"{SPLIT_BASE}.rec"
+    rec_io = _open_rec(rec_path)
     sampling_rate = rec_io._sampling_rate
     n_first = rec_io._raw_memmap.shape[0] // 2
     if cut == "at_light_2_change":
@@ -421,8 +427,7 @@ def test_dio_first_state_of_continuing_file(tmp_path, cut, n_gap):
             rec_io.get_regressed_systime(0, None), change_times[1:]
         )
         n_first = int(change_index[np.argmin(np.abs(change_index - n_first))])
-    _write_trodes_split(rec_path, tmp_path, n_first, n_gap)
-    part_paths = [tmp_path / f"{base}.rec", tmp_path / f"{base}.part2.rec"]
+    part_paths = split_rec(n_first, n_gap)
 
     split = _read_dios(part_paths)
     if n_gap == 0:
