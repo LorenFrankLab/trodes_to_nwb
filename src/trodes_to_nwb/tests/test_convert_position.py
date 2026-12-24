@@ -18,6 +18,7 @@ from trodes_to_nwb.convert_position import (
     DEFAULT_MIN_PTP_PAUSE_S,
     DEFAULT_PTP_OFFSET_WINDOW_S,
     CameraTiming,
+    UnmatchedCameraError,
     RecClock,
     _describe,
     _camera_dio_channels_per_epoch,
@@ -28,6 +29,7 @@ from trodes_to_nwb.convert_position import (
     _match_frames_to_dio_pulses,
     _check_carried_anchor,
     _match_camera_dio_channel,
+    _match_frames,
     _time_base_minus_sys_clock,
     _get_epoch_filepaths,
     _get_position_filepaths,
@@ -2929,7 +2931,8 @@ def _assert_camera_is_left_out(tmp_path, caplog, session, why):
     assert list(intervals.stop_time) == [nwb_time[-1]]
     (message,) = caplog.messages
     assert message.startswith(
-        f"{camera_name}: its frames cannot be matched to the camera DIO pulses, so "
+        f"{camera_name}: its frames cannot be matched to the camera DIO pulses "
+        "(check that its own channel is named "
     )
     assert "its position is not written" in message
     assert re.search(why, message)
@@ -3547,6 +3550,71 @@ def test_match_frames_extra_edge_in_first_minute(time_s):
     pulses = np.sort(np.append(exposure, exposure[7] + time_s + 0.010))
     match = _match_restart_camera(hw, frame_count, arrival, pulses)
     np.testing.assert_array_equal(match.frame_timestamps[7:], exposure[7:])
+
+
+def _match_with_counter_step(sys_clock_late):
+    """Match the frames of `_restart_camera` where the Trodes counter steps by 22 ms
+    40 s in, so that they match only with the movement against SysClock taken out.
+    `sys_clock_late` gives how late SysClock is (s) at a time (s). Returns the
+    DioMatch and the pulse times on the .rec time base."""
+
+    def on_time_base(time):
+        return T0 + time + 0.022 * (time >= 40)
+
+    hw, frame_count, arrival, pulses = _restart_camera()
+    time = np.arange(-FS, (arrival[-1] + 1) * FS) / FS
+    nwb_time = on_time_base(time)
+    sample_count = np.round((nwb_time - T0 + 10) * FS).astype(np.uint32)
+    rec_clock = _fake_rec_clock(
+        {"a.rec": (sample_count, T0 + time + sys_clock_late(time))}, regression=nwb_time
+    )
+    pulses = on_time_base(pulses)
+    match = _match_frames(
+        hw,
+        frame_count,
+        on_time_base(arrival),
+        pulses,
+        camera_filepath="a.cameraHWSync",
+        recording_start=nwb_time[0],
+        rec_clock=rec_clock,
+    )
+    return match, pulses
+
+
+def test_match_frames_counter_step():
+    """Where the Trodes counter steps against SysClock, each frame still gets its
+    own pulse, with a warning."""
+    match, pulses = _match_with_counter_step(np.zeros_like)
+    np.testing.assert_array_equal(match.frame_timestamps[7:], pulses[7:])
+    assert "moves by up to 22.0 ms against SysClock" in match.time_base_warning
+
+
+@pytest.mark.parametrize("late_s", [0.05, 0.25, 1.0])
+@pytest.mark.parametrize("stall_s", [60.0, 100.3], ids=["middle", "end"])
+def test_match_frames_counter_step_and_late_sys_clock(stall_s, late_s):
+    """The recording computer stalls, so SysClock is late for some packets that it
+    reads afterwards. That is not a movement of the time base: with it taken out,
+    some frames would get no pulse, or another frame's, though every pulse is
+    there. Do not match by it."""
+
+    def sys_clock_late(time):
+        # the waiting packets are read 50 times as fast as they were recorded
+        late = late_s - 0.98 * (time - stall_s)
+        return np.clip(late, 0, None) * (time >= stall_s)
+
+    with pytest.raises(
+        UnmatchedCameraError,
+        match=r"a\.cameraHWSync: .* taken out, frame \d+ does not get the pulse",
+    ):
+        _match_with_counter_step(sys_clock_late)
+
+
+def test_match_frames_counter_step_and_sys_clock_step_at_pause():
+    """SysClock moves by 1.5 ms in the timing pause, so with the time base's
+    movement taken out the pulses look like another camera's. They are the
+    camera's own: do not say that the metadata names the wrong channel."""
+    with pytest.raises(UnmatchedCameraError, match="predicts"):
+        _match_with_counter_step(lambda time: 0.0015 * (time >= 0.5))
 
 
 def test_non_ptp_camera_dio_rec_stall_at_timing_pause_warns(tmp_path, caplog):

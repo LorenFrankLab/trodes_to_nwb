@@ -2667,7 +2667,9 @@ def camera_timing_message(
             )
         elif set(runs.reason) == {"no_dio_match"}:
             why = (
-                f"its frames cannot be matched to the camera DIO pulses, {cannot_time}"
+                "its frames cannot be matched to the camera DIO pulses (check that "
+                "its own channel is named 'camera ticks' in the metadata's "
+                f"behavioral_events), {cannot_time}"
             )
         elif camera_timing.n_bad:
             why = (
@@ -5049,6 +5051,54 @@ def _dio_arrival_times(
     return np.where(is_known, np.asarray(rec_dci_timestamps)[start + ind], np.nan)
 
 
+def _frames_off_the_count(
+    found: DioMatch, frame_count: np.ndarray, pulses: np.ndarray
+) -> np.ndarray:
+    """Frames that do not get the pulse that their frame count gives.
+
+    Where the pulses are a frame period apart, none is missing, so from one frame to
+    the next the pulse index goes up as the frame count does. This needs neither the
+    camera clock nor SysClock. A pulse less than half a frame period from that one is
+    of the same exposure (one of the two is an extra edge).
+
+    Parameters
+    ----------
+    found : DioMatch
+        The frames' pulses.
+    frame_count : np.ndarray, shape (n_frames,)
+        ``HWframeCount`` of each frame.
+    pulses : np.ndarray, shape (n_pulses,)
+        Time of each pulse in seconds, on the .rec time base.
+
+    Returns
+    -------
+    np.ndarray of int
+        Index of the frames, but for those of a stretch beside a .rec pause that is
+        left unmatched (``found.is_untrusted``).
+    """
+    is_apart = np.abs(np.diff(pulses) - found.frame_period) > found.frame_period / 10
+    n_before = np.append(0, np.cumsum(is_apart))  # irregular intervals before a pulse
+    count = _unwrap_frame_count(frame_count)
+    frames = np.arange(len(count))
+    is_off = np.zeros(len(count), dtype=bool)
+    # each frame counted from the one before it, then from the one after it
+    for frame, other in ((frames[1:], frames[:-1]), (frames[:-1], frames[1:])):
+        start = found.pulse_ind[other]
+        expected = start + count[frame] - count[other]
+        is_counted = (
+            (start >= 0)
+            & (found.run[frame] == found.run[other])
+            & (expected >= 0)
+            & (expected < len(pulses))
+        )
+        frame, start, expected = (x[is_counted] for x in (frame, start, expected))
+        is_regular = n_before[start] == n_before[expected]
+        pulse = found.pulse_ind[frame]
+        is_other = np.abs(pulses[pulse] - pulses[expected]) > found.frame_period / 2
+        is_off[frame] |= is_regular & ((pulse < 0) | is_other)
+    return np.flatnonzero(is_off & ~found.is_untrusted)
+
+
 def _match_frames(
     hw_timestamps: np.ndarray,
     frame_count: np.ndarray,
@@ -5070,6 +5120,11 @@ def _match_frames(
     movement against SysClock at each pulse taken out
     (:func:`_time_base_minus_sys_clock`). The frame times are then put back on
     the .rec time base: each matched frame has its own pulse's time.
+
+    SysClock can be late for a moment itself, as when the recording computer
+    stalls and reads the waiting packets afterwards. Taking that out moves good
+    pulses to other frames, so the second match must agree with the frame count
+    (:func:`_frames_off_the_count`).
 
     Parameters
     ----------
@@ -5113,12 +5168,25 @@ def _match_frames(
             """Put a time without the movement back on the .rec time base."""
             return time + np.interp(time, clock_pulses, moved)
 
-        found = match(
-            arrival_time - np.interp(arrival_time, pulses, moved),
-            clock_pulses,
-            is_recorded=lambda time: rec_clock.has_packets_at(on_time_base(time)),
-        )
+        try:
+            found = match(
+                arrival_time - np.interp(arrival_time, pulses, moved),
+                clock_pulses,
+                is_recorded=lambda time: rec_clock.has_packets_at(on_time_base(time)),
+            )
+        except OtherCameraPulsesError:
+            # only so with SysClock, which can move in the timing pause: not enough
+            # to say that the metadata names the wrong channel
+            raise err from None
         without = str(err)
+        is_off = _frames_off_the_count(found, frame_count, pulses)
+        if len(is_off):
+            raise UnmatchedCameraError(
+                f"{without} With the .rec time base's movement against SysClock taken "
+                f"out, frame {is_off[0]} does not get the pulse that its frame count "
+                f"gives ({len(is_off)} frame(s)), as when SysClock is late because "
+                "the recording computer stalled."
+            ) from None
     logging.getLogger("convert").info(
         f"\t{Path(camera_filepath).name}: matched with the .rec time base's movement "
         f"against SysClock taken out; without that: {without}"
