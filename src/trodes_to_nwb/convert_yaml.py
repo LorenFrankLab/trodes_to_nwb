@@ -267,8 +267,9 @@ def add_electrode_groups(
     metadata_path : str or Path, optional
         path of the metadata file, named in error messages
     ref_note : str, optional
-        what ``ref_elect_id`` leaves out of the header's references, from
-        ``make_ref_electrode_map``; added to the column's description
+        what ``ref_elect_id`` leaves out of the headers' references, from
+        ``make_ref_electrode_map`` and ``note_other_references``; added to the
+        column's description
 
     Raises
     ------

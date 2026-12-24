@@ -312,6 +312,55 @@ def make_ref_electrode_map(
     return ref_electrode_map, note
 
 
+def note_other_references(rec_filepaths: list[str | Path]) -> str:
+    """Say which recordings of a session have other references than the first.
+
+    An electrode has one ``ref_elect_id`` in the NWB file, taken from the first
+    recording, but a reference can be changed between recordings.
+
+    Parameters
+    ----------
+    rec_filepaths : list of str or Path
+        The session's .rec files, in recording order.
+
+    Returns
+    -------
+    str
+        Ntrodes of later recordings whose reference is not that of the first,
+        for ``add_electrode_groups`` to record in the NWB file; also logged as a
+        warning. Empty if there are none.
+    """
+    first, *others = [
+        {
+            group.attrib["id"]: _header_reference(group) or "no reference"
+            for group in read_header(path).find("SpikeConfiguration")
+        }
+        for path in rec_filepaths
+    ]
+    files_by_difference = {}
+    for path, references in zip(rec_filepaths[1:], others):
+        different = {
+            ntrode_id: reference
+            for ntrode_id, reference in references.items()
+            if reference != first.get(ntrode_id, reference)
+        }
+        if different:
+            files_by_difference.setdefault(_list_by_ntrode(different), []).append(
+                Path(path).name
+            )
+    if not files_by_difference:
+        return ""
+    note = f"Taken from {Path(rec_filepaths[0]).name}. " + ". ".join(
+        f"Different in {', '.join(names)}: {difference}"
+        for difference, names in files_by_difference.items()
+    )
+    logging.getLogger("convert").warning(
+        "The ntrodes' references change during the session, but the NWB file has "
+        f"one ref_elect_id per electrode. {note}"
+    )
+    return note
+
+
 def _common_average_group(group: ElementTree.Element) -> str | None:
     """Common-average reference group of one SpikeNTrode, or None if it uses none."""
     ref_group = group.attrib.get("refGroup", "0")
