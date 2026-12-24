@@ -556,7 +556,8 @@ def compile_opto_entries(
             "theta_filter_phase_in_deg": np.nan,
             "theta_filter_reference_ntrode": -1,
         }
-        geometry_filter_metadata_list = []  # from the trigger and the conditions
+        condition_ids = get_condition_ids(opto_metadata.get("condition_id", None))
+        condition_ids.extend(get_condition_ids(opto_metadata.get("filter_id", None)))
         if "trigger_id" in opto_metadata:
             trigger_id = opto_metadata["trigger_id"]["data"]["value"]
             trigger_metadata = protocol_metadata[trigger_id]
@@ -584,23 +585,16 @@ def compile_opto_entries(
                 trigger_dict["theta_filter_reference_ntrode"] = trigger_metadata[
                     "reference_ntrode"
                 ]
-            # stimulation while the animal is in a zone: what the NWB format calls
-            # the spatial filter
-            elif trigger_metadata["type_id"] == "geometry-filter-type":
-                geometry_filter_metadata_list.append(trigger_metadata)
+            # any other filter (e.g. the animal is in a zone) is recorded in the same
+            # columns whether it is the trigger or a condition
             else:
-                logging.getLogger("convert").warning(
-                    f"{fs_gui_path}: the stimulation is triggered by a "
-                    f"{trigger_metadata['type_id']!r}, which cannot be recorded; epoch "
-                    f"{epoch} is written without its trigger"
-                )
+                condition_ids.insert(0, trigger_id)
         else:
             print("WARNING: Trigger info can not be pulled from statescript")
 
         # conditions for trigger activation (can be multiple)
         condition_dict = {}
-        condition_ids = get_condition_ids(opto_metadata.get("condition_id", None))
-        condition_ids.extend(get_condition_ids(opto_metadata.get("filter_id", None)))
+        geometry_filter_metadata_list = []
         for condition_id in condition_ids:
             condition_metadata = protocol_metadata[condition_id]
 
@@ -618,6 +612,14 @@ def compile_opto_entries(
                 condition_dict["speed_filter_on_above_threshold"] = condition_metadata[
                     "threshold_above"
                 ]
+
+            else:
+                logging.getLogger("convert").warning(
+                    f"{fs_gui_path}: the stimulation depends on a "
+                    f"{condition_metadata['type_id']!r}, which cannot be recorded; "
+                    f"epoch {epoch} is written without it"
+                )
+
         # the script's own folder: the metadata may give its full path
         geometry_dict = compile_geometry_filters(
             geometry_filter_metadata_list, fs_gui_path.parent

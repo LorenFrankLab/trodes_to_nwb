@@ -21,4 +21,4 @@
 - Convert sessions in which only some of the stimulated epochs use a speed or spatial filter; before, the conversion stopped with a `ValueError`
 - Write NaN, not -1, as the theta phase of epochs without a theta filter, as the NWB format asks
 - Write the lockout periods of the stimulation in samples, as the NWB format asks: fs-gui gives them in ms, so 200 ms was written as 200 samples (7 ms at 30 kHz). `add_optogenetic_epochs` and `compile_opto_entries` need the new argument `sampling_rate`
-- Warn when the stimulation has a trigger that cannot be recorded
+- Record a speed filter that is the trigger of the stimulation, and warn when the trigger or a condition cannot be recorded

@@ -253,14 +253,24 @@ def write_script(tmp_path):
     (action,) = [x for x in protocol["nodes"] if "action-type" in x["type_id"]]
     speed, zones = action["condition_id"]["children"]
     ripple_trigger = action["trigger_id"]
+    # a node that is no filter
+    (camera_id,) = [
+        x["instance_id"]
+        for x in protocol["nodes"]
+        if x["type_id"] == "trodes-camera-data-type"
+    ]
+    camera = {"data": {"value": camera_id}, "children": []}
 
     def write(name, trigger="ripple", conditions=()):
         action["trigger_id"] = {
             "zone": zones["children"][0],
             "ripple": ripple_trigger,
             "speed": speed,
+            "camera": camera,
         }[trigger]
-        children = [{"speed": speed, "zones": zones}[x] for x in conditions]
+        children = [
+            {"speed": speed, "zones": zones, "camera": camera}[x] for x in conditions
+        ]
         action["condition_id"] = {"data": {"value": "gate-and"}, "children": children}
         if not children:
             action["condition_id"] = None
@@ -355,9 +365,18 @@ def test_zone_that_is_not_in_the_geometry_file_raises(tmp_path):
         convert_optogenetics.compile_geometry_filters([zone_99], tmp_path)
 
 
-def test_trigger_that_cannot_be_recorded_warns(tmp_path, write_script, caplog):
-    _written_epochs(tmp_path, [write_script("speed.yaml", trigger="speed")])
-    assert "'speed-filter-type', which cannot be recorded" in caplog.text
+def test_speed_trigger_is_recorded_as_speed_filter(tmp_path, write_script):
+    epochs = _written_epochs(tmp_path, [write_script("speed.yaml", trigger="speed")])
+    (row,) = epochs.itertuples()
+    assert row.speed_filter_on
+    assert row.speed_filter_threshold_in_cm_per_s == 8.0
+    assert not row.ripple_filter_on and not row.theta_filter_on
+
+
+@pytest.mark.parametrize("filters", [{"trigger": "camera"}, {"conditions": ["camera"]}])
+def test_filter_that_cannot_be_recorded_warns(tmp_path, write_script, caplog, filters):
+    _written_epochs(tmp_path, [write_script("camera.yaml", **filters)])
+    assert "'trodes-camera-data-type', which cannot be recorded" in caplog.text
 
 
 def test_epochs_without_filters_have_no_filter_columns(tmp_path, write_script):
