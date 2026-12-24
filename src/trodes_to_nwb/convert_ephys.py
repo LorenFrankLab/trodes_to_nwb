@@ -262,21 +262,19 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         # slice to indices
         # DCI will want channels 0 to X first to put into the array in that order
         # those are stored in the file as channel IDs
-        # make into list form passed to neo_io
-        selection_list = list(selection)
         # what global index each file starts at
         file_start_ind = np.append(np.zeros(1, dtype=np.int64), np.cumsum(self.n_time))
         max_time, max_channel = self._get_maxshape()
         requested_channels = np.arange(max_channel)[selection[1]]
-        if self.is_analog:
-            analog_channels = requested_channels[requested_channels < self.n_channel]
-            channel_ids = [
-                str(x) for x in np.asarray(self.nwb_hw_channel_order)[analog_channels]
+        # neo_io appends every multiplexed channel; they are not requested by ID
+        is_multiplexed = requested_channels >= self.n_channel
+        channel_ids = [
+            str(x)
+            for x in np.asarray(self.nwb_hw_channel_order)[
+                requested_channels[~is_multiplexed]
             ]
-        else:
-            selection_list[1] = selection[1]
-            channel_ids = [str(x) for x in self.nwb_hw_channel_order[selection_list[1]]]
-        time_start, time_stop, _ = selection_list[0].indices(max_time)
+        ]
+        time_start, time_stop, _ = selection[0].indices(max_time)
         if time_stop <= time_start:
             return np.empty((0, len(requested_channels)), dtype=np.int16)
         data = []
@@ -308,26 +306,12 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             self.neo_io[0].header["signal_streams"][self.stream_index]["id"]
             == "ECU_analog"
         ) and self.is_analog:
-            multiplex_keys = self.neo_io[0].multiplexed_channel_xml.keys()
-            n_multiplex = len(multiplex_keys)
-            n_analog = (
-                self.n_channel
-            )  # number of non-multiplexed channels in the dataset
-            n_analog_selected = data.shape[1] - n_multiplex
-            analog_lookup = {
-                int(channel): i
-                for i, channel in enumerate(
-                    requested_channels[requested_channels < n_analog]
-                )
-            }
-            return_indices = [
-                (
-                    analog_lookup[int(channel)]
-                    if channel < n_analog
-                    else n_analog_selected + int(channel) - n_analog
-                )
-                for channel in requested_channels
-            ]
+            # column of each requested channel in `data`
+            return_indices = np.where(
+                is_multiplexed,
+                np.sum(~is_multiplexed) + requested_channels - self.n_channel,
+                np.cumsum(~is_multiplexed) - 1,
+            )
             data = data[:, return_indices]
 
         return data

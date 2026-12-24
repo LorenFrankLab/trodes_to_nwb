@@ -8,18 +8,8 @@ sample directly observable, while letting us control the file sizes and the
 buffer alignment cheaply (a real ``.rec`` would need hundreds of millions of
 samples to exercise the same buffer edges with the default buffer size).
 
-Background (#171): the old assembly loop used a strict terminal condition
-``while i < time_index[-1]`` (the last *index*, not the stop). For ordinary
-buffer-aligned, boundary-spanning reads it tiled correctly, but a buffer
-selection that was a single sample, or one whose final sample was the first
-sample of the next file, was not swept up by a chunk's ``+1`` and the loop
-exited early -- ``_get_data`` returned too few rows and the HDF5 write raised
-(``need at least one array to concatenate`` for the single-sample case, or a
-broadcast error for the boundary case). In one alignment -- a 2-sample final
-buffer whose second sample is the only sample of the last file -- the single
-returned row broadcast into both rows, silently duplicating a sample. The loop
-now reads the contiguous ``[start, stop)`` range file-by-file, so every config
-below must reassemble the ramp exactly.
+Regression tests for #171: ``_get_data`` returned too few rows when a selection was a
+single sample or ended on the first sample of a file.
 """
 
 import numpy as np

@@ -172,25 +172,6 @@ def test_selection_of_multiplexed_data():
         assert data.shape[1] == expected
 
 
-def test_ecu_analog_iterator_default_channel_order_uses_header_ids():
-    # The default channel order used to be np.arange(n_channel), which only works
-    # for streams whose channel IDs are numeric strings. ECU_analog IDs are names
-    # like "ECU_Ain1", so default construction should use the header IDs.
-    # Multi-sample slices keep this independent of the single-sample read fix.
-    rec_file = data_path / "20230622_sample_01_a1.rec"
-    rec_dci = RecFileDataChunkIterator(
-        [rec_file],
-        stream_id="ECU_analog",
-        is_analog=True,
-    )
-
-    assert rec_dci._get_data((slice(0, 2), slice(0, 1))).shape == (2, 1)
-    assert rec_dci._get_data((slice(0, 2), slice(0, rec_dci.n_channel))).shape == (
-        2,
-        rec_dci.n_channel,
-    )
-
-
 def _ecu_analog_reference(rec_dci, rec_file, rows):
     """ECU_analog data read independently of the iterator's channel mapping.
 
@@ -232,6 +213,9 @@ def _ecu_analog_reference(rec_dci, rec_file, rows):
 
 
 def test_ecu_analog_iterator_open_ended_channel_slices():
+    # The default channel order used to be np.arange(n_channel), which only works
+    # for streams whose channel IDs are numeric strings. ECU_analog IDs are names
+    # like "ECU_Ain1", so default construction should use the header IDs.
     rec_file = data_path / "20230622_sample_01_a1.rec"
     rec_dci = RecFileDataChunkIterator(
         [rec_file],
@@ -247,6 +231,7 @@ def test_ecu_analog_iterator_open_ended_channel_slices():
         slice(rec_dci.n_channel, None),
         slice(None, rec_dci.n_channel),
         slice(None, None, 2),
+        slice(None, None, -1),
         slice(rec_dci.n_channel - 1, rec_dci.n_channel + 2),
     ]
     time_slices = [
