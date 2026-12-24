@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from ndx_franklab_novela import CameraDevice
 from ndx_ophys_devices import (
     ExcitationSource,
@@ -49,7 +50,8 @@ def test_add_optogenetic_devices():
     assert isinstance(nwbfile.devices["Fiber 1"], OpticalFiber)
 
 
-def _nwbfile_with_optogenetic_epochs():
+@pytest.fixture(scope="module")
+def nwbfile_with_optogenetic_epochs():
     """Build an in-memory NWB file for the sample session with opto epochs added.
 
     The two fs_gui protocols differ in geometry shape: theta has 1 region of 7
@@ -80,8 +82,8 @@ def _nwbfile_with_optogenetic_epochs():
     return nwbfile
 
 
-def test_add_optogenetic_epochs():
-    nwbfile = _nwbfile_with_optogenetic_epochs()
+def test_add_optogenetic_epochs(nwbfile_with_optogenetic_epochs):
+    nwbfile = nwbfile_with_optogenetic_epochs
     # test added info
     assert isinstance(nwbfile.intervals["optogenetic_epochs"], OptogeneticEpochsTable)
     opto_df = nwbfile.intervals["optogenetic_epochs"].to_dataframe()
@@ -125,12 +127,13 @@ def test_compile_geometry_filters_pads_short_regions():
     assert np.all(nodes[1] >= 0)
 
 
-def test_optogenetic_epochs_node_padding_round_trip(tmp_path):
+def test_optogenetic_epochs_node_padding_round_trip(
+    tmp_path, nwbfile_with_optogenetic_epochs
+):
     """Padding written to the integer column reads back as -1, not a pixel."""
-    nwbfile = _nwbfile_with_optogenetic_epochs()
     nwb_path = tmp_path / "opto_padding.nwb"
     with NWBHDF5IO(nwb_path, "w") as io:
-        io.write(nwbfile)
+        io.write(nwbfile_with_optogenetic_epochs)
 
     with NWBHDF5IO(nwb_path, "r", load_namespaces=True) as io:
         nodes = (
@@ -143,11 +146,10 @@ def test_optogenetic_epochs_node_padding_round_trip(tmp_path):
 
     assert np.issubdtype(nodes.dtype, np.integer)
     assert nodes.shape == (2, 3, 7, 2)
-    # padding value documented by the ndx-franklab-novela spec
-    pad = -1
+    # -1 is the padding value documented by the ndx-franklab-novela spec
     # epoch 1 (theta): one 7-node region, then two padded regions
     assert np.all(nodes[0, 0] >= 0)
-    assert np.all(nodes[0, 1:] == pad)
+    assert np.all(nodes[0, 1:] == -1)
     # epoch 2 (ripple): three 4-node regions, each padded to 7 nodes
     assert np.all(nodes[1, :, :4] >= 0)
-    assert np.all(nodes[1, :, 4:] == pad)
+    assert np.all(nodes[1, :, 4:] == -1)

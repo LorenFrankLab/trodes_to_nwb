@@ -423,7 +423,7 @@ def add_optogenetic_epochs(
             nodes = row.get("spatial_filter_region_node_coordinates_in_pixels", None)
             if nodes is None:
                 row["spatial_filter_region_node_coordinates_in_pixels"] = np.full(
-                    max_shape, NODE_COORDINATE_PADDING_VALUE, dtype=float
+                    max_shape, NODE_COORDINATE_PADDING_VALUE, dtype=int
                 )
             else:
                 nodes = np.pad(
@@ -661,7 +661,7 @@ def compile_geometry_filters(geometry_filter_metadata_list: list[str]) -> dict:
     node_data = np.full(
         (len(geometry_zones_info), max_nodes, 2),
         NODE_COORDINATE_PADDING_VALUE,
-        dtype=float,
+        dtype=int,
     )
     n_pixels_x = geometry_filter_metadata_list[0]["cameraWidth"]
     n_pixels_y = geometry_filter_metadata_list[0]["cameraHeight"]
