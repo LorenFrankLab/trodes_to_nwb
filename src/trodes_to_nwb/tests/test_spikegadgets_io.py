@@ -592,6 +592,49 @@ def _shuffled_hw_chans(n_channels: int) -> list[int]:
     return rng.permutation(N_SYNTHETIC_CHANNELS)[:n_channels].tolist()
 
 
+@pytest.mark.parametrize(
+    "n_configured, save_displayed_chan_only",
+    [
+        (128, "1"),
+        (16, "1"),
+        # Trodes then writes every hardware channel, configured or not
+        (16, "0"),
+        (16, None),  # the attribute's default in Trodes is "0"
+    ],
+)
+def test_each_hw_channel_reads_its_own_samples(
+    tmp_path, n_configured, save_displayed_chan_only
+):
+    """Every configured hwChan gets the samples that were written for it."""
+    hw_chans = _shuffled_hw_chans(n_configured)
+    written = [
+        hw
+        for hw in _trodes_channel_order(N_SYNTHETIC_CHANNELS)
+        if hw in hw_chans or save_displayed_chan_only != "1"
+    ]
+    io = _write_synthetic_rec(
+        tmp_path / "synthetic.rec", hw_chans, written, save_displayed_chan_only
+    )
+
+    stream_index = io.get_stream_index_from_id("trodes")
+    channels = io.header["signal_channels"]
+    ids = channels[channels["stream_id"] == "trodes"]["id"].tolist()
+    assert ids == [str(hw) for hw in written]
+    data = io.get_analogsignal_chunk(0, 0, 0, N_SYNTHETIC_PACKETS, stream_index)
+    np.testing.assert_array_equal(data, _synthetic_values(written))
+
+    # a few channels, in the order of the configuration rather than the packet
+    data = io.get_analogsignal_chunk(
+        0,
+        0,
+        0,
+        N_SYNTHETIC_PACKETS,
+        stream_index,
+        channel_ids=[str(hw) for hw in hw_chans[3:10]],
+    )
+    np.testing.assert_array_equal(data, _synthetic_values(hw_chans[3:10]))
+
+
 def test_neuropixels_nric_raises_as_unsupported(tmp_path):
     """Its ephys devices have no numBytes; the error names the device, not that."""
     hw_chans = _shuffled_hw_chans(128)

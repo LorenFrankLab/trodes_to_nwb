@@ -203,7 +203,14 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 "SpikeGadgets: the number of channels in the spike configuration is larger than the number of channels in the hardware configuration"
             )
 
-        num_ephy_channels = sconf_channels  # number of channels recorded
+        # Number of channels in each packet. Trodes writes only the configured
+        # channels if saveDisplayedChanOnly is set, and all of the hardware's
+        # otherwise, which is its default (recordThread.cpp:282 and
+        # configuration.cpp:571 at 295ecadb).
+        if gconf.attrib.get("saveDisplayedChanOnly", "0") == "0":
+            num_ephy_channels = num_chip_channels
+        else:
+            num_ephy_channels = sconf_channels
 
         # Trodes reads the device with default "intan" (configuration.cpp:2484
         # at 295ecadb); 1.x builds have no device attribute and treat all
