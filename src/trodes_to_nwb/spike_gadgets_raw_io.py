@@ -1347,9 +1347,16 @@ class SpikeGadgetsRawIO(BaseRawIO):
               The first is the time of the first packet.
             - An array of the state after each change (0 or 1), shape
               (n_changes + 1,). The first is the state in the first packet.
+
+        Raises
+        ------
+        ValueError
+            If the file has no packets, so no first state.
         """
         if not channel_ids:
             return []
+        if not self._raw_memmap.shape[0]:
+            raise ValueError(f"{self.filename} has no packets")
         stream_channel_ids = self._mask_channels_ids[stream_id]
         byte_columns = []
         bits = []

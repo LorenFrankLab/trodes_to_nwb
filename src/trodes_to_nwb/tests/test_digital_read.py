@@ -333,3 +333,15 @@ def test_only_the_times_of_changes_are_computed(raw_io, monkeypatch):
     signals = raw_io.get_digitalsignals("ECU_digital", channel_ids)
 
     assert n_computed == [len(times) for times, _ in signals]
+
+
+def test_a_file_without_packets_raises(tmp_path):
+    """Its channels have no state to start from, so none is returned as empty."""
+    header = REC_FILE.read_bytes()[: 2**20].split(b"</Configuration>")[0]
+    path = tmp_path / "empty.rec"
+    path.write_bytes(header + b"</Configuration>\n")
+    io = SpikeGadgetsRawIO(filename=path)
+    io.parse_header()
+    stream_id, channels = next(iter(header_digital_channels(REC_FILE).items()))
+    with pytest.raises(ValueError, match=r"empty\.rec has no packets"):
+        io.get_digitalsignals(stream_id, list(channels))
