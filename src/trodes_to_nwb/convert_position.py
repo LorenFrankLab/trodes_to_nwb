@@ -1242,10 +1242,12 @@ def add_position(
     if not ptp_enabled:
         epoch_df = nwb_file.epochs.to_dataframe()
 
-    for epoch in session_df.epoch.unique():
+    # the metadata .yml row carries a placeholder epoch, not a recorded one
+    for epoch in session_df.loc[session_df.file_extension != ".yml"].epoch.unique():
         position_tracking_filepaths = find_position_tracking_files(session_df, epoch)
         if not position_tracking_filepaths:
-            logging.warning(f"No position tracking data found for epoch {epoch}")
+            # e.g. sleep epochs, or video tracked later with DLC
+            logger.info(f"No .videoPositionTracking file for epoch {epoch}")
             continue
         if len(position_tracking_filepaths) > 1 and not ptp_enabled:
             raise NotImplementedError(

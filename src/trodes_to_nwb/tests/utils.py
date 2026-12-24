@@ -21,3 +21,31 @@ else:
     data_path = yaml_path
 
 del yaml_path
+
+
+def sample_session_dir(tmp_path: Path, rename: dict[str, str] | None = None) -> Path:
+    """Link the sample session's files into ``tmp_path / "data"``.
+
+    The metadata and its associated files are copied, so a test can edit or
+    delete them.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Directory to create the session folder in.
+    rename : dict[str, str], optional
+        Link a file under a different name.
+
+    Returns
+    -------
+    Path
+        The session folder.
+    """
+    rename = rename or {}
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    for file in data_path.glob("20230622_sample_0*"):
+        (data_dir / rename.get(file.name, file.name)).symlink_to(file.resolve())
+    for name in ["20230622_sample_metadata.yml", "associated1.txt", "associated2.txt"]:
+        shutil.copy(data_path / name, data_dir / name)
+    return data_dir
