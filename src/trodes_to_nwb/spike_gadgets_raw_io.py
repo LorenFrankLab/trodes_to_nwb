@@ -431,6 +431,18 @@ class SpikeGadgetsRawIO(BaseRawIO):
             for trode in sconf:
                 for schan in trode:
                     hw_channels_recorded.append(schan.attrib["hwChan"])
+            # Trodes does not support these: it writes a repeated channel once,
+            # which moves the channels after it in the packet
+            usable = {str(hw_chan) for hw_chan in range(num_chip_channels)}
+            for hw_chan in hw_channels_recorded:
+                if hw_chan not in usable:
+                    raise ValueError(
+                        f"{self.filename}: the header's SpikeConfiguration uses "
+                        f"hwChan {hw_chan} more than once, or it is not one of the "
+                        f"{num_chip_channels} channels of the hardware"
+                    )
+                usable.remove(hw_chan)
+
             try:
                 channel_ids = self._produce_ephys_channel_ids(
                     num_chip_channels,

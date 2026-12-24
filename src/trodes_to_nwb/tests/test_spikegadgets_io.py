@@ -635,6 +635,21 @@ def test_each_hw_channel_reads_its_own_samples(
     np.testing.assert_array_equal(data, _synthetic_values(hw_chans[3:10]))
 
 
+@pytest.mark.parametrize("n_configured", [16, 128])
+@pytest.mark.parametrize("bad_hw_chan", ["duplicate", "out of range"])
+def test_unusable_hw_channel_raises(tmp_path, bad_hw_chan, n_configured):
+    """Trodes writes fewer channels than are configured, so the rest would shift."""
+    hw_chans = _shuffled_hw_chans(n_configured)
+    hw_chans[5] = (
+        hw_chans[6] if bad_hw_chan == "duplicate" else N_SYNTHETIC_CHANNELS + 1
+    )
+    path = tmp_path / "bad_hw_chan.rec"
+    with pytest.raises(
+        ValueError, match=re.escape(f"{path}: ") + f".*hwChan {hw_chans[5]}"
+    ):
+        _write_synthetic_rec(path, hw_chans, hw_chans)
+
+
 def test_neuropixels_nric_raises_as_unsupported(tmp_path):
     """Its ephys devices have no numBytes; the error names the device, not that."""
     hw_chans = _shuffled_hw_chans(128)
