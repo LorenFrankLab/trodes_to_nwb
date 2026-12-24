@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import numpy as np
 from pynwb import NWBHDF5IO
+from pynwb.behavior import BehavioralTimeSeries
 
 from unittest.mock import MagicMock
 
@@ -74,7 +75,7 @@ def test_convert_full():
     output_file_path = data_path / "sample20230622.nwb"
     assert output_file_path.exists()
 
-    rec_to_nwb_file = data_path / "minirec20230622_.nwb"
+    rec_to_nwb_file = data_path / "minirec20230622.nwb"
     with NWBHDF5IO(output_file_path) as io:
         nwbfile = io.read()
         with NWBHDF5IO(rec_to_nwb_file) as io2:
@@ -139,7 +140,8 @@ def test_convert_full_with_inspector_error(mocker):
 def check_module_entries(test, reference):
     todo = [
         "camera_sample_frame_counts",
-        # "video_files",
+        "video_files",  # videos are now in acquisition, compared below
+        "ecephys",  # LFP added to the reference file, not written by the converter
     ]  # TODO: known missing entries
     for entry in reference:
         if entry in todo:
@@ -291,6 +293,29 @@ def compare_nwbfiles(nwbfile, old_nwbfile, truncated_size=False):
                 validated = True
                 break
         assert validated, f"Could not find matching series for {series}"
+
+    # check the types of the containers of the DIO events and the analog data
+    for container in (
+        nwbfile.processing["behavior"]["behavioral_events"],
+        nwbfile.processing["analog"]["analog"],
+    ):
+        assert type(container) is BehavioralTimeSeries
+
+    # check video data
+    old_videos = old_nwbfile.processing["video_files"]["video"].time_series
+    assert len(old_videos) == 2
+    for video_name, old_video in old_videos.items():
+        new_name = video_name.replace("minirec", "sample")
+        new_name = new_name.replace("s1", "a1").replace("s2", "a1")
+        assert new_name in nwbfile.acquisition
+        current_video = nwbfile.acquisition[new_name]
+        # check that timeseries match
+        assert np.allclose(
+            current_video.timestamps[:],
+            old_video.timestamps[:],
+            rtol=0,
+            atol=1.0 / 30,
+        )
 
 
 def _make_mock_io(start_ns, end_ns, filename="file.rec", sys_clock=True):
