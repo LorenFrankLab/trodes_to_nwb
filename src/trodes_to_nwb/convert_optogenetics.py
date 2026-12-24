@@ -30,7 +30,6 @@ from ndx_optogenetics import (
 from pynwb import NWBFile
 
 # Values of the optional filter columns for an epoch that does not use the filter
-# (the node coordinates are padded in `add_optogenetic_epochs`)
 UNUSED_FILTER_VALUES = {
     "speed_filter_on": False,
     "speed_filter_threshold_in_cm_per_s": np.nan,
@@ -39,6 +38,8 @@ UNUSED_FILTER_VALUES = {
     "spatial_filter_lockout_period_in_samples": -1,
     "spatial_filter_cameras": [],
     "spatial_filter_cameras_cm_per_pixel": [],
+    # no regions: `add_optogenetic_epochs` pads it to the shape of the other epochs
+    "spatial_filter_region_node_coordinates_in_pixels": np.empty((0, 0, 2), dtype=int),
 }
 
 # Fill value for unused (x, y) entries of
@@ -431,34 +432,16 @@ def add_optogenetic_epochs(
                 row.setdefault(column, value)
 
     # ensure spatial geometry nodes have same shape in each row
-    max_shape = [0, 0, 0]  # n_regions, n_nodes, 2 (x,y)
-    for row in rows:
-        nodes = row.get("spatial_filter_region_node_coordinates_in_pixels", None)
-        if nodes is not None:
-            max_shape = [
-                max(max_shape[0], nodes.shape[0]),
-                max(max_shape[1], nodes.shape[1]),
-                max(max_shape[2], nodes.shape[2]),
-            ]
-    if max_shape != [0, 0, 0]:
+    column = "spatial_filter_region_node_coordinates_in_pixels"
+    if rows and column in rows[0]:
+        # (n_regions, n_nodes, 2)
+        max_shape = np.max([row[column].shape for row in rows], axis=0)
         for row in rows:
-            nodes = row.get("spatial_filter_region_node_coordinates_in_pixels", None)
-            if nodes is None:
-                row["spatial_filter_region_node_coordinates_in_pixels"] = np.full(
-                    max_shape, NODE_COORDINATE_PADDING_VALUE, dtype=int
-                )
-            else:
-                nodes = np.pad(
-                    nodes,
-                    (
-                        (0, max_shape[0] - nodes.shape[0]),
-                        (0, max_shape[1] - nodes.shape[1]),
-                        (0, max_shape[2] - nodes.shape[2]),
-                    ),
-                    mode="constant",
-                    constant_values=NODE_COORDINATE_PADDING_VALUE,
-                )
-                row["spatial_filter_region_node_coordinates_in_pixels"] = nodes
+            row[column] = np.pad(
+                row[column],
+                [(0, n) for n in max_shape - row[column].shape],
+                constant_values=NODE_COORDINATE_PADDING_VALUE,
+            )
 
     for row in rows:
         opto_epochs_table.add_row(**row)
@@ -706,34 +689,38 @@ def compile_geometry_filters(
     if len(geometry_filter_metadata_list) == 0:
         return {}
 
-    zones_per_file = {}
-    for filter_metadata in geometry_filter_metadata_list:
-        geometry = filter_metadata["trackgeometry"]
-        zones_per_file.setdefault(geometry["filename"], []).append(geometry["zone_id"])
+    # the trigger's zone can also be a condition: one region per zone
+    filters = {
+        (x["trackgeometry"]["filename"], x["trackgeometry"]["zone_id"]): x
+        for x in geometry_filter_metadata_list
+    }
     zones_info = {
-        filename: get_geometry_zones_info(filename, zone_ids, file_dir)
-        for filename, zone_ids in zones_per_file.items()
+        filename: get_geometry_zones_info(
+            filename,
+            [zone_id for name, zone_id in filters if name == filename],
+            file_dir,
+        )
+        for filename in dict.fromkeys(filename for filename, _ in filters)
     }
 
-    # the trigger's zone can also be a condition: one region per zone
-    regions = {}
-    for filter_metadata in geometry_filter_metadata_list:
-        geometry = filter_metadata["trackgeometry"]
-        filename, zone_id = geometry["filename"], geometry["zone_id"]
+    regions = []
+    for (filename, zone_id), filter_metadata in filters.items():
         zone = zones_info[filename][zone_id]
-        regions[filename, zone_id] = np.column_stack(
-            (
-                np.array(zone["nodes_x"]) * filter_metadata["cameraWidth"],
-                np.array(zone["nodes_y"]) * filter_metadata["cameraHeight"],
+        regions.append(
+            np.column_stack(
+                (
+                    np.array(zone["nodes_x"]) * filter_metadata["cameraWidth"],
+                    np.array(zone["nodes_y"]) * filter_metadata["cameraHeight"],
+                )
             )
         )
 
     node_data = np.full(
-        (len(regions), max(len(nodes) for nodes in regions.values()), 2),
+        (len(regions), max(len(nodes) for nodes in regions), 2),
         NODE_COORDINATE_PADDING_VALUE,
         dtype=int,
     )
-    for region_data, nodes in zip(node_data, regions.values()):
+    for region_data, nodes in zip(node_data, regions):
         region_data[: len(nodes)] = nodes
 
     return {

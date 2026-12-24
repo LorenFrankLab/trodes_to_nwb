@@ -1,5 +1,7 @@
+import copy
 import re
 import shutil
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -61,9 +63,7 @@ def nwbfile_with_optogenetic_epochs():
     The two fs_gui protocols differ in geometry shape: theta has 1 region of 7
     nodes, ripple has 3 regions of 4 nodes, so both rows are padded to (3, 7, 2).
     """
-    metadata_path = data_path / "20230622_sample_metadata.yml"
-    device_paths = convert.get_included_device_metadata_paths()
-    metadata, device_metadata = convert_yaml.load_metadata(metadata_path, device_paths)
+    metadata, device_metadata = _sample_metadata()
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     file_info = get_file_info(data_path)
     file_info = file_info[file_info.animal == "sample"]
@@ -161,11 +161,17 @@ def _nwbfile_with_epochs(metadata, n_epochs):
     return nwbfile
 
 
-def _sample_metadata():
+@lru_cache(maxsize=1)
+def _loaded_sample_metadata():
     return convert_yaml.load_metadata(
         data_path / "20230622_sample_metadata.yml",
         convert.get_included_device_metadata_paths(),
     )
+
+
+def _sample_metadata():
+    """The sample's metadata, read once; a copy, as conversions change it."""
+    return copy.deepcopy(_loaded_sample_metadata())
 
 
 def test_geometry_file_is_found_next_to_fs_gui_yaml_outside_file_dir(tmp_path):
@@ -298,25 +304,26 @@ def test_zone_trigger_is_recorded_as_spatial_filter(tmp_path, write_script):
     assert [camera.name for camera in row.spatial_filter_cameras] == ["camera_device 0"]
 
 
-@pytest.mark.parametrize("filtered_first", [True, False])
-def test_epochs_with_and_without_filters(tmp_path, write_script, filtered_first):
-    scripts = [
-        write_script("both.yaml", conditions=["speed", "zones"]),
-        write_script("none.yaml"),
-    ]
-    epochs = _written_epochs(tmp_path, scripts if filtered_first else scripts[::-1])
+def test_epochs_with_and_without_filters(tmp_path, write_script):
+    """The epoch without filters is written whether it is before or after the other."""
+    unfiltered = write_script("none.yaml")
+    filtered = write_script("both.yaml", conditions=["speed", "zones"])
+    epochs = _written_epochs(tmp_path, [unfiltered, filtered, unfiltered])
 
-    rows = list(epochs.itertuples())
-    filtered, unfiltered = rows if filtered_first else rows[::-1]
-    assert filtered.speed_filter_on and filtered.spatial_filter_on
-    assert filtered.speed_filter_threshold_in_cm_per_s == 8.0
-    assert len(filtered.spatial_filter_cameras) == 1
-    assert not unfiltered.speed_filter_on and not unfiltered.spatial_filter_on
-    assert np.isnan(unfiltered.speed_filter_threshold_in_cm_per_s)
-    assert not unfiltered.speed_filter_on_above_threshold
-    assert len(unfiltered.spatial_filter_cameras) == 0
-    assert np.all(unfiltered.spatial_filter_region_node_coordinates_in_pixels == -1)
-    assert len(unfiltered.spatial_filter_cameras_cm_per_pixel) == 0
+    first, middle, last = epochs.itertuples()
+    assert middle.speed_filter_on and middle.spatial_filter_on
+    assert middle.speed_filter_threshold_in_cm_per_s == 8.0
+    assert len(middle.spatial_filter_cameras) == 1
+    assert np.all(middle.spatial_filter_region_node_coordinates_in_pixels >= 0)
+    for row in (first, last):
+        assert not row.speed_filter_on and not row.spatial_filter_on
+        assert np.isnan(row.speed_filter_threshold_in_cm_per_s)
+        assert not row.speed_filter_on_above_threshold
+        assert len(row.spatial_filter_cameras) == 0
+        assert len(row.spatial_filter_cameras_cm_per_pixel) == 0
+        nodes = row.spatial_filter_region_node_coordinates_in_pixels
+        assert nodes.shape == (3, 4, 2)
+        assert np.all(nodes == -1)
 
 
 def test_trigger_zone_that_is_also_a_condition_is_one_region(tmp_path, write_script):
