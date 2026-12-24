@@ -388,7 +388,8 @@ def test_next_buffer_is_read_while_the_current_one_is_compressed(tmp_path, monke
     iterator = SignallingIterator(data, chunk_shape=(256, 4), buffer_shape=(256, 4))
     with h5py.File(tmp_path / "direct.h5", "w") as file:
         dataset = empty_blosc2_dataset(file, data.shape, data.dtype, (256, 4))
-        write_compressed_chunks(dataset, iterator, n_threads=1)
+        # one reader, which has to go on to the next buffer by itself
+        write_compressed_chunks(dataset, iterator, n_threads=1, n_read_threads=1)
 
         np.testing.assert_array_equal(dataset[:], data)
     assert waits == [True]
