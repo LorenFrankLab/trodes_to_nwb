@@ -10,6 +10,8 @@ from pynwb.testing.mock.file import mock_NWBFile
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import (
+    _concatenate_parts,
+    add_associated_video_files,
     add_position,
     convert_datafile_to_pandas,
     correct_timestamps_for_camera_to_mcu_lag,
@@ -29,6 +31,7 @@ from trodes_to_nwb.convert_position import (
     remove_acquisition_timing_pause_non_ptp,
     wrapped_digitize,
 )
+from trodes_to_nwb.convert_yaml import add_cameras, load_metadata
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.utils import data_path
 
@@ -559,7 +562,7 @@ def test_find_position_tracking_files_raises_on_stray_tag_copy(tmp_path, with_re
     if with_rec:
         names.append("20250618_rat_01_r1.rec")
     session_df = _session_df(tmp_path, names)
-    with pytest.raises(ValueError, match=r"(?s)stray copies:.*old/20250618_rat_01_r1b"):
+    with pytest.raises(ValueError, match=r"(?s)Move them out.*old/20250618_rat_01_r1b"):
         find_position_tracking_files(session_df, epoch=1)
 
 
@@ -678,6 +681,66 @@ def test_add_position_concatenates_split_epoch(tmp_path, later_tag):
     )
 
 
+def test_add_position_names_the_joined_parts(tmp_path, caplog):
+    # two recordings may share an epoch number by mistake, so say what is joined
+    _write_split_epoch(tmp_path, "r1b", shift_ns=20 * 10**9)
+    nwbfile = mock_NWBFile()
+    with caplog.at_level("WARNING", logger="convert"):
+        add_position(nwbfile, SPLIT_EPOCH_METADATA, get_file_info(tmp_path))
+    comments = nwbfile.processing["behavior"]["position"]["led_0_series_1"].comments
+    assert "20230622_sample_01_r1a.1.videoPositionTracking" in comments
+    assert "20230622_sample_01_r1b.1.videoPositionTracking" in comments
+    assert "without position" not in comments
+    assert len(caplog.records) == 1
+    assert comments in caplog.records[0].getMessage()
+
+
+def test_add_position_names_a_part_without_position(tmp_path, caplog):
+    _write_split_epoch(tmp_path, "r1b", shift_ns=20 * 10**9)
+    (tmp_path / "20230622_sample_01_r1b.1.videoPositionTracking").unlink()
+    nwbfile = mock_NWBFile()
+    with caplog.at_level("WARNING", logger="convert"):
+        add_position(nwbfile, SPLIT_EPOCH_METADATA, get_file_info(tmp_path))
+    comments = nwbfile.processing["behavior"]["position"]["led_0_series_1"].comments
+    assert "without position: 20230622_sample_01_r1b.rec" in comments
+    assert "r1a" not in comments
+    assert len(caplog.records) == 1
+    assert comments in caplog.records[0].getMessage()
+
+
+def test_add_position_says_nothing_about_an_ordinary_epoch(tmp_path, caplog):
+    _write_split_epoch(tmp_path, "r1b", shift_ns=0)
+    for path in tmp_path.glob("*_r1b.*"):
+        path.unlink()
+    nwbfile = mock_NWBFile()
+    with caplog.at_level("WARNING", logger="convert"):
+        add_position(nwbfile, SPLIT_EPOCH_METADATA, get_file_info(tmp_path))
+    series = nwbfile.processing["behavior"]["position"]["led_0_series_1"]
+    assert series.comments == "no comments"  # pynwb's default
+    assert not caplog.records
+
+
+def _part(times, labels):
+    return pd.DataFrame(
+        {"non_repeat_timestamp_labels": labels, "xloc": times}, index=times
+    )
+
+
+def test_concatenate_parts_keeps_labels_distinct_over_three_parts():
+    parts = [_part([10.0, 11.0], [1, 2]), _part([0.0, 1.0], [1, 3])]
+    parts.append(_part([20.0, 21.0], [1, 2]))
+    joined = _concatenate_parts(parts, ["b", "a", "c"])
+    assert joined.index.to_list() == [0.0, 1.0, 10.0, 11.0, 20.0, 21.0]
+    assert joined.xloc.to_list() == joined.index.to_list()
+    assert joined.non_repeat_timestamp_labels.to_list() == [1, 3, 4, 5, 6, 7]
+
+
+def test_concatenate_parts_raises_when_parts_share_a_time():
+    parts = [_part([0.0, 1.0], [1, 1]), _part([1.0, 2.0], [1, 1])]
+    with pytest.raises(ValueError, match="overlap"):
+        _concatenate_parts(parts, ["a", "b"])
+
+
 def test_add_position_raises_on_overlapping_parts(tmp_path):
     _write_split_epoch(tmp_path, "r1b", shift_ns=0)
     with pytest.raises(ValueError, match="overlap"):
@@ -725,3 +788,47 @@ def test_find_video_file_ignores_links_to_the_same_file(tmp_path):
     link.symlink_to(video)
 
     assert find_video_file(get_file_info(tmp_path), video.name) == str(video)
+
+
+def test_links_to_one_file_outside_the_session_are_one_file(tmp_path):
+    outside = tmp_path / "raw.h264"
+    outside.touch()
+    session_dir = tmp_path / "session"
+    links = [session_dir / x / "20250618_rat_01_r1.1.h264" for x in ("a", "b")]
+    for link in links:
+        link.parent.mkdir(parents=True)
+        link.symlink_to(outside)
+    assert find_video_file(get_file_info(session_dir), links[0].name) in map(str, links)
+
+
+def test_add_associated_video_files_pairs_each_camera_with_its_times(tmp_path):
+    source = data_path / SPLIT_EPOCH_SOURCE
+    names = [f"20230622_sample_01_a1.{camera}.h264" for camera in (1, 2)]
+    for camera, name in enumerate(names):
+        (tmp_path / name).write_bytes(bytes([camera]))
+        _copy_with_offset(
+            Path(f"{source}{HW_SYNC}"),
+            Path(f"{str(tmp_path / name).removesuffix('.h264')}{HW_SYNC}"),
+            "HWTimestamp",
+            camera * 10**9,
+        )
+    metadata, _ = load_metadata(data_path / "20230622_sample_metadata.yml", [])
+    metadata["associated_video_files"] = [
+        {"name": name, "camera_id": 0, "task_epochs": [1]} for name in names
+    ]
+    nwbfile = mock_NWBFile()
+    add_cameras(nwbfile, metadata)
+    video_directory = tmp_path / "videos"
+    video_directory.mkdir()
+
+    add_associated_video_files(
+        nwbfile, metadata, get_file_info(tmp_path), str(video_directory)
+    )
+
+    videos = nwbfile.processing["video_files"]["video"].time_series
+    for camera, name in enumerate(names):
+        assert [Path(path).name for path in videos[name].external_file] == [name]
+        assert (video_directory / name).read_bytes() == bytes([camera])
+    np.testing.assert_allclose(
+        np.asarray(videos[names[1]].timestamps) - videos[names[0]].timestamps, 1.0
+    )

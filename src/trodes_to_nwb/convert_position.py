@@ -1106,13 +1106,54 @@ def find_position_tracking_files(session_df: pd.DataFrame, epoch: int) -> list[s
             raise ValueError(
                 f"Found {description} files with tags {tags}, but tags "
                 f"{sorted(stray.tag.unique())} have no .rec file in this epoch. "
-                "Move or remove the stray copies:\n"
+                "Move them out of the data folder, e.g. if they are copies or an "
+                "aborted recording:\n"
                 + "\n".join(f"  {path}" for path in stray.full_path)
             )
     return [
         _single_row(rows[rows.tag == tag], f"{description}, tag {tag}").full_path
         for tag in tags
     ]
+
+
+def _describe_parts(
+    session_df: pd.DataFrame, epoch: int, tracking_paths: list[str]
+) -> str:
+    """Say which recordings the position of an epoch in several parts comes from.
+
+    Parameters
+    ----------
+    session_df : pd.DataFrame
+        Session files, as returned by `get_file_info`.
+    epoch : int
+        Epoch number.
+    tracking_paths : list of str
+        The epoch's position tracking files.
+
+    Returns
+    -------
+    str
+        The files that are joined, if there are several, and the epoch's .rec
+        files that have no position. Empty for an ordinary epoch.
+    """
+    epoch_files = session_df[session_df.epoch == epoch]
+    tracked_tags = epoch_files.tag[epoch_files.full_path.isin(tracking_paths)]
+    untracked = epoch_files.full_path[
+        (epoch_files.file_extension == ".rec") & ~epoch_files.tag.isin(tracked_tags)
+    ]
+    notes = []
+    if len(tracking_paths) > 1:
+        notes.append(
+            "Joined in time order from "
+            + ", ".join(Path(path).name for path in tracking_paths)
+            + "; the video frame index starts again in each."
+        )
+    if len(untracked):
+        notes.append(
+            "Recordings of this epoch without position: "
+            + ", ".join(Path(path).name for path in untracked)
+        )
+    return " ".join(notes)
 
 
 def _concatenate_parts(parts: list[pd.DataFrame], paths: list[str]) -> pd.DataFrame:
@@ -1290,6 +1331,12 @@ def add_position(
                 )
             )
         position_df = _concatenate_parts(parts, position_tracking_filepaths)
+        comments = _describe_parts(session_df, epoch, position_tracking_filepaths)
+        if comments:
+            logger.warning(
+                f"Position of epoch {epoch}: {comments} Recordings that are not "
+                "parts of one epoch need their own epoch numbers."
+            )
 
         # TODO: Doesn't handle multiple cameras currently
         camera_id = epoch_to_camera_ids.loc[epoch].camera_id[0]
@@ -1305,6 +1352,7 @@ def add_position(
                     conversion=meters_per_pixel,
                     reference_frame="Upper left corner of video frame",
                     timestamps=np.asarray(position_df.index),
+                    comments=comments or "no comments",
                 )
 
         # add the video frame index as a new processing module
