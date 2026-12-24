@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import threading
 
 import h5py
 import numpy as np
@@ -7,7 +8,7 @@ import pynwb
 import pynwb.testing.mock.file
 import pytest
 
-from trodes_to_nwb import convert_rec_header, convert_yaml
+from trodes_to_nwb import convert_ephys, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_analog import add_analog_data
 from trodes_to_nwb.convert_ephys import (
     COMPRESSION,
@@ -22,6 +23,7 @@ from trodes_to_nwb.parallel_compression import (
     fill_deferred_writes,
     write_compressed_chunks,
 )
+from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import (
     LARGE_DATASETS,
@@ -257,6 +259,31 @@ def test_rows_next_to_the_boundary_between_rec_files_are_read():
     ]:
         rows = rec_dci._get_data((slice(start, stop), channels))
         np.testing.assert_array_equal(rows, expected[start:stop])
+
+
+def test_no_more_threads_read_than_asked_for(tmp_path, monkeypatch):
+    """Data with few columns has many rows in 16 MB: each piece is still read
+    on the thread that asks for it, not by more threads."""
+    monkeypatch.setattr(convert_ephys, "READ_BLOCK_TIME_DIM", 4 * 1024)
+    rec_dci = RecFileDataChunkIterator(
+        [data_path / "20230622_sample_01_a1.rec"],
+        nwb_hw_channel_order=np.arange(8),
+        stream_id="trodes",
+        chunk_shape=(1024, 8),
+        n_read_threads=2,
+    )
+    reading_threads = set()
+    read = SpikeGadgetsRawIO.get_analogsignal_chunk
+
+    def record_thread(self, *args, **kwargs):
+        reading_threads.add(threading.get_ident())
+        return read(self, *args, **kwargs)
+
+    monkeypatch.setattr(SpikeGadgetsRawIO, "get_analogsignal_chunk", record_thread)
+    with h5py.File(tmp_path / "out.h5", "w") as file:
+        dataset = empty_blosc2_dataset(file, rec_dci.maxshape, rec_dci.dtype, (1024, 8))
+        write_compressed_chunks(dataset, rec_dci, n_read_threads=2)
+    assert len(reading_threads) <= 2
 
 
 def test_add_raw_ephys_single_rec():

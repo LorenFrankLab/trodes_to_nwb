@@ -652,3 +652,24 @@ def test_array_that_does_not_fit_the_dataset_raises(tmp_path, data, message):
             write_compressed_chunks(dataset, data)
 
         assert dataset.id.get_num_chunks() == 0
+
+
+def test_default_thread_counts_are_the_cpus_the_process_may_use(tmp_path, monkeypatch):
+    """Under taskset or SLURM a process may use fewer CPUs than the machine has."""
+    monkeypatch.setattr(
+        parallel_compression.os, "sched_getaffinity", lambda pid: {0, 1}, raising=False
+    )
+    n_workers = []
+
+    class CountingPool(parallel_compression.ThreadPoolExecutor):
+        def __init__(self, max_workers):
+            n_workers.append(max_workers)
+            super().__init__(max_workers)
+
+    monkeypatch.setattr(parallel_compression, "ThreadPoolExecutor", CountingPool)
+    data = random_walk((300, 4))
+    with h5py.File(tmp_path / "out.h5", "w") as file:
+        dataset = empty_blosc2_dataset(file, data.shape, data.dtype, (100, 4))
+        write_compressed_chunks(dataset, data)
+        np.testing.assert_array_equal(dataset[:], data)
+    assert n_workers == [2, 2]

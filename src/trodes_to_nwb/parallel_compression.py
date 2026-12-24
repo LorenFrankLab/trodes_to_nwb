@@ -26,11 +26,39 @@ from .packet_times import LazyConcatenation
 # blocks of this size
 MAX_BLOCK_BYTES = 2**19
 MAX_COMPRESSION_THREADS = 8
+# measured on a 64-core machine, 128 channels read from the page cache: 16 and
+# 32 threads were no faster than 8
 MAX_READ_THREADS = 8
 # most bytes read at a time. Small enough for the C library to use the memory of
 # one buffer again for the next: new memory for larger ones can stall a machine
 # whose memory is full of cached files.
 MAX_BUFFER_BYTES = 2**24
+# Most chunks along the first dimension read at a time from an iterator. With few
+# columns more fit in MAX_BUFFER_BYTES, and RecFileDataChunkIterator would read
+# them with more threads for each thread that reads here.
+MAX_BUFFER_CHUNKS = 4
+
+
+def _available_cpus() -> int:
+    """The CPUs this process may run on (taskset, SLURM), where the OS reports them."""
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
+def read_thread_count(n_read_threads: int | None) -> int:
+    """Returns the number of threads to read with, by default one per CPU, at most 8.
+
+    Raises
+    ------
+    ValueError
+        If fewer than one thread is asked for.
+    """
+    if n_read_threads is None:
+        return min(MAX_READ_THREADS, _available_cpus())
+    if n_read_threads < 1:
+        raise ValueError(f"n_read_threads must be at least 1, got {n_read_threads}")
+    return n_read_threads
 
 
 def _blosc2_cparams(dataset: h5py.Dataset) -> blosc2.CParams:
@@ -177,15 +205,14 @@ def write_compressed_chunks(
     data : GenericDataChunkIterator, np.ndarray or LazyConcatenation
         The data, with the dataset's shape and dtype. It is read in whole
         rows, every column at once: as many whole chunks along the first
-        dimension as fit in ``MAX_BUFFER_BYTES`` (or the iterator's buffer size
-        in bytes if that is smaller), and at least one. Several threads read
-        from it at the same time.
+        dimension as fit in ``MAX_BUFFER_BYTES``, and at least one; from an
+        iterator at most ``MAX_BUFFER_CHUNKS``, and no more bytes than its
+        buffer size. Several threads read from it at the same time.
     n_threads : int, optional
-        Number of threads that compress, by default the number of CPUs, at
-        most ``MAX_COMPRESSION_THREADS``.
+        Number of threads that compress, by default one per CPU this process
+        may run on, at most ``MAX_COMPRESSION_THREADS``.
     n_read_threads : int, optional
-        Number of threads that read, by default the number of CPUs, at most
-        ``MAX_READ_THREADS``.
+        Number of threads that read, see :func:`read_thread_count`.
 
     Raises
     ------
@@ -199,7 +226,11 @@ def write_compressed_chunks(
     itemsize = dataset.dtype.itemsize
     if isinstance(data, GenericDataChunkIterator):
         data_shape = tuple(data.maxshape)
-        buffer_bytes = min(int(np.prod(data.buffer_shape)) * itemsize, MAX_BUFFER_BYTES)
+        buffer_bytes = min(
+            int(np.prod(data.buffer_shape)) * itemsize,
+            MAX_BUFFER_BYTES,
+            MAX_BUFFER_CHUNKS * dataset.chunks[0] * int(np.prod(row_shape)) * itemsize,
+        )
 
         def read_rows(start: int, stop: int) -> np.ndarray:
             return data._get_data((slice(start, stop), *all_of_a_row))
@@ -216,9 +247,8 @@ def write_compressed_chunks(
             f"but the data to write into it has shape {data_shape}."
         )
     if n_threads is None:
-        n_threads = min(MAX_COMPRESSION_THREADS, os.cpu_count() or 1)
-    if n_read_threads is None:
-        n_read_threads = min(MAX_READ_THREADS, os.cpu_count() or 1)
+        n_threads = min(MAX_COMPRESSION_THREADS, _available_cpus())
+    n_read_threads = read_thread_count(n_read_threads)
 
     chunk_shape = dataset.chunks
     chunk_rows = chunk_shape[0]

@@ -3,7 +3,6 @@ into an NWB ElectricalSeries object. Includes a DataChunkIterator for efficient 
 """
 
 import logging
-import os
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from warnings import warn
@@ -18,7 +17,11 @@ from pynwb.ecephys import ElectricalSeries
 from trodes_to_nwb import convert_rec_header
 
 from .packet_times import LazyConcatenation, distinct_steps
-from .parallel_compression import MAX_BUFFER_BYTES
+from .parallel_compression import (
+    MAX_BUFFER_BYTES,
+    MAX_BUFFER_CHUNKS,
+    read_thread_count,
+)
 from .spike_gadgets_raw_io import (
     PacketClock,
     SpikeGadgetsRawIO,
@@ -195,32 +198,9 @@ def chunked_data_io(
     return H5DataIO(rec_dci, chunks=chunks, **compression_kwargs(compress))
 
 
-# rows each thread reads and scales at a time
-READ_BLOCK_TIME_DIM = 4 * DEFAULT_CHUNK_TIME_DIM
-# measured on a 64-core machine, 128 channels read from the page cache: 16 and
-# 32 threads were no faster than 8
-MAX_READ_THREADS = 8
-
-
-def read_thread_count(n_read_threads: int | None) -> int:
-    """Returns the number of threads to read with, by default one per CPU, at most 8.
-
-    Raises
-    ------
-    ValueError
-        If fewer than one thread is asked for.
-    """
-    if n_read_threads is None:
-        # the CPUs this process may run on (taskset, SLURM), where the OS
-        # reports them
-        if hasattr(os, "sched_getaffinity"):
-            n_cpus = len(os.sched_getaffinity(0))
-        else:
-            n_cpus = os.cpu_count() or 1
-        return min(MAX_READ_THREADS, n_cpus)
-    if n_read_threads < 1:
-        raise ValueError(f"n_read_threads must be at least 1, got {n_read_threads}")
-    return n_read_threads
+# Rows each thread reads and scales at a time: as many as the compressed data is
+# written in, so that each thread that asks for rows to write reads them itself.
+READ_BLOCK_TIME_DIM = MAX_BUFFER_CHUNKS * DEFAULT_CHUNK_TIME_DIM
 
 
 def join_packets(

@@ -8,8 +8,8 @@ import numpy as np
 from pynwb import NWBFile, TimeSeries
 from pynwb.behavior import BehavioralEvents
 
-from .convert_ephys import read_thread_count
 from .convert_rec_header import read_header
+from .parallel_compression import read_thread_count
 from .spike_gadgets_raw_io import PacketClock, SpikeGadgetsRawIO
 
 

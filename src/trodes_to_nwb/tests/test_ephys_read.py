@@ -1,5 +1,6 @@
 """Check the analog read path against the packet bytes, decoded independently."""
 
+import os
 import re
 import threading
 
@@ -371,7 +372,7 @@ def test_iterator_defaults_to_the_cpus_it_may_use(
 ):
     # set even where the OS has no affinity call, as on macOS
     monkeypatch.setattr(
-        convert_ephys.os, "sched_getaffinity", lambda pid: allowed_cpus, raising=False
+        os, "sched_getaffinity", lambda pid: allowed_cpus, raising=False
     )
     assert threaded_iterator(None).n_read_threads == n_read_threads
 
