@@ -478,7 +478,8 @@ def test_reference_per_ntrode_on_one_group():
     assert list(df["ref_elect_id"]) == [2, 2, 0, 0, -1, -1]
 
 
-def test_make_ref_electrode_map_no_ref_chan_raises():
+def test_missing_ref_chan_is_channel_1():
+    """Trodes reads a header without refChan as refChan 1."""
     metadata = _synthetic_metadata(_THREE_NTRODE_MAPS)
     spike_config = _synthetic_spike_config(
         [
@@ -487,10 +488,12 @@ def test_make_ref_electrode_map_no_ref_chan_raises():
             {"id": "3", "refNTrodeID": "0"},
         ]
     )
-    with pytest.raises(ValueError, match=r"(?s)synthetic\.rec.*no refChan"):
-        convert_rec_header.make_ref_electrode_map(
-            metadata, spike_config, header_path="synthetic.rec"
-        )
+    ref_electrode_map, note = convert_rec_header.make_ref_electrode_map(
+        metadata, spike_config
+    )
+    # ntrode 2, local "0" -> electrode 3
+    assert ref_electrode_map == {"1": ("0", 3), "2": (-1, -1), "3": (-1, -1)}
+    assert note == ""
 
 
 def test_make_ref_electrode_map_duplicate_ntrode_raises():
@@ -529,9 +532,23 @@ def test_make_ref_electrode_map_duplicate_ntrode_raises():
             {"refNTrodeID": "2", "refChan": "0"},
             "refNTrodeID 2, refChan 0: ntrode 2 has channels 1 to 2",
         ),
+        # common average of a group of channels, whatever refNTrodeID says
+        (
+            {
+                "groupRefOn": "1",
+                "refGroup": "3",
+                "refNTrodeID": "2",
+                "refChan": "1",
+            },
+            "common-average reference group 3: not a single electrode",
+        ),
+        (
+            {"refOn": "1", "groupRefOn": "1", "refGroup": "3"},
+            "common-average reference group 3: not a single electrode",
+        ),
     ],
 )
-def test_unresolved_reference_is_minus_one_recorded_and_warned(
+def test_reference_that_cannot_be_stored_is_minus_one_noted_and_warned(
     ref_attributes, expected_reason, caplog
 ):
     metadata = _synthetic_metadata(_THREE_NTRODE_MAPS)
@@ -543,13 +560,11 @@ def test_unresolved_reference_is_minus_one_recorded_and_warned(
         ]
     )
     with caplog.at_level(logging.WARNING, logger="convert"):
-        ref_electrode_map, unresolved_references = (
-            convert_rec_header.make_ref_electrode_map(
-                metadata, spike_config, header_path="synthetic.rec"
-            )
+        ref_electrode_map, note = convert_rec_header.make_ref_electrode_map(
+            metadata, spike_config, header_path="synthetic.rec"
         )
     assert ref_electrode_map == {"1": (-1, -1), "2": ("0", 1), "3": (-1, -1)}
-    assert unresolved_references == {"1": expected_reason}
+    assert note.endswith(f": ntrode 1 ({expected_reason})")
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "synthetic.rec" in warnings[0]
@@ -561,7 +576,7 @@ def test_unresolved_reference_is_minus_one_recorded_and_warned(
         metadata,
         ref_electrode_map,
         n_electrodes=6,
-        unresolved_references=unresolved_references,
+        ref_note=note,
     )
     df = nwbfile.electrodes.to_dataframe()
     assert list(df["ntrode_id"]) == [1, 1, 2, 2, 3, 3]
@@ -571,11 +586,10 @@ def test_unresolved_reference_is_minus_one_recorded_and_warned(
     assert "ntrode 2" not in description.replace("ntrode 2 has", "")
 
 
-def test_resolved_references_leave_ref_description_plain():
+def test_no_note_leaves_ref_description_plain():
     nwbfile = _synthetic_electrodes_nwbfile(
         _synthetic_metadata(_THREE_NTRODE_MAPS),
         n_electrodes=6,
-        unresolved_references={},
     )
     assert (
         nwbfile.electrodes["ref_elect_id"].description
@@ -635,30 +649,22 @@ def test_make_ref_electrode_map_ref_on_resolves():
     assert ref_electrode_map == {"1": ("0", 2), "2": (-1, -1), "3": (-1, -1)}
 
 
-@pytest.mark.parametrize("ref_on", [{"refOn": "1"}, {}])
-def test_make_ref_electrode_map_common_average_raises(ref_on):
-    metadata = _synthetic_metadata(_THREE_NTRODE_MAPS)
+def test_ref_note_lists_ntrodes_with_the_same_reference_together():
     spike_config = _synthetic_spike_config(
         [
-            {"id": "1", "refNTrodeID": "0"},
-            {
-                "id": "2",
-                **ref_on,
-                "groupRefOn": "1",
-                "refGroup": "3",
-                "refNTrodeID": "1",
-                "refChan": "1",
-            },
-            {"id": "3", "refNTrodeID": "0"},
+            {"id": "1", "refNTrodeID": "9", "refChan": "1"},
+            {"id": "2", "refNTrodeID": "8", "refChan": "1"},
+            {"id": "3", "refNTrodeID": "9", "refChan": "1"},
         ]
     )
-    with pytest.raises(
-        ValueError,
-        match=r"(?s)synthetic\.rec.*ntrode 2.*common-average reference group 3",
-    ):
-        convert_rec_header.make_ref_electrode_map(
-            metadata, spike_config, header_path="synthetic.rec"
-        )
+    _, note = convert_rec_header.make_ref_electrode_map(
+        _synthetic_metadata(_THREE_NTRODE_MAPS), spike_config
+    )
+    assert note.endswith(
+        ": ntrodes 1, 3 (refNTrodeID 9, refChan 1: ntrode 9 is not in this "
+        "recording); ntrode 2 (refNTrodeID 8, refChan 1: ntrode 8 is not in this "
+        "recording)"
+    )
 
 
 def test_electrode_groups_ntrode_without_reference_entry_raises():
