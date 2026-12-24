@@ -1,3 +1,4 @@
+import logging
 import os
 import shutil
 from pathlib import Path
@@ -5,6 +6,8 @@ from unittest.mock import patch
 
 import numpy as np
 from pynwb import NWBHDF5IO
+import pytest
+import yaml
 
 from unittest.mock import MagicMock
 
@@ -13,6 +16,12 @@ from trodes_to_nwb.convert import (
     create_nwbs,
     get_included_device_metadata_paths,
     setup_logger,
+)
+from trodes_to_nwb.convert_optogenetics import get_virus_device
+from trodes_to_nwb.convert_yaml import (
+    INCLUDED_DEVICE_METADATA_DIR,
+    load_device_metadata,
+    load_metadata,
 )
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.utils import data_path
@@ -414,3 +423,70 @@ def test_check_file_timing_parses_header():
         MockRawIO.return_value = mock_io
         check_file_timing(["file.rec"], logger=setup_logger("test", "test.log"))
         mock_io.parse_header.assert_called_once()
+
+
+@pytest.fixture
+def custom_probe_path(tmp_path):
+    """A probe metadata yml whose probe_type is not among the included probes."""
+    path = tmp_path / "custom_probe_for_test.yml"
+    path.write_text("probe_type: custom_probe_for_test\n")
+    return path
+
+
+@pytest.mark.parametrize(
+    "as_argument", [str, Path, lambda path: [path]], ids=["str", "Path", "list"]
+)
+def test_create_nwbs_adds_device_metadata_to_included(
+    mocker, custom_probe_path, as_argument
+):
+    create_nwb = mocker.patch("trodes_to_nwb.convert._create_nwb")
+    create_nwbs(
+        path=data_path,
+        device_metadata_paths=as_argument(custom_probe_path),
+        output_dir=str(data_path),
+        query_expression="animal == 'sample'",
+    )
+    device_metadata = load_device_metadata(create_nwb.call_args.args[3])
+
+    probe_types = [device.get("probe_type") for device in device_metadata]
+    assert "custom_probe_for_test" in probe_types
+    assert "tetrode_12.5" in probe_types  # an included probe
+    # the sample session's virus is in the included metadata only; raises if missing
+    get_virus_device("demo_virus_1", device_metadata)
+
+
+@pytest.mark.parametrize("is_user_file_first", [False, True])
+def test_load_metadata_user_device_overrides_included(
+    tmp_path, caplog, is_user_file_first
+):
+    included_path = INCLUDED_DEVICE_METADATA_DIR / "probe_metadata" / "tetrode_12.5.yml"
+    override = yaml.safe_load(included_path.read_text())
+    override["probe_description"] = "user override of tetrode_12.5"
+    override_path = tmp_path / "my_tetrode.yml"
+    override_path.write_text(yaml.safe_dump(override))
+    paths = get_included_device_metadata_paths()
+    paths.insert(0 if is_user_file_first else len(paths), override_path)
+
+    with caplog.at_level(logging.INFO, logger="convert"):
+        _, device_metadata = load_metadata(
+            data_path / "20230622_sample_metadata.yml", paths
+        )
+
+    tetrodes = [d for d in device_metadata if d.get("probe_type") == "tetrode_12.5"]
+    assert [d["probe_description"] for d in tetrodes] == [
+        "user override of tetrode_12.5"
+    ]
+    assert (
+        f"{override_path.resolve()} overrides the included {included_path.resolve()}"
+        in caplog.text
+    )
+
+
+def test_load_device_metadata_duplicate_user_device_raises(tmp_path, custom_probe_path):
+    duplicate_path = tmp_path / "copy_of_custom_probe.yml"
+    duplicate_path.write_text(custom_probe_path.read_text())
+
+    with pytest.raises(ValueError, match="both define probe_type") as excinfo:
+        load_device_metadata([custom_probe_path, duplicate_path])
+    assert str(custom_probe_path.resolve()) in str(excinfo.value)
+    assert str(duplicate_path.resolve()) in str(excinfo.value)
