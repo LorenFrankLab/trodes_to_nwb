@@ -1274,6 +1274,34 @@ def copy_video_to_directory(file: str, video_directory: str) -> str:
         raise e
 
 
+def find_associated_video(session_df: pd.DataFrame, name: str) -> str:
+    """Find the video file of an ``associated_video_files`` entry.
+
+    Parameters
+    ----------
+    session_df : pd.DataFrame
+        Session files, as returned by `get_file_info`.
+    name : str
+        The entry's ``name``. Its extension is ignored: a video listed as .h264
+        may have been converted to .mp4.
+
+    Returns
+    -------
+    str
+        Path of the first .h264 or .mp4 file whose path contains the name.
+
+    Raises
+    ------
+    FileNotFoundError
+        If there is none.
+    """
+    videos = session_df.full_path[session_df.file_extension.isin([".h264", ".mp4"])]
+    for path in videos:
+        if name.rsplit(".", 1)[0] in path:
+            return path
+    raise FileNotFoundError(f"Could not find video file {name} in session_df")
+
+
 def add_associated_video_files(
     nwb_file: NWBFile,
     metadata: dict[str, Any],
@@ -1316,20 +1344,7 @@ def add_associated_video_files(
     for video_metadata in metadata["associated_video_files"]:
         epoch = video_metadata["task_epochs"][0]
         # get the video file path
-        video_path = None
-        for file in session_df[
-            np.logical_or(
-                session_df.file_extension == ".h264",
-                session_df.file_extension == ".mp4",
-            )
-        ].full_path:
-            if video_metadata["name"].rsplit(".", 1)[0] in file:
-                video_path = file
-                break
-        if video_path is None:
-            raise FileNotFoundError(
-                f"Could not find video file {video_metadata['name']} in session_df"
-            )
+        video_path = find_associated_video(session_df, video_metadata["name"])
 
         # get timestamps for this video
         video_timestamps_filepath = find_camera_hw_sync(session_df, video_path)

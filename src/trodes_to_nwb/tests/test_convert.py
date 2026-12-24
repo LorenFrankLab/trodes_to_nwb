@@ -15,6 +15,7 @@ from trodes_to_nwb.convert import (
     check_file_timing,
     check_session_inputs,
     create_nwbs,
+    find_unconverted_camera_files,
     find_video_only_epochs,
     get_included_device_metadata_paths,
     setup_logger,
@@ -444,9 +445,29 @@ def _no_rec_reads():
     rec_iterator.assert_not_called()
 
 
+@contextmanager
+def _stop_at_rec_reads():
+    """Run ``_create_nwb`` up to its first .rec reader."""
+
+    class Reached(Exception):
+        pass
+
+    with (
+        patch("trodes_to_nwb.convert.check_file_timing", side_effect=Reached),
+        pytest.raises(Reached),
+    ):
+        yield
+
+
 def test_create_nwbs_raises_for_missing_path(tmp_path):
     with pytest.raises(FileNotFoundError, match="does not exist"):
         _create_sample_nwbs(tmp_path / "no_such_dir", tmp_path)
+
+
+def test_create_nwbs_raises_without_session_files(tmp_path):
+    (tmp_path / "notes.txt").touch()
+    with pytest.raises(ValueError, match="No Trodes session files found"):
+        _create_sample_nwbs(tmp_path, tmp_path)
 
 
 def test_create_nwbs_raises_when_query_matches_nothing(tmp_path):
@@ -455,7 +476,8 @@ def test_create_nwbs_raises_when_query_matches_nothing(tmp_path):
         _create_sample_nwbs(data_dir, tmp_path, query_expression="animal == 'nobody'")
 
 
-def test_create_nwbs_raises_for_misdated_rec(tmp_path):
+@pytest.mark.parametrize("query", [None, "date == 20230622"])
+def test_create_nwbs_raises_for_misdated_rec(tmp_path, query):
     # the epoch-2 .rec is named for the next day, so it lands in another session
     data_dir = sample_session_dir(
         tmp_path,
@@ -469,7 +491,7 @@ def test_create_nwbs_raises_for_misdated_rec(tmp_path):
             r"20230623_sample_02_a1\.rec",
         ),
     ):
-        _create_sample_nwbs(data_dir, tmp_path)
+        _create_sample_nwbs(data_dir, tmp_path, query_expression=query)
     assert not list(tmp_path.glob("*.nwb"))
 
 
@@ -504,9 +526,11 @@ def test_create_nwbs_skips_video_only_epoch(tmp_path, caplog):
         _create_sample_nwbs(_video_only_epoch_2_dir(tmp_path / "skip"), skip_out)
 
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
-    skip_warnings = [m for m in warnings if "no .rec file" in m]
+    skip_warnings = [m for m in warnings if "epoch has no .rec file" in m]
     assert len(skip_warnings) == 1
     assert all(name in skip_warnings[0] for name in EPOCH_2_CAMERA_FILES)
+    # epoch 2 is named there, so not among the tasks' epochs without a .rec file
+    assert not [m for m in warnings if "tasks list epochs [2" in m]
 
     with (
         NWBHDF5IO(full_out / "sample20230622.nwb", "r") as full_io,
@@ -542,9 +566,13 @@ def test_create_nwbs_skips_video_only_epoch(tmp_path, caplog):
             np.testing.assert_array_equal(series.data[:], full_position[name].data[:])
 
 
-def test_create_nwbs_converts_session_whose_only_video_is_skipped(tmp_path):
-    # the metadata lists only the video of the video-only epoch
+@pytest.mark.parametrize("extension", ["h264", "mp4"])
+def test_create_nwbs_converts_session_whose_only_video_is_skipped(tmp_path, extension):
+    # the metadata lists only the video of the video-only epoch, as .h264 also
+    # when the file has been converted to .mp4
     data_dir = _video_only_epoch_2_dir(tmp_path)
+    video = data_dir / "20230622_sample_02_a1.1.h264"
+    video.rename(video.with_suffix(f".{extension}"))
     metadata_path = data_dir / "20230622_sample_metadata.yml"
     metadata = yaml.safe_load(metadata_path.read_text())
     metadata["associated_video_files"] = [
@@ -558,7 +586,10 @@ def test_create_nwbs_converts_session_whose_only_video_is_skipped(tmp_path):
         nwbfile = io.read()
         assert "video_files" not in nwbfile.processing
         skipped = nwbfile.processing["skipped_inputs"]["skipped_files"]
-        assert set(skipped.file_name[:]) == EPOCH_2_CAMERA_FILES
+        assert set(skipped.file_name[:]) == {
+            name.replace("h264", extension) for name in EPOCH_2_CAMERA_FILES
+        }
+        assert set(skipped.reason[:]) == {"epoch has no .rec file"}
 
 
 @pytest.mark.parametrize("layout", ["other_folder", "same_folder_with_camera"])
@@ -592,15 +623,19 @@ def test_create_nwbs_raises_for_session_without_rec(tmp_path):
         _no_rec_reads(),
         pytest.raises(
             ValueError,
-            match=r"Session \((np\.int64\()?20230623\)?, 'sample'\) has no \.rec",
+            match=r"(?s)Session \((np\.int64\()?20230623\)?, 'sample'\) has no \.rec"
+            r".*Files:.*20230623_sample_01_a1\.1\.h264",
         ),
     ):
         _create_sample_nwbs(data_dir, tmp_path, query_expression="date == 20230623")
 
 
-def test_create_nwbs_raises_for_missing_associated_file(tmp_path):
+@pytest.mark.parametrize("folder", [False, True])
+def test_create_nwbs_raises_for_missing_associated_file(tmp_path, folder):
     data_dir = sample_session_dir(tmp_path)
     (data_dir / "associated2.txt").unlink()
+    if folder:
+        (data_dir / "associated2.txt").mkdir()
     with (
         _no_rec_reads(),
         pytest.raises(
@@ -652,17 +687,91 @@ def test_create_nwbs_raises_without_exactly_one_metadata_file(tmp_path, n_metada
     assert not list(tmp_path.glob("*.nwb"))
 
 
-def test_create_nwbs_raises_for_tracking_without_hw_sync(tmp_path):
+def test_create_nwbs_leaves_out_camera_without_hw_sync(tmp_path, caplog):
+    # without its sync file, epoch 2's camera has no times; the rest converts
     data_dir = sample_session_dir(tmp_path)
     (data_dir / "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync").unlink()
+    with caplog.at_level("WARNING", logger="convert"):
+        _create_sample_nwbs(data_dir, tmp_path)
+    with NWBHDF5IO(tmp_path / "sample20230622.nwb", "r") as io:
+        nwbfile = io.read()
+        skipped = nwbfile.processing["skipped_inputs"]["skipped_files"].to_dataframe()
+        assert dict(zip(skipped.file_name, skipped.reason)) == {
+            "20230622_sample_02_a1.1.h264": "no matching .cameraHWSync file",
+            "20230622_sample_02_a1.1.videoPositionTracking": (
+                "no matching .cameraHWSync file"
+            ),
+        }
+        assert len(nwbfile.epochs) == 2
+        assert set(nwbfile.processing["position_frame_index"].data_interfaces) == {
+            "series_1"
+        }
+        assert set(nwbfile.processing["video_files"]["video"].time_series) == {
+            "20230622_sample_01_a1.1.h264"
+        }
+    skip_warnings = [
+        r.getMessage() for r in caplog.records if "no matching .cameraHWSync" in r.msg
+    ]
+    assert len(skip_warnings) == 1
+    assert "20230622_sample_02_a1.1.h264" in skip_warnings[0]
+
+
+def _sample_files_and_metadata(data_dir):
+    metadata = yaml.safe_load((data_dir / "20230622_sample_metadata.yml").read_text())
+    return get_file_info(data_dir), metadata
+
+
+def _link(data_dir, name, target):
+    (data_dir / name).symlink_to((data_dir / target).resolve())
+
+
+@pytest.mark.parametrize("first_has_sync", [True, False])
+def test_unconverted_camera_files_lists_second_tracking_file(tmp_path, first_has_sync):
+    # add_position reads one tracking file per epoch. If that one has no sync
+    # file, the second camera's must not take its place (and its pixel size).
+    data_dir = sample_session_dir(tmp_path)
+    for name in ("videoPositionTracking", "videoTimeStamps.cameraHWSync"):
+        shutil.copy(
+            data_dir / f"20230622_sample_02_a1.1.{name}",
+            data_dir / f"20230622_sample_02_a1.2.{name}",
+        )
+    if not first_has_sync:
+        (data_dir / "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync").unlink()
+    session_df, metadata = _sample_files_and_metadata(data_dir)
+    metadata["associated_video_files"] = None  # blank in the .yml
+
+    skipped = find_unconverted_camera_files(session_df, metadata)
+
+    expected = {
+        "20230622_sample_02_a1.2.videoPositionTracking": (
+            "position is converted from one .videoPositionTracking file per epoch"
+        )
+    }
+    if not first_has_sync:
+        expected["20230622_sample_02_a1.1.videoPositionTracking"] = (
+            "no matching .cameraHWSync file"
+        )
+    names = [Path(path).name for path in skipped.full_path]
+    assert dict(zip(names, skipped.reason)) == expected
+
+
+def test_create_nwbs_raises_for_missing_listed_video(tmp_path):
+    data_dir = sample_session_dir(tmp_path)
+    (data_dir / "20230622_sample_02_a1.1.h264").unlink()
     with (
         _no_rec_reads(),
-        pytest.raises(
-            FileNotFoundError,
-            match=r"No \.cameraHWSync file matches .*_02_a1\.1\.videoPositionTracking",
-        ),
+        pytest.raises(FileNotFoundError, match=r"video file 20230622_sample_02_a1\.1"),
     ):
         _create_sample_nwbs(data_dir, tmp_path)
+
+
+def test_create_nwbs_warns_for_task_epochs_without_rec(tmp_path, caplog):
+    # the sample metadata's tasks list epochs 1 to 5; it has .rec files for 1 and 2
+    with caplog.at_level("WARNING", logger="convert"), _stop_at_rec_reads():
+        _create_sample_nwbs(sample_session_dir(tmp_path), tmp_path)
+    warnings = [r.getMessage() for r in caplog.records if "tasks" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "[3, 4, 5]" in warnings[0]
 
 
 def test_create_nwbs_checks_inputs_per_session(tmp_path):
@@ -680,29 +789,40 @@ def test_create_nwbs_checks_inputs_per_session(tmp_path):
     ]
 
 
-def test_check_session_inputs_allows_raw_video_without_hw_sync(tmp_path):
+def test_unconverted_camera_files_ignores_unlisted_video(tmp_path):
     # a second camera's video that the metadata doesn't list is not converted,
     # so it needs no .cameraHWSync file
     data_dir = sample_session_dir(tmp_path)
-    (data_dir / "20230622_sample_02_a1.2.h264").symlink_to(
-        (data_dir / "20230622_sample_02_a1.1.h264").resolve()
-    )
-    check_session_inputs((20230622, "sample"), get_file_info(data_dir))
+    _link(data_dir, "20230622_sample_02_a1.2.h264", "20230622_sample_02_a1.1.h264")
+    assert find_unconverted_camera_files(*_sample_files_and_metadata(data_dir)).empty
 
 
-def test_check_session_inputs_matches_hw_sync_without_video_timestamps_name(tmp_path):
+def test_hw_sync_without_video_timestamps_name_matches(tmp_path):
     # some recordings name the sync file X.1.cameraHWSync, without
     # .videoTimeStamps; it is matched by epoch, tag and camera, not by name split
     data_dir = sample_session_dir(tmp_path)
     sync = data_dir / "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync"
     sync.rename(data_dir / "20230622_sample_02_a1.1.cameraHWSync")
-    check_session_inputs((20230622, "sample"), get_file_info(data_dir))
+    assert find_unconverted_camera_files(*_sample_files_and_metadata(data_dir)).empty
 
 
-def test_check_session_inputs_raises_for_hw_sync_of_another_tag(tmp_path):
+def test_hw_sync_of_another_tag_does_not_match(tmp_path):
     # a sync file from another recording (different tag) does not time the video
     data_dir = sample_session_dir(tmp_path)
     sync = data_dir / "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync"
     sync.rename(data_dir / "20230622_sample_02_b1.1.videoTimeStamps.cameraHWSync")
-    with pytest.raises(FileNotFoundError, match=r"_02_a1\.1\.videoPositionTracking"):
-        check_session_inputs((20230622, "sample"), get_file_info(data_dir))
+    skipped = find_unconverted_camera_files(*_sample_files_and_metadata(data_dir))
+    assert {Path(path).name for path in skipped.full_path} == {
+        "20230622_sample_02_a1.1.h264",
+        "20230622_sample_02_a1.1.videoPositionTracking",
+    }
+
+
+def test_two_hw_sync_files_raise_before_rec_reads(tmp_path):
+    # a copy with other content in a subfolder: which one is right is unknown
+    data_dir = sample_session_dir(tmp_path)
+    name = "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync"
+    (data_dir / "aborted").mkdir()
+    shutil.copy(data_dir / name, data_dir / "aborted" / name)
+    with _no_rec_reads(), pytest.raises(ValueError, match="(?s)Found 2 files.*aborted"):
+        _create_sample_nwbs(data_dir, tmp_path)

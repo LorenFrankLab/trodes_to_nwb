@@ -24,6 +24,7 @@ from trodes_to_nwb.convert_optogenetics import add_optogenetic_epochs, add_optog
 from trodes_to_nwb.convert_position import (
     add_associated_video_files,
     add_position,
+    find_associated_video,
     find_camera_hw_sync,
 )
 from trodes_to_nwb.convert_rec_header import (
@@ -144,7 +145,8 @@ def find_video_only_epochs(
     Returns
     -------
     pd.DataFrame
-        The rows of ``session_df`` for camera files of epochs without a .rec.
+        The rows of ``session_df`` for camera files of epochs without a .rec,
+        with a ``reason`` column.
 
     Raises
     ------
@@ -156,6 +158,7 @@ def find_video_only_epochs(
         session_df.file_extension.isin(EPOCH_VIDEO_EXTENSIONS)
         & ~session_df.epoch.isin(rec_epochs)
     ]
+    orphans = orphans.assign(reason="epoch has no .rec file")
     if orphans.empty:
         return orphans
 
@@ -182,7 +185,8 @@ def find_video_only_epochs(
             f"{sorted({int(epoch) for epoch in orphans.epoch})} have position or "
             "video files but no .rec file, and a .rec beside them has the same "
             "epoch and tag but a different date or animal. Rename it to match "
-            "the session:\n"
+            "the session, or move it to another folder if it is not this "
+            "session's:\n"
             + "\n".join(f"  {path}" for path in misdated)
             + "\nFiles without a .rec:\n"
             + "\n".join(f"  {path}" for path in orphans.full_path)
@@ -190,13 +194,100 @@ def find_video_only_epochs(
     return orphans
 
 
+def find_unconverted_camera_files(
+    session_df: pd.DataFrame, metadata: dict
+) -> pd.DataFrame:
+    """Find camera files that would be converted but for a missing sync file.
+
+    A ``.videoPositionTracking`` file, or a video that the metadata lists, gets
+    its times from its ``.cameraHWSync`` file and cannot be converted without
+    it. Tracking files after an epoch's first are not converted either; they
+    are left out here so that a second camera's tracking does not take the
+    place of a first one that has no times.
+
+    Parameters
+    ----------
+    session_df : pd.DataFrame
+        The session's rows of the `get_file_info` table, without the files of
+        epochs that have no ``.rec`` file (see `find_video_only_epochs`).
+    metadata : dict
+        Session metadata; only ``associated_video_files`` is used.
+
+    Returns
+    -------
+    pd.DataFrame
+        The rows of ``session_df`` for these files, with a ``reason`` column.
+
+    Raises
+    ------
+    FileNotFoundError
+        If a listed video is not in ``session_df``.
+    ValueError
+        If more than one ``.cameraHWSync`` file matches.
+    """
+    tracking = session_df[session_df.file_extension == ".videoPositionTracking"]
+    is_first = ~tracking.epoch.duplicated()
+    reasons = {
+        path: "position is converted from one .videoPositionTracking file per epoch"
+        for path in tracking.full_path[~is_first]
+    }
+    videos = [
+        find_associated_video(session_df, video["name"])
+        for video in metadata.get("associated_video_files") or []
+    ]
+    for path in [*tracking.full_path[is_first], *videos]:
+        try:
+            find_camera_hw_sync(session_df, path)
+        except FileNotFoundError:
+            reasons[path] = "no matching .cameraHWSync file"
+    rows = session_df[session_df.full_path.isin(reasons.keys())]
+    return rows.assign(reason=rows.full_path.map(reasons))
+
+
+def _drop_listed_videos(metadata: dict, skipped_files: pd.DataFrame) -> None:
+    """Remove the videos in ``skipped_files`` from ``associated_video_files``."""
+
+    def is_skipped(name: str) -> bool:
+        try:
+            find_associated_video(skipped_files, name)
+        except FileNotFoundError:
+            return False
+        return True
+
+    metadata["associated_video_files"] = [
+        video
+        for video in metadata.get("associated_video_files") or []
+        if not is_skipped(video["name"])
+    ]
+
+
+def _warn_task_epochs_without_rec(
+    metadata: dict,
+    session_df: pd.DataFrame,
+    video_only: pd.DataFrame,
+    logger: logging.Logger,
+) -> None:
+    """Warn if the metadata's tasks list epochs that have no .rec file.
+
+    Epochs in ``video_only`` are left out: `add_skipped_files` names them.
+    """
+    task_epochs = {
+        epoch for task in metadata.get("tasks") or [] for epoch in task["task_epochs"]
+    }
+    rec_epochs = set(session_df.epoch[session_df.file_extension == ".rec"])
+    if missing := sorted(task_epochs - rec_epochs - set(video_only.epoch)):
+        logger.warning(
+            f"The metadata's tasks list epochs {missing}, which have no .rec file "
+            "in this conversion, so the NWB file has no data for them. If they "
+            "were recorded, check their file names."
+        )
+
+
 def _folder(path: str) -> str:
     return str(Path(path).parent)
 
 
-def add_skipped_files(
-    nwb_file: NWBFile, skipped_files: pd.DataFrame, reason: str
-) -> None:
+def add_skipped_files(nwb_file: NWBFile, skipped_files: pd.DataFrame) -> None:
     """Record session files that were not converted, and warn.
 
     Writes ``processing/skipped_inputs/skipped_files``, a table with one row
@@ -207,9 +298,8 @@ def add_skipped_files(
     nwb_file : NWBFile
         The NWB file being built.
     skipped_files : pd.DataFrame
-        Rows of the `get_file_info` table for the files not converted.
-    reason : str
-        Why they were not converted.
+        Rows of the `get_file_info` table for the files not converted, with a
+        ``reason`` column.
     """
     if skipped_files.empty:
         return
@@ -222,33 +312,32 @@ def add_skipped_files(
     table.add_column(name="reason", description="Why the file was not converted.")
     for row in skipped_files.itertuples():
         table.add_row(
-            file_name=Path(row.full_path).name, epoch=int(row.epoch), reason=reason
+            file_name=Path(row.full_path).name, epoch=int(row.epoch), reason=row.reason
         )
     nwb_file.create_processing_module(
         name="skipped_inputs", description="Session files that were not converted"
     ).add(table)
     logging.getLogger("convert").warning(
-        f"Not converting these files ({reason}); they are listed in "
+        "Not converting these files; they are listed in "
         "processing/skipped_inputs/skipped_files:\n"
-        + "\n".join(f"  {path}" for path in skipped_files.full_path)
+        + "\n".join(
+            f"  {row.full_path} ({row.reason})" for row in skipped_files.itertuples()
+        )
     )
 
 
 def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> None:
     """Raise if a session lacks an input that its files or metadata require.
 
-    Checks that the session has a ``.rec`` file, that every
-    ``.videoPositionTracking`` file has a matching ``.cameraHWSync`` file,
-    that the session has exactly one metadata file, and that the files in its
-    ``associated_files`` exist.
+    Checks that the session has a ``.rec`` file and exactly one metadata file,
+    and that the files in its ``associated_files`` exist.
 
     Parameters
     ----------
     session : tuple[int, str]
         The session's (date, animal).
     session_df : pd.DataFrame
-        The session's rows of the `get_file_info` table, without the files of
-        epochs that have no ``.rec`` file (see `find_video_only_epochs`).
+        The session's rows of the `get_file_info` table.
 
     Raises
     ------
@@ -256,8 +345,7 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
         If the session has no ``.rec`` file or does not have exactly one
         metadata file.
     FileNotFoundError
-        If a ``.videoPositionTracking`` file has no matching ``.cameraHWSync``
-        file, or an associated file is missing.
+        If an associated file is missing.
     """
     if not (session_df.file_extension == ".rec").any():
         raise ValueError(
@@ -267,11 +355,6 @@ def check_session_inputs(session: tuple[int, str], session_df: pd.DataFrame) -> 
             "`query_expression` or move its files out of `path`. Files:\n"
             + "\n".join(f"  {path}" for path in session_df.full_path)
         )
-
-    # not for raw video: only the videos the metadata lists are converted
-    tracking = session_df[session_df.file_extension == ".videoPositionTracking"]
-    for tracking_path in tracking.full_path:
-        find_camera_hw_sync(session_df, tracking_path)
 
     metadata_paths = _get_file_paths(session_df, ".yml")
     if len(metadata_paths) != 1:
@@ -499,9 +582,9 @@ def _create_nwb(
     behavior_only: bool = False,
 ):
     # first, so a session with bad inputs fails before any .rec file is read
-    skipped_files = find_video_only_epochs(session, session_df, all_files)
-    session_df = session_df[~session_df.full_path.isin(skipped_files.full_path)]
+    video_only = find_video_only_epochs(session, session_df, all_files)
     check_session_inputs(session, session_df)
+    session_df = session_df[~session_df.full_path.isin(video_only.full_path)]
 
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
@@ -509,6 +592,20 @@ def _create_nwb(
     logger.info(f"Creating NWB file for session: {session}")
     rec_filepaths = _get_file_paths(session_df, ".rec")
     logger.info(f"\trec_filepaths: {rec_filepaths}")
+
+    # check_session_inputs has checked there is exactly one
+    metadata_filepath = _get_file_paths(session_df, ".yml")[0]
+    logger.info(f"\tmetadata_filepath: {metadata_filepath}")
+    metadata, device_metadata = load_metadata(
+        metadata_filepath, device_metadata_paths=device_metadata_paths
+    )
+    _warn_task_epochs_without_rec(metadata, session_df, video_only, logger)
+    _drop_listed_videos(metadata, video_only)
+    unconverted = find_unconverted_camera_files(session_df, metadata)
+    _drop_listed_videos(metadata, unconverted)
+    session_df = session_df[~session_df.full_path.isin(unconverted.full_path)]
+    skipped_files = pd.concat([video_only, unconverted])
+
     check_file_timing(rec_filepaths, logger)
 
     logger.info("CREATING REC DATA ITERATORS")
@@ -527,21 +624,6 @@ def _create_nwb(
     reconfig_header = rec_header
     if header_reconfig_path is not None:
         reconfig_header = read_header(header_reconfig_path)
-
-    # check_session_inputs has checked there is exactly one
-    metadata_filepath = _get_file_paths(session_df, ".yml")[0]
-    logger.info(f"\tmetadata_filepath: {metadata_filepath}")
-
-    metadata, device_metadata = load_metadata(
-        metadata_filepath, device_metadata_paths=device_metadata_paths
-    )
-    if not skipped_files.empty:
-        skipped_names = {Path(path).name for path in skipped_files.full_path}
-        metadata["associated_video_files"] = [
-            video
-            for video in metadata["associated_video_files"]
-            if video["name"] not in skipped_names
-        ]
 
     logger.info("CREATING HARDWARE MAPS")
     # test that yaml and headder are compatible hardware maps
@@ -563,7 +645,7 @@ def _create_nwb(
     add_acquisition_devices(nwb_file, metadata)
     add_tasks(nwb_file, metadata)
     add_associated_files(nwb_file, metadata)
-    add_skipped_files(nwb_file, skipped_files, "epoch has no .rec file")
+    add_skipped_files(nwb_file, skipped_files)
     add_header_device(nwb_file, rec_header)
     # empty when every listed video is in a skipped epoch
     if metadata["associated_video_files"]:
