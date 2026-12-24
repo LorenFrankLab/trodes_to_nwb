@@ -1,6 +1,5 @@
 import os
 from pathlib import Path
-import threading
 
 import h5py
 import numpy as np
@@ -8,7 +7,7 @@ import pynwb
 import pynwb.testing.mock.file
 import pytest
 
-from trodes_to_nwb import convert_ephys, convert_rec_header, convert_yaml
+from trodes_to_nwb import convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_analog import add_analog_data
 from trodes_to_nwb.convert_ephys import (
     COMPRESSION,
@@ -23,7 +22,6 @@ from trodes_to_nwb.parallel_compression import (
     fill_deferred_writes,
     write_compressed_chunks,
 )
-from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import (
     LARGE_DATASETS,
