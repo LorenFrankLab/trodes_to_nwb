@@ -779,16 +779,16 @@ def _find_geometry_file(geometry_file_path: str, script_dir: Path) -> Path:
         for path in folder.iterdir()
         if path.name.lower() == name.lower()
     ]
-    for found in (
-        [path for path in any_case if path.name == name],
-        [path for path in any_case if path.parent == script_dir],
-        any_case,
-    ):
-        if len(found) == 1:
-            logging.getLogger("convert").warning(
-                f"Track geometry file {given_path} not found; using {found[0]}"
-            )
-            return found[0]
+    found = (
+        [path for path in any_case if path.name == name]
+        or [path for path in any_case if path.parent == script_dir]
+        or any_case
+    )
+    if len(found) == 1:
+        logging.getLogger("convert").warning(
+            f"Track geometry file {given_path} not found; using {found[0]}"
+        )
+        return found[0]
     raise FileNotFoundError(
         f"Track geometry file {given_path} not found, nor one file named {name!r} in "
         f"{script_dir} or the folder above; put it in the directory containing the "
