@@ -1128,7 +1128,7 @@ def _describe_parts(
     epoch : int
         Epoch number.
     tracking_paths : list of str
-        The epoch's position tracking files.
+        The epoch's position tracking files, in time order.
 
     Returns
     -------
@@ -1157,19 +1157,20 @@ def _describe_parts(
 
 
 def _concatenate_parts(parts: list[pd.DataFrame], paths: list[str]) -> pd.DataFrame:
-    """Concatenate the position of an epoch's parts in time order.
+    """Concatenate the position of an epoch's parts.
 
     Parameters
     ----------
     parts : list of pd.DataFrame
-        Output of `get_position_timestamps` for each part, indexed by time.
+        Output of `get_position_timestamps` for each part, indexed by time, the
+        earliest part first.
     paths : list of str
         Position tracking file of each part, for the error message.
 
     Returns
     -------
     pd.DataFrame
-        The parts in time order. `non_repeat_timestamp_labels` are offset so
+        All parts. `non_repeat_timestamp_labels` are offset so
         that each part's chunks keep distinct labels; `video_frame_ind` stays
         the frame index within that part's own video.
 
@@ -1180,9 +1181,7 @@ def _concatenate_parts(parts: list[pd.DataFrame], paths: list[str]) -> pd.DataFr
     """
     if len(parts) == 1:
         return parts[0]
-    order = np.argsort([part.index[0] for part in parts])
-    parts = [parts[i].copy() for i in order]
-    paths = [paths[i] for i in order]
+    parts = [part.copy() for part in parts]
     for i in range(1, len(parts)):
         if parts[i].index[0] <= parts[i - 1].index[-1]:
             raise ValueError(
@@ -1330,8 +1329,12 @@ def add_position(
                     ),
                 )
             )
-        position_df = _concatenate_parts(parts, position_tracking_filepaths)
-        comments = _describe_parts(session_df, epoch, position_tracking_filepaths)
+        # earliest part first, whatever the order of their tags
+        order = np.argsort([part.index[0] for part in parts])
+        parts = [parts[i] for i in order]
+        paths = [position_tracking_filepaths[i] for i in order]
+        position_df = _concatenate_parts(parts, paths)
+        comments = _describe_parts(session_df, epoch, paths)
         if comments:
             logger.warning(
                 f"Position of epoch {epoch}: {comments} Recordings that are not "

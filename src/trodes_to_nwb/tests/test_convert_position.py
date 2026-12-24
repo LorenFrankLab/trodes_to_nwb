@@ -681,15 +681,16 @@ def test_add_position_concatenates_split_epoch(tmp_path, later_tag):
     )
 
 
-def test_add_position_names_the_joined_parts(tmp_path, caplog):
+@pytest.mark.parametrize("tags", [["r1a", "r1b"], ["r1b", "r1a"]])
+def test_add_position_names_the_joined_parts(tmp_path, caplog, tags):
     # two recordings may share an epoch number by mistake, so say what is joined
-    _write_split_epoch(tmp_path, "r1b", shift_ns=20 * 10**9)
+    _write_split_epoch(tmp_path, tags[1], shift_ns=20 * 10**9)
     nwbfile = mock_NWBFile()
     with caplog.at_level("WARNING", logger="convert"):
         add_position(nwbfile, SPLIT_EPOCH_METADATA, get_file_info(tmp_path))
     comments = nwbfile.processing["behavior"]["position"]["led_0_series_1"].comments
-    assert "20230622_sample_01_r1a.1.videoPositionTracking" in comments
-    assert "20230622_sample_01_r1b.1.videoPositionTracking" in comments
+    names = [f"20230622_sample_01_{tag}.1.videoPositionTracking" for tag in tags]
+    assert f"in time order from {names[0]}, {names[1]};" in comments
     assert "without position" not in comments
     assert len(caplog.records) == 1
     assert comments in caplog.records[0].getMessage()
@@ -727,9 +728,9 @@ def _part(times, labels):
 
 
 def test_concatenate_parts_keeps_labels_distinct_over_three_parts():
-    parts = [_part([10.0, 11.0], [1, 2]), _part([0.0, 1.0], [1, 3])]
+    parts = [_part([0.0, 1.0], [1, 3]), _part([10.0, 11.0], [1, 2])]
     parts.append(_part([20.0, 21.0], [1, 2]))
-    joined = _concatenate_parts(parts, ["b", "a", "c"])
+    joined = _concatenate_parts(parts, ["a", "b", "c"])
     assert joined.index.to_list() == [0.0, 1.0, 10.0, 11.0, 20.0, 21.0]
     assert joined.xloc.to_list() == joined.index.to_list()
     assert joined.non_repeat_timestamp_labels.to_list() == [1, 3, 4, 5, 6, 7]
