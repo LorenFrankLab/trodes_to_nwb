@@ -8,6 +8,7 @@ import logging
 import re
 import subprocess
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -2878,9 +2879,9 @@ def add_camera_timing_fallback_intervals(
             f"{DIO_FIT_S:g} s of camera clock before and after them "
             "('dio_pulse_line'), accurate "
             "to the fit, typically well under 1 ms, except frames exposed during "
-            "a .rec gap (a stall) where the .rec time base steps against SysClock "
+            "a .rec gap (a stall) where the .rec time base moves against SysClock "
             "(issue #279): the time base is not defined in the gap, so they can be "
-            "off by up to the step's size, given in the camera file's warning."
+            "off by up to as much, given in the camera file's warning."
         ),
     )
     table.add_column(
@@ -3540,11 +3541,11 @@ def _camera_dio_channels_per_epoch(
 
 def _match_camera_dio_channel(
     channels: dict[str, np.ndarray],
-    match: Callable[[np.ndarray], tuple["DioMatch", tuple["TimeBaseStep", ...]]],
+    match: Callable[[np.ndarray], tuple["DioMatch", str]],
     *,
     epoch: int,
     camera_filepath: Path | str,
-) -> tuple["DioMatch", tuple["TimeBaseStep", ...]]:
+) -> tuple["DioMatch", str]:
     """Match a camera's frames to the camera DIO channel that it triggers.
 
     A session with several cameras can have a camera DIO channel per camera,
@@ -3561,7 +3562,7 @@ def _match_camera_dio_channel(
         (:func:`_camera_dio_channels_per_epoch`).
     match : Callable
         Matches the camera's frames to a channel's pulses
-        (:func:`_match_across_time_base_steps`); raises a ``ValueError`` if
+        (:func:`_match_frames`); raises a ``ValueError`` if
         they do not match.
     epoch : int
         The epoch, for errors.
@@ -3570,7 +3571,7 @@ def _match_camera_dio_channel(
 
     Returns
     -------
-    tuple[DioMatch, tuple[TimeBaseStep, ...]]
+    tuple[DioMatch, str]
         What ``match`` returns for the camera's channel.
 
     Raises
@@ -3644,50 +3645,6 @@ def _get_epoch_interval_and_camera_dio(
     return [epoch_start, epoch_end], channels
 
 
-class PulseOffLineError(ValueError):
-    """A camera DIO pulse is more than a quarter of a frame period off the
-    camera clock line (:func:`_match_frames_to_dio_pulses`).
-
-    Attributes
-    ----------
-    where : str
-        The camera file, the frame, how far its pulse is off the line, and
-        how many frames are off.
-    frames : tuple[int, int] or None
-        The last frame before it whose pulse is on the line, and the frame;
-        None if no frame before it has a pulse on the line.
-    pulse_times : tuple[float, float] or None
-        Those two frames' pulse times (seconds, on the pulses' time base).
-    frame_period : float
-        The camera's frame period (seconds).
-    counted : tuple[int, int, np.ndarray] or None
-        The first frame's pulse and the frame's (indices into the pulses), and
-        how far the camera clock advances (seconds) from the first frame to
-        each later frame before the camera restarts or its clock steps, shape
-        (n_later_frames,), to count frames between the pulses by; None if no
-        frame before it has a pulse on the line, or the camera restarts or its
-        clock steps right after that frame.
-    """
-
-    def __init__(
-        self,
-        where: str,
-        frames: tuple[int, int] | None,
-        pulse_times: tuple[float, float] | None,
-        frame_period: float,
-        counted: tuple[int, int, np.ndarray] | None,
-    ):
-        super().__init__(
-            f"{where}: the camera clock and the pulses disagree, so the frames "
-            f"cannot be matched to the pulses. {UNEXPECTED_DIO_TIMING}"
-        )
-        self.where = where
-        self.frames = frames
-        self.pulse_times = pulse_times
-        self.frame_period = frame_period
-        self.counted = counted
-
-
 class OtherCameraPulsesError(ValueError):
     """The camera DIO pulses are not those of the camera whose frames are
     matched to them (:func:`_match_frames_to_dio_pulses`)."""
@@ -3751,50 +3708,6 @@ class DioMatch(NamedTuple):
     notes: tuple[str, ...]
     pause_offset: float
     lost_pulse_warning: str
-
-
-class TimeBaseStep(NamedTuple):
-    """A sub-second step of the .rec time base against SysClock (issue #279).
-
-    The converter's timestamps are linear in the Trodes counter. Where the
-    counter jumps but SysClock does not, the camera DIO pulses after the
-    jump shift against the camera clock, which runs on.
-
-    Attributes
-    ----------
-    size : float
-        How far (seconds) the time base steps forward: against SysClock, as
-        found by :func:`_time_base_step`, or against the camera clock, once
-        the frames are matched across it.
-    counter_s, sys_clock_s : float
-        How far (seconds) the time base and SysClock advance between the two
-        pulses it was found between.
-    filename : str
-        The .rec file of the packet.
-    packet : int
-        The packet's index in that file.
-    time : float
-        The packet's time (seconds) on the .rec time base: pulses from then
-        on are after the step.
-    """
-
-    size: float
-    counter_s: float
-    sys_clock_s: float
-    filename: str
-    packet: int
-    time: float
-
-    @property
-    def description(self) -> str:
-        """How far each clock advances between the pulses, and where."""
-        return (
-            "the .rec time base (the Trodes counter) advances "
-            f"{self.counter_s * 1e3:.1f} ms but SysClock "
-            f"{self.sys_clock_s * 1e3:.1f} ms, a step of "
-            f"{(self.counter_s - self.sys_clock_s) * 1e3:+.1f} ms near packet "
-            f"{self.packet} of {self.filename}"
-        )
 
 
 # On PvAPI cameras HWframeCount is a 16-bit counter in a 32-bit field: it
@@ -4471,7 +4384,6 @@ def _match_frames_to_dio_pulses(
     *,
     camera_filepath: Path | str,
     recording_start: float,
-    pulse_shifts: tuple[tuple[int, float], ...] = (),
     is_recorded: Callable[[float], bool] = lambda time: True,
 ) -> DioMatch:
     """Match a non-PTP camera's frames to their own camera DIO pulses.
@@ -4500,7 +4412,9 @@ def _match_frames_to_dio_pulses(
        A run that cannot be counted from a gap is anchored on the camera clock
        line of the matched frames before it, carried across the restart (the
        camera clock does not step there) for at most ``MAX_LINE_CARRY_S``, and
-       checked (:func:`_check_carried_anchor`).
+       checked (:func:`_check_carried_anchor`). A run with no arrival times
+       and no pulses left for it (the camera restarted after the .rec file
+       ended) is timed on that line, unmatched.
        A pulse missing or extra right after the gap would put every frame of
        the run a whole number of frame periods off with no residual. If the
        carried line and the arrival times both say so
@@ -4552,13 +4466,6 @@ def _match_frames_to_dio_pulses(
     recording_start : float
         Time (seconds, on the pulses' time base) the .rec file started
         recording the camera's epoch.
-    pulse_shifts : tuple[tuple[int, float], ...], optional
-        Steps of the pulses' time base, linear in the Trodes counter,
-        against SysClock and the camera clock (issue #279), in order: the
-        index of the first pulse after each, and its size (seconds). The
-        frames are matched on pulse times with the steps taken out, so the
-        camera clock line carries across them; the frames keep their pulses'
-        own times, on the ephys time base, which steps with them.
     is_recorded : Callable[[float], bool], optional
         Whether the .rec file has packets at a time (seconds, on the pulses'
         time base), so that a pulse then is recorded. By default, always.
@@ -4572,12 +4479,11 @@ def _match_frames_to_dio_pulses(
     ------
     OtherCameraPulsesError
         If the pulses are another camera's (as above).
-    PulseOffLineError
-        If a pulse is more than a quarter of a frame period from the time
-        predicted for its frame, other than in a short stretch as above.
     ValueError
         If a run cannot be anchored by counting pulses from a gap nor on a
-        carried camera clock line; the camera clock steps before the timing
+        carried camera clock line; a pulse is more than a quarter of a frame
+        period from the time predicted for its frame, other than in a short
+        stretch as above; the camera clock steps before the timing
         pause, or within a run with a pulse missing between the step and the
         last matched frame before it; after a gap in the pulse train, a
         stretch of at least ``MIN_TRUSTED_STRETCH_FRAMES`` frames arrives more
@@ -4589,16 +4495,6 @@ def _match_frames_to_dio_pulses(
     hw = np.asarray(hw_timestamps, dtype=np.float64)
     arrival_time = np.asarray(arrival_time, dtype=np.float64)
     pulses = np.asarray(pulses, dtype=np.float64)
-    # the pulse times on a time base that does not step against the camera
-    # clock, to match the frames on
-    clock_pulses = pulses.copy()
-    for first_pulse, size in pulse_shifts:
-        clock_pulses[first_pulse:] -= size
-    # where each step is on that time base: halfway between its pulses
-    clock_step_time = [
-        (clock_pulses[first_pulse - 1] + clock_pulses[first_pulse]) / 2
-        for first_pulse, _ in pulse_shifts
-    ]
     n_frames = len(hw)
     run, count, frame_period, is_clock_step = _frame_count_runs(frame_count, hw, name)
     run_start = np.flatnonzero(np.diff(run, prepend=-1))
@@ -4617,7 +4513,7 @@ def _match_frames_to_dio_pulses(
             "before the pause cannot be timed on the camera clock line of those "
             f"after it. {UNEXPECTED_DIO_TIMING}"
         )
-    pulse_step = np.diff(clock_pulses)
+    pulse_step = np.diff(pulses)
     pulse_period = float(np.median(pulse_step))
     if abs(pulse_period / frame_period - 1) > MAX_PULSE_PERIOD_DEVIATION:
         raise OtherCameraPulsesError(
@@ -4701,11 +4597,11 @@ def _match_frames_to_dio_pulses(
             # may be late)
             if is_carried and (n_lost or not n_line_late):
                 n_off = _count_off_carried_line(
-                    (hw[fit], clock_pulses[pulse_ind[fit]]),
+                    (hw[fit], pulses[pulse_ind[fit]]),
                     float(np.nanmedian(arrival_time[good] - pulses[pulse_ind[good]])),
                     (hw[start:stop], arrival_time[start:stop]),
                     hw[anchor_frame[r]],
-                    clock_pulses[anchor[r] + count[anchor_frame[r]] - 1],
+                    pulses[anchor[r] + count[anchor_frame[r]] - 1],
                     frame_period,
                 )
             if n_off:
@@ -4748,7 +4644,21 @@ def _match_frames_to_dio_pulses(
                 )
             carried_from[r] = fit
             pulse_range = slice(int(pulse_ind[fit[-1]]) + 1, pulse_stop)
-            anchored_by = {"carried": (hw[fit], clock_pulses[pulse_ind[fit]])}
+            if (
+                pulse_range.start >= pulse_stop
+                and np.isnan(arrival_time[start:stop]).all()
+                and len(segment_start) == 1
+            ):
+                # exposed while the .rec file did not record (the camera
+                # restarted after its end): on the line, without a pulse
+                notes.append(
+                    f"{name}: frames {start} to {stop - 1}, after the camera's "
+                    "restart, have no camera DIO pulse and no arrival time (the "
+                    ".rec file was not recording), so they are timed on the camera "
+                    f"clock line of frames {fit[0]} to {fit[-1]}"
+                )
+                continue
+            anchored_by = {"carried": (hw[fit], pulses[pulse_ind[fit]])}
         for first, last in zip(segment_start, segment_stop, strict=True):
             if first > start:
                 # after a camera clock step, count on from the last matched
@@ -4758,7 +4668,7 @@ def _match_frames_to_dio_pulses(
             ind, res, anchored = _match_clock_segment(
                 hw[first:last],
                 count[first:last],
-                clock_pulses,
+                pulses,
                 is_irregular_after,
                 pulse_range=pulse_range,
                 frame_period=frame_period,
@@ -4821,9 +4731,9 @@ def _match_frames_to_dio_pulses(
         after = after_pause + np.flatnonzero(is_anchored[after_pause:stop])
         pause_offset = _offset_across_pause(
             hw[:after_pause],
-            clock_pulses[: anchor[1]],
+            pulses[: anchor[1]],
             hw[after],
-            clock_pulses[pulse_ind[after]],
+            pulses[pulse_ind[after]],
             frame_period,
         )
         pause_s = hw[after_pause] - hw[after_pause - 1]
@@ -4878,35 +4788,16 @@ def _match_frames_to_dio_pulses(
     is_untrusted = is_matched & pd.MultiIndex.from_arrays(
         [segment, frame_stretch]
     ).isin(untrusted)
-    is_on_line = is_matched & ~is_off
     is_off &= ~is_untrusted
     if is_off.any():
         frame = int(np.flatnonzero(is_off)[0])
-        before = np.flatnonzero(is_on_line[:frame])
-        frames = pulse_times = counted = None
-        if len(before):
-            frames = (int(before[-1]), frame)
-            pulse_times = tuple(float(pulses[pulse_ind[i]]) for i in frames)
-            # the camera clock's advance from the last frame on the line to
-            # each later frame, until the camera restarts or its clock steps
-            base = frames[0]
-            is_same = (run[base + 1 :] == run[base]) & ~is_clock_step[base + 1 :]
-            n_same = len(is_same) if is_same.all() else int(np.argmin(is_same))
-            if n_same:
-                counted = (
-                    int(pulse_ind[base]),
-                    int(pulse_ind[frame]),
-                    hw[base + 1 : base + 1 + n_same] - hw[base],
-                )
-        raise PulseOffLineError(
+        raise ValueError(
             f"{name}: frame {frame}'s camera DIO pulse is "
             f"{residual[frame] * 1e3:+.1f} ms from the time its camera clock "
             f"predicts, more than a quarter of the {frame_period * 1e3:.1f} ms "
-            f"frame period ({int(is_off.sum())} frame(s))",
-            frames,
-            pulse_times,
-            frame_period,
-            counted,
+            f"frame period ({int(is_off.sum())} frame(s)): the camera clock and "
+            "the pulses disagree, so the frames cannot be matched to the pulses. "
+            f"{UNEXPECTED_DIO_TIMING}"
         )
     pulse_ind[is_untrusted] = -1
     residual[is_untrusted] = np.nan
@@ -4970,11 +4861,8 @@ def _match_frames_to_dio_pulses(
     for group in map(slice, group_start, np.append(group_start[1:], n_frames)):
         line_time[group] = _times_between_matched(
             hw[group],
-            np.where(is_matched[group], clock_pulses[pulse_ind[group]], np.nan),
+            np.where(is_matched[group], pulses[pulse_ind[group]], np.nan),
         )
-    # back on the pulses' time base, past the steps before each frame
-    for (_, size), clock_time in zip(pulse_shifts, clock_step_time):
-        line_time[line_time >= clock_time] += size
     frame_timestamps = np.where(is_matched, pulses[pulse_ind], line_time)
 
     is_backwards = np.diff(frame_timestamps) <= 0
@@ -5014,87 +4902,47 @@ def _match_frames_to_dio_pulses(
     )
 
 
-# Packets in the running median of the .rec time base minus SysClock that
-# places a time base step (`_time_base_step`): odd, so it is centred, and
-# wide enough to ignore a .rec pause that shows in SysClock one packet before
-# the counter.
-TIME_BASE_STEP_WINDOW = 33
+# To compare the .rec time base with SysClock at a pulse: the median over this
+# many packets, spread evenly over as many packets on either side, because
+# SysClock has a few ms of block jitter (at 30 kHz, 10 ms on either side). The
+# median changes sides where the pulse does, so it does not blur a step; within
+# that span of one, it can be off by as much as the jitter.
+CLOCK_OFFSET_SAMPLES = 65
+CLOCK_OFFSET_HALF_SPAN = 300
+# pulses done at a time, to bound memory
+_CLOCK_OFFSET_CHUNK = 2**14
 
 
-def _time_base_step(
-    rec_clock: RecClock, pulse_times: tuple[float, float], frame_period: float
-) -> TimeBaseStep | None:
-    """How the .rec time base steps against SysClock between two pulses.
-
-    The pulses are timed on the .rec time base, the converter's timestamps,
-    which are linear in the Trodes counter. Where the counter steps but
-    SysClock does not (issue #260, by less than the 1 s it checks), the
-    pulses after the step shift against the camera clock, which runs on.
-    SysClock minus the time base is taken as its median over one frame
-    period before the first pulse and one after the second, because SysClock
-    has a few ms of block jitter. The step is placed where the running
-    median of the time base minus SysClock over ``TIME_BASE_STEP_WINDOW``
-    packets changes most between the pulses: a .rec pause can show as
-    SysClock jumping one packet before the counter jumps as much (both
-    0.03-0.39 s on SC127 20250922 07_s4), which nets to nothing, and the
-    median ignores that one packet.
+def _time_base_minus_sys_clock(rec_clock: RecClock, times: np.ndarray) -> np.ndarray:
+    """The .rec time base minus SysClock at some times.
 
     Parameters
     ----------
     rec_clock : RecClock
-        The session's .rec packets.
-    pulse_times : tuple[float, float]
-        Two pulse times (seconds, on the .rec time base), increasing.
-    frame_period : float
-        The camera's frame period (seconds).
+        The session's .rec packets, with SysClock.
+    times : np.ndarray, shape (n_times,)
+        Times (seconds) on the .rec time base.
 
     Returns
     -------
-    TimeBaseStep or None
-        The step, its size against SysClock; None if the recording has no
-        SysClock, or the two clocks advance by the same to within a quarter
-        of a frame period.
+    np.ndarray, shape (n_times,)
+        The median difference (seconds) over ``CLOCK_OFFSET_SAMPLES`` packets
+        around each time.
     """
-    if not rec_clock.has_sys_clock:
-        return None
-    lo, first, last, hi = np.searchsorted(
-        rec_clock.nwb_timestamps,
-        [
-            pulse_times[0] - frame_period,
-            pulse_times[0],
-            pulse_times[1],
-            pulse_times[1] + frame_period,
-        ],
-    )
-    packets = np.arange(lo, hi)
-    time_base = rec_clock.nwb_time(packets)
-    sys_clock_minus_time_base = rec_clock.host_time(packets) - time_base
-    counter_s = pulse_times[1] - pulse_times[0]
-    sys_clock_s = (
-        counter_s
-        + np.median(sys_clock_minus_time_base[last - lo :])
-        - np.median(sys_clock_minus_time_base[: first - lo + 1])
-    )
-    step_s = counter_s - sys_clock_s
-    if abs(step_s) <= frame_period / 4:
-        return None
-    running = (
-        pd.Series(-sys_clock_minus_time_base)
-        .rolling(TIME_BASE_STEP_WINDOW, center=True, min_periods=1)
-        .median()
-        .to_numpy()
-    )
-    change = np.sign(step_s) * np.diff(running[first - lo : last - lo + 1])
-    packet = first + int(np.argmax(change)) + 1
-    filename, packet_in_file = rec_clock.file_packet(packet)
-    return TimeBaseStep(
-        size=float(step_s),
-        counter_s=float(counter_s),
-        sys_clock_s=float(sys_clock_s),
-        filename=filename,
-        packet=packet_in_file,
-        time=float(rec_clock.nwb_time(np.array([packet]))[0]),
-    )
+    around = np.linspace(
+        -CLOCK_OFFSET_HALF_SPAN, CLOCK_OFFSET_HALF_SPAN, CLOCK_OFFSET_SAMPLES
+    ).astype(int)
+    nwb_timestamps = rec_clock.nwb_timestamps
+    offset = np.empty(len(times))
+    for start in range(0, len(times), _CLOCK_OFFSET_CHUNK):
+        chunk = slice(start, start + _CLOCK_OFFSET_CHUNK)
+        nearest = np.searchsorted(nwb_timestamps, times[chunk])
+        packets = np.clip(nearest[:, None] + around, 0, len(nwb_timestamps) - 1)
+        difference = rec_clock.nwb_time(packets.ravel()) - rec_clock.host_time(
+            packets.ravel()
+        )
+        offset[chunk] = np.median(difference.reshape(packets.shape), axis=1)
+    return offset
 
 
 def _dio_arrival_times(
@@ -5156,7 +5004,7 @@ def _dio_arrival_times(
     return np.where(is_known, np.asarray(rec_dci_timestamps)[start + ind], np.nan)
 
 
-def _match_across_time_base_steps(
+def _match_frames(
     hw_timestamps: np.ndarray,
     frame_count: np.ndarray,
     arrival_time: np.ndarray,
@@ -5165,23 +5013,18 @@ def _match_across_time_base_steps(
     camera_filepath: Path | str,
     recording_start: float,
     rec_clock: RecClock,
-) -> tuple[DioMatch, tuple[TimeBaseStep, ...]]:
-    """Match a camera's frames to pulses, across steps of the .rec time base.
+) -> tuple[DioMatch, str]:
+    """Match a camera's frames to pulses, also where the .rec time base jumps.
 
-    A pulse off the camera clock line can be shifted by a sub-second step of
-    the .rec time base (issue #279): the Trodes counter, which the pulse
-    times are linear in, jumps while SysClock and the camera clock run on
-    (SC127 20250922 07_s4: +28.1 ms; 20250923 04_r2: +21.9 ms). If the
-    recording has SysClock, and the time base advances more than SysClock
-    from the last frame on the line's pulse to the off pulse
-    (:func:`_time_base_step`), the off pulse's frame is the later frame whose
-    camera clock advance from the frame on the line matches SysClock's (to
-    within a quarter of a frame period). SysClock is independent of the
-    counter, so pulses missing in between do not matter to this count, and
-    the arrival times later check it. The step's size is the time between the
-    two pulses minus that camera clock advance. The frames are matched again
-    with it taken out of the pulse times from its packet on; each frame keeps
-    its own pulse's time. This repeats for each later step.
+    The .rec time base is linear in the Trodes counter, which on some
+    recordings jumps while SysClock and the camera clock run on (issue #279;
+    once by 22 ms, or a few ms at a time, 144 ms in 8 min on SC127 20250922
+    07_s4). The pulses then shift against the camera clock, and the frames
+    may not match them. If they do not, and the recording has SysClock, they
+    are matched again on pulse and arrival times that have the time base's
+    movement against SysClock at each pulse taken out
+    (:func:`_time_base_minus_sys_clock`). The frame times are then put back on
+    the .rec time base: each matched frame has its own pulse's time.
 
     Parameters
     ----------
@@ -5189,99 +5032,76 @@ def _match_across_time_base_steps(
     recording_start
         See :func:`_match_frames_to_dio_pulses`.
     rec_clock : RecClock
-        The session's .rec packets. Without SysClock, a pulse off the camera
-        clock line raises.
+        The session's .rec packets.
 
     Returns
     -------
     match : DioMatch
         The frames' pulses and times.
-    steps : tuple[TimeBaseStep, ...]
-        The time base steps the frames were matched across, with their size
-        against the camera clock.
+    warning : str
+        How the time base moves against SysClock, if the frames only match
+        with that taken out; otherwise empty.
 
     Raises
     ------
     ValueError
-        If the frames cannot be matched to the pulses (see
-        :func:`_match_frames_to_dio_pulses`). If a pulse off the camera clock
-        line cannot be matched across a time base step, it says whether there
-        is one.
+        If the frames cannot be matched to the pulses either way (see
+        :func:`_match_frames_to_dio_pulses`).
     """
-    steps = []
-    shifts = []  # (first pulse after each step, its size)
-    while True:
-        try:
-            match = _match_frames_to_dio_pulses(
-                hw_timestamps,
-                frame_count,
-                arrival_time,
-                pulses,
-                camera_filepath=camera_filepath,
-                recording_start=recording_start,
-                pulse_shifts=tuple(shifts),
-                is_recorded=rec_clock.has_packets_at,
-            )
-            return match, tuple(steps)
-        except PulseOffLineError as err:
-            if err.pulse_times is None:
-                raise
-            step = _time_base_step(rec_clock, err.pulse_times, err.frame_period)
-            if step is None:
-                raise
-            shift = _shift_across_step(err, step, pulses)
-            if shift is None or (shifts and err.counted[0] < shifts[-1][0]):
-                before, frame = err.frames
-                raise ValueError(
-                    f"{err.where}. From frame {before}'s pulse, the last on the line "
-                    f"before it, to frame {frame}'s, {step.description}: the Trodes "
-                    "counter steps against SysClock (issue #260) while the camera "
-                    "clock runs on, so the pulses after the step are shifted against "
-                    "the frames, and they cannot be counted across it: no frame's "
-                    f"camera clock advance from frame {before} matches SysClock's to "
-                    "within a quarter of a frame period (the camera restarts or its "
-                    "clock steps between them, or SysClock is off there)."
-                ) from err
-            shifts.append(shift)
-            steps.append(step._replace(size=shift[1]))
-
-
-def _shift_across_step(
-    err: PulseOffLineError, step: TimeBaseStep, pulses: np.ndarray
-) -> tuple[int, float] | None:
-    """The pulses that a time base step shifts, and by how much.
-
-    Parameters
-    ----------
-    err : PulseOffLineError
-        The pulse off the camera clock line.
-    step : TimeBaseStep
-        The step between it and the last pulse on the line.
-    pulses : np.ndarray, shape (n_pulses,)
-        Rising edge times (seconds) of the camera DIO channel.
-
-    Returns
-    -------
-    tuple[int, float] or None
-        The first pulse after the step, and the step's size (seconds) against
-        the camera clock; None if no frame's camera clock advance matches
-        SysClock's across the step.
-    """
-    if err.counted is None:
-        return None
-    base_pulse, off_pulse, camera_advance = err.counted
-    # the off pulse's frame: the one whose camera clock advance from the frame
-    # on the line matches SysClock's advance
-    camera_s = camera_advance[np.argmin(np.abs(camera_advance - step.sys_clock_s))]
-    if abs(step.sys_clock_s - camera_s) > err.frame_period / 4:
-        return None
-    # after the step: pulses from its packet on, and at least the off pulse
-    # (the median places the step to within a few packets); a pulse on the
-    # wrong side is off the line again
-    first_pulse = int(
-        np.clip(np.searchsorted(pulses, step.time), base_pulse + 1, off_pulse)
+    match = partial(
+        _match_frames_to_dio_pulses,
+        hw_timestamps,
+        frame_count,
+        camera_filepath=camera_filepath,
+        recording_start=recording_start,
     )
-    return first_pulse, pulses[off_pulse] - pulses[base_pulse] - camera_s
+    try:
+        return match(arrival_time, pulses, is_recorded=rec_clock.has_packets_at), ""
+    except OtherCameraPulsesError:
+        raise
+    except ValueError as err:
+        if not rec_clock.has_sys_clock:
+            raise
+        moved = _time_base_minus_sys_clock(rec_clock, pulses)
+        moved -= moved[0]
+        clock_pulses = pulses - moved
+        if np.any(np.diff(clock_pulses) <= 0):  # SysClock itself jumps back
+            raise
+        found = match(
+            arrival_time - np.interp(arrival_time, pulses, moved),
+            clock_pulses,
+            is_recorded=lambda time: rec_clock.has_packets_at(
+                time + np.interp(time, clock_pulses, moved)
+            ),
+        )
+        without = str(err)
+    times = found.frame_timestamps
+    found = found._replace(
+        frame_timestamps=np.where(
+            found.pulse_ind >= 0,
+            pulses[found.pulse_ind],
+            times + np.interp(times, clock_pulses, moved),
+        )
+    )
+    logging.getLogger("convert").info(
+        f"\t{Path(camera_filepath).name}: matched with the .rec time base's movement "
+        f"against SysClock taken out; without that: {without}"
+    )
+    steps = np.diff(moved)
+    largest = int(np.argmax(np.abs(steps)))
+    filename, packet = rec_clock.file_packet(
+        int(np.searchsorted(rec_clock.nwb_timestamps, pulses[largest + 1]))
+    )
+    return found, (
+        "the .rec time base (the Trodes counter) moves by up to "
+        f"{np.ptp(moved) * 1e3:.1f} ms against SysClock during the camera DIO pulses "
+        f"(most at once: {steps[largest] * 1e3:+.1f} ms near packet {packet} of "
+        f"{filename}; issue #279), so the pulses shift against the camera clock. "
+        "The frames were matched to them with that movement taken out. Each frame "
+        "keeps its own pulse time, on the ephys time base, which moves with the "
+        "pulses. Frames without a pulse in a .rec gap can be off by up to as much "
+        "as the time base moves across it."
+    )
 
 
 def _get_camera_dio_timing(
@@ -5355,9 +5175,9 @@ def _get_camera_dio_timing(
             f"{name}: {err}, so the frames cannot be matched to .rec packets for "
             "the arrival times that anchor them to the camera DIO pulses."
         ) from err
-    match, steps = _match_camera_dio_channel(
+    match, time_base_warning = _match_camera_dio_channel(
         channels,
-        lambda pulses: _match_across_time_base_steps(
+        lambda pulses: _match_frames(
             hw_timestamps,
             _frame_count(camera_data),
             arrival_time,
@@ -5418,21 +5238,8 @@ def _get_camera_dio_timing(
     )
     for note in match.notes:
         logger.info(f"\t{note}")
-    if steps:
-        where = "; ".join(
-            f"{step.size * 1e3:+.1f} ms near packet {step.packet} of "
-            f"{step.filename}"
-            for step in steps
-        )
-        logger.warning(
-            f"{name}: the .rec time base (the Trodes counter) steps against "
-            f"SysClock and the camera clock ({where}; issue #279), so the "
-            "camera DIO pulses after it are shifted against the camera clock. "
-            "Frames were counted across the step by SysClock: each frame keeps "
-            "its own pulse time, on the ephys time base, which steps with them. "
-            "Frames without a pulse in a .rec gap at a step can be off by up "
-            "to the step's size."
-        )
+    if time_base_warning:
+        logger.warning(f"{name}: {time_base_warning}")
     if camera_timing.needs_report:
         logger.warning(camera_timing_message(camera_filepath, camera_timing))
     return camera_timing
