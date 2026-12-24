@@ -241,6 +241,7 @@ def test_zone_trigger_is_recorded_as_spatial_filter(tmp_path, write_script):
     (row,) = epochs.itertuples()
     assert row.spatial_filter_on
     assert not row.ripple_filter_on and not row.theta_filter_on
+    assert np.isnan(row.theta_filter_phase_in_deg)
     assert row.spatial_filter_lockout_period_in_samples == 250
     # only zone 54, the trigger's
     assert row.spatial_filter_region_node_coordinates_in_pixels.shape == (1, 4, 2)

@@ -551,7 +551,7 @@ def compile_opto_entries(
             "ripple_filter_lockout_period_in_samples": -1,
             "theta_filter_on": False,
             "theta_filter_lockout_period_in_samples": -1,
-            "theta_filter_phase_in_deg": -1,
+            "theta_filter_phase_in_deg": np.nan,
             "theta_filter_reference_ntrode": -1,
         }
         geometry_filter_metadata_list = []  # from the trigger and the conditions

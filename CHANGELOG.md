@@ -18,3 +18,4 @@
 - Run `add_optogenetic_epochs` in the create nwb function #135
 - Record stimulation that is triggered by the animal being in a zone as the spatial filter; before, the epoch was written without any trigger or filter
 - Convert sessions in which only some of the stimulated epochs use a speed or spatial filter; before, the conversion stopped with a `ValueError`
+- Write NaN, not -1, as the theta phase of epochs without a theta filter, as the NWB format asks
