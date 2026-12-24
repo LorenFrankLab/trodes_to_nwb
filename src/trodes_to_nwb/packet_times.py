@@ -35,20 +35,23 @@ MIN_RATE_PACKETS = 2**15
 MAX_RATE_DIFFERENCE = 0.1
 # Largest distance in seconds of the system clock from the line fitted to it, as the
 # median over each CLOCK_CHECK_PACKETS packets. Where the clocks of a lab recording
-# agree it is some milliseconds. Of 5,349 recordings, 69 are over the first limit,
-# which gives a warning, and 31 over the second, which gives an error (#260). The
-# median leaves out single packets: at some pauses the packet before has the system
-# clock from after it.
-WARN_CLOCK_FIT_ERROR_S = 0.1
+# agree it is at most 2.1 ms (27 recordings, read whole). About 300 of 5,349 are over
+# the first limit, which gives a warning, and 31 over the second, which gives an error
+# (#260). The median leaves out single packets: at some pauses the packet before has
+# the system clock from after it.
+WARN_CLOCK_FIT_ERROR_S = 0.01
 MAX_CLOCK_FIT_ERROR_S = 1.0
 CLOCK_CHECK_PACKETS = 2**12
 # The rates of the clocks may differ by this factor. It leaves room for the 1.5 above,
 # and for a short file with a jump.
 MAX_CLOCK_RATE_RATIO = 2
 # To find the packet where the clocks part ways, the medians of this many packets on
-# each side are compared. A clock that advances less than MIN_CLOCK_JUMP_S over them
+# each side are compared. A change of less than MIN_CLOCK_STEP_S is not called a jump:
+# the system clock of some packets is a few milliseconds late. A clock that advances
+# less than MIN_CLOCK_JUMP_S over them, or than half of the change if that is less,
 # goes on without a jump.
 CLOCK_STEP_PACKETS = 16
+MIN_CLOCK_STEP_S = 0.005
 MIN_CLOCK_JUMP_S = 0.1
 
 
@@ -338,6 +341,13 @@ def median_packets(
     return packets + np.arange(len(packets)) * CLOCK_CHECK_PACKETS
 
 
+def _format_seconds(seconds: float, sign: str = "") -> str:
+    """The time in seconds, or in milliseconds if it is less than one."""
+    if abs(seconds) < 1:
+        return f"{seconds * 1e3:{sign}.0f} ms"
+    return f"{seconds:{sign}.1f} s"
+
+
 def describe_disagreement(
     counter: np.ndarray,
     sys_clock: np.ndarray,
@@ -367,7 +377,10 @@ def describe_disagreement(
     medians = np.median(sides, axis=1)
     steps = np.abs(medians[CLOCK_STEP_PACKETS:] - medians[:-CLOCK_STEP_PACKETS])
     if steps.max() < min_step_s:
-        return "The two clocks ran at different rates over a stretch."
+        return (
+            "The two clocks ran at different rates over a stretch, or moved apart "
+            "little by little."
+        )
     # The medians place the step to within a few packets, and the clocks can jump one
     # packet after the other, so take how far each goes over the packets around it.
     last_before = int(np.argmax(steps)) + CLOCK_STEP_PACKETS - 1
@@ -375,28 +388,29 @@ def describe_disagreement(
         max(last_before - CLOCK_STEP_PACKETS, 0), last_before + CLOCK_STEP_PACKETS + 2
     )
     counter_s, sys_clock_s = counter_s[around], sys_clock_s[around]
-    counter_jump = counter_s[-1] - counter_s[0]
-    sys_clock_jump = sys_clock_s[-1] - sys_clock_s[0]
+    normal_s = (len(counter_s) - 1) * ns_per_count / 1e9
+    counter_jump = counter_s[-1] - counter_s[0] - normal_s
+    sys_clock_jump = sys_clock_s[-1] - sys_clock_s[0] - normal_s
     jumps = np.maximum(np.abs(np.diff(counter_s)), np.abs(np.diff(sys_clock_s)))
     where = f"after packet {first_packet + around.start + int(np.argmax(jumps))}"
-    counter_goes_on = abs(counter_jump) < MIN_CLOCK_JUMP_S
-    sys_clock_goes_on = abs(sys_clock_jump) < MIN_CLOCK_JUMP_S
-    if counter_goes_on and sys_clock_goes_on:
-        return f"The two clocks part ways {where}, but neither jumps there."
-    if counter_goes_on:
+    # at least one of them advances by this much
+    min_jump_s = min(MIN_CLOCK_JUMP_S, abs(counter_jump - sys_clock_jump) / 2)
+    counter_text = _format_seconds(counter_jump, "+")
+    sys_clock_text = _format_seconds(sys_clock_jump, "+")
+    if abs(counter_jump) < min_jump_s:
         return (
-            f"The system clock jumps {sys_clock_jump:+.1f} s {where} while the Trodes "
+            f"The system clock jumps {sys_clock_text} {where} while the Trodes "
             "counter goes on, as when the computer's clock is changed or the computer "
             "stalls."
         )
-    if sys_clock_goes_on:
+    if abs(sys_clock_jump) < min_jump_s:
         return (
-            f"The Trodes counter jumps {counter_jump:+.1f} s {where} while the system "
+            f"The Trodes counter jumps {counter_text} {where} while the system "
             "clock goes on."
         )
     return (
         f"Both clocks jump {where}, but not by the same time: the Trodes counter by "
-        f"{counter_jump:+.1f} s and the system clock by {sys_clock_jump:+.1f} s."
+        f"{counter_text} and the system clock by {sys_clock_text}."
     )
 
 
@@ -502,17 +516,22 @@ def describe_fit_errors(
             read_sys_clock(first, last),
             first,
             ns_per_count,
-            min_step_s=changes[i] / 2,
+            min_step_s=max(changes[i] / 2, MIN_CLOCK_STEP_S),
         )
         causes = f"{disagreement} Other causes can be"
+    largest_error = abs(errors[worst])
+    limit = ""
+    if largest_error > MAX_CLOCK_FIT_ERROR_S:
+        limit = f"; the limit is {MAX_CLOCK_FIT_ERROR_S} s"
+    interval_error = max(np.ptp(errors), largest_error)
     return (
-        f"The system clock is {abs(errors[worst]):.2f} s off the straight line "
+        f"The system clock is {_format_seconds(largest_error)} off the straight line "
         f"fitted to it and the Trodes counter (median over {CLOCK_CHECK_PACKETS} "
         f"packets from packet {start}, {start / len(counter):.0%} into the "
-        f"file); the limit is {MAX_CLOCK_FIT_ERROR_S} s. The two clocks disagree in "
-        "part of the file, and as all times are computed from the line, they may be "
-        f"wrong anywhere in it. {causes} garbage packets at the end of the file "
-        "(#235) or single corrupt packets (#272)."
+        f"file){limit}. The two clocks disagree in part of the file. All times are "
+        "computed from the line, so they may be off by as much anywhere in it, and "
+        f"intervals by up to {_format_seconds(interval_error)}. {causes} garbage "
+        "packets at the end of the file (#235) or single corrupt packets (#272)."
     )
 
 

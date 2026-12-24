@@ -191,7 +191,7 @@ def add_sample_count(
 
     The stored sample counts are the counter as recorded, a uint32. If it wrapped,
     the description of the series says at which packets and times. It also says in
-    which files the system clock and the counter disagree by 0.1 to 1 s.
+    which files the system clock and the counter disagree by 10 ms to 1 s.
 
     nwbfile : NWBFile
         nwbfle to add sample counts to
