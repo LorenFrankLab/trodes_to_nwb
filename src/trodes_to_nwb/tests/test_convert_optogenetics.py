@@ -1,4 +1,8 @@
+import re
+from pathlib import Path
+
 import numpy as np
+import pytest
 from ndx_franklab_novela import CameraDevice
 from ndx_ophys_devices import (
     ExcitationSource,
@@ -14,6 +18,7 @@ from ndx_optogenetics import (
     OptogeneticVirusInjections,
 )
 from pynwb import TimeSeries
+from pynwb.behavior import BehavioralEvents
 
 from trodes_to_nwb import convert, convert_optogenetics, convert_yaml
 from trodes_to_nwb.convert_dios import add_dios
@@ -25,9 +30,7 @@ from trodes_to_nwb.tests.utils import data_path
 
 
 def test_add_optogenetic_devices():
-    metadata_path = data_path / "20230622_sample_metadata.yml"
-    device_paths = convert.get_included_device_metadata_paths()
-    metadata, device_metadata = convert_yaml.load_metadata(metadata_path, device_paths)
+    metadata, device_metadata = _sample_metadata()
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     convert_optogenetics.add_optogenetics(nwbfile, metadata, device_metadata)
     assert "optogenetic_experiment_metadata" in nwbfile.lab_meta_data
@@ -91,3 +94,124 @@ def test_add_optogenetic_epochs():
     assert stim_obj.name == "Light_1"
     assert np.allclose(stim_obj.timestamps, np.array([1.68747480e09, 1.68747483e09]))
     assert np.allclose(opto_df.wavelength_in_nm.values, np.array([488.0, 500.0]))
+
+
+def test_compile_opto_entries_missing_yaml_names_directory(tmp_path):
+    with pytest.raises(FileNotFoundError, match=re.escape(str(tmp_path))):
+        convert_optogenetics.compile_opto_entries(
+            fs_gui_metadata={"name": "fsgui_theta_trigger.yaml"},
+            nwbfile=None,
+            file_dir=tmp_path,
+        )
+
+
+ZONE_7 = "Zone id: 7\nnodes_x: 0.1 0.2 0.3\nnodes_y: 0.5 0.6 0.7\n"
+
+
+def _geometry_filter(filename):
+    return {
+        "trackgeometry": {"filename": filename, "zone_id": 7},
+        "cameraWidth": 100,
+        "cameraHeight": 10,
+    }
+
+
+def test_geometry_file_is_found_next_to_fs_gui_yaml(tmp_path):
+    """The yaml names the file by its path on the recording computer. The name used
+    here is that of a sample file with other zones, which must not be read."""
+    name = "fsgui_geometry.trackgeometry"
+    (tmp_path / name).write_text(ZONE_7)
+    nodes = convert_optogenetics.compile_geometry_filters(
+        [_geometry_filter(f"/not/on/this/computer/{name}")], tmp_path
+    )["spatial_filter_region_node_coordinates_in_pixels"]
+    np.testing.assert_allclose(nodes, [[[10, 5], [20, 6], [30, 7]]])
+
+
+def _nwbfile_with_epochs(metadata, n_epochs):
+    """An NWB file with the metadata's cameras, ``n_epochs`` epochs and the DIO
+    channel that the sample's stimulation scripts drive."""
+    nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    for epoch in range(1, n_epochs + 1):
+        nwbfile.add_epoch(float(epoch), epoch + 0.5, [f"{epoch:02d}"])
+    light = TimeSeries(name="Light_1", data=[1], unit="N/A", timestamps=[1.0])
+    behavior = nwbfile.create_processing_module("behavior", "behavior")
+    behavior.add(BehavioralEvents(name="behavioral_events", time_series=light))
+    convert_yaml.add_cameras(nwbfile, metadata)
+    return nwbfile
+
+
+def _sample_metadata():
+    return convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml",
+        convert.get_included_device_metadata_paths(),
+    )
+
+
+def test_geometry_file_is_found_next_to_fs_gui_yaml_outside_file_dir(tmp_path):
+    """The metadata may give the yaml's full path, in a folder of its own."""
+    metadata, _ = _sample_metadata()
+    script = metadata["fs_gui_yamls"][1] | {
+        "name": str(data_path / "fsgui_ripple_trigger.yaml")
+    }
+    (row,) = convert_optogenetics.compile_opto_entries(
+        script, _nwbfile_with_epochs(metadata, 2), file_dir=tmp_path
+    )
+    nodes = row["spatial_filter_region_node_coordinates_in_pixels"]
+    assert nodes.shape == (3, 4, 2)
+
+
+@pytest.mark.parametrize(
+    "location", ["metadata/fsgui/BOX.trackgeometry", "metadata/box.trackgeometry"]
+)
+def test_geometry_file_with_other_case_or_in_the_folder_above(tmp_path, location):
+    script_dir = tmp_path / "metadata" / "fsgui"
+    script_dir.mkdir(parents=True)
+    (tmp_path / location).write_text(ZONE_7)
+    found = convert_optogenetics._find_geometry_file(
+        "/not/here/box.trackgeometry", script_dir
+    )
+    assert found.samefile(tmp_path / location)
+
+
+def test_geometry_file_with_the_exact_name_is_preferred(tmp_path):
+    """A file named exactly as in the script, in the folder above, is used before
+    one in the script's folder whose name differs in case."""
+    script_dir = tmp_path / "fsgui"
+    script_dir.mkdir()
+    (script_dir / "BOX.trackgeometry").write_text(ZONE_7)
+    if (script_dir / "box.trackgeometry").is_file():
+        pytest.skip("the file system ignores case")
+    (tmp_path / "box.trackgeometry").write_text(ZONE_7)
+    found = convert_optogenetics._find_geometry_file("box.trackgeometry", script_dir)
+    assert found == tmp_path / "box.trackgeometry"
+
+
+def test_geometry_file_in_the_folder_above_a_relative_script_folder(
+    tmp_path, monkeypatch
+):
+    """The script's folder can be given relative to the current one, as ".."."""
+    (tmp_path / "session" / "fsgui" / "run").mkdir(parents=True)
+    path = tmp_path / "session" / "box.trackgeometry"
+    path.write_text(ZONE_7)
+    monkeypatch.chdir(tmp_path / "session" / "fsgui" / "run")
+    found = convert_optogenetics._find_geometry_file("box.trackgeometry", Path(".."))
+    assert found.samefile(path)
+
+
+def test_geometry_files_that_differ_only_in_case_are_ambiguous(tmp_path):
+    names = ["BOX.trackgeometry", "Box.trackgeometry"]
+    for name in names:
+        (tmp_path / name).write_text(ZONE_7)
+    if len(list(tmp_path.iterdir())) == 1:
+        pytest.skip("the file system ignores case")
+    with pytest.raises(FileNotFoundError, match="box.trackgeometry"):
+        convert_optogenetics.compile_geometry_filters(
+            [_geometry_filter("box.trackgeometry")], tmp_path
+        )
+
+
+def test_missing_geometry_file_names_directory(tmp_path):
+    with pytest.raises(FileNotFoundError, match=re.escape(str(tmp_path))):
+        convert_optogenetics.compile_geometry_filters(
+            [_geometry_filter("fsgui_geometry.trackgeometry")], tmp_path
+        )

@@ -29,8 +29,6 @@ from ndx_optogenetics import (
 )
 from pynwb import NWBFile
 
-from trodes_to_nwb.tests.utils import data_path
-
 
 def add_optogenetics(nwbfile: NWBFile, metadata: dict, device_metadata: list[dict]):
     """
@@ -338,7 +336,7 @@ def get_optogenetic_source_device(source_name, device_metadata) -> dict:
 def add_optogenetic_epochs(
     nwbfile: NWBFile,
     metadata: dict,
-    file_dir: str = "",
+    file_dir: str,
 ):
     """
     Add optogenetic epochs to the NWB file.
@@ -354,8 +352,8 @@ def add_optogenetic_epochs(
         The NWB file to which the optogenetic epochs will be added.
     metadata : dict
         Metadata containing information about the optogenetic epochs.
-    file_dir : str, optional
-        Directory appended to the file path given in the metadata. Default is empty string.
+    file_dir : str
+        Directory containing the fs_gui yamls named in the metadata.
     """
     logger = logging.getLogger("convert")
     opto_epochs_metadata = metadata.get("fs_gui_yamls", [])
@@ -440,7 +438,7 @@ def add_optogenetic_epochs(
 def compile_opto_entries(
     fs_gui_metadata: dict,
     nwbfile: NWBFile,
-    file_dir: str = "",
+    file_dir: str,
 ) -> list[dict]:
     """
     Compile an entry for the optogenetic epochs table.
@@ -451,16 +449,27 @@ def compile_opto_entries(
         Metadata containing information about the optogenetic epochs.
     nwbfile : NWBFile
         The NWB file to which the optogenetic epochs will be added.
-    file_dir : str, optional
-        Directory appended to the file path given in the metadata. Default is empty string.
+    file_dir : str
+        Directory containing the fs_gui yamls named in the metadata.
 
     Returns
     -------
     List[dict]
         A list of dictionaries containing the compiled entries for the optogenetic epochs table.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the fs_gui yaml is not in ``file_dir``; the message names the directory.
     """
     # load the fs_gui yaml
     fs_gui_path = Path(file_dir) / fs_gui_metadata["name"]
+    if not fs_gui_path.is_file():
+        raise FileNotFoundError(
+            f"fs_gui yaml {fs_gui_metadata['name']!r} not found in "
+            f"{Path(file_dir).absolute()}; pass the directory containing it to "
+            "create_nwbs as fs_gui_dir"
+        )
     protocol_metadata = None
     with open(fs_gui_path) as stream:
         protocol_metadata = yaml.safe_load(stream)
@@ -579,7 +588,10 @@ def compile_opto_entries(
                 condition_dict["speed_filter_on_above_threshold"] = condition_metadata[
                     "threshold_above"
                 ]
-        geometry_dict = compile_geometry_filters(geometry_filter_metadata_list)
+        # the script's own folder: the metadata may give its full path
+        geometry_dict = compile_geometry_filters(
+            geometry_filter_metadata_list, fs_gui_path.parent
+        )
 
         # add camera information if speed or spatial filter is on
         if "speed_filter_on" in condition_dict or "spatial_filter_on" in geometry_dict:
@@ -637,7 +649,9 @@ def get_epoch_info_entry(
     return value
 
 
-def compile_geometry_filters(geometry_filter_metadata_list: list[str]) -> dict:
+def compile_geometry_filters(
+    geometry_filter_metadata_list: list[dict], file_dir: str
+) -> dict:
     if len(geometry_filter_metadata_list) == 0:
         return {}
 
@@ -646,7 +660,9 @@ def compile_geometry_filters(geometry_filter_metadata_list: list[str]) -> dict:
     target_zones = [
         x["trackgeometry"]["zone_id"] for x in geometry_filter_metadata_list
     ]
-    geometry_zones_info = get_geometry_zones_info(geometry_file_path, target_zones)
+    geometry_zones_info = get_geometry_zones_info(
+        geometry_file_path, target_zones, file_dir
+    )
 
     n_nodes = [len(data["nodes_x"]) for data in geometry_zones_info.values()]
     max_nodes = max(n_nodes)
@@ -665,27 +681,74 @@ def compile_geometry_filters(geometry_filter_metadata_list: list[str]) -> dict:
     return geometry_dict
 
 
-def get_geometry_zones_info(geometry_file_path, target_zones):
+def _find_geometry_file(geometry_file_path: str, script_dir: Path) -> Path:
+    """Find the track geometry file that an fs_gui yaml names.
+
+    The yaml often gives the file's path on the recording computer. If there is no
+    file at that path, look for its name in the yaml's folder and then in the folder
+    above. If neither has it, look in both again, ignoring upper and lower case.
+
+    Parameters
+    ----------
+    geometry_file_path : str
+        Path to the geometry file, as given in the fs_gui yaml.
+    script_dir : Path
+        Directory containing the fs_gui yaml.
+
+    Returns
+    -------
+    Path
+
+    Raises
+    ------
+    FileNotFoundError
+        If there is no such file, or several whose names differ only in case.
+    """
+    given_path = script_dir / geometry_file_path
+    if given_path.is_file():
+        return given_path
+    name = given_path.name
+    # abspath, as the parent of ".." must be the folder above it
+    script_dir = Path(os.path.abspath(script_dir))
+    if (script_dir / name).is_file():
+        return script_dir / name
+    any_case = [
+        path
+        for folder in (script_dir, script_dir.parent)
+        for path in folder.iterdir()
+        if path.name.lower() == name.lower()
+    ]
+    found = (
+        [path for path in any_case if path.name == name]
+        or [path for path in any_case if path.parent == script_dir]
+        or any_case
+    )
+    if len(found) == 1:
+        logging.getLogger("convert").warning(
+            f"Track geometry file {given_path} not found; using {found[0]}"
+        )
+        return found[0]
+    raise FileNotFoundError(
+        f"Track geometry file {given_path} not found, nor one file named {name!r} in "
+        f"{script_dir} or the folder above; put it in the directory containing the "
+        "fs_gui yaml"
+    )
+
+
+def get_geometry_zones_info(geometry_file_path, target_zones, file_dir):
     """
     Extracts zone information from a geometry file for specified zones.
 
     Parameters:
-    - geometry_file_path: Path to the geometry file.
+    - geometry_file_path: Path to the geometry file, as given in the fs_gui yaml.
     - target_zones: List of zone IDs to extract information for.
+    - file_dir: Directory containing the fs_gui yaml.
 
     Returns:
     - A dictionary with zone IDs as keys and their respective node relative coordinates.
     """
     zones = {i: {} for i in target_zones}
-    if not os.path.exists(geometry_file_path):
-        try:
-            geometry_file_path = Path(data_path) / Path(geometry_file_path).name
-            os.path.exists(geometry_file_path)
-        except Exception as e:
-            raise FileNotFoundError(
-                f"Geometry file {geometry_file_path} not found. "
-                "Please check the path and try again."
-            ) from e
+    geometry_file_path = _find_geometry_file(geometry_file_path, Path(file_dir))
 
     with open(geometry_file_path, encoding="utf-8") as f:
         zone_id = None

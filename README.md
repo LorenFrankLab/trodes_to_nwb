@@ -102,11 +102,17 @@ Developers should install from source.
     path = "/path/to/your/data/beans/raw"
     ```
 
-    Note the following optional arguments:
+    The arguments of `create_nwbs` are:
+    + `path`: The folder containing your data (step 1). It is searched recursively.
+    + `output_dir`: The folder the NWB files are written to, one per session, named `{animal}{date}.nwb`. Defaults to `/stelmo/nwb/raw`.
     + `header_reconfig_path`: If you want to change the header information, you can provide a path to a yaml file with the new header information. See this [example header reconfig yaml file](src/trodes_to_nwb/tests/test_data/reconfig_probeDevice.trodesconf). For example, this can be important for data recorded from non-tetrode devices.
     + `device_metadata_paths`: By default, several common probe device types configurations are included in the package. If you are using a probe that is not included, you can provide a path to a yaml file with the probe metadata. See this [example probe metadata yaml file](src/trodes_to_nwb/device_metadata/probe_metadata/128c-4s6mm6cm-15um-26um-sl.yml) for an example.
+    + `video_directory`: The folder the session's video files are copied (or converted) to. Defaults to `output_dir`. The NWB file stores only each video's file name, so NWB Inspector and DANDI expect the videos to be in the same folder as the NWB file.
     + `convert_video`: Converts the .h264 video file to .mp4. This requires `ffmpeg` to be installed on your system.
+    + `fs_gui_dir`: The folder containing the fs-gui yaml files listed under `fs_gui_yamls` in the metadata yaml (optogenetics). Defaults to the folder containing the session's metadata yaml.
     + `n_workers`: Number of workers to use for parallel processing. Defaults to 1.
     + `query_expression`: A query expression to select which files to convert. For example, if you have several animals in your folder, you could write `"animal == 'sample'"` to select only the sample animal. Defaults to `None` which converts all files in the directory.
+    + `disable_ptp`: Ignore PTP timestamps for position tracking even if the `.rec` header says the camera used PTP. Defaults to `False`, which detects PTP from the `.rec` header.
+    + `behavior_only`: Set to `True` for `.rec` files recorded without ephys data (behavior only); no electrodes or raw ephys are added. Defaults to `False`.
 
     For complete example code of the conversion, see the [tutorial notebook](notebooks/conversion_tutorial.ipynb)
