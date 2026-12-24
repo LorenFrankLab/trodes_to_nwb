@@ -262,7 +262,7 @@ def rec_without_sysclock(tmp_path_factory):
     raw_io.parse_header()
     # single packets, which can be interpolated, and a gap of 5, which cannot
     packets = np.delete(raw_io._raw_memmap, [20, 70, 71, 72, 73, 74, 130], axis=0)
-    header, _, _ = source.read_bytes().partition(raw_io._raw_memmap.tobytes())
+    header = source.read_bytes()[: raw_io._raw_memmap.offset]
     assert header.count(b'name="SysClock"') == 1
     header = header.replace(b'name="SysClock"', b'name="NotClock"')
     path = tmp_path_factory.mktemp("rec") / source.name
