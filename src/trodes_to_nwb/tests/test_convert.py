@@ -159,6 +159,7 @@ def test_convert_epoch_split_across_rec_files(tmp_path, monkeypatch, caplog):
     metadata["fs_gui_yamls"] = [
         fs_gui for fs_gui in metadata["fs_gui_yamls"] if 2 not in fs_gui["epochs"]
     ]
+    metadata["associated_files"] = []  # not linked into the folder either
     with open(data / "20230622_sample_metadata.yml", "w") as f:
         yaml.safe_dump(metadata, f)
 

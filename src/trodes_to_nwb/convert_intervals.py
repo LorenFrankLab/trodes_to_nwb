@@ -75,13 +75,9 @@ def add_epochs(
                     end_time = float(file_end_time)
 
         tag = f"{epoch:02d}_{rec_file_list.tag.iloc[0]}"
-        # neo_io is in recording order; a split file appears once per partial
-        rec_files = dict.fromkeys(
-            Path(io.filename).name
-            for io in neo_io
-            if io.filename in list(rec_file_list.full_path)
-        )
-        nwbfile.add_epoch(start_time, end_time, tag, rec_files=list(rec_files))
+        # in recording order, or check_file_timing would have raised
+        rec_files = [Path(path).name for path in rec_file_list.full_path]
+        nwbfile.add_epoch(start_time, end_time, tag, rec_files=rec_files)
 
 
 def add_sample_count(

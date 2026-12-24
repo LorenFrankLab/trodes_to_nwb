@@ -1,5 +1,6 @@
 """Report which files a conversion would find, without converting."""
 
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -16,20 +17,13 @@ def describe_sessions(
 ) -> pd.DataFrame:
     """Summarize the files `create_nwbs` would find, per session epoch.
 
-    The data folder is searched recursively and every file whose name
-    matches a session epoch belongs to that epoch; every `.rec` file of the
-    session is added to its recording, and an epoch spans all of its `.rec`
-    files. Check the result before converting, for example for a stray or
-    aborted recording in a subfolder. Files are found exactly as in
-    `create_nwbs`: links to a file already listed are dropped, and files that
-    map to the same session file raise the same error. Here the error lists
-    those of every session; `create_nwbs` checks one session at a time.
-
-    Not every file found is used: position comes from one
-    `.videoPositionTracking` file per epoch, videos only from those that the
-    metadata names, and `.stateScriptLog`, `.videoTimeStamps` and
-    `.trackgeometry` files are not read. Files whose names do not follow the
-    naming convention are not found, so they are not listed.
+    Check the result before converting, for example for a stray or aborted
+    recording in a subfolder: the data folder is searched recursively, and an
+    epoch spans all of its `.rec` files. Files are found as in `create_nwbs`:
+    links to a file already listed are dropped, and files that map to the same
+    session file raise the same error, here for every session at once. A listed
+    file is not necessarily used by the conversion, and files whose names do not
+    follow the naming convention are not listed.
 
     Parameters
     ----------
@@ -72,44 +66,46 @@ def describe_sessions(
         file_info = file_info.query(query_expression)
     file_info = drop_same_file_duplicates(file_info)
     check_for_duplicate_files(file_info)
+    prefix = os.path.join(root, "")
     file_info = file_info.assign(
-        file=[str(Path(p).relative_to(root)) for p in file_info.full_path],
-        folder=[str(Path(p).parent) for p in file_info.full_path],
+        file=[full_path[len(prefix) :] for full_path in file_info.full_path],
+        folder=[os.path.dirname(full_path) for full_path in file_info.full_path],
+        is_metadata=file_info.file_extension == ".yml",
+        is_rec=file_info.file_extension == ".rec",
     )
 
-    is_metadata = file_info.file_extension == ".yml"
-    metadata = file_info[is_metadata].groupby(["date", "animal"]).file.agg(sorted)
-    only_metadata = is_metadata.groupby([file_info.date, file_info.animal]).transform(
-        "all"
-    )
+    session = ["date", "animal"]
+    metadata = file_info[file_info.is_metadata].groupby(session).file.agg(sorted)
+    only_metadata = file_info.groupby(session).is_metadata.transform("all")
     report = (
-        file_info[~is_metadata | only_metadata]
-        .groupby(["date", "animal", "epoch"])
+        file_info[~file_info.is_metadata | only_metadata]
+        .groupby([*session, "epoch"])
         .agg(
             tags=("tag", lambda tags: sorted(set(tags))),
-            n_rec=("file_extension", lambda ext: int((ext == ".rec").sum())),
+            n_rec=("is_rec", "sum"),
             n_folders=("folder", "nunique"),
             files=("file", sorted),
         )
         .reset_index()
     )
     report["metadata"] = [
-        metadata.get((date, animal), [])
-        for date, animal in zip(report.date, report.animal)
+        metadata.get(key, []) for key in zip(report.date, report.animal)
     ]
-    notes = [
-        report.n_rec.map(
-            lambda n: (
-                "no .rec file"
-                if n == 0
-                else f"combines {n} .rec files" if n > 1 else ""
-            )
-        ),
-        report.n_folders.map(lambda n: f"files in {n} folders" if n > 1 else ""),
-        report.tags.map(lambda tags: f"{len(tags)} tags" if len(tags) > 1 else ""),
-        report.metadata.map(
-            lambda files: f"{len(files)} metadata files" if len(files) != 1 else ""
-        ),
-    ]
-    report["notes"] = ["; ".join(note for note in row if note) for row in zip(*notes)]
+    report["notes"] = [_notes(row) for row in report.itertuples()]
     return report
+
+
+def _notes(row) -> str:
+    """What to check before converting the epoch of one row of the report."""
+    notes = []
+    if row.n_rec == 0:
+        notes.append("no .rec file")
+    if row.n_rec > 1:
+        notes.append(f"combines {row.n_rec} .rec files")
+    if row.n_folders > 1:
+        notes.append(f"files in {row.n_folders} folders")
+    if len(row.tags) > 1:
+        notes.append(f"{len(row.tags)} tags")
+    if len(row.metadata) != 1:
+        notes.append(f"{len(row.metadata)} metadata files")
+    return "; ".join(notes)

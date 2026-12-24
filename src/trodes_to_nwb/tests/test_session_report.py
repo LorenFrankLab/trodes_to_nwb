@@ -37,8 +37,6 @@ def test_describe_sessions_lists_files_per_epoch(tmp_path):
     assert report.loc[1, "n_rec"] == 1
     assert report.loc[1, "notes"] == ""
     assert report.loc[2, "tags"] == ["r1", "r1bad"]
-    assert report.loc[2, "n_rec"] == 2
-    assert report.loc[2, "n_folders"] == 2
     assert report.loc[2, "notes"] == (
         "combines 2 .rec files; files in 2 folders; 2 tags"
     )
