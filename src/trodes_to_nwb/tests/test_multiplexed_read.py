@@ -406,3 +406,27 @@ def test_readers_scan_their_files_at_the_same_time():
             second.join()
     assert finished_while_waiting
     np.testing.assert_array_equal(results["waiting"], results["other"])
+
+
+def test_requested_threads_read_blocks_at_the_same_time(monkeypatch):
+    monkeypatch.setattr(spike_gadgets_raw_io, "MULTIPLEXED_BLOCK_PACKETS", 100)
+    packets = synthetic_packets(500, seed=0)
+    together = threading.Barrier(2, timeout=5)
+
+    class WaitingPackets:
+        """Each block after the first is read only while another one is."""
+
+        shape = packets.shape
+
+        def __getitem__(self, index):
+            if isinstance(index, slice) and index.start > 0:
+                together.wait()
+            return packets[index]
+
+    io = synthetic_io(WaitingPackets())
+    io.n_read_threads = 2
+
+    np.testing.assert_array_equal(
+        io.get_analogsignal_multiplexed(),
+        hold_last_sent_value(packets, SYNTHETIC_POSITIONS),
+    )

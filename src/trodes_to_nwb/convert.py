@@ -6,6 +6,9 @@ and final NWB file writing and validation.
 """
 
 import logging
+import os
+import uuid
+import warnings
 from pathlib import Path
 
 import nwbinspector
@@ -488,21 +491,30 @@ def _convert_session(
     # write file
     output_path = Path(f"{output_dir}/{session[1]}{session[0]}.nwb")
     logger.info(f"WRITING: {output_path}")
-    # opened outside the try: a file that cannot be opened was not written by
-    # this call and must not be removed
-    io = NWBHDF5IO(output_path, "w")
+    if output_path.exists() and not os.access(output_path, os.W_OK):
+        raise PermissionError(f"{output_path} exists and is write-protected")
+    # The datasets filled after the write exist at full size from the start, so an
+    # incomplete file would open as a complete NWB file and read zeros where they
+    # were not filled. It only gets the output file's name when it is complete,
+    # so that no incomplete file has that name even if this process is killed.
+    temp_path = output_path.with_name(
+        f".{output_path.name}.{uuid.uuid4().hex[:8]}.partial"
+    )
     try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message=r".*does not end in '\.nwb'", category=UserWarning
+            )
+            io = NWBHDF5IO(temp_path, "w")
         with io:
             io.write(nwb_file)
             fill_deferred_writes(deferred_writes, logger, n_read_threads)
         logger.info("WAITING FOR VIDEO COPIES")
         video_copies.wait()
+        os.replace(temp_path, output_path)
     except BaseException:
-        # the datasets filled after the write exist at full size from the
-        # start, so a file left behind here would open as a complete NWB file
-        # and read zeros where they were not filled
-        logger.exception(f"The write failed; removing the incomplete {output_path}")
-        output_path.unlink(missing_ok=True)
+        logger.exception(f"The write failed; removing the incomplete {temp_path}")
+        temp_path.unlink(missing_ok=True)
         raise
 
     # run NWB Inspector to validate file for best practices before upload to DANDI

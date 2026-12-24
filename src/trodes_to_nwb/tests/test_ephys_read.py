@@ -1,8 +1,10 @@
 """Check the analog read path against the packet bytes, decoded independently."""
 
+import os
 import re
 import threading
 
+import h5py
 import numpy as np
 import pytest
 
@@ -13,12 +15,13 @@ from trodes_to_nwb.convert_ephys import (
     DEFAULT_CHUNK_TIME_DIM,
     RecFileDataChunkIterator,
 )
+from trodes_to_nwb.parallel_compression import write_compressed_chunks
 from trodes_to_nwb.spike_gadgets_raw_io import (
     InsertedMemmap,
     PacketHeaders,
     SpikeGadgetsRawIO,
 )
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, empty_blosc2_dataset
 
 REC_FILES = [
     data_path / "20230622_sample_01_a1.rec",
@@ -257,6 +260,23 @@ def read_threads(monkeypatch) -> set:
     return threads
 
 
+def test_no_more_threads_read_than_asked_for(tmp_path, read_threads):
+    """Data with few columns has many rows in 16 MB: each piece is still read
+    on the thread that asks for it, not by more threads."""
+    rec_dci = RecFileDataChunkIterator(
+        [str(REC_FILES[0])],
+        nwb_hw_channel_order=np.arange(8),
+        stream_id="trodes",
+        n_read_threads=2,
+    )
+    with h5py.File(tmp_path / "out.h5", "w") as file:
+        dataset = empty_blosc2_dataset(
+            file, rec_dci.maxshape, rec_dci.dtype, rec_dci.chunk_shape
+        )
+        write_compressed_chunks(dataset, rec_dci, n_read_threads=2)
+    assert len(read_threads) <= 2
+
+
 @pytest.mark.usefixtures("small_read_blocks")
 @pytest.mark.parametrize("n_read_threads", [1, 3, 8])
 def test_iterator_data_matches_scaled_packet_bytes(expected_eseries, n_read_threads):
@@ -274,9 +294,23 @@ def test_iterator_data_matches_scaled_packet_bytes(expected_eseries, n_read_thre
         (slice(n_first_file - 1000, n_first_file), slice(0, n_channels)),
         (slice(n_time - 4321, n_time), slice(3, 40)),
     ]
+    # Rows that end with the first row of a file, or are a single row: the length
+    # of a recording decides where the pieces that are written fall.
+    selections += [
+        (slice(start, stop), slice(0, n_channels))
+        for start, stop in [
+            (n_first_file - 3, n_first_file),
+            (n_first_file - 3, n_first_file + 1),
+            (n_first_file, n_first_file + 1),
+            (n_first_file - 1, n_first_file + 2),
+            (0, 1),
+            (n_time - 1, n_time),
+        ]
+    ]
     for selection in selections:
         data = iterator._get_data(selection)
         assert data.dtype == np.int16
+        assert len(data) == selection[0].stop - selection[0].start
         np.testing.assert_array_equal(data, expected_eseries[selection])
 
 
@@ -342,8 +376,6 @@ WRONG_SHAPE = r"sample_01_a1\.rec: rows 3000:4000 were read as shape"
     ],
     ids=["read_error", "one_row_short", "one_column"],
 )
-# The read starts at the bad block: the e-series pool reads it, and the
-# analog iterator reads it alone, before its pool.
 @pytest.mark.parametrize("is_analog", [False, True], ids=["eseries", "analog"])
 def test_iterator_raises_when_a_block_goes_wrong(
     raw_io, monkeypatch, change_block, error, message, is_analog
@@ -371,7 +403,7 @@ def test_iterator_defaults_to_the_cpus_it_may_use(
 ):
     # set even where the OS has no affinity call, as on macOS
     monkeypatch.setattr(
-        convert_ephys.os, "sched_getaffinity", lambda pid: allowed_cpus, raising=False
+        os, "sched_getaffinity", lambda pid: allowed_cpus, raising=False
     )
     assert threaded_iterator(None).n_read_threads == n_read_threads
 
@@ -536,7 +568,8 @@ def test_iterators_share_packet_clocks(monkeypatch, max_iterator_size):
     def fail(*args):
         raise AssertionError("read the clock from the file again")
 
-    monkeypatch.setattr(spike_gadgets_raw_io, "_for_each_block", fail)
+    monkeypatch.setattr(SpikeGadgetsRawIO, "_read_packet_clock", fail)
+    monkeypatch.setattr(spike_gadgets_raw_io, "_copy_column", fail)
     shared = RecFileDataChunkIterator(
         files, packet_clocks=first.packet_clocks, **options
     )

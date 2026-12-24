@@ -9,12 +9,9 @@ read back through that filter like any other.
 """
 
 from collections import deque
-from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
 import logging
 import os
-import threading
 
 import blosc2
 import h5py
@@ -22,41 +19,46 @@ import hdf5plugin
 from hdmf.data_utils import GenericDataChunkIterator
 import numpy as np
 
+from .blosc2_threads import releasing_gil
 from .packet_times import LazyConcatenation
 
 # largest block of a chunk in bytes; the filter lays out a 1 MB chunk as two
 # blocks of this size
 MAX_BLOCK_BYTES = 2**19
 MAX_COMPRESSION_THREADS = 8
+# measured on a 64-core machine, 128 channels read from the page cache: 16 and
+# 32 threads were no faster than 8
 MAX_READ_THREADS = 8
 # most bytes read at a time. Small enough for the C library to use the memory of
 # one buffer again for the next: new memory for larger ones can stall a machine
 # whose memory is full of cached files.
 MAX_BUFFER_BYTES = 2**24
-
-# blosc2's setting to release the GIL is process-wide, and conversions under
-# Dask run in several threads of one process: it is put back only when the last
-# use of it ends
-_releasegil_lock = threading.Lock()
-_n_uses_releasing_gil = 0
-_gil_was_released = False
+# Most rows read at a time from an iterator. With few columns more fit in
+# MAX_BUFFER_BYTES, and RecFileDataChunkIterator would read them with more threads
+# for each thread that reads here.
+MAX_BUFFER_ROWS = 2**16
 
 
-@contextmanager
-def releasing_gil() -> Generator[None, None, None]:
-    """Lets blosc2 compress and decompress without the GIL while any use is running."""
-    global _n_uses_releasing_gil, _gil_was_released
-    with _releasegil_lock:
-        if _n_uses_releasing_gil == 0:
-            _gil_was_released = blosc2.set_releasegil(True)
-        _n_uses_releasing_gil += 1
-    try:
-        yield
-    finally:
-        with _releasegil_lock:
-            _n_uses_releasing_gil -= 1
-            if _n_uses_releasing_gil == 0:
-                blosc2.set_releasegil(_gil_was_released)
+def _available_cpus() -> int:
+    """The CPUs this process may run on (taskset, SLURM), where the OS reports them."""
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
+def read_thread_count(n_read_threads: int | None) -> int:
+    """Returns the number of threads to read with, by default one per CPU, at most 8.
+
+    Raises
+    ------
+    ValueError
+        If fewer than one thread is asked for.
+    """
+    if n_read_threads is None:
+        return min(MAX_READ_THREADS, _available_cpus())
+    if n_read_threads < 1:
+        raise ValueError(f"n_read_threads must be at least 1, got {n_read_threads}")
+    return n_read_threads
 
 
 def _blosc2_cparams(dataset: h5py.Dataset) -> blosc2.CParams:
@@ -203,15 +205,14 @@ def write_compressed_chunks(
     data : GenericDataChunkIterator, np.ndarray or LazyConcatenation
         The data, with the dataset's shape and dtype. It is read in whole
         rows, every column at once: as many whole chunks along the first
-        dimension as fit in ``MAX_BUFFER_BYTES`` (or the iterator's buffer size
-        in bytes if that is smaller), and at least one. Several threads read
-        from it at the same time.
+        dimension as fit in ``MAX_BUFFER_BYTES``, and at least one; from an
+        iterator at most ``MAX_BUFFER_ROWS`` rows, and no more bytes than its
+        buffer size. Several threads read from it at the same time.
     n_threads : int, optional
-        Number of threads that compress, by default the number of CPUs, at
-        most ``MAX_COMPRESSION_THREADS``.
+        Number of threads that compress, by default one per CPU this process
+        may run on, at most ``MAX_COMPRESSION_THREADS``.
     n_read_threads : int, optional
-        Number of threads that read, by default the number of CPUs, at most
-        ``MAX_READ_THREADS``.
+        Number of threads that read, see :func:`read_thread_count`.
 
     Raises
     ------
@@ -223,9 +224,14 @@ def write_compressed_chunks(
     n_rows, *row_shape = dataset.shape
     all_of_a_row = tuple(slice(0, n) for n in row_shape)
     itemsize = dataset.dtype.itemsize
+    row_bytes = int(np.prod(row_shape)) * itemsize
     if isinstance(data, GenericDataChunkIterator):
         data_shape = tuple(data.maxshape)
-        buffer_bytes = min(int(np.prod(data.buffer_shape)) * itemsize, MAX_BUFFER_BYTES)
+        buffer_bytes = min(
+            int(np.prod(data.buffer_shape)) * itemsize,
+            MAX_BUFFER_BYTES,
+            MAX_BUFFER_ROWS * row_bytes,
+        )
 
         def read_rows(start: int, stop: int) -> np.ndarray:
             return data._get_data((slice(start, stop), *all_of_a_row))
@@ -242,16 +248,14 @@ def write_compressed_chunks(
             f"but the data to write into it has shape {data_shape}."
         )
     if n_threads is None:
-        n_threads = min(MAX_COMPRESSION_THREADS, os.cpu_count() or 1)
-    if n_read_threads is None:
-        n_read_threads = min(MAX_READ_THREADS, os.cpu_count() or 1)
+        n_threads = min(MAX_COMPRESSION_THREADS, _available_cpus())
+    n_read_threads = read_thread_count(n_read_threads)
 
     chunk_shape = dataset.chunks
     chunk_rows = chunk_shape[0]
     block_rows = _block_rows(chunk_shape, itemsize)
     cparams.blocksize = block_rows * int(np.prod(chunk_shape[1:])) * itemsize
     # as many whole chunks along the first dimension as fit in one buffer
-    row_bytes = int(np.prod(row_shape)) * itemsize
     buffer_rows = chunk_rows * max(1, buffer_bytes // (chunk_rows * row_bytes))
 
     def read(start: int) -> np.ndarray:

@@ -75,7 +75,7 @@ def test_get_included_device_metadata_paths():
     assert all(probe.exists() for probe in probes)
 
 
-def convert_sample_session(output_dir: Path, compress: bool = True) -> Path:
+def convert_sample_session(output_dir: Path, compress: bool = True, **kwargs) -> Path:
     """Convert the sample session, writing the NWB file and videos to ``output_dir``.
 
     Returns the path of the NWB file.
@@ -90,6 +90,7 @@ def convert_sample_session(output_dir: Path, compress: bool = True) -> Path:
         query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
         fs_gui_dir=data_path,
         compress=compress,
+        **kwargs,
     )
     return output_dir / "sample20230622.nwb"
 
@@ -165,17 +166,20 @@ def check_sample_nwb_file(output_file_path: Path, compress: bool) -> None:
 
 
 @pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
-def test_failed_write_leaves_no_output_file(tmp_path, mocker, caplog, error):
-    """A write that stops while the compressed datasets are filled removes the file.
+def test_failed_write_keeps_an_earlier_output_file(tmp_path, mocker, caplog, error):
+    """An incomplete file never has the output file's name, and is removed.
 
-    The file would otherwise open as a complete NWB file and read zeros where
-    the datasets were not filled. The log names the dataset that failed and
-    holds the traceback.
+    It would open as a complete NWB file and read zeros where the datasets were
+    not filled. The log names the dataset that failed and holds the traceback.
     """
+    output_path = tmp_path / "sample20230622.nwb"
+    output_path.write_bytes(b"an earlier conversion")
     write_compressed_chunks = parallel_compression.write_compressed_chunks
     filled = []
 
     def failing_write_compressed_chunks(dataset, data, **kwargs):
+        # what is left if the process is killed now
+        assert output_path.read_bytes() == b"an earlier conversion"
         if len(filled) == 2:
             raise error("the .rec file could not be read")
         write_compressed_chunks(dataset, data, **kwargs)
@@ -191,7 +195,8 @@ def test_failed_write_leaves_no_output_file(tmp_path, mocker, caplog, error):
 
     # the failure came after some datasets were filled
     assert len(filled) == 2
-    assert not (tmp_path / "sample20230622.nwb").exists()
+    assert output_path.read_bytes() == b"an earlier conversion"
+    assert not list(tmp_path.glob(".*.partial"))
     messages = [record.getMessage() for record in caplog.records]
     fills = [message for message in messages if message.startswith("FILLING")]
     # the e-series data and timestamps, then the analog data, which failed
@@ -243,6 +248,20 @@ def test_create_nwbs_passes_n_read_threads_to_the_iterators(
             n_read_threads=NOT_THE_DEFAULT_THREADS,
         )
     assert stopped.value.args == (NOT_THE_DEFAULT_THREADS,)
+
+
+def test_create_nwbs_passes_n_read_threads_to_dio_and_the_writer(tmp_path, mocker):
+    """The reads of the DIO, and of each dataset filled after the write."""
+    spies = [
+        mocker.spy(convert, "add_dios"),
+        mocker.spy(parallel_compression, "write_compressed_chunks"),
+    ]
+
+    convert_sample_session(tmp_path, n_read_threads=NOT_THE_DEFAULT_THREADS)
+
+    for spy in spies:
+        n_threads = {call.kwargs["n_read_threads"] for call in spy.call_args_list}
+        assert n_threads == {NOT_THE_DEFAULT_THREADS}
 
 
 def test_convert_full_with_inspector_error(mocker):
@@ -573,16 +592,22 @@ def test_conversion_reads_packet_headers_once(tmp_path, monkeypatch, max_iterato
     """
     monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
     monkeypatch.chdir(tmp_path)
-    for_each_block = spike_gadgets_raw_io._for_each_block
+    read_packet_clock = SpikeGadgetsRawIO._read_packet_clock
+    copy_column = spike_gadgets_raw_io._copy_column
     packets_read = []
 
-    def recording_for_each_block(read_block, n_packets, n_threads):
-        packets_read.append(n_packets)
-        for_each_block(read_block, n_packets, n_threads)
+    def recording_read_packet_clock(self, keep_headers):
+        packets_read.append(len(self._raw_memmap))
+        return read_packet_clock(self, keep_headers)
+
+    def recording_copy_column(column, n_threads):
+        packets_read.append(len(column))
+        return copy_column(column, n_threads)
 
     monkeypatch.setattr(
-        spike_gadgets_raw_io, "_for_each_block", recording_for_each_block
+        SpikeGadgetsRawIO, "_read_packet_clock", recording_read_packet_clock
     )
+    monkeypatch.setattr(spike_gadgets_raw_io, "_copy_column", recording_copy_column)
     sources = {"get_digitalsignals": set(), "_multiplexed_updates": set()}
     for name, seen in sources.items():
         method = getattr(SpikeGadgetsRawIO, name)
