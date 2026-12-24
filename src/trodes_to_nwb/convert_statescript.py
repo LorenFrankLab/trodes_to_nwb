@@ -794,7 +794,9 @@ def _add_statescript_table(nwbfile: NWBFile, events_df: pd.DataFrame) -> Dynamic
     """Build the statescript_events DynamicTable and add it to the behavior module.
 
     The columns are built whole and the table is created in one step; adding
-    rows one at a time scales quadratically with the number of events.
+    rows one at a time scales quadratically with the number of events. A column of
+    pin numbers is left out if no event has an active pin: it would be an empty
+    dataset, on which NWB Inspector checks fail.
 
     Parameters
     ----------
@@ -814,9 +816,12 @@ def _add_statescript_table(nwbfile: NWBFile, events_df: pd.DataFrame) -> Dynamic
         )
 
     columns = []
+    colnames = []
     for column, (kind, description) in _STATESCRIPT_COLUMNS.items():
         if kind == "pins":
             pins, index = _active_dio_pins(events_df[f"{column}_bitmask"])
+            if not len(pins):
+                continue
             target = VectorData(name=column, description=description, data=pins)
             columns += [
                 target,
@@ -825,12 +830,13 @@ def _add_statescript_table(nwbfile: NWBFile, events_df: pd.DataFrame) -> Dynamic
         else:
             data = _statescript_column_data(kind, events_df[column])
             columns.append(VectorData(name=column, description=description, data=data))
+        colnames.append(column)
 
     table = DynamicTable(
         name="statescript_events",
         description="Parsed StateScript log events, one row per event",
         columns=columns,
-        colnames=list(_STATESCRIPT_COLUMNS),
+        colnames=colnames,
     )
     nwbfile.processing["behavior"].add(table)
     return table
@@ -1017,8 +1023,8 @@ def add_statescript(
         )
         return
 
-    # Always materialize the documented columns (in order) so the NWB schema is
-    # stable across sessions regardless of which event types a log contained.
+    # Every documented column, in order, regardless of which event types a log
+    # contained (the table leaves out a column of pin numbers without pins).
     combined = pd.concat(per_epoch_frames, ignore_index=True).reindex(
         columns=list(_STATESCRIPT_COLUMNS)
     )

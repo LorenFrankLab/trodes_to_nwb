@@ -125,7 +125,7 @@ Each epoch's `.stateScriptLog` is parsed into one table, `nwbfile.processing["be
 | `type` | line format: `ts_int_int` (`<ms> <int> <int>`, DIO input/output state bitmasks), `ts_str_int` (`<ms> <word> <int>`, e.g. `UP 2`), `ts_str_equals_int` (`<ms> <name> = <int>`), `ts_str` (`<ms> <text...>`) |
 | `text`, `value` | label and integer value of `ts_str_int` / `ts_str_equals_int` lines (`text` only for `ts_str`) |
 | `active_DIO_inputs_bitmask`, `active_DIO_outputs_bitmask` | the two integers of a `ts_int_int` line (NaN otherwise) |
-| `active_DIO_inputs`, `active_DIO_outputs` | 1-based numbers of the DIO pins set in those bitmasks |
+| `active_DIO_inputs`, `active_DIO_outputs` | 1-based numbers of the DIO pins set in those bitmasks. Left out if no event of the session has an active input (or output) pin |
 | `raw_line` | the log line as written |
 
 Time base: StateScript logs milliseconds on the same clock that stamps the `.rec` samples, so `timestamp_sync` is the log time converted to a Trodes timestamp (`ms * 30`; the factor is 30 at every sampling rate, including 20 kHz recordings) and mapped to NWB time exactly as the epoch's `.rec` samples are (SysClock regression, or the header start time without a SysClock). For an epoch split across several `.rec` files, each time is mapped with the file that recorded it; events outside the recording use the nearest file's linear mapping at any distance. In Trodes-linked mode StateScript logs only while Trodes records, so such events come from a log written in standalone mode or a log paired with another `.rec`. A log with no event inside its epoch's recorded range stops the conversion, since it does not belong to that recording.

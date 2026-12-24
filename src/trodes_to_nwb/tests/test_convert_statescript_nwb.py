@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from hdmf.common.table import DynamicTable
+from nwbinspector import Importance, inspect_nwbfile
 from pynwb import NWBHDF5IO
 
 from trodes_to_nwb import convert_dios, convert_ephys, convert_yaml
@@ -23,6 +24,7 @@ SAMPLE_REC = data_path / "20230622_sample_01_a1.rec"
 SAMPLE_LOG_2 = data_path / "20230622_sample_02_a1.stateScriptLog"
 SAMPLE_REC_2 = data_path / "20230622_sample_02_a1.rec"
 SAMPLE_METADATA = data_path / "20230622_sample_metadata.yml"
+PIN_COLUMNS = ["active_DIO_inputs", "active_DIO_outputs"]
 SAMPLES_PER_MS = 30  # Trodes timestamp ticks per log ms, at any sampling rate
 
 
@@ -356,22 +358,41 @@ def test_add_statescript_unreadable_file_raises():
         _add_statescript(_nwb_with_dios(), session_df)
 
 
-def test_add_statescript_without_dio_state_lines_writes(tmp_path):
-    """No `<ts> <int> <int>` line in any log leaves the DIO list columns empty;
-    they must still have an integer dtype so the file can be written."""
+@pytest.mark.parametrize(
+    "state_line, pin_columns",
+    [
+        ("", []),
+        ("{ms} 0 0\n", []),
+        ("{ms} 2 0\n", ["active_DIO_inputs"]),
+        ("{ms} 0 2\n", ["active_DIO_outputs"]),
+    ],
+)
+def test_add_statescript_leaves_out_pin_columns_without_pins(
+    tmp_path, state_line, pin_columns
+):
+    """A column of pin numbers without any pin would be an empty dataset, on
+    which three NWB Inspector checks stop with an IndexError."""
+    ms = _sample_times(SAMPLE_REC)[0][0] // SAMPLES_PER_MS + 1
     log = tmp_path / "20230622_sample_01_a1.stateScriptLog"
-    log.write_text("1722349 DOWN 2\n1722379 UP 2\n1722380 count = 3\n")
+    log.write_text(f"{ms} UP 1\n" + state_line.format(ms=ms + 1) + f"{ms + 2} DOWN 1\n")
     nwbfile = _empty_nwb()
     _add_statescript(nwbfile, _session_df((1, log), (1, SAMPLE_REC)))
 
-    nwb_path = tmp_path / "no_dio_state_lines.nwb"
-    with NWBHDF5IO(nwb_path, mode="w") as io:
+    nwb_path = tmp_path / "statescript.nwb"
+    with NWBHDF5IO(nwb_path, "w") as io:
         io.write(nwbfile)
-    with NWBHDF5IO(nwb_path, mode="r") as io:
+    with NWBHDF5IO(nwb_path, "r") as io:
         table = io.read().processing["behavior"]["statescript_events"]
-        for column in ("active_DIO_inputs", "active_DIO_outputs"):
-            assert table[column].target.data.dtype == np.int64
-            assert [len(row) for row in table[column][:]] == [0, 0, 0]
+        table_df = table.to_dataframe()
+    assert [c for c in table_df if c in PIN_COLUMNS] == pin_columns
+    for column in pin_columns:
+        assert [list(pins) for pins in table_df[column]] == [[], [2], []]
+    errors = [
+        message.check_function_name
+        for message in inspect_nwbfile(nwbfile_path=nwb_path)
+        if message.importance is Importance.ERROR
+    ]
+    assert errors == []
 
 
 def test_add_statescript_drops_isolated_garbage_line(tmp_path):
