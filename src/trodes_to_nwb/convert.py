@@ -204,8 +204,8 @@ def create_nwbs(
     query_expression: str | None = None,
     disable_ptp: bool = False,
     behavior_only: bool = False,
-    compress: bool = True,
     n_read_threads: int | None = None,
+    compress: bool = True,
 ):
     """
     Convert SpikeGadgets data to NWB format.
@@ -237,13 +237,6 @@ def create_nwbs(
     behavior_only : bool, optional
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
-    compress : bool, optional
-        Whether to compress the raw ephys, analog and sample count data and their
-        timestamps (Blosc2, zstd level 6, bit shuffle), by default True. This
-        typically about halves the file. Reading the compressed datasets needs
-        the Blosc2 filter (``import hdf5plugin``, or ``HDF5_PLUGIN_PATH`` for
-        tools outside Python); the rest of the file can be read without it.
-        Set to False to write the uncompressed layout that needs no plugin.
     n_read_threads : int, optional
         Number of threads that read each session's timestamps, DIO, e-series data
         and analog data, one after the other, at least 1. By default the number of
@@ -251,6 +244,13 @@ def create_nwbs(
         converts up to 20 sessions at once, each with its own read threads, so a
         smaller value keeps the total number of threads near the number of CPUs.
         Each session also copies up to four videos at the same time.
+    compress : bool, optional
+        Whether to compress the raw ephys, analog and sample count data and their
+        timestamps (Blosc2, zstd level 6, bit shuffle), by default True. This
+        typically about halves the file. Reading the compressed datasets needs
+        the Blosc2 filter (``import hdf5plugin``, or ``HDF5_PLUGIN_PATH`` for
+        tools outside Python); the rest of the file can be read without it.
+        Set to False to write the uncompressed layout that needs no plugin.
 
     """
 
@@ -336,8 +336,8 @@ def _convert_session(
     fs_gui_dir: str = "",
     disable_ptp: bool = False,
     behavior_only: bool = False,
-    compress: bool = True,
     n_read_threads: int | None = None,
+    compress: bool = True,
     *,
     video_copies: VideoCopies,
 ) -> Path:

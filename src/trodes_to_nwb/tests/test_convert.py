@@ -1,3 +1,4 @@
+import inspect
 import os
 import shutil
 import subprocess
@@ -747,3 +748,10 @@ def test_leaving_video_copies_waits_for_them_and_raises(monkeypatch, tmp_path):
     monkeypatch.setattr(convert_position, "copy_video_to_directory", failing_copy)
     with pytest.raises(OSError, match="could not be copied"), VideoCopies() as copies:
         copies.start("a.h264", str(tmp_path))
+
+
+def test_new_options_of_create_nwbs_are_added_at_the_end():
+    """n_read_threads came first (#314), so calls that pass it by position still
+    work after compress was added."""
+    names = list(inspect.signature(create_nwbs).parameters)
+    assert names[-2:] == ["n_read_threads", "compress"]
