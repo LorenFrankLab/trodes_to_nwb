@@ -76,13 +76,13 @@ class SpikeGadgetsRawIO(BaseRawIO):
         n_total_channels: int,
         n_channels_recorded: int,
         hw_channels_recorded: list[str] = None,
-        device: str = "intan",
     ) -> list[int]:
         """Computes the hardware channel IDs for ephys data.
 
         Follows Trodes' ``SpikeConfiguration::convertHWchan``
         (Trodes/src-config/configuration.cpp:3197 at 2.5.3, 295ecadb; the same
-        at 1.8.2, 9a3e37c). For an Intan device the samples in each packet are
+        at 1.8.2, 9a3e37c) for an Intan device; `_parse_header` refuses the
+        others. The samples in each packet are
         interleaved across 32-channel cards: channel 0 of card 0, channel 0 of
         card 1, ..., channel 0 of card N, channel 1 of card 0, ... That is, the
         hwChan ``h`` is stored at position
@@ -91,12 +91,6 @@ class SpikeGadgetsRawIO(BaseRawIO):
         attribute is not used here. For 128 channels (4 cards) the channel IDs
         are: 0, 32, 64, 96, 1, 33, 65, 97, ..., 127.
 
-        Other devices raise: Trodes' rule for them changed between versions
-        (2.5.1 and later apply the conversion only when the SpikeConfiguration
-        ``device`` is ``"intan"``, configuration.cpp:2938 at 295ecadb, and use
-        the hwChan as the packet position otherwise; builds before 2.5.1 skip
-        it only for ``"neuropixels1"``; 1.x builds always apply it), and no
-        lab recording on another device converts today (see issue #236).
         Trodes refuses to load a file whose ``numChannels`` is not a multiple
         of 32 (``HardwareConfiguration::loadFromXML``, configuration.cpp:808
         at 295ecadb).
@@ -105,17 +99,13 @@ class SpikeGadgetsRawIO(BaseRawIO):
         ----------
         n_total_channels : int
             Total number of ephys channels in the hardware configuration
-            (HardwareConfiguration ``numChannels``). Must be a multiple of 32
-            for an Intan device.
+            (HardwareConfiguration ``numChannels``). Must be a multiple of 32.
         n_channels_recorded : int
             Total number of ephys channels recorded.
         hw_channels_recorded : list of str, optional
             List of hardware channel IDs that were actually recorded. If `None`, all channels are assumed
             to be recorded. This is used to filter the returned list if `n_total_channels`
             is not equal to `n_channels_recorded`.
-        device : str, optional
-            SpikeConfiguration ``device`` attribute. Defaults to ``"intan"``,
-            the Trodes default when the attribute is missing.
 
         Returns
         -------
@@ -126,9 +116,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
         Raises
         ------
         ValueError
-            If `device` is not ``"intan"``, if `n_total_channels` is not a
-            multiple of 32, or if `hw_channels_recorded` is missing or has the wrong
-            length when not all channels are recorded.
+            If `n_total_channels` is not a multiple of 32, or if
+            `hw_channels_recorded` is missing or has the wrong length when not all
+            channels are recorded.
 
         See Also
         --------
@@ -138,15 +128,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
         if n_total_channels == 0:
             return []  # Handle edge case of zero channels
 
-        if device != "intan":
-            raise ValueError(
-                f'ephys device "{device}" is not supported: only Intan headstages '
-                "are (see issue #236)"
-            )
         if n_total_channels % CHANNELS_PER_CARD != 0:
             raise ValueError(
                 f"numChannels ({n_total_channels}) must be a multiple of "
-                f"{CHANNELS_PER_CARD} for an Intan device"
+                f"{CHANNELS_PER_CARD}"
             )
         n_cards = n_total_channels // CHANNELS_PER_CARD
         channel_names = [
@@ -211,19 +196,29 @@ class SpikeGadgetsRawIO(BaseRawIO):
         num_chip_channels = int(
             hconf.attrib["numChannels"]
         )  # number of channels the hardware supports
-        num_ephy_channels = num_chip_channels  # number of channels recorded
         # check for agreement with number of channels in xml
-        sconf_channels = np.sum([len(x) for x in sconf])
-        num_ephy_channels = min(num_ephy_channels, sconf_channels)
-        if sconf_channels > num_ephy_channels:
+        sconf_channels = sum(len(x) for x in sconf)
+        if sconf_channels > num_chip_channels:
             raise ValueError(
                 "SpikeGadgets: the number of channels in the spike configuration is larger than the number of channels in the hardware configuration"
             )
 
+        num_ephy_channels = sconf_channels  # number of channels recorded
+
         # Trodes reads the device with default "intan" (configuration.cpp:2484
         # at 295ecadb); 1.x builds have no device attribute and treat all
-        # data as Intan.
+        # data as Intan. The others are refused because Trodes' channel order
+        # for them changed between versions: 2.5.1 and later use the hwChan as
+        # the packet position unless the device is "intan"
+        # (configuration.cpp:2938), builds before 2.5.1 do so only for
+        # "neuropixels1", and 1.x builds never do. Checked before the devices'
+        # bytes are counted, as Neuropixels devices have no numBytes.
         ephys_device = sconf.attrib.get("device", "intan")
+        if num_ephy_channels > 0 and ephys_device != "intan":
+            raise ValueError(
+                f'{self.filename}: ephys device "{ephys_device}" is not supported: '
+                "only Intan headstages are (see issue #236)"
+            )
 
         # explore sub stream and count packet size
         # first bytes is 0x55
@@ -429,13 +424,11 @@ class SpikeGadgetsRawIO(BaseRawIO):
             for trode in sconf:
                 for schan in trode:
                     hw_channels_recorded.append(schan.attrib["hwChan"])
-
             try:
                 channel_ids = self._produce_ephys_channel_ids(
                     num_chip_channels,
                     num_ephy_channels,
                     hw_channels_recorded,
-                    ephys_device,
                 )
             except ValueError as err:
                 raise ValueError(f"{self.filename}: {err}") from err

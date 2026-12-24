@@ -383,8 +383,7 @@ def test_produce_ephys_channel_ids():
     Test the static method _produce_ephys_channel_ids for various configurations.
 
     Verifies that Intan channels are de-interleaved by 32-channel cards as
-    Trodes' convertHWchan does, that other devices raise, and the edge and
-    error cases.
+    Trodes' convertHWchan does, and the edge and error cases.
     """
     # Intan: 128 channels (4 cards), 64 channels (2 cards), 32 channels (1 card)
     for n_total in (128, 64, 32):
@@ -417,10 +416,6 @@ def test_produce_ephys_channel_ids():
         hw_channels_recorded=hw_channels_recorded_5,
     )
     assert result_5 == full_expected_5
-
-    # Non-Intan device: packet position is the hwChan itself
-    with pytest.raises(ValueError, match='device "neuropixels1" is not supported'):
-        SpikeGadgetsRawIO._produce_ephys_channel_ids(128, 128, device="neuropixels1")
 
     # --- Edge Cases ---
     assert SpikeGadgetsRawIO._produce_ephys_channel_ids(0, 0) == []
@@ -535,3 +530,79 @@ def test_channel_order_rejects_non_multiple_of_32(channel_order_source, tmp_path
     io = SpikeGadgetsRawIO(filename=str(path))
     with pytest.raises(ValueError, match=r"bad_num_channels\.rec.*multiple of 32"):
         io._parse_header()
+
+
+# --- Known value per hardware channel ---
+
+N_SYNTHETIC_CHANNELS = 128
+N_SYNTHETIC_PACKETS = 10
+
+
+def _synthetic_values(hw_chans: list[int]) -> np.ndarray:
+    """What each hwChan holds in a synthetic file, shape (n_packets, n_channels)."""
+    return np.arange(N_SYNTHETIC_PACKETS)[:, None] + 100 * np.array(hw_chans)
+
+
+def _write_synthetic_rec(
+    path,
+    hw_chans: list[int],
+    written: list[int],
+    save_displayed_chan_only: str | None = "1",
+    device: str = '<Device name="Controller_DIO" numBytes="1"/>',
+    spike_device: str = "intan",
+) -> SpikeGadgetsRawIO:
+    """Write a .rec with ``hw_chans`` configured and ``written`` in its packets.
+
+    ``written`` lists the hwChans in packet order.
+    """
+    flag = (
+        ""
+        if save_displayed_chan_only is None
+        else f'saveDisplayedChanOnly="{save_displayed_chan_only}"'
+    )
+    ntrodes = "".join(
+        f'<SpikeNTrode id="{i}"><SpikeChannel hwChan="{hw}"/></SpikeNTrode>'
+        for i, hw in enumerate(hw_chans, start=1)
+    )
+    header = (
+        "<Configuration>"
+        f'<GlobalConfiguration systemTimeAtCreation="0" timestampAtCreation="0" {flag}/>'
+        f'<HardwareConfiguration samplingRate="30000" numChannels="{N_SYNTHETIC_CHANNELS}">'
+        f"{device}</HardwareConfiguration>"
+        f'<SpikeConfiguration device="{spike_device}">{ntrodes}</SpikeConfiguration>\n'
+        "</Configuration>\n"
+    )
+    packets = np.zeros(
+        N_SYNTHETIC_PACKETS,
+        dtype=[
+            ("sync", "u1"),
+            ("dio", "u1"),
+            ("timestamp", "<u4"),
+            ("ephys", "<i2", (len(written),)),
+        ],
+    )
+    packets["sync"] = 0x55
+    packets["timestamp"] = np.arange(N_SYNTHETIC_PACKETS)
+    packets["ephys"] = _synthetic_values(written)
+    return _write_rec(path, header, packets.tobytes())
+
+
+def _shuffled_hw_chans(n_channels: int) -> list[int]:
+    rng = np.random.default_rng(0)
+    return rng.permutation(N_SYNTHETIC_CHANNELS)[:n_channels].tolist()
+
+
+def test_neuropixels_nric_raises_as_unsupported(tmp_path):
+    """Its ephys devices have no numBytes; the error names the device, not that."""
+    hw_chans = _shuffled_hw_chans(128)
+    path = tmp_path / "nric.rec"
+    with pytest.raises(
+        ValueError, match=re.escape(f'{path}: ephys device "neuropixelsNRIC"')
+    ):
+        _write_synthetic_rec(
+            path,
+            hw_chans,
+            hw_chans,
+            device='<Device name="NeuroPixelsNRIC"/>',
+            spike_device="neuropixelsNRIC",
+        )
