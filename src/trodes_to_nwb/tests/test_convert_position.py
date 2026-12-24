@@ -4153,6 +4153,48 @@ def test_non_ptp_camera_dio_only_another_cameras_channel_raises(tmp_path):
         _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
 
 
+@pytest.mark.parametrize("other_camera", [False, True], ids=["alone", "with_other"])
+@pytest.mark.parametrize("step_s", [0.005, -0.005])
+def test_non_ptp_counter_moves_in_timing_pause(tmp_path, step_s, other_camera):
+    """The Trodes counter jumps against SysClock inside the timing pause, so the
+    camera's own pulses are off its clock across it. With the jump taken out they
+    agree: the frames get their own pulses, with a warning."""
+    session = _camera_dio_session(
+        tmp_path, minutes=2.0, rec_pauses=[(-0.3, -0.29)], time_base_steps=[step_s]
+    )
+    pulse, exposure = session[4:6]
+    if other_camera:
+        own = _own_camera_ticks(session[0])
+        other = _other_cameras_ticks(own, 0.012)
+        channels = {"camera ticks 1": other, "camera ticks 2": own}
+        session = (_with_camera_dio_channels(session[0], channels), *session[1:])
+    camera_timing, times, frame_ind = _time_camera_dio_session(tmp_path, session)
+    _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind)
+    (timing,) = camera_timing.values()
+    assert "moves by up to 5.0 ms against SysClock" in timing.offset_warning
+
+
+@pytest.mark.parametrize(
+    "step_s, extra_pause_s",
+    [
+        pytest.param(0.005, 0.012, id="still_off_without_the_jump"),
+        pytest.param(0.0009, 0.0008, id="jump_too_small_to_explain_it"),
+    ],
+)
+def test_non_ptp_counter_moves_but_another_cameras_channel_raises(
+    tmp_path, step_s, extra_pause_s
+):
+    """A jump of the counter in the timing pause does not make another camera's
+    channel pass for this camera's."""
+    nwbfile, metadata, session_df, kwargs, *_ = _camera_dio_session(
+        tmp_path, minutes=2.0, rec_pauses=[(-0.3, -0.29)], time_base_steps=[step_s]
+    )
+    other = _other_cameras_ticks(_own_camera_ticks(nwbfile), extra_pause_s)
+    nwbfile = _with_camera_dio_channels(nwbfile, {"camera ticks": other})
+    with pytest.raises(ValueError, match="are not this camera's"):
+        _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+
+
 @pytest.mark.parametrize("n_others", [1, 2])
 def test_non_ptp_own_channel_without_enough_ticks_leaves_out_its_camera(
     tmp_path, caplog, n_others

@@ -3740,7 +3740,9 @@ class OtherCameraPulsesError(ValueError):
     'camera ticks' has too few pulses in the epoch: that one may be the camera's,
     so the camera is left out (:func:`_match_camera_dio_channel`)."""
 
-    def __init__(self, name: str, why: str):
+    def __init__(self, name: str, why: str, pause_offset: float = np.nan):
+        # as DioMatch.pause_offset, if that is why
+        self.pause_offset = pause_offset
         super().__init__(
             f"{name}: the camera DIO pulses are not this camera's: {why}. Check "
             "that the 'camera ticks' channels of the metadata's behavioral_events "
@@ -4849,6 +4851,7 @@ def _match_frames_to_dio_pulses(
                 "across the acquisition timing pause, they are "
                 f"{pause_offset * 1e3:+.1f} ms from the times its camera clock gives "
                 "(at most 0.5 ms for a camera's own pulses on lab data)",
+                pause_offset,
             )
 
     # A pulse more than a quarter of a frame period off the line: the camera
@@ -5182,6 +5185,12 @@ def _match_frames(
     pulses to other frames, so the second match must agree with the frame count
     (:func:`_frames_off_the_count`).
 
+    A jump inside the acquisition timing pause makes the camera's own pulses look
+    like another camera's (``OtherCameraPulsesError``). They are matched again too,
+    but the match counts only if taking the movement out changes the offset across
+    the pause by more than ``MAX_PAUSE_OFFSET_S``: SysClock's own jitter must not
+    bring another camera's pulses within the limit.
+
     Parameters
     ----------
     hw_timestamps, frame_count, arrival_time, pulses, camera_filepath, \
@@ -5211,8 +5220,9 @@ def _match_frames(
     )
     try:
         return match(arrival_time, pulses, is_recorded=rec_clock.has_packets_at)
-    except UnmatchedCameraError as err:
-        if not rec_clock.has_sys_clock:
+    except (UnmatchedCameraError, OtherCameraPulsesError) as err:
+        is_other = isinstance(err, OtherCameraPulsesError)
+        if not rec_clock.has_sys_clock or (is_other and np.isnan(err.pause_offset)):
             raise
         moved = _time_base_minus_sys_clock(rec_clock, pulses)
         moved -= moved[0]
@@ -5234,8 +5244,17 @@ def _match_frames(
             # only so with SysClock, which can move in the timing pause: not enough
             # to say that the metadata names the wrong channel
             raise err from None
+        except UnmatchedCameraError:
+            if is_other:
+                raise err from None
+            raise
         without = str(err)
         off_count = _frames_off_the_count(found, pulses)
+        if is_other and (
+            len(off_count)
+            or not abs(found.pause_offset - err.pause_offset) > MAX_PAUSE_OFFSET_S
+        ):
+            raise
         if len(off_count):
             raise UnmatchedCameraError(
                 f"{without} With the .rec time base's movement against SysClock taken "
