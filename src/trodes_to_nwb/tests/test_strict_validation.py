@@ -157,6 +157,46 @@ def test_strict_false_rerun_replaces_stale_invalid_file(tmp_path):
     assert_no_partial_files(tmp_path)
 
 
+@pytest.mark.parametrize("fails_in", ["inspect_nwbfile", "save_report"])
+def test_strict_keeps_the_file_if_the_inspector_itself_fails(
+    tmp_path, mocker, fails_in
+):
+    # The file is complete; an unchecked file must not get the final name.
+    error = TypeError("'MissingDataType' object is not iterable")  # as in #93
+    mocker.patch.object(nwbinspector, fails_in, side_effect=error)
+    with pytest.raises(RuntimeError, match="NWB Inspector") as excinfo:
+        _write(_nwbfile(), tmp_path, strict=True)
+    assert excinfo.value.__cause__ is error
+    invalid = tmp_path / f"{_NAME}.invalid"
+    assert str(invalid) in str(excinfo.value)
+    assert not (tmp_path / _NAME).exists()
+    with NWBHDF5IO(invalid, "r") as io:
+        assert io.read().subject is not None
+    assert_no_partial_files(tmp_path)
+
+
+def test_strict_false_writes_the_file_if_the_inspector_itself_fails(
+    tmp_path, mocker, caplog
+):
+    mocker.patch.object(nwbinspector, "inspect_nwbfile", side_effect=TypeError("bad"))
+    with caplog.at_level(logging.ERROR, logger="convert"):
+        output_path = _write(_nwbfile(), tmp_path, strict=False)
+    with NWBHDF5IO(output_path, "r") as io:
+        assert io.read().subject is not None
+    assert "NWB Inspector" in caplog.text
+    assert not (tmp_path / f"{_NAME}.invalid").exists()
+    assert_no_partial_files(tmp_path)
+
+
+def test_file_is_kept_if_the_inspection_is_interrupted(tmp_path, mocker):
+    mocker.patch.object(nwbinspector, "inspect_nwbfile", side_effect=KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _write(_nwbfile(), tmp_path, strict=False)
+    assert (tmp_path / f"{_NAME}.invalid").exists()
+    assert not (tmp_path / _NAME).exists()
+    assert_no_partial_files(tmp_path)
+
+
 def test_console_summary_matches_failure_decision(tmp_path, capsys):
     # An absolute external_file path is a BEST_PRACTICE_VIOLATION only. It must
     # neither fail strict nor be counted as a blocking problem on the console.

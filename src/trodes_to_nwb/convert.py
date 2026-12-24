@@ -620,6 +620,8 @@ def _write_nwb(
     :func:`_is_blocking`), ``output_path`` is not created or replaced: the
     inspected file is kept as ``<name>.nwb.invalid`` for debugging and a
     ``ValueError`` is raised.
+    If the inspection itself fails, the file is kept too: as ``.invalid`` if
+    ``strict`` is True or the inspection was interrupted, else under its final name.
     A successful write removes any ``.invalid`` left by an earlier failure.
     On any other failure the temporary file is removed and ``output_path`` is
     left as it was.
@@ -641,6 +643,8 @@ def _write_nwb(
     ------
     ValueError
         If ``strict`` is True and NWB Inspector reports a blocking problem.
+    RuntimeError
+        If ``strict`` is True and NWB Inspector itself fails.
     FileExistsError
         If ``overwrite`` is False and ``output_path`` was created (e.g. by
         another job) while this file was being written.
@@ -667,23 +671,42 @@ def _write_nwb(
         # Inspect before the file gets its final name, so a strict failure never
         # leaves a .nwb behind.
         logger.info("RUNNING NWB INSPECTOR")
-        messages = list(
-            nwbinspector.inspect_nwbfile(
-                nwbfile_path=temp_path,
-                config=nwbinspector.load_config("dandi"),
-                # Only the temporary name lacks ".nwb"; the final name has it.
-                ignore=["check_file_extension"],
+        blocking, rejected = [], False
+        try:
+            messages = list(
+                nwbinspector.inspect_nwbfile(
+                    nwbfile_path=temp_path,
+                    config=nwbinspector.load_config("dandi"),
+                    # Only the temporary name lacks ".nwb"; the final name has it.
+                    ignore=["check_file_extension"],
+                )
             )
-        )
-        blocking = [message for message in messages if _is_blocking(message)]
-        rejected = strict and bool(blocking)
-        _inspect_nwb(
-            messages,
-            blocking,
-            invalid_path if rejected else output_path,
-            report_file_path,
-            logger,
-        )
+            blocking = [message for message in messages if _is_blocking(message)]
+            rejected = strict and bool(blocking)
+            _inspect_nwb(
+                messages,
+                blocking,
+                invalid_path if rejected else output_path,
+                report_file_path,
+                logger,
+            )
+        except BaseException as e:
+            # The file is complete, only its check is not: never delete it.
+            if strict or not isinstance(e, Exception):
+                os.replace(temp_path, invalid_path)
+            if not isinstance(e, Exception):  # e.g. KeyboardInterrupt
+                raise
+            if strict:
+                raise RuntimeError(
+                    f"NWB Inspector itself failed on {output_path.name} "
+                    f"({type(e).__name__}: {e}), so the file could not be checked. "
+                    f"It was kept as {invalid_path}. To use it anyway, rename it to "
+                    f"{output_path}, or rerun this session with strict=False."
+                ) from e
+            logger.exception(
+                f"NWB Inspector itself failed; writing {output_path} without a "
+                "complete check (strict=False)"
+            )
         if rejected:
             os.replace(temp_path, invalid_path)
             raise ValueError(
