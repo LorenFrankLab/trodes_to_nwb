@@ -1,6 +1,7 @@
 import logging
 import os
 import re
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -461,7 +462,7 @@ def _epoch_interval(nwbfile, epoch):
 def _camera_dio_pulses(nwbfile, epoch):
     """Rising edge times (seconds) of an epoch's only camera DIO channel."""
     (pulses,) = _camera_dio_channels_per_epoch(
-        nwbfile, *_epoch_interval(nwbfile, epoch)
+        nwbfile, *_epoch_interval(nwbfile, epoch), epoch
     ).values()
     return pulses
 
@@ -2642,8 +2643,8 @@ def test_non_ptp_no_camera_dio_empty_camera_file(tmp_path, caplog, has_tracking)
 
 
 def test_non_ptp_camera_dio_without_enough_ticks_raises(tmp_path):
-    """A camera DIO channel with too few ticks in the epoch is not a session
-    without camera DIO: it still raises."""
+    """A camera DIO channel with too few ticks in every epoch is not a session
+    without camera DIO: the metadata may name the wrong channel, so it raises."""
     nwbfile, metadata, session_df, kwargs, _ = _no_camera_dio_session(tmp_path)
     nwbfile.processing["behavior"]["behavioral_events"].add_timeseries(
         TimeSeries(
@@ -2653,7 +2654,7 @@ def test_non_ptp_camera_dio_without_enough_ticks_raises(tmp_path):
             timestamps=T0 + 2 + np.arange(5.0),
         )
     )
-    with pytest.raises(ValueError, match="No camera dio has sufficient ticks"):
+    with pytest.raises(ValueError, match="in any epoch.*remove 'camera ticks'"):
         _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
 
 
@@ -2959,6 +2960,47 @@ def test_non_ptp_camera_dio_frames_get_their_pulses(tmp_path, caplog):
     assert nwbfile.intervals is None or FALLBACK_TABLE not in nwbfile.intervals
     position = nwbfile.processing["behavior"]["position"]
     assert position["led_0_series_1"].description == "xloc, yloc"
+
+
+@pytest.mark.parametrize("n_changes", [0, 48])
+def test_non_ptp_epoch_without_enough_ticks_leaves_out_its_camera(
+    tmp_path, caplog, n_changes
+):
+    """An epoch with too few pulses (a camera without a DIO signal, or a
+    recording stopped after 1-2 s) loses its own camera. The camera of the epoch
+    with pulses is timed as without the other epoch."""
+    session = _camera_dio_session(tmp_path, minutes=2)
+    nwbfile, metadata, session_df, kwargs, pulse, exposure, _ = session
+    # epoch 2: a copy of the camera's files, after the pulses of epoch 1
+    stem = DIO_STEM.replace("01_s1", "02_s2")
+    start = nwbfile.epochs["stop_time"][0] + 10
+    files = session_df[session_df.file_extension != ".rec"].assign(epoch=2)
+    for path in files.full_path:
+        shutil.copy(path, path.replace(DIO_STEM, stem))
+    files["full_path"] = files.full_path.str.replace(DIO_STEM, stem, regex=False)
+    session_df = pd.concat([session_df, files], ignore_index=True)
+    nwbfile.add_epoch(start_time=start, stop_time=start + 5)
+    metadata["tasks"][0]["task_epochs"].append(2)
+    metadata["associated_video_files"].append(
+        {"name": f"{stem}.1.h264", "camera_id": 0, "task_epochs": [2]}
+    )
+    ticks = nwbfile.processing["behavior"]["behavioral_events"]["camera ticks"]
+    few = _camera_ticks("few", start + 1 + np.arange(n_changes // 2) / 30)
+    ticks.fields["data"] = np.concatenate((ticks.data, few.data))
+    ticks.fields["timestamps"] = np.concatenate((ticks.timestamps, few.timestamps))
+
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        _, times, frame_ind = _time_camera_dio_session(
+            tmp_path, (nwbfile, metadata, session_df, kwargs)
+        )
+    _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind)
+    assert list(nwbfile.processing["video_files"]["video"].time_series) == [
+        f"{DIO_STEM}.1.h264"
+    ]
+    (message,) = caplog.messages
+    assert message.startswith(f"{stem}.1{HW_SYNC_SUFFIX}: its frames cannot be matched")
+    assert "Epoch 2: no camera DIO channel has more than 100 ticks" in message
+    assert f"'camera ticks': {n_changes}" in message
 
 
 def test_non_ptp_camera_dio_restart_mid_file(tmp_path):
