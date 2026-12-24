@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -172,6 +173,31 @@ def test_geometry_file_with_other_case_or_in_the_folder_above(tmp_path, location
         "/not/here/box.trackgeometry", script_dir
     )
     assert found.samefile(tmp_path / location)
+
+
+def test_geometry_file_with_the_exact_name_is_preferred(tmp_path):
+    """A file named exactly as in the script, in the folder above, is used before
+    one in the script's folder whose name differs in case."""
+    script_dir = tmp_path / "fsgui"
+    script_dir.mkdir()
+    (script_dir / "BOX.trackgeometry").write_text(ZONE_7)
+    if (script_dir / "box.trackgeometry").is_file():
+        pytest.skip("the file system ignores case")
+    (tmp_path / "box.trackgeometry").write_text(ZONE_7)
+    found = convert_optogenetics._find_geometry_file("box.trackgeometry", script_dir)
+    assert found == tmp_path / "box.trackgeometry"
+
+
+def test_geometry_file_in_the_folder_above_a_relative_script_folder(
+    tmp_path, monkeypatch
+):
+    """The script's folder can be given relative to the current one, as ".."."""
+    (tmp_path / "session" / "fsgui" / "run").mkdir(parents=True)
+    path = tmp_path / "session" / "box.trackgeometry"
+    path.write_text(ZONE_7)
+    monkeypatch.chdir(tmp_path / "session" / "fsgui" / "run")
+    found = convert_optogenetics._find_geometry_file("box.trackgeometry", Path(".."))
+    assert found.samefile(path)
 
 
 def test_geometry_files_that_differ_only_in_case_are_ambiguous(tmp_path):
