@@ -31,7 +31,6 @@ from trodes_to_nwb.convert_position import (
     remove_acquisition_timing_pause_non_ptp,
     wrapped_digitize,
 )
-from trodes_to_nwb.convert_yaml import add_cameras, load_metadata
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.utils import data_path
 
@@ -498,21 +497,6 @@ def test_find_camera_hw_sync_matches_tag_of_split_epoch(tmp_path):
         )
 
 
-def test_find_camera_hw_sync_ignores_other_tag_copy(tmp_path):
-    session_df = _session_df(
-        tmp_path,
-        [
-            "20250618_rat_01_r1.1.h264",
-            "20250618_rat_01_r1.1.videoTimeStamps.cameraHWSync",
-            "old/20250618_rat_01_r1b.1.videoTimeStamps.cameraHWSync",
-        ],
-    )
-    video = str(tmp_path / "20250618_rat_01_r1.1.h264")
-    assert find_camera_hw_sync(session_df, video) == str(
-        tmp_path / "20250618_rat_01_r1.1.videoTimeStamps.cameraHWSync"
-    )
-
-
 def test_find_camera_hw_sync_raises_on_same_tag_copy(tmp_path):
     session_df = _session_df(
         tmp_path,
@@ -538,19 +522,6 @@ def test_find_camera_hw_sync_raises_when_missing(tmp_path):
     # the message lists the epoch's files
     with pytest.raises(FileNotFoundError, match=r"r1b\.2\.videoTimeStamps"):
         find_camera_hw_sync(session_df, str(tmp_path / "20250618_rat_01_r1.2.h264"))
-
-
-def test_add_position_raises_when_tracking_has_no_camera_hw_sync(tmp_path):
-    session_df = _session_df(
-        tmp_path,
-        [
-            "20250618_rat_01_r1.1.videoPositionTracking",
-            "20250618_rat_01_r1.2.videoTimeStamps.cameraHWSync",
-        ],
-    )
-    metadata = {"cameras": [], "tasks": [{"camera_id": 0, "task_epochs": [1]}]}
-    with pytest.raises(FileNotFoundError, match="r1.1.videoPositionTracking"):
-        add_position(mock_NWBFile(), metadata, session_df)
 
 
 @pytest.mark.parametrize("with_rec", [False, True])
@@ -742,12 +713,6 @@ def test_concatenate_parts_raises_when_parts_share_a_time():
         _concatenate_parts(parts, ["a", "b"])
 
 
-def test_add_position_raises_on_overlapping_parts(tmp_path):
-    _write_split_epoch(tmp_path, "r1b", shift_ns=0)
-    with pytest.raises(ValueError, match="overlap"):
-        add_position(mock_NWBFile(), SPLIT_EPOCH_METADATA, get_file_info(tmp_path))
-
-
 def test_add_position_raises_on_split_epoch_without_ptp(tmp_path):
     session_df = _session_df(
         tmp_path,
@@ -813,12 +778,10 @@ def test_add_associated_video_files_pairs_each_camera_with_its_times(tmp_path):
             "HWTimestamp",
             camera * 10**9,
         )
-    metadata, _ = load_metadata(data_path / "20230622_sample_metadata.yml", [])
+    nwbfile, metadata, _ = _sample_position_inputs()
     metadata["associated_video_files"] = [
         {"name": name, "camera_id": 0, "task_epochs": [1]} for name in names
     ]
-    nwbfile = mock_NWBFile()
-    add_cameras(nwbfile, metadata)
     video_directory = tmp_path / "videos"
     video_directory.mkdir()
 

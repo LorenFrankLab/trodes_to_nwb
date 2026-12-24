@@ -26,6 +26,7 @@ from trodes_to_nwb.convert_position import (
     add_position,
     find_position_tracking_files,
     find_video_file,
+    VIDEO_FILE_EXTENSIONS,
     find_camera_hw_sync,
 )
 from trodes_to_nwb.convert_rec_header import (
@@ -118,7 +119,11 @@ def _get_file_paths(df: pd.DataFrame, file_extension: str) -> list[str]:
 
 
 # files read per epoch and placed on the time line of that epoch's .rec files
-EPOCH_VIDEO_EXTENSIONS = [".videoPositionTracking", ".cameraHWSync", ".h264", ".mp4"]
+EPOCH_VIDEO_EXTENSIONS = [
+    ".videoPositionTracking",
+    ".cameraHWSync",
+    *VIDEO_FILE_EXTENSIONS,
+]
 
 
 def find_video_only_epochs(
@@ -234,17 +239,7 @@ def find_unconverted_camera_files(
         chosen += paths
         if len(paths) > 1 and not ptp_enabled:
             needs_ptp += paths
-    # a link under a chosen file's name is the same file
-    chosen_files = {(Path(path).name, Path(path).resolve()): path for path in chosen}
-    chosen_as = {
-        path: chosen_files.get((Path(path).name, Path(path).resolve()))
-        for path in tracking.full_path
-    }
-    reasons = {
-        path: "position is converted from one camera per epoch"
-        for path, chosen_path in chosen_as.items()
-        if chosen_path is None
-    }
+    reasons = {}
     videos = [
         find_video_file(session_df, video["name"])
         for video in metadata.get("associated_video_files") or []
@@ -258,8 +253,13 @@ def find_unconverted_camera_files(
             reasons[path] = "no matching .cameraHWSync file"
     for path in needs_ptp:
         reasons[path] = "position of an epoch in several .rec files needs PTP"
-    for path, chosen_path in chosen_as.items():
-        if chosen_path in reasons:
+    # a link under a chosen file's name is the same file
+    chosen_files = {(Path(path).name, Path(path).resolve()): path for path in chosen}
+    for path in tracking.full_path:
+        chosen_path = chosen_files.get((Path(path).name, Path(path).resolve()))
+        if chosen_path is None:
+            reasons[path] = "position is converted from one camera per epoch"
+        elif chosen_path in reasons:
             reasons[path] = reasons[chosen_path]
     rows = session_df[session_df.full_path.isin(reasons.keys())]
     return rows.assign(reason=rows.full_path.map(reasons))

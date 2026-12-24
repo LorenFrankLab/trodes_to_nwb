@@ -1303,8 +1303,10 @@ def add_position(
             dio_camera_timestamps_epoch = find_camera_dio_channel_per_epoch(
                 nwb_file=nwb_file, epoch_start=epoch_start, epoch_end=epoch_end
             )
+            epoch_interval = [epoch_start, epoch_end]
         else:
             dio_camera_timestamps_epoch = None
+            epoch_interval = None
 
         logger.info(epoch)
         parts = []
@@ -1324,9 +1326,7 @@ def add_position(
                     rec_dci_timestamps=rec_dci_timestamps,
                     dio_camera_timestamps=dio_camera_timestamps_epoch,
                     sample_count=sample_count,
-                    epoch_interval=(
-                        [epoch_start, epoch_end] if not ptp_enabled else None
-                    ),
+                    epoch_interval=epoch_interval,
                 )
             )
         # earliest part first, whatever the order of their tags
