@@ -102,6 +102,8 @@ Developers should install from source.
     path = "/path/to/your/data/beans/raw"
     ```
 
+    `output_dir` is required and has no default; Frank Lab members should pass `output_dir="/stelmo/nwb/raw"`. Each session is written to `{animal}{date}.nwb` in that directory.
+
     Note the following optional arguments:
     + `header_reconfig_path`: If you want to change the header information, you can provide a path to a yaml file with the new header information. See this [example header reconfig yaml file](src/trodes_to_nwb/tests/test_data/reconfig_probeDevice.trodesconf). For example, this can be important for data recorded from non-tetrode devices.
     + `device_metadata_paths`: By default, several common probe device types configurations are included in the package. If you are using a probe that is not included, you can provide a path to a yaml file with the probe metadata. See this [example probe metadata yaml file](src/trodes_to_nwb/device_metadata/probe_metadata/128c-4s6mm6cm-15um-26um-sl.yml) for an example.

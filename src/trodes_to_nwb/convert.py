@@ -194,7 +194,8 @@ def create_nwbs(
     path: Path,
     header_reconfig_path: Path | None = None,
     device_metadata_paths: list[Path] | None = None,
-    output_dir: str = "/stelmo/nwb/raw",
+    *,
+    output_dir: str,
     video_directory: str = "",
     convert_video: bool = False,
     fs_gui_dir: str = "",
@@ -216,8 +217,10 @@ def create_nwbs(
         Path to the header reconfiguration file, by default None.
     device_metadata_paths : list[Path], optional
         List of paths to the device metadata files, by default None.
-    output_dir : str, optional
-        Output directory for the NWB files, by default "/stelmo/nwb/raw".
+    output_dir : str
+        Output directory for the NWB files. Required, and keyword-only like
+        every argument after it: there is no default, so a call that leaves it
+        out fails instead of writing to a shared folder.
     video_directory : str, optional
         Directory containing the video files, by default "".
     convert_video : bool, optional
@@ -430,14 +433,14 @@ def _create_nwb(
     session_df: pd.DataFrame,
     header_reconfig_path: Path | None = None,
     device_metadata_paths: list[Path] | None = None,
-    output_dir: str = "/stelmo/nwb/raw",
+    *,
+    output_dir: str,
     video_directory: str = "",
     convert_video: bool = False,
     fs_gui_dir: str = "",
     disable_ptp: bool = False,
     behavior_only: bool = False,
     overwrite: bool = False,
-    *,
     strict: bool,
 ):
     # create loggers
