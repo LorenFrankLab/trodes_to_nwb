@@ -1,7 +1,10 @@
 import os
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import numpy as np
-from pynwb import NWBHDF5IO
+import pandas as pd
+from pynwb import NWBHDF5IO, NWBFile
 
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
@@ -82,3 +85,32 @@ def test_add_sample_count():
                 atol=(1.0 / 30000) * 1e9,
             )
     os.remove(filename)
+
+
+def test_epochs_are_in_epoch_order_with_their_recordings():
+    """Epochs 8 and 1 (whose set order is not sorted); epoch 1 has two .rec files,
+    the first of them read in two parts."""
+    session_df = pd.DataFrame(
+        [(1, "a", ".rec", "01_z.rec"), (1, "b", ".rec", "01_a.rec")]
+        + [(8, "s", ".rec", "08_s.rec")],
+        columns=["epoch", "tag", "file_extension", "full_path"],
+    )
+    neo_io = [
+        SimpleNamespace(
+            filename=name,
+            system_time_at_creation=str(1000 * start),
+            _raw_memmap=np.empty((1, 1)),
+            sysClock_byte=False,
+            get_systime_from_trodes_timestamps=lambda *_, stop=start + 0.5: [stop],
+        )
+        for start, name in enumerate(["01_z.rec", "01_z.rec", "01_a.rec", "08_s.rec"])
+    ]
+    nwbfile = NWBFile("test", "test", datetime(2025, 6, 18, tzinfo=timezone.utc))
+
+    add_epochs(nwbfile, session_df, neo_io)
+
+    epochs = nwbfile.epochs.to_dataframe()
+    assert list(epochs.tags) == [["01_a"], ["08_s"]]
+    assert list(epochs.rec_files) == [["01_z.rec", "01_a.rec"], ["08_s.rec"]]
+    assert list(epochs.start_time) == [0.0, 3.0]
+    assert list(epochs.stop_time) == [2.5, 3.5]

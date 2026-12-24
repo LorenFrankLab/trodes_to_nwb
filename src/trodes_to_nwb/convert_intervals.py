@@ -44,7 +44,7 @@ def add_epochs(
         "recording order",
         index=True,
     )
-    for epoch in set(session_df.epoch):
+    for epoch in sorted(set(session_df.epoch)):
         rec_file_list = session_df[
             (session_df.epoch == epoch) & (session_df.file_extension == ".rec")
         ]
