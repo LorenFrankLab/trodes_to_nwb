@@ -479,6 +479,9 @@ def compile_opto_entries(
     ------
     FileNotFoundError
         If the fs_gui yaml is not in ``file_dir``; the message names the directory.
+    ValueError
+        If the fs_gui yaml does not have exactly one stimulation action, or the
+        action has no ``lockout_time``.
     """
     # load the fs_gui yaml
     fs_gui_path = Path(file_dir) / fs_gui_metadata["name"]
@@ -505,6 +508,10 @@ def compile_opto_entries(
         raise ValueError(f"More than one opto metadata found in {fs_gui_path}")
     opto_metadata = opto_metadata[0]
 
+    if opto_metadata.get("lockout_time") is None:
+        raise ValueError(
+            f"The stimulation action in {fs_gui_path} has no lockout_time (ms)"
+        )
     lockout_in_samples = round(opto_metadata["lockout_time"] * sampling_rate / 1000)
 
     epoch_df = nwbfile.epochs.to_dataframe()

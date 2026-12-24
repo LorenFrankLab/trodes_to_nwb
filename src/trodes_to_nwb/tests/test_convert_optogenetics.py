@@ -190,6 +190,22 @@ def test_geometry_file_is_found_next_to_fs_gui_yaml_outside_file_dir(tmp_path):
     assert nodes.shape == (3, 4, 2)
 
 
+def test_script_without_lockout_time_names_script_and_field(tmp_path):
+    metadata, _ = _sample_metadata()
+    script = yaml.safe_load((data_path / "fsgui_ripple_trigger.yaml").read_text())
+    for node in script["nodes"]:
+        node.pop("lockout_time", None)
+    path = tmp_path / "no_lockout.yaml"
+    path.write_text(yaml.safe_dump(script))
+    with pytest.raises(ValueError, match=rf"{path}.*lockout_time"):
+        convert_optogenetics.compile_opto_entries(
+            metadata["fs_gui_yamls"][1] | {"name": str(path)},
+            _nwbfile_with_epochs(metadata, 2),
+            file_dir=tmp_path,
+            sampling_rate=30_000,
+        )
+
+
 @pytest.mark.parametrize(
     "location", ["metadata/fsgui/BOX.trackgeometry", "metadata/box.trackgeometry"]
 )
