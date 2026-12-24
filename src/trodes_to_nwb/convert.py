@@ -200,8 +200,8 @@ def create_nwbs(
     query_expression: str | None = None,
     disable_ptp: bool = False,
     behavior_only: bool = False,
-    compress: bool = True,
     n_read_threads: int | None = None,
+    compress: bool = True,
 ):
     """
     Convert SpikeGadgets data to NWB format.
@@ -233,6 +233,12 @@ def create_nwbs(
     behavior_only : bool, optional
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
+    n_read_threads : int, optional
+        Number of threads that read each session's timestamps, DIO, e-series data
+        and analog data, one after the other, at least 1. By default the number of
+        CPUs this process may run on, capped at 8. With ``n_workers > 1`` each worker
+        converts up to 20 sessions at once, each with its own read threads, so a
+        smaller value keeps the total number of threads near the number of CPUs.
     compress : bool, optional
         Whether to compress the raw ephys, analog and sample count data and their
         timestamps (Blosc2, zstd level 6, bit shuffle), by default True. This
@@ -240,12 +246,6 @@ def create_nwbs(
         the Blosc2 filter (``import hdf5plugin``, or ``HDF5_PLUGIN_PATH`` for
         tools outside Python); the rest of the file can be read without it.
         Set to False to write the uncompressed layout that needs no plugin.
-    n_read_threads : int, optional
-        Number of threads that read each session's timestamps, DIO, e-series data
-        and analog data, one after the other, at least 1. By default the number of
-        CPUs this process may run on, capped at 8. With ``n_workers > 1`` each worker
-        converts up to 20 sessions at once, each with its own read threads, so a
-        smaller value keeps the total number of threads near the number of CPUs.
 
     """
 
@@ -325,8 +325,8 @@ def _create_nwb(
     fs_gui_dir: str = "",
     disable_ptp: bool = False,
     behavior_only: bool = False,
-    compress: bool = True,
     n_read_threads: int | None = None,
+    compress: bool = True,
 ):
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")

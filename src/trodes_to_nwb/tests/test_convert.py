@@ -1,3 +1,4 @@
+import inspect
 import os
 import shutil
 from pathlib import Path
@@ -626,3 +627,10 @@ def test_conversion_reads_packet_headers_once(tmp_path, monkeypatch, max_iterato
     # the checks of the start and end of each epoch read single packets
     assert sum(n for n in packets_read if n > 1) == n_packets
     assert sources == {name: {PacketHeaders} for name in sources}
+
+
+def test_new_options_of_create_nwbs_are_added_at_the_end():
+    """n_read_threads came first (#314), so calls that pass it by position still
+    work after compress was added."""
+    names = list(inspect.signature(create_nwbs).parameters)
+    assert names[-2:] == ["n_read_threads", "compress"]
