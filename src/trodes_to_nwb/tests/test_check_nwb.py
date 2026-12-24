@@ -204,6 +204,20 @@ def test_backward_timestamps_are_reported_across_chunks(tmp_path, monkeypatch):
     assert f"up to {max_drop:.6f} s" in defect.message
 
 
+def test_backward_timestamps_drop_is_from_the_latest_time(tmp_path, monkeypatch):
+    """A 10 s fall, a chunk that only rises, then a 5 s fall: the drop is from the
+    time before the first fall."""
+    monkeypatch.setattr(cn, "TIMESTAMP_CHUNK", 10)
+    ts = T0 + np.arange(40) / 1000
+    ts[5:] -= 10.0
+    ts[25:] -= 5.0
+    path = _write_nwb(tmp_path / "ts.nwb", ts=ts)
+    (defect,) = cn.check_nwb(path, check_timestamps=True)
+    max_drop = float(np.max(np.maximum.accumulate(ts) - ts))
+    assert defect.message.startswith("2 backward step(s)")
+    assert f"fall up to {max_drop:.6f} s below" in defect.message
+
+
 def test_command_line_exit_code(clean_nwb, tmp_path, capsys):
     bug = _write_nwb(tmp_path / "bug.nwb", analog=_demux_bug_analog())
     assert cn.main([str(clean_nwb)]) == 0
