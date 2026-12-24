@@ -209,7 +209,9 @@ def make_ref_electrode_map(
 
     - If ``refOn`` is ``"0"`` (spike-band referencing off), the reference is
       ``(-1, -1)``, whatever ``refNTrodeID`` and ``refChan`` say. A missing
-      ``refOn`` counts as on, as in Trodes.
+      ``refOn`` counts as on, as in Trodes. If the LFP or raw band is
+      referenced (``lfpRefOn`` or ``rawRefOn`` ``"1"``), the reference is
+      listed in ``note``.
     - Otherwise the reference is channel ``refChan`` (1-based; 1 if missing, as
       in Trodes) of ntrode ``refNTrodeID``, resolved to a probe electrode
       through that ntrode's ``map`` in ``ntrode_electrode_group_channel_map``.
@@ -270,6 +272,9 @@ def make_ref_electrode_map(
         reference = _header_reference(group)
         if reference is None:
             continue
+        if not _spike_band_referenced(group):
+            left_out[ntrode_id] = reference
+            continue
         if _common_average_group(group) is not None:
             left_out[ntrode_id] = f"{reference}: not a single electrode"
             continue
@@ -315,8 +320,16 @@ def _common_average_group(group: ElementTree.Element) -> str | None:
     return None
 
 
+def _spike_band_referenced(group: ElementTree.Element) -> bool:
+    """Whether one SpikeNTrode's spike band is referenced (on if missing, as in Trodes)."""
+    return group.attrib.get("refOn") != "0"
+
+
 def _header_reference(group: ElementTree.Element) -> str | None:
-    """Spike-band reference of one SpikeNTrode as text, or None if it has none.
+    """Reference that Trodes applied to one SpikeNTrode as text, or None.
+
+    Trodes subtracts the same reference from each band whose switch is on:
+    ``refOn`` (spike), ``lfpRefOn`` and ``rawRefOn``.
 
     Parameters
     ----------
@@ -326,19 +339,25 @@ def _header_reference(group: ElementTree.Element) -> str | None:
     Returns
     -------
     str or None
-        ``"common-average reference group G"`` or ``"refNTrodeID N, refChan C"``.
+        ``"common-average reference group G"`` or ``"refNTrodeID N, refChan C"``,
+        with ``", not used for the spike band"`` if only the LFP or raw band
+        is referenced.
     """
-    # a missing refOn counts as on, as in Trodes
-    if group.attrib.get("refOn") == "0":
+    spike_band = _spike_band_referenced(group)
+    if not spike_band and not any(
+        group.attrib.get(switch) == "1" for switch in ("lfpRefOn", "rawRefOn")
+    ):
         return None
+    band = "" if spike_band else ", not used for the spike band"
     ref_group = _common_average_group(group)
     if ref_group is not None:
-        return f"common-average reference group {ref_group}"
+        return f"common-average reference group {ref_group}{band}"
     ref_ntrode_id = group.attrib.get("refNTrodeID")
     # no reference, or reference defined on the null ntrode
     if ref_ntrode_id is None or int(ref_ntrode_id) <= 0:
         return None
-    return f"refNTrodeID {ref_ntrode_id}, refChan {group.attrib.get('refChan', '1')}"
+    ref_chan = group.attrib.get("refChan", "1")
+    return f"refNTrodeID {ref_ntrode_id}, refChan {ref_chan}{band}"
 
 
 def _list_by_ntrode(text_by_ntrode: dict[str, str]) -> str:

@@ -649,6 +649,28 @@ def test_make_ref_electrode_map_ref_on_resolves():
     assert ref_electrode_map == {"1": ("0", 2), "2": (-1, -1), "3": (-1, -1)}
 
 
+@pytest.mark.parametrize("band", ["lfpRefOn", "rawRefOn"])
+def test_reference_of_other_bands_only_is_noted(band, caplog):
+    """Trodes applies the reference to each band whose switch is on.
+    ref_elect_id is the spike band's, so it is -1, but the reference is noted."""
+    spike_config = _synthetic_spike_config(
+        [
+            {"id": "1", "refOn": "0", band: "1", "refNTrodeID": "2", "refChan": "2"},
+            {"id": "2", "refOn": "0", band: "1", "refNTrodeID": "0"},
+            {"id": "3", "refOn": "0", band: "0", "refNTrodeID": "2", "refChan": "2"},
+        ]
+    )
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        ref_electrode_map, note = convert_rec_header.make_ref_electrode_map(
+            _synthetic_metadata(_THREE_NTRODE_MAPS), spike_config
+        )
+    assert ref_electrode_map == {"1": (-1, -1), "2": (-1, -1), "3": (-1, -1)}
+    assert note.endswith(
+        ": ntrode 1 (refNTrodeID 2, refChan 2, not used for the spike band)"
+    )
+    assert len(caplog.records) == 1
+
+
 def test_ref_note_lists_ntrodes_with_the_same_reference_together():
     spike_config = _synthetic_spike_config(
         [
