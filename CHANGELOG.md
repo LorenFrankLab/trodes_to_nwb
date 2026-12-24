@@ -8,6 +8,9 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Fix `RecFileDataChunkIterator` reads of a single sample, a slice that crosses a file boundary, and an empty slice. These mostly raised during conversion, but in one rare alignment (a 2-sample final buffer whose second sample is the only sample in the last file or partial-iterator piece) one row was returned, broadcast into both rows on write, and the last sample silently replaced by a copy of the previous one #171, #197
+- Fix default `ECU_analog` iterator construction (it raised `ValueError: '0' is not in list`) and support arbitrary channel slices for analog streams #197
+- **Behaviour change:** when `nwb_hw_channel_order` is not given, `RecFileDataChunkIterator` now orders columns by the stream's channel IDs as listed in the rec header instead of `0..n_channel-1`. For the `trodes` stream this is the header's interleaved order (e.g. 0, 32, 64, 96, 1, ...) rather than ascending `hwChan`. Conversion output is unchanged (`add_raw_ephys` passes an explicit order); code that builds the iterator without an order gets a different column order #197
 - Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
 
 ### Optogenetics
