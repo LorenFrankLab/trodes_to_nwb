@@ -3541,11 +3541,11 @@ def _camera_dio_channels_per_epoch(
 
 def _match_camera_dio_channel(
     channels: dict[str, np.ndarray],
-    match: Callable[[np.ndarray], tuple["DioMatch", str]],
+    match: Callable[[np.ndarray], "DioMatch"],
     *,
     epoch: int,
     camera_filepath: Path | str,
-) -> tuple["DioMatch", str]:
+) -> "DioMatch":
     """Match a camera's frames to the camera DIO channel that it triggers.
 
     A session with several cameras can have a camera DIO channel per camera,
@@ -3571,7 +3571,7 @@ def _match_camera_dio_channel(
 
     Returns
     -------
-    tuple[DioMatch, str]
+    DioMatch
         What ``match`` returns for the camera's channel.
 
     Raises
@@ -3591,7 +3591,7 @@ def _match_camera_dio_channel(
         except ValueError as err:
             errors[name] = str(err)
     # the closest first (an unknown offset, NaN, is last)
-    offsets = {name: abs(found.pause_offset) for name, (found, _) in matches.items()}
+    offsets = {name: abs(found.pause_offset) for name, found in matches.items()}
     matching = sorted(
         offsets, key=lambda name: np.nan_to_num(offsets[name], nan=np.inf)
     )
@@ -3696,6 +3696,9 @@ class DioMatch(NamedTuple):
     lost_pulse_warning : str
         A sentence if the first pulses of a run may be missing, so that its
         frames may be a whole number of frames late, or "".
+    time_base_warning : str
+        A sentence if the frames only match with the .rec time base's movement
+        against SysClock taken out (:func:`_match_frames`), or "".
     """
 
     frame_timestamps: np.ndarray
@@ -3708,6 +3711,7 @@ class DioMatch(NamedTuple):
     notes: tuple[str, ...]
     pause_offset: float
     lost_pulse_warning: str
+    time_base_warning: str = ""
 
 
 # On PvAPI cameras HWframeCount is a 16-bit counter in a 32-bit field: it
@@ -4149,7 +4153,9 @@ def _count_from_gap(
 
     It is the last gap before the run's first frame whose arrival time agrees
     with the run's: a stale arrival time (as at a restart on lab data) is not
-    used to find the gap.
+    used to find the gap. That frame, or else the run's first one with a known
+    arrival time, has to have arrived within ``MAX_ANCHOR_LATENCY_S`` of its
+    pulse.
 
     Parameters
     ----------
@@ -4208,14 +4214,12 @@ def _count_from_gap(
             f"count {count[first]}), so its pulse cannot be counted from the gap"
         )
     lag = arrival_time[first] - pulses[pulse]
-    # (if the computer fell behind in the run's first minute, frame `first` is
-    # late, but the first frame can have arrived in time after the same gap)
+    # If the computer fell behind in the run's first minute, frame `first` is
+    # late, but the first frame can have arrived in time after the same gap.
     earliest = int(known[0])
     first_lag = arrival_time[earliest] - pulses[train + int(count[earliest]) - 1]
-    if not (
-        0 <= lag <= MAX_ANCHOR_LATENCY_S
-        or (lag > 0 and 0 <= first_lag <= MAX_ANCHOR_LATENCY_S)
-    ):
+    is_in_time = lag <= MAX_ANCHOR_LATENCY_S or 0 <= first_lag <= MAX_ANCHOR_LATENCY_S
+    if lag < 0 or not is_in_time:
         return (
             f"frame {first} (frame count {count[first]}) arrived {lag:+.3f} s "
             f"after the pulse it would go with, {count[first] - 1} pulses "
@@ -5020,7 +5024,7 @@ def _match_frames(
     camera_filepath: Path | str,
     recording_start: float,
     rec_clock: RecClock,
-) -> tuple[DioMatch, str]:
+) -> DioMatch:
     """Match a camera's frames to pulses, also where the .rec time base jumps.
 
     The .rec time base is linear in the Trodes counter, which on some
@@ -5043,11 +5047,9 @@ def _match_frames(
 
     Returns
     -------
-    match : DioMatch
-        The frames' pulses and times.
-    warning : str
-        How the time base moves against SysClock, if the frames only match
-        with that taken out; otherwise empty.
+    DioMatch
+        The frames' pulses and times, with ``time_base_warning`` if they only
+        match with the time base's movement taken out.
 
     Raises
     ------
@@ -5063,7 +5065,7 @@ def _match_frames(
         recording_start=recording_start,
     )
     try:
-        return match(arrival_time, pulses, is_recorded=rec_clock.has_packets_at), ""
+        return match(arrival_time, pulses, is_recorded=rec_clock.has_packets_at)
     except OtherCameraPulsesError:
         raise
     except ValueError as err:
@@ -5074,22 +5076,17 @@ def _match_frames(
         clock_pulses = pulses - moved
         if np.any(np.diff(clock_pulses) <= 0):  # SysClock itself jumps back
             raise
+
+        def on_time_base(time: np.ndarray) -> np.ndarray:
+            """Put a time without the movement back on the .rec time base."""
+            return time + np.interp(time, clock_pulses, moved)
+
         found = match(
             arrival_time - np.interp(arrival_time, pulses, moved),
             clock_pulses,
-            is_recorded=lambda time: rec_clock.has_packets_at(
-                time + np.interp(time, clock_pulses, moved)
-            ),
+            is_recorded=lambda time: rec_clock.has_packets_at(on_time_base(time)),
         )
         without = str(err)
-    times = found.frame_timestamps
-    found = found._replace(
-        frame_timestamps=np.where(
-            found.pulse_ind >= 0,
-            pulses[found.pulse_ind],
-            times + np.interp(times, clock_pulses, moved),
-        )
-    )
     logging.getLogger("convert").info(
         f"\t{Path(camera_filepath).name}: matched with the .rec time base's movement "
         f"against SysClock taken out; without that: {without}"
@@ -5099,15 +5096,22 @@ def _match_frames(
     filename, packet = rec_clock.file_packet(
         int(np.searchsorted(rec_clock.nwb_timestamps, pulses[largest + 1]))
     )
-    return found, (
-        "the .rec time base (the Trodes counter) moves by up to "
-        f"{np.ptp(moved) * 1e3:.1f} ms against SysClock during the camera DIO pulses "
-        f"(most at once: {steps[largest] * 1e3:+.1f} ms near packet {packet} of "
-        f"{filename}; issue #279), so the pulses shift against the camera clock. "
-        "The frames were matched to them with that movement taken out. Each frame "
-        "keeps its own pulse time, on the ephys time base, which moves with the "
-        "pulses. Frames without a pulse in a .rec gap can be off by up to as much "
-        "as the time base moves across it."
+    return found._replace(
+        frame_timestamps=np.where(
+            found.pulse_ind >= 0,
+            pulses[found.pulse_ind],
+            on_time_base(found.frame_timestamps),
+        ),
+        time_base_warning=(
+            "the .rec time base (the Trodes counter) moves by up to "
+            f"{np.ptp(moved) * 1e3:.1f} ms against SysClock during the camera DIO "
+            f"pulses (most at once: {steps[largest] * 1e3:+.1f} ms near packet "
+            f"{packet} of {filename}; issue #279), so the pulses shift against the "
+            "camera clock. The frames were matched to them with that movement taken "
+            "out. Each frame keeps its own pulse time, on the ephys time base, which "
+            "moves with the pulses. Frames without a pulse in a .rec gap can be off "
+            "by up to as much as the time base moves across it."
+        ),
     )
 
 
@@ -5182,7 +5186,7 @@ def _get_camera_dio_timing(
             f"{name}: {err}, so the frames cannot be matched to .rec packets for "
             "the arrival times that anchor them to the camera DIO pulses."
         ) from err
-    match, time_base_warning = _match_camera_dio_channel(
+    match = _match_camera_dio_channel(
         channels,
         lambda pulses: _match_frames(
             hw_timestamps,
@@ -5245,8 +5249,8 @@ def _get_camera_dio_timing(
     )
     for note in match.notes:
         logger.info(f"\t{note}")
-    if time_base_warning:
-        logger.warning(f"{name}: {time_base_warning}")
+    if match.time_base_warning:
+        logger.warning(f"{name}: {match.time_base_warning}")
     if camera_timing.needs_report:
         logger.warning(camera_timing_message(camera_filepath, camera_timing))
     return camera_timing
