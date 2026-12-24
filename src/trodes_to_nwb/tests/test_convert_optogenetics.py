@@ -30,9 +30,7 @@ from trodes_to_nwb.tests.utils import data_path
 
 
 def test_add_optogenetic_devices():
-    metadata_path = data_path / "20230622_sample_metadata.yml"
-    device_paths = convert.get_included_device_metadata_paths()
-    metadata, device_metadata = convert_yaml.load_metadata(metadata_path, device_paths)
+    metadata, device_metadata = _sample_metadata()
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     convert_optogenetics.add_optogenetics(nwbfile, metadata, device_metadata)
     assert "optogenetic_experiment_metadata" in nwbfile.lab_meta_data
