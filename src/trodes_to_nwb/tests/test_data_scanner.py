@@ -305,7 +305,6 @@ def test_part_check_is_per_recording_not_per_epoch(tmp_path):
         f"{SPLIT_BASE}.part0.rec",
         f"{SPLIT_BASE}.part02.rec",  # Trodes does not zero-pad part numbers
         f"{SPLIT_BASE}.partx.rec",
-        f"{SPLIT_BASE}.part2.h264",  # only .rec files are split into parts
     ],
 )
 def test_part_names_trodes_does_not_write_raise(bad_name, tmp_path):
@@ -314,3 +313,25 @@ def test_part_names_trodes_does_not_write_raise(bad_name, tmp_path):
     with pytest.raises(ValueError, match="naming convention") as excinfo:
         get_file_info(tmp_path)
     assert bad_name in str(excinfo.value)
+    assert "only the .rec files" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "part2.1.h264",
+        "part2.1.videoPositionTracking",
+        "part3.1.videoTimeStamps.cameraHWSync",
+        "part2.stateScriptLog",
+    ],
+)
+def test_camera_files_of_a_later_part_raise_without_advice_to_rename(ending, tmp_path):
+    # Renamed to another camera number they would pass the scan, but position is
+    # read only from the first tracking file of an epoch.
+    for name in (f"{SPLIT_BASE}.rec", f"{SPLIT_BASE}.part2.rec"):
+        (tmp_path / name).touch()
+    (tmp_path / f"{SPLIT_BASE}.{ending}").touch()
+    with pytest.raises(ValueError, match="only the .rec files") as excinfo:
+        get_file_info(tmp_path)
+    assert f"{SPLIT_BASE}.{ending}" in str(excinfo.value)
+    assert "Do not rename" in str(excinfo.value)

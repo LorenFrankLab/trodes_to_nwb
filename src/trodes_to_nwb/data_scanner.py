@@ -234,6 +234,19 @@ def get_file_info(path: Path) -> pd.DataFrame:
 
     if misnamed:
         listing = "\n".join(f"  - {p}" for p in sorted(misnamed))
+        advice = ""
+        if any(
+            re.search(r"\.part\d+\.", p.name) for p in misnamed if p.suffix != ".rec"
+        ):
+            advice = (
+                " Do not rename the video, position, sync and StateScript files with "
+                "'.part2', '.part3', ... in their name: Trodes can split these with "
+                "the recording, but only the .rec files can be read in parts. "
+                "Position is read from the first tracking file of an epoch, so under "
+                "another camera number the other parts would be left out without a "
+                f"warning. Move them out of {path}; the NWB file will not have the "
+                "video and position of these parts."
+            )
         raise ValueError(
             f"{len(misnamed)} Trodes file(s) do not match the naming convention "
             f"'{SESSION_FILENAME_CONVENTION}' (date YYYYMMDD, animal without '_', "
@@ -241,7 +254,7 @@ def get_file_info(path: Path) -> pd.DataFrame:
             "'{date}_{animal}_{epoch}_{tag}.part2.rec', '.part3.rec', ...). "
             "Converting would leave out their recording, "
             "video or position data. Rename them to the convention, or move them "
-            f"out of {path}. Every file under {path} is checked, before "
+            f"out of {path}.{advice} Every file under {path} is checked, before "
             "`query_expression` is applied, so to convert some sessions without "
             "renaming these files, point `path` at a folder holding only those "
             f"sessions:\n{listing}"
