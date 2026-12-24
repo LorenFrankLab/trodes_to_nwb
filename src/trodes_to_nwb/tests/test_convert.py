@@ -155,7 +155,7 @@ def test_convert_full_with_inspector_error(mocker):
 def _write_trodes_split(
     rec_path: Path, out_dir: Path, n_first: int, n_gap: int = 0
 ) -> None:
-    """Write a .rec into out_dir the way Trodes splits a recording.
+    """Write a .rec into out_dir the way older versions of Trodes split a recording.
 
     Trodes (``RecordThread::startNextFilePart``) ends ``<base>.rec`` and goes
     on in ``<base>.part2.rec``, which begins with a freshly written config

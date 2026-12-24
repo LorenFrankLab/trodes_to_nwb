@@ -1359,7 +1359,8 @@ def continues_recording(
 
     True when the first Trodes timestamp of ``next_io`` is the last one of
     ``previous_io`` plus one (modulo the uint32 wrap), as between the parts of a
-    recording Trodes split into ``<base>.rec``, ``<base>.part2.rec``, ... A new
+    recording that an older Trodes split into ``<base>.rec``, ``<base>.part2.rec``,
+    ... Since April 2021, Trodes pauses the recording to start the next file. A new
     epoch, or any gap, starts a new recording; so does an empty file.
 
     Parameters
