@@ -84,7 +84,9 @@ def nwbfile_with_optogenetic_epochs():
     convert_yaml.add_tasks(nwbfile, metadata)
     convert_yaml.add_cameras(nwbfile, metadata)
     convert_optogenetics.add_optogenetics(nwbfile, metadata, device_metadata)
-    convert_optogenetics.add_optogenetic_epochs(nwbfile, metadata, data_path)
+    convert_optogenetics.add_optogenetic_epochs(
+        nwbfile, metadata, data_path, sampling_rate=30_000
+    )
     return nwbfile
 
 
@@ -109,6 +111,11 @@ def test_add_optogenetic_epochs(nwbfile_with_optogenetic_epochs):
     assert stim_obj.name == "Light_1"
     assert np.allclose(stim_obj.timestamps, np.array([1.68747480e09, 1.68747483e09]))
     assert np.allclose(opto_df.wavelength_in_nm.values, np.array([488.0, 500.0]))
+    # the scripts give the lockout in ms: 80 (theta) and 250 (ripple); at 30 kHz
+    assert opto_df.theta_filter_lockout_period_in_samples.tolist() == [2400, -1]
+    assert opto_df.ripple_filter_lockout_period_in_samples.tolist() == [-1, 7500]
+    # both have zones as a condition, and the lockout holds for them too
+    assert opto_df.spatial_filter_lockout_period_in_samples.tolist() == [2400, 7500]
 
 
 def test_compile_opto_entries_missing_yaml_names_directory(tmp_path):
@@ -117,6 +124,7 @@ def test_compile_opto_entries_missing_yaml_names_directory(tmp_path):
             fs_gui_metadata={"name": "fsgui_theta_trigger.yaml"},
             nwbfile=None,
             file_dir=tmp_path,
+            sampling_rate=30_000,
         )
 
 
@@ -169,7 +177,10 @@ def test_geometry_file_is_found_next_to_fs_gui_yaml_outside_file_dir(tmp_path):
         "name": str(data_path / "fsgui_ripple_trigger.yaml")
     }
     (row,) = convert_optogenetics.compile_opto_entries(
-        script, _nwbfile_with_epochs(metadata, 2), file_dir=tmp_path
+        script,
+        _nwbfile_with_epochs(metadata, 2),
+        file_dir=tmp_path,
+        sampling_rate=30_000,
     )
     nodes = row["spatial_filter_region_node_coordinates_in_pixels"]
     assert nodes.shape == (3, 4, 2)
@@ -240,9 +251,11 @@ def write_script(tmp_path):
     ripple_trigger = action["trigger_id"]
 
     def write(name, trigger="ripple", conditions=()):
-        action["trigger_id"] = (
-            zones["children"][0] if trigger == "zone" else ripple_trigger
-        )
+        action["trigger_id"] = {
+            "zone": zones["children"][0],
+            "ripple": ripple_trigger,
+            "speed": speed,
+        }[trigger]
         children = [{"speed": speed, "zones": zones}[x] for x in conditions]
         action["condition_id"] = {"data": {"value": "gate-and"}, "children": children}
         if not children:
@@ -264,7 +277,9 @@ def _written_epochs(tmp_path, scripts):
     nwbfile = _nwbfile_with_epochs(metadata, len(scripts))
     convert_yaml.add_subject(nwbfile, metadata)
     convert_optogenetics.add_optogenetics(nwbfile, metadata, device_metadata)
-    convert_optogenetics.add_optogenetic_epochs(nwbfile, metadata, tmp_path)
+    convert_optogenetics.add_optogenetic_epochs(
+        nwbfile, metadata, tmp_path, sampling_rate=20_000
+    )
     path = tmp_path / "opto.nwb"
     with NWBHDF5IO(path, "w") as io:
         io.write(nwbfile)
@@ -279,7 +294,7 @@ def test_zone_trigger_is_recorded_as_spatial_filter(tmp_path, write_script):
     assert row.spatial_filter_on
     assert not row.ripple_filter_on and not row.theta_filter_on
     assert np.isnan(row.theta_filter_phase_in_deg)
-    assert row.spatial_filter_lockout_period_in_samples == 250
+    assert row.spatial_filter_lockout_period_in_samples == 5000  # 250 ms at 20 kHz
     # only zone 54, the trigger's
     assert row.spatial_filter_region_node_coordinates_in_pixels.shape == (1, 4, 2)
     assert [camera.name for camera in row.spatial_filter_cameras] == ["camera_device 0"]

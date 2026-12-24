@@ -356,6 +356,7 @@ def add_optogenetic_epochs(
     nwbfile: NWBFile,
     metadata: dict,
     file_dir: str,
+    sampling_rate: float,
 ):
     """
     Add optogenetic epochs to the NWB file.
@@ -373,6 +374,9 @@ def add_optogenetic_epochs(
         Metadata containing information about the optogenetic epochs.
     file_dir : str
         Directory containing the fs_gui yamls named in the metadata.
+    sampling_rate : float
+        Sampling rate (Hz) of the recording, for the lockout periods: fs_gui gives
+        them in ms, and the table has them in samples.
     """
     logger = logging.getLogger("convert")
     opto_epochs_metadata = metadata.get("fs_gui_yamls", [])
@@ -415,6 +419,7 @@ def add_optogenetic_epochs(
             fs_gui_metadata=fs_gui_metadata,
             nwbfile=nwbfile,
             file_dir=file_dir,
+            sampling_rate=sampling_rate,
         )
         rows.extend(new_rows)
 
@@ -465,6 +470,7 @@ def compile_opto_entries(
     fs_gui_metadata: dict,
     nwbfile: NWBFile,
     file_dir: str,
+    sampling_rate: float,
 ) -> list[dict]:
     """
     Compile an entry for the optogenetic epochs table.
@@ -477,6 +483,9 @@ def compile_opto_entries(
         The NWB file to which the optogenetic epochs will be added.
     file_dir : str
         Directory containing the fs_gui yamls named in the metadata.
+    sampling_rate : float
+        Sampling rate (Hz) of the recording, for the lockout periods: fs_gui gives
+        them in ms, and the table has them in samples.
 
     Returns
     -------
@@ -512,6 +521,8 @@ def compile_opto_entries(
     if len(opto_metadata) > 1:
         raise ValueError(f"More than one opto metadata found in {fs_gui_path}")
     opto_metadata = opto_metadata[0]
+
+    lockout_in_samples = round(opto_metadata["lockout_time"] * sampling_rate / 1000)
 
     epoch_df = nwbfile.epochs.to_dataframe()
 
@@ -575,15 +586,15 @@ def compile_opto_entries(
                 trigger_dict["ripple_filter_threshold_sd"] = trigger_metadata[
                     "sd_threshold"
                 ]
-                trigger_dict["ripple_filter_lockout_period_in_samples"] = opto_metadata[
-                    "lockout_time"
-                ]
+                trigger_dict["ripple_filter_lockout_period_in_samples"] = (
+                    lockout_in_samples
+                )
             # theta trigger
             elif "theta" in trigger_metadata["type_id"]:
                 trigger_dict["theta_filter_on"] = True
-                trigger_dict["theta_filter_lockout_period_in_samples"] = opto_metadata[
-                    "lockout_time"
-                ]
+                trigger_dict["theta_filter_lockout_period_in_samples"] = (
+                    lockout_in_samples
+                )
                 trigger_dict["theta_filter_phase_in_deg"] = trigger_metadata[
                     "theta_filter_degrees"
                 ]
@@ -594,9 +605,6 @@ def compile_opto_entries(
             # the spatial filter
             elif trigger_metadata["type_id"] == "geometry-filter-type":
                 geometry_filter_metadata_list.append(trigger_metadata)
-                trigger_dict["spatial_filter_lockout_period_in_samples"] = (
-                    opto_metadata["lockout_time"]
-                )
         else:
             print("WARNING: Trigger info can not be pulled from statescript")
 
@@ -625,6 +633,10 @@ def compile_opto_entries(
         geometry_dict = compile_geometry_filters(
             geometry_filter_metadata_list, fs_gui_path.parent
         )
+        if geometry_dict:
+            geometry_dict["spatial_filter_lockout_period_in_samples"] = (
+                lockout_in_samples
+            )
 
         # add camera information if speed or spatial filter is on
         if "speed_filter_on" in condition_dict or "spatial_filter_on" in geometry_dict:
