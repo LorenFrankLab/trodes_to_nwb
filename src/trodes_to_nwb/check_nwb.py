@@ -228,7 +228,7 @@ def _check_backward_timestamps(nwb: h5py.File) -> list[NwbDefect]:
 def main(argv: list[str] | None = None) -> int:
     """Command line: check NWB files and print the defects found.
 
-    Returns 1 if any file has a defect, 0 otherwise.
+    Returns 1 if any file has a defect or could not be read, 0 otherwise.
     """
     parser = argparse.ArgumentParser(
         description="Report known trodes_to_nwb defects in existing NWB files."
@@ -243,7 +243,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     found = False
     for path in args.nwb_paths:
-        defects = check_nwb(path, check_timestamps=args.timestamps)
+        try:
+            defects = check_nwb(path, check_timestamps=args.timestamps)
+        except OSError as err:  # go on with the other files
+            found = True
+            print(f"{path}: could not be checked: {err}")
+            continue
         if not defects:
             print(f"{path}: no known defects found")
         for defect in defects:

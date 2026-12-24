@@ -191,6 +191,19 @@ def test_command_line_exit_code(clean_nwb, tmp_path, capsys):
     assert f"{bug}: #157" in out
 
 
+def test_command_line_goes_on_after_a_file_it_cannot_read(clean_nwb, tmp_path, capsys):
+    """A scan of a folder reports a damaged or missing file and checks the rest."""
+    damaged, missing = tmp_path / "damaged.nwb", tmp_path / "missing.nwb"
+    damaged.write_bytes(b"not an HDF5 file")
+
+    assert cn.main([str(damaged), str(missing), str(clean_nwb)]) == 1
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith(f"{damaged}: could not be checked: ")
+    assert lines[1].startswith(f"{missing}: could not be checked: ")
+    assert lines[2] == f"{clean_nwb}: no known defects found"
+
+
 def test_command_line_timestamp_scan_is_opt_in(tmp_path):
     ts = T0 + np.arange(N_PACKETS) / 30_000
     ts[100] -= 1.0

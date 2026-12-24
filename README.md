@@ -122,7 +122,7 @@ for defect in check_nwb("/path/to/session.nwb"):
     print(defect.issue, defect.location, defect.message)
 ```
 
-Or from the command line, for many files at once (the exit code is 1 if any file has a defect):
+Or from the command line, for many files at once (the exit code is 1 if any file has a defect or could not be read):
 
 ```bash
 python -m trodes_to_nwb.check_nwb /path/to/*.nwb
