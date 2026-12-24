@@ -389,24 +389,29 @@ def _header_reference(group: ElementTree.Element) -> str | None:
     -------
     str or None
         ``"common-average reference group G"`` or ``"refNTrodeID N, refChan C"``,
-        with ``", not used for the spike band"`` if only the LFP or raw band
-        is referenced.
+        with e.g. ``", used for the LFP band only"`` if the spike band is not
+        referenced.
     """
-    spike_band = _spike_band_referenced(group)
-    if not spike_band and not any(
-        group.attrib.get(switch) == "1" for switch in ("lfpRefOn", "rawRefOn")
-    ):
-        return None
-    band = "" if spike_band else ", not used for the spike band"
+    only = ""
+    if not _spike_band_referenced(group):
+        bands = [
+            band
+            for band, switch in (("LFP", "lfpRefOn"), ("raw", "rawRefOn"))
+            if group.attrib.get(switch) == "1"
+        ]
+        if not bands:
+            return None
+        plural = "s" if len(bands) > 1 else ""
+        only = f", used for the {' and '.join(bands)} band{plural} only"
     ref_group = _common_average_group(group)
     if ref_group is not None:
-        return f"common-average reference group {ref_group}{band}"
+        return f"common-average reference group {ref_group}{only}"
     ref_ntrode_id = group.attrib.get("refNTrodeID")
     # no reference, or reference defined on the null ntrode
     if ref_ntrode_id is None or int(ref_ntrode_id) <= 0:
         return None
     ref_chan = group.attrib.get("refChan", "1")
-    return f"refNTrodeID {ref_ntrode_id}, refChan {ref_chan}{band}"
+    return f"refNTrodeID {ref_ntrode_id}, refChan {ref_chan}{only}"
 
 
 def _list_by_ntrode(text_by_ntrode: dict[str, str]) -> str:
