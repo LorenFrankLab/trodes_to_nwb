@@ -425,17 +425,18 @@ def _create_nwb(
     behavior_only: bool = False,
     overwrite: bool = False,
 ):
-    # create loggers
-    logger = setup_logger("convert", f"{_session_stem(session)}_convert.log")
-
-    # Before any conversion work; _write_nwb checks again in case another job
-    # creates the file while this session converts.
+    # Before any conversion work, and before the log of the earlier conversion is
+    # opened anew; _write_nwb checks again in case another job creates the file
+    # while this session converts.
     output_path = _output_path(output_dir, session)
     if not overwrite and output_path.exists():
         raise FileExistsError(
             f"Output file already exists: {output_path}; "
             "pass overwrite=True to create_nwbs to replace it"
         )
+
+    # create loggers
+    logger = setup_logger("convert", f"{_session_stem(session)}_convert.log")
 
     logger.info(f"Creating NWB file for session: {session}")
     rec_filepaths = _get_file_paths(session_df, ".rec")
