@@ -221,23 +221,28 @@ def test_update_electrodes_from_config_swapped():
         assert changed, "test fixture rows 0/1 are identical; swap is not observable"
 
 
-def test_update_electrodes_swapped_keeps_reference_electrode(tmp_path):
+@pytest.fixture
+def ref_on_trodesconf(tmp_path):
+    """The sample config with spike referencing on, so that references apply."""
+    path = tmp_path / "ref_on.trodesconf"
+    path.write_text(TRODESCONF_FILE.read_text().replace('refOn="0"', 'refOn="1"'))
+    return path
+
+
+def test_update_electrodes_swapped_keeps_reference_electrode(
+    tmp_path, ref_on_trodesconf
+):
     """ref_elect_id points at a row, so after a remap it must point at the row
     of the same reference electrode (matched by hwChan), not at the old row."""
-    # turn spike referencing on, so the ntrodes' refNTrodeID/refChan apply
-    trodesconf_path = tmp_path / "ref_on.trodesconf"
-    trodesconf_path.write_text(
-        TRODESCONF_FILE.read_text().replace('refOn="0"', 'refOn="1"')
-    )
     nwb_path = tmp_path / "test.nwb"
     original_df = _create_test_nwb(
-        nwb_path, trodesconf_path=trodesconf_path
+        nwb_path, trodesconf_path=ref_on_trodesconf
     ).electrodes.to_dataframe()
     assert (original_df["ref_elect_id"] != -1).all()
     _swap_hwchans(nwb_path)
 
     update_electrodes_from_config(
-        nwb_path, METADATA_PATH, PROBE_METADATA_PATHS, trodesconf_path
+        nwb_path, METADATA_PATH, PROBE_METADATA_PATHS, ref_on_trodesconf
     )
 
     with NWBHDF5IO(str(nwb_path), "r") as io:
@@ -249,15 +254,44 @@ def test_update_electrodes_swapped_keeps_reference_electrode(tmp_path):
     assert reference_hwchan(updated_df) == reference_hwchan(original_df)
 
 
-def test_update_electrodes_replaces_the_reference_note(tmp_path):
-    """The ref_elect_id description belongs to the values, so it is updated too."""
-    text = TRODESCONF_FILE.read_text().replace('refOn="0"', 'refOn="1"')
-    good = tmp_path / "good.trodesconf"
-    good.write_text(text)
-    missing = tmp_path / "missing.trodesconf"
-    missing.write_text(text.replace('refNTrodeID="1"', 'refNTrodeID="9"'))
+def test_update_electrodes_reference_is_an_id_not_a_row(tmp_path, ref_on_trodesconf):
     nwb_path = tmp_path / "test.nwb"
-    _create_test_nwb(nwb_path, trodesconf_path=good)
+    _create_test_nwb(nwb_path, trodesconf_path=ref_on_trodesconf)
+    with h5py.File(nwb_path, "a") as f:
+        ids = f[ELECTRODES_PATH]["id"]
+        ids[...] = ids[:] + 1000
+
+    update_electrodes_from_config(
+        nwb_path, METADATA_PATH, PROBE_METADATA_PATHS, ref_on_trodesconf
+    )
+
+    with h5py.File(nwb_path, "r") as f:
+        # ntrode 1, channel 1: the first row
+        assert set(f[ELECTRODES_PATH]["ref_elect_id"][:]) == {1000}
+
+
+def test_update_electrodes_reference_not_in_file_raises(tmp_path, ref_on_trodesconf):
+    nwb_path = tmp_path / "test.nwb"
+    _create_test_nwb(nwb_path, trodesconf_path=ref_on_trodesconf)
+    with h5py.File(nwb_path, "a") as f:
+        # drop the reference electrode's channel: the first row repeats the second
+        hw_chans = f[ELECTRODES_PATH]["hwChan"]
+        hw_chans[0] = hw_chans[1]
+
+    with pytest.raises(KeyError, match="reference electrode .* is not in the existing"):
+        update_electrodes_from_config(
+            nwb_path, METADATA_PATH, PROBE_METADATA_PATHS, ref_on_trodesconf
+        )
+
+
+def test_update_electrodes_replaces_the_reference_note(tmp_path, ref_on_trodesconf):
+    """The ref_elect_id description belongs to the values, so it is updated too."""
+    missing = tmp_path / "missing.trodesconf"
+    missing.write_text(
+        ref_on_trodesconf.read_text().replace('refNTrodeID="1"', 'refNTrodeID="9"')
+    )
+    nwb_path = tmp_path / "test.nwb"
+    _create_test_nwb(nwb_path, trodesconf_path=ref_on_trodesconf)
 
     def update(trodesconf_path):
         update_electrodes_from_config(
@@ -273,7 +307,7 @@ def test_update_electrodes_replaces_the_reference_note(tmp_path):
     ids, description = update(missing)
     assert ids == {-1}
     assert "ntrode 9 is not in this recording" in description
-    ids, description = update(good)
+    ids, description = update(ref_on_trodesconf)
     assert -1 not in ids
     assert description == "Experimenter selected reference electrode id"
 

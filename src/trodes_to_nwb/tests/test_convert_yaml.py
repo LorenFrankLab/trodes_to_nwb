@@ -358,6 +358,16 @@ def _synthetic_probe_metadata(n_electrodes: int = 4) -> list[dict]:
     ]
 
 
+_SYNTHETIC_SESSION = {
+    "session_description": "synthetic",
+    "experimenter_name": ["a, b"],
+    "lab": "lab",
+    "institution": "inst",
+    "session_id": "1",
+    "experiment_description": "synthetic",
+}
+
+
 def _synthetic_metadata(channel_maps: list[dict]) -> dict:
     return {
         "electrode_groups": [
@@ -407,14 +417,7 @@ def _synthetic_electrodes_nwbfile(
             for channel_map in metadata["ntrode_electrode_group_channel_map"]
         }
     nwbfile = convert_yaml.initialize_nwb(
-        {
-            "session_description": "synthetic",
-            "experimenter_name": ["a, b"],
-            "lab": "lab",
-            "institution": "inst",
-            "session_id": "1",
-            "experiment_description": "synthetic",
-        },
+        _SYNTHETIC_SESSION,
         default_test_xml_tree(),
     )
     probe_metadata = _synthetic_probe_metadata(n_electrodes)
@@ -476,6 +479,45 @@ def test_reference_per_ntrode_on_one_group():
     df = _add_synthetic_electrodes(metadata, ref_electrode_map, n_electrodes=6)
     assert list(df["ntrode_id"]) == [1, 1, 2, 2, 3, 3]
     assert list(df["ref_elect_id"]) == [2, 2, 0, 0, -1, -1]
+
+
+def test_reference_on_another_electrode_group():
+    """The reference is found by electrode group and the probe's own electrode
+    ids, which are neither table ids nor positions on the probe."""
+    metadata = _synthetic_metadata(
+        [{"ntrode_id": 1, "bad_channels": [], "map": {"0": 7, "1": 5}}]
+    )
+    metadata["electrode_groups"].append({**metadata["electrode_groups"][0], "id": 1})
+    metadata["ntrode_electrode_group_channel_map"].append(
+        {
+            "electrode_group_id": 1,
+            "ntrode_id": 2,
+            "bad_channels": [],
+            "map": {"0": 5, "1": 7},
+        }
+    )
+    probe_metadata = _synthetic_probe_metadata(2)
+    for electrode, electrode_id in zip(
+        probe_metadata[0]["shanks"][0]["electrodes"], (7, 5)
+    ):
+        electrode["id"] = electrode_id
+    spike_config = _synthetic_spike_config(
+        [
+            {"id": "1", "refNTrodeID": "2", "refChan": "1"},
+            {"id": "2", "refNTrodeID": "1", "refChan": "2"},
+        ]
+    )
+    for hw_chan, channel in enumerate(spike_config.iter("SpikeChannel")):
+        channel.attrib["hwChan"] = str(100 + hw_chan)
+
+    df = _electrodes_df(
+        {**_SYNTHETIC_SESSION, **metadata}, probe_metadata, spike_config
+    )
+
+    # rows: electrodes 7 and 5 of group 0, then 7 and 5 of group 1
+    assert list(df["hwChan"]) == ["100", "101", "103", "102"]
+    # both references are electrode 5: of group 1 (row 3) and of group 0 (row 1)
+    assert list(df["ref_elect_id"]) == [3, 3, 1, 1]
 
 
 def test_missing_ref_chan_is_channel_1():
