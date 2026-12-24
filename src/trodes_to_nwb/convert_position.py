@@ -431,14 +431,16 @@ def _first_frame_after_pause(
 
 
 def _first_frame_after_timing_pause(
-    times: np.ndarray, pos_timestamps: np.ndarray
+    times: np.ndarray, pos_timestamps: np.ndarray, hw_timestamps: np.ndarray
 ) -> int | None:
     """Find a camera file's first frame after the acquisition timing pause.
 
     The pause is looked for (:func:`_first_frame_after_pause`) among the
     frames whose ``PosTimestamp`` differs from the previous frame's: a
     repeated ``PosTimestamp`` (the stream stopped or stalled) gives no
-    new arrival time.
+    new arrival time. If they show no pause, as when all the frames before it
+    have the same old ``PosTimestamp``, it is looked for on the camera clock
+    of all frames.
 
     Parameters
     ----------
@@ -447,6 +449,8 @@ def _first_frame_after_timing_pause(
         on the .rec clock or, if that is unknown, its camera clock time.
     pos_timestamps : np.ndarray, shape (n_frames,)
         Trodes timestamp (``PosTimestamp``) of each frame.
+    hw_timestamps : np.ndarray, shape (n_frames,)
+        Camera ``HWTimestamp`` of each frame, in seconds.
 
     Returns
     -------
@@ -459,7 +463,9 @@ def _first_frame_after_timing_pause(
         np.concatenate(([True], pos_timestamps[1:] != pos_timestamps[:-1]))
     )
     pause = _first_frame_after_pause(np.asarray(times)[new_time_frames])
-    return None if pause is None else int(new_time_frames[pause])
+    if pause is None:
+        return _first_frame_after_pause(np.asarray(hw_timestamps))
+    return int(new_time_frames[pause])
 
 
 def find_large_frame_jumps(
@@ -883,13 +889,15 @@ def _get_position_timestamps_ptp(
     # Ignore positions before the timing pause. It is found on the frames'
     # arrival times at the recording computer, not the camera clock: a camera
     # that locks to PTP time at the pause jumps from 1970 there, which hides
-    # the pause in its clock.
+    # the pause in its clock. (The camera clock is the fallback, where the arrival
+    # times do not show the pause.)
     first_frame = camera_timing.first_frame_after_pause
     if first_frame is None:
         raise ValueError(
             f"{Path(camera_filepath).name}: no acquisition timing pause (a "
             f"{DEFAULT_MIN_PTP_PAUSE_S}-{DEFAULT_MAX_PTP_PAUSE_S} s gap between "
-            "frame arrival times on the .rec clock) in the first 100 frames, so "
+            "frame arrival times on the .rec clock, or on the camera clock) in the "
+            "first 100 frames, so "
             "the frames before the camera's timing sync cannot be dropped from "
             f"the position. {UNEXPECTED_CAMERA_TIMING}"
         )
@@ -1069,8 +1077,8 @@ class PTPOffsetSummary(NamedTuple):
         First frames after a camera restart: the frame count does not go on.
     first_frame_after_pause : int or None
         Frame index of the first frame after the acquisition timing pause,
-        found on ``rec_time`` (:func:`_first_frame_after_timing_pause`), or
-        None if there is no pause.
+        found on ``rec_time`` or, if that shows no pause, on the camera clock
+        (:func:`_first_frame_after_timing_pause`); None if there is no pause.
     """
 
     rec_time: np.ndarray
@@ -1602,9 +1610,11 @@ def compute_ptp_offsets(
         (is_repeat, [False])
     )
     is_comparable = ~is_frozen & ~is_arrival_unknown
-    # the timing pause, found on the arrival times; position drops the frames
-    # before it
-    first_frame_after_pause = _first_frame_after_timing_pause(rec_time, pos_timestamps)
+    # the timing pause, found on the arrival times if they show it; position
+    # drops the frames before it
+    first_frame_after_pause = _first_frame_after_timing_pause(
+        rec_time, pos_timestamps, hw_timestamps
+    )
     frame_period = _frame_periods(hw_timestamps, frame_count)
     segment, is_clock_step = _camera_clock_segments(
         hw_timestamps, frame_count, frame_period, is_comparable
@@ -2221,9 +2231,9 @@ class CameraTiming(NamedTuple):
     first_frame_after_pause : int or None
         Frame index in the camera file of the first frame after the
         acquisition timing pause (:func:`_first_frame_after_timing_pause`),
-        found on the frames' arrival times or, if no frame has one
-        (``"not_checked"``), on the camera clock; None if there is no pause
-        or no frame. Position drops the frames before it.
+        found on the frames' arrival times or, if they show none or no frame
+        has one (``"not_checked"``), on the camera clock; None if there is no
+        pause or no frame. Position drops the frames before it.
     offset_warning : str
         Sentences on a camera clock that is suspect although it is within the
         window (:func:`_offset_warning`), or "". The frame times are kept.
@@ -2285,7 +2295,7 @@ def _unchecked_offsets(
         frame_period=_frame_periods(hw_timestamps, frame_count),
         is_restart=np.zeros(n_frames, dtype=bool),
         first_frame_after_pause=_first_frame_after_timing_pause(
-            hw_timestamps, pos_timestamps
+            hw_timestamps, pos_timestamps, hw_timestamps
         ),
     )
 
@@ -3204,8 +3214,8 @@ def _get_camera_timing(
     -------
     CameraTiming
         Per-frame times (:func:`_get_ptp_frame_timestamps`) and the first
-        frame after the timing pause, found on the arrival times
-        (:func:`compute_ptp_offsets`). If the epoch has no .rec file
+        frame after the timing pause, found on the arrival times or, if they
+        do not show it, on the camera clock (:func:`compute_ptp_offsets`). If the epoch has no .rec file
         (reason ``"outside_rec"``) or the .rec counter restarts within one of
         its .rec files (``"counter_restart"``), no frame can be checked: action
         ``"not_checked"`` (or ``"untimed"``, if every frame is in 1970), logged as

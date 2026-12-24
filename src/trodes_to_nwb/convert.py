@@ -284,7 +284,7 @@ def create_nwbs(
         2,733 lab camera files with a steady offset, 2,615 form one band from
         0 to -200 ms (frame-arrival lag; peak -40 to -60 ms, median spread
         within a file 3 ms); no file falls between -200 and -300 ms, and the
-        rest are 0.5 s to hours off (91) or more than +20 ms ahead (23). The
+        rest are 0.3 to 46 s off (91) or more than +20 ms ahead (23). The
         upper bound leaves room for jitter above zero; a positive offset of
         more than a few tens of ms is physically impossible as latency.
     on_ptp_mismatch : {"fallback", "raise"}, optional
