@@ -4,10 +4,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
 
+from trodes_to_nwb import (
+    convert,
+    convert_analog,
+    convert_ephys,
+    spike_gadgets_raw_io,
+)
 from trodes_to_nwb.convert import (
     check_file_timing,
     create_nwbs,
@@ -15,7 +22,14 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.packet_times import CounterRuns
+from trodes_to_nwb.spike_gadgets_raw_io import PacketHeaders, SpikeGadgetsRawIO
+from trodes_to_nwb.tests.utils import (
+    NOT_THE_DEFAULT_THREADS,
+    StopAfterIterator,
+    data_path,
+    stop_after_iterator,
+)
 
 MICROVOLTS_PER_VOLT = 1e6
 
@@ -94,6 +108,32 @@ def test_convert_full():
 def test_convert_full_partial_iterators():
     with patch("trodes_to_nwb.convert_ephys.MAXIMUM_ITERATOR_SIZE", new=5000):
         test_convert_full()
+
+
+@pytest.mark.parametrize("module", [convert, convert_ephys, convert_analog])
+def test_create_nwbs_passes_n_read_threads_to_the_iterators(
+    tmp_path, monkeypatch, module
+):
+    """The session, e-series and analog iterators get the count given to create_nwbs."""
+    stop_after_iterator(monkeypatch, module)
+    # the conversion log is written to the working directory
+    monkeypatch.chdir(tmp_path)
+
+    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
+    with pytest.raises(StopAfterIterator) as stopped:
+        create_nwbs(
+            path=data_path,
+            device_metadata_paths=get_included_device_metadata_paths(),
+            output_dir=str(tmp_path),
+            video_directory=str(tmp_path),
+            fs_gui_dir=data_path,
+            n_workers=1,
+            query_expression=(
+                f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
+            ),
+            n_read_threads=NOT_THE_DEFAULT_THREADS,
+        )
+    assert stopped.value.args == (NOT_THE_DEFAULT_THREADS,)
 
 
 def test_convert_full_with_inspector_error(mocker):
@@ -414,3 +454,70 @@ def test_check_file_timing_parses_header():
         MockRawIO.return_value = mock_io
         check_file_timing(["file.rec"], logger=setup_logger("test", "test.log"))
         mock_io.parse_header.assert_called_once()
+
+
+def convert_sample_session(output_dir: Path) -> Path:
+    """Convert the sample session, writing the NWB file and videos to ``output_dir``.
+
+    Returns the path of the NWB file.
+    """
+    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
+    create_nwbs(
+        path=data_path,
+        device_metadata_paths=get_included_device_metadata_paths(),
+        output_dir=str(output_dir),
+        video_directory=str(output_dir),
+        n_workers=1,
+        query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
+        fs_gui_dir=data_path,
+    )
+    return output_dir / "sample20230622.nwb"
+
+
+@pytest.mark.parametrize("max_iterator_size", [5000, 10**9])
+def test_conversion_reads_packet_headers_once(tmp_path, monkeypatch, max_iterator_size):
+    """Apart from the e-series data, a conversion goes through each .rec once.
+
+    It never holds the time or the sample count of every packet either.
+    """
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+    monkeypatch.chdir(tmp_path)
+    for_each_block = spike_gadgets_raw_io._for_each_block
+    packets_read = []
+
+    def recording_for_each_block(read_block, n_packets, n_threads):
+        packets_read.append(n_packets)
+        for_each_block(read_block, n_packets, n_threads)
+
+    monkeypatch.setattr(
+        spike_gadgets_raw_io, "_for_each_block", recording_for_each_block
+    )
+    sources = {"get_digitalsignals": set(), "_multiplexed_updates": set()}
+    for name, seen in sources.items():
+        method = getattr(SpikeGadgetsRawIO, name)
+
+        def recording_method(self, *args, _method=method, _seen=seen, **kwargs):
+            _seen.add(type(self._raw_memmap))
+            return _method(self, *args, **kwargs)
+
+        monkeypatch.setattr(SpikeGadgetsRawIO, name, recording_method)
+    # write the timestamps in pieces that are small next to the sample session
+    monkeypatch.setattr(convert_ephys, "ARRAY_BUFFER_BYTES", 2**20)
+    read_counter = CounterRuns.__getitem__
+    counter_reads = []
+
+    def recording_read_counter(self, rows):
+        values = read_counter(self, rows)
+        counter_reads.append(len(values))
+        return values
+
+    monkeypatch.setattr(CounterRuns, "__getitem__", recording_read_counter)
+
+    nwb_path = convert_sample_session(tmp_path)
+
+    assert max(counter_reads) <= 2 * convert_ephys.DEFAULT_CHUNK_1D
+    with NWBHDF5IO(nwb_path) as io:
+        n_packets = len(io.read().processing["sample_count"]["sample_count"].data)
+    # the checks of the start and end of each epoch read single packets
+    assert sum(n for n in packets_read if n > 1) == n_packets
+    assert sources == {name: {PacketHeaders} for name in sources}

@@ -4,15 +4,21 @@ import shutil
 import h5py
 import numpy as np
 import pynwb
+import pytest
 
-from trodes_to_nwb import convert_rec_header, convert_yaml
+from trodes_to_nwb import convert_analog, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_analog import (
     add_analog_data,
     get_analog_channel_names,
     update_analog_data,
 )
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import (
+    NOT_THE_DEFAULT_THREADS,
+    StopAfterIterator,
+    data_path,
+    stop_after_iterator,
+)
 
 
 def test_add_analog_data():
@@ -170,3 +176,18 @@ def test_selection_of_multiplexed_data():
             )
         )
         assert data.shape[1] == expected
+
+
+def test_update_analog_data_passes_n_read_threads_to_its_iterator(monkeypatch):
+    stop_after_iterator(monkeypatch, convert_analog)
+
+    with pytest.raises(StopAfterIterator) as stopped:
+        # with timestamps given, the NWB file is not opened before the iterator
+        update_analog_data(
+            "not_opened.nwb",
+            [str(data_path / "20230622_sample_01_a1.rec")],
+            timestamps=np.arange(2.0),
+            n_read_threads=NOT_THE_DEFAULT_THREADS,
+        )
+
+    assert stopped.value.args == (NOT_THE_DEFAULT_THREADS,)

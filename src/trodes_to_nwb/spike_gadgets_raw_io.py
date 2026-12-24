@@ -8,9 +8,11 @@ Intended as a temporary solution until official support is available in Neo.
 # TODO use neo.rawio.SpikeGadgetsRawIO instead of this file when it is available in neo
 # see https://github.com/NeuralEnsemble/python-neo/pull/1303
 
-import functools
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from xml.etree import ElementTree
 
+import blosc2
 import numpy as np
 from neo.rawio.baserawio import (  # TODO the import location was updated for this notebook
     BaseRawIO,
@@ -19,14 +21,225 @@ from neo.rawio.baserawio import (  # TODO the import location was updated for th
     _signal_stream_dtype,
     _spike_channel_dtype,
 )
-from scipy.stats import linregress
 
-INT_16_CONVERSION = 256
+from .blosc2_threads import releasing_gil
+from .packet_times import (
+    ClockBlock,
+    CounterRuns,
+    FitSums,
+    join_clock_blocks,
+)
+
 BITS_PER_BYTE = 8
 TIMESTAMP_SIZE_BYTES = 4  # uint32
 SYSCLOCK_SIZE_BYTES = 8  # int64
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
-EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
+NANOSECONDS_PER_SECOND = 1e9
+MILLISECONDS_PER_SECOND = 1e3
+# packets read at a time when looking for multiplexed channel updates
+MULTIPLEXED_BLOCK_PACKETS = 2**20
+# packets read at a time when looking for digital state changes
+DIGITAL_BLOCK_PACKETS = 2**20
+# Packets each thread reads at a time (148 MB of file at 566 bytes per packet)
+COLUMN_BLOCK_PACKETS = 2**18
+
+
+def _copy_column(column: np.ndarray, n_threads: int) -> np.ndarray:
+    """Copies one value of each packet out of a .rec file, in one pass.
+
+    A column of a memory-mapped file is a view: each use of its values goes through
+    all of the packets again, on one thread. For a file that is not in memory, that
+    is a read of the whole file from storage.
+
+    Parameters
+    ----------
+    column : np.ndarray, shape (n_packets,)
+        View of one value of each packet.
+    n_threads : int
+        Number of threads that copy when there is more than one block. On the lab's
+        network storage, eight read a file that is not in memory about twice as
+        fast as one.
+
+    Returns
+    -------
+    np.ndarray, shape (n_packets,)
+        The values, in memory.
+    """
+    values = np.empty_like(column)
+
+    def copy_block(block: slice) -> None:
+        values[block] = column[block]
+
+    _for_each_block(copy_block, len(column), n_threads)
+    return values
+
+
+def _packet_values(packets: np.ndarray, byte: int, dtype: type) -> np.ndarray:
+    """The value that starts at a byte of each packet, shape (n_packets,)."""
+    size = np.dtype(dtype).itemsize
+    return packets[:, byte : byte + size].copy().view(dtype)[:, 0]
+
+
+def _for_each_block(
+    read_block: Callable[[slice], None], n_packets: int, n_threads: int
+) -> None:
+    """Calls `read_block` with each COLUMN_BLOCK_PACKETS packets, in threads."""
+    blocks = [
+        slice(start, min(start + COLUMN_BLOCK_PACKETS, n_packets))
+        for start in range(0, n_packets, COLUMN_BLOCK_PACKETS)
+    ]
+    if n_threads == 1 or len(blocks) <= 1:
+        for block in blocks:
+            read_block(block)
+        return
+    # numpy releases the GIL while it copies, so the threads wait for storage together
+    with ThreadPoolExecutor(min(n_threads, len(blocks))) as pool:
+        list(pool.map(read_block, blocks))  # list() raises if a read failed
+
+
+class PacketHeaders:
+    """The bytes before the ephys samples of each packet of a .rec, in memory.
+
+    They hold the clock, the digital and analog inputs and the headstage sensors.
+    They take the place of a reader's memory map, for reads that need no ephys
+    samples: a slice of packets, or one packet, and optionally a slice of bytes.
+    The bytes are compressed: 54 bytes per packet take about 7 in lab files.
+
+    Parameters
+    ----------
+    blocks : list[bytes]
+        The compressed bytes of each `block_packets` packets.
+    block_packets : int
+        Number of packets in every block but the last, which may have fewer.
+    shape : tuple[int, int]
+        Number of packets, and of bytes kept of each.
+    first_packet : int, optional
+        Packet of the first block that is packet 0 of this object, by default 0.
+    """
+
+    def __init__(
+        self,
+        blocks: list[bytes],
+        block_packets: int,
+        shape: tuple[int, int],
+        first_packet: int = 0,
+    ) -> None:
+        self._blocks = blocks
+        self._block_packets = block_packets
+        self._first_packet = first_packet
+        self.shape = shape
+
+    @staticmethod
+    def compress(packet_bytes: np.ndarray) -> bytes:
+        """Compresses the bytes of some packets, shape (n_packets, n_bytes)."""
+        return blosc2.compress2(
+            packet_bytes,
+            codec=blosc2.Codec.ZSTD,
+            clevel=1,
+            # puts the same byte of all packets together
+            typesize=packet_bytes.shape[1],
+            filters=[blosc2.Filter.SHUFFLE],
+            nthreads=1,
+        )
+
+    def part(self, start: int, stop: int) -> "PacketHeaders":
+        """Some of the packets, without a copy."""
+        start, stop, _ = slice(start, stop).indices(self.shape[0])
+        return PacketHeaders(
+            self._blocks,
+            self._block_packets,
+            (max(stop - start, 0), self.shape[1]),
+            self._first_packet + start,
+        )
+
+    def __getitem__(self, index: int | slice | tuple) -> np.ndarray:
+        rows, columns = index if isinstance(index, tuple) else (index, slice(None))
+        if not isinstance(rows, slice):
+            packet = range(self.shape[0])[rows]
+            return self[packet : packet + 1, columns][0]
+        start, stop, step = rows.indices(self.shape[0])
+        if step != 1 or not isinstance(columns, slice):
+            raise IndexError("PacketHeaders are read by slices of packets and bytes")
+        n_columns = len(range(*columns.indices(self.shape[1])))
+        values = np.empty((max(stop - start, 0), n_columns), dtype=np.uint8)
+        # packets counted from the start of the first block
+        start, stop = start + self._first_packet, stop + self._first_packet
+        position = start
+        with releasing_gil():  # so that threads decompress at the same time
+            while position < stop:
+                i_block, offset = divmod(position, self._block_packets)
+                block = np.frombuffer(
+                    blosc2.decompress2(self._blocks[i_block], nthreads=1),
+                    dtype=np.uint8,
+                ).reshape(-1, self.shape[1])
+                block = block[offset : offset + stop - position, columns]
+                values[position - start : position - start + len(block)] = block
+                position += len(block)
+        return values
+
+
+class PacketClock:
+    """The packet timestamps of one .rec file, and the fit of its system clock.
+
+    Readers of the same file share it, so that the file is read once for them.
+
+    Parameters
+    ----------
+    counter : CounterRuns
+        Trodes timestamp of each packet in the file.
+    sums : FitSums, optional
+        For the fit of the system clock to the timestamps. None if the file has
+        no system clock.
+    filled_sums : FitSums, optional
+        The same with the single dropped packets filled in.
+    headers : PacketHeaders, optional
+        The bytes before the ephys samples of each packet, if they were kept.
+    first_count : int, optional
+        Trodes timestamp of the first packet of the file, from which times are
+        counted without a system clock. By default the first of `counter`.
+    """
+
+    def __init__(
+        self,
+        counter: CounterRuns,
+        sums: FitSums | None = None,
+        filled_sums: FitSums | None = None,
+        headers: PacketHeaders | None = None,
+        first_count: int | None = None,
+    ) -> None:
+        self.counter = counter
+        if first_count is None:
+            first_count = int(counter[:1][0]) if len(counter) > 0 else 0
+        self.first_count = first_count
+        self._sums = sums
+        self._filled_sums = filled_sums
+        self.headers = headers
+
+    def fit(self, fill_dropped: bool) -> dict[str, float]:
+        """Fits the system clock to the Trodes timestamps.
+
+        Parameters
+        ----------
+        fill_dropped : bool
+            Whether to fit with the single dropped packets filled in, as readers
+            with `interpolate_dropped_packets` see the file.
+
+        Returns
+        -------
+        dict[str, float]
+            The "slope" and "intercept" of the fit, in ns.
+        """
+        if len(self.counter) == 0:
+            raise ValueError("The file has no packets")
+        sums = self._filled_sums if fill_dropped else self._sums
+        if sums is None:
+            raise ValueError("sysClock not available")
+        slope, intercept = sums.line()
+        return {"slope": slope, "intercept": intercept}
+
+    def part(self, start: int, stop: int) -> "PacketClock":
+        """The timestamps of some of the packets."""
+        return PacketClock(self.counter.part(start, stop), first_count=self.first_count)
 
 
 class SpikeGadgetsRawIO(BaseRawIO):
@@ -38,6 +251,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         filename: str = "",
         selected_streams: list[str] | str | None = None,
         interpolate_dropped_packets: bool = False,
+        n_read_threads: int = 1,
     ):
         """
         Initializes the SpikeGadgetsRawIO class for reading SpikeGadgets .rec files.
@@ -51,11 +265,19 @@ class SpikeGadgetsRawIO(BaseRawIO):
             If a list, loads multiple specified streams.
         interpolate_dropped_packets : bool, optional
             If True, enables interpolation for dropped packets in analog data. Default is False.
+        n_read_threads : int, optional
+            Number of threads that read the packet timestamps and the system clock. Default is 1.
         """
         BaseRawIO.__init__(self)
+        self.n_read_threads = n_read_threads
+        # the timestamps in memory, once load_packet_clock was called: of the file,
+        # and of this reader, which may have filled in dropped packets
+        self._packet_clock = None
+        self._counter = None
         self.filename = filename
         self.selected_streams = selected_streams
         self.interpolate_dropped_packets = interpolate_dropped_packets
+        self._multiplexed_update_cache = None
 
     def _source_name(self) -> str:
         """
@@ -155,7 +377,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
         Raises
         ------
         ValueError
-            If the header XML is missing or invalid.
+            If the header XML is missing or invalid, if the spike configuration
+            lists more channels than the hardware configuration, if an analog
+            channel's two bytes (startByte onward) do not fit in its device's
+            bytes, or if two analog channels use the same packet byte.
         """
         # parse file until "</Configuration>"
         header_size = None
@@ -242,6 +467,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         self._mask_channels_bits = {}  # for digital data
 
         self.multiplexed_channel_xml = {}  # dictionary from id to channel xml
+        analog_byte_owner = {}  # packet byte -> id of the analog channel using it
         if "Multiplexed" in device_bytes:
             self._multiplexed_byte_start = device_bytes["Multiplexed"]
         elif "headstageSensor" in device_bytes:
@@ -322,13 +548,29 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
                     self._mask_channels_ids[stream_id].append(channel.attrib["id"])
 
-                    num_bytes_offset = device_bytes[device_name] + int(
-                        channel.attrib["startByte"]
+                    start_byte = int(channel.attrib["startByte"])
+                    device_size = int(device.attrib["numBytes"])
+                    if not 0 <= start_byte <= device_size - EPHYS_SAMPLE_SIZE_BYTES:
+                        raise ValueError(
+                            f"SpikeGadgets: {self.filename}: analog channel "
+                            f"{chan_id} has startByte {start_byte}, but its "
+                            f"{EPHYS_SAMPLE_SIZE_BYTES} bytes do not fit in the "
+                            f"{device_size} bytes of device {device_name}"
+                        )
+                    num_bytes_offset = device_bytes[device_name] + start_byte
+                    channel_bytes = range(
+                        num_bytes_offset, num_bytes_offset + EPHYS_SAMPLE_SIZE_BYTES
                     )
+                    for byte in channel_bytes:
+                        if byte in analog_byte_owner:
+                            raise ValueError(
+                                f"SpikeGadgets: {self.filename}: analog channels "
+                                f"{analog_byte_owner[byte]} and {chan_id} both "
+                                f"use packet byte {byte}"
+                            )
+                        analog_byte_owner[byte] = chan_id
                     chan_mask_bytes = np.zeros(packet_size, dtype="bool")
-                    chan_mask_bytes[
-                        num_bytes_offset : num_bytes_offset + EPHYS_SAMPLE_SIZE_BYTES
-                    ] = True
+                    chan_mask_bytes[channel_bytes] = True
                     self._mask_channels_bytes[stream_id].append(chan_mask_bytes)
                     chan_mask_bits = np.zeros(
                         packet_size * BITS_PER_BYTE, dtype="bool"
@@ -451,11 +693,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 self._mask_channels_bytes[stream_id].append(chan_mask)
 
         # make mask as array (used in _get_analogsignal_chunk(...))
-        self._mask_streams = {}
         for stream_id, channels_bytes in self._mask_channels_bytes.items():
-            mask = np.array(channels_bytes)
-            self._mask_channels_bytes[stream_id] = mask
-            self._mask_streams[stream_id] = np.any(mask, axis=0)
+            self._mask_channels_bytes[stream_id] = np.array(channels_bytes)
 
         signal_streams = np.array(signal_streams, dtype=_signal_stream_dtype)
         signal_channels = np.array(signal_channels, dtype=_signal_channel_dtype)
@@ -492,7 +731,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         # initialize interpolate index as none so can check if it has been set in a trodes timestamps call
         self.interpolate_index = None
 
-        # initialize systime parameters as empty dict so can check if they have been set in a get_regressed_systime call
+        # initialize systime parameters as empty dict so can check if they have been set in a fit_regressed_systime call
         self.regressed_systime_parameters = {}
 
         self._generate_minimal_annotations()
@@ -552,7 +791,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         i_start: int,
         i_stop: int,
         stream_index: int,
-        channel_indexes: int | np.ndarray | slice | None = None,
+        channel_indexes: np.ndarray | list[int] | slice | None = None,
     ) -> np.ndarray:
         """Returns a chunk of the analog signal data from the .rec file.
 
@@ -568,60 +807,50 @@ class SpikeGadgetsRawIO(BaseRawIO):
             The stop index for the chunk.
         stream_index : int
             The index of the signal stream to be retrieved.
-        channel_indexes : int, np.ndarray, slice or None, optional
-            The specific channel(s) to retrieve from the stream. If `None`, retrieves all channels.
+        channel_indexes : np.ndarray of int, list of int, slice or None, optional
+            Stream channel indexes, in the order the columns are returned. If
+            `None`, retrieves all channels. neo's `get_analogsignal_chunk`
+            turns channel ids and boolean masks into these indexes.
 
         Returns
         -------
-        np.ndarray, shape (n_samples, n_channels)
-            A NumPy array containing the requested chunk of the analog signal data.
+        np.ndarray of int16, shape (n_samples, n_requested + n_multiplexed)
+            The raw samples, with columns in the requested order. For the
+            ECU_analog stream every multiplexed channel is appended after the
+            requested ones; n_multiplexed is 0 for other streams.
         """
         stream_id = self.header["signal_streams"][stream_index]["id"]
+        if stream_id.endswith("_digital"):
+            # digital channels are single bits, not two-byte samples
+            raise ValueError(
+                f"SpikeGadgets: {self.filename}: {stream_id} is a digital stream; "
+                "read it with get_digitalsignal"
+            )
 
-        raw_unit8 = self._raw_memmap[i_start:i_stop]
-
-        num_chan = len(self._mask_channels_bytes[stream_id])
-        re_order = None
         if channel_indexes is None:
-            # no loop : entire stream mask
-            stream_mask = self._mask_streams[stream_id]
-        else:
-            # accumulate mask
-            if isinstance(channel_indexes, slice):
-                chan_inds = np.arange(num_chan)[channel_indexes]
-            else:
-                chan_inds = channel_indexes
-
-                if np.any(np.diff(channel_indexes) < 0):
-                    # handle channel are not ordered
-                    sorted_channel_indexes = np.sort(channel_indexes)
-                    re_order = np.array(
-                        [
-                            list(sorted_channel_indexes).index(ch)
-                            for ch in channel_indexes
-                        ]
-                    )
-
-            stream_mask = np.zeros(raw_unit8.shape[1], dtype="bool")
-            for chan_ind in chan_inds:
-                chan_mask = self._mask_channels_bytes[stream_id][chan_ind]
-                stream_mask |= chan_mask
-
-        # this copies the data from the memmap into memory
-        raw_unit8_mask = raw_unit8[:, stream_mask]
-        shape = raw_unit8_mask.shape
-        shape = (shape[0], shape[1] // 2)
-        # reshape the and retype by view
-        raw_unit16 = raw_unit8_mask.reshape(-1).view("int16").reshape(shape)
-
-        if re_order is not None:
-            raw_unit16 = raw_unit16[:, re_order]
+            channel_indexes = slice(None)
+        elif not isinstance(channel_indexes, slice):
+            # neo passes channel_ids on as an index array; an empty selection
+            # arrives as an empty float array, which cannot index
+            channel_indexes = np.asarray(channel_indexes, dtype=int)
+        # the first of each requested channel's two bytes within a packet
+        byte_starts = np.argmax(
+            self._mask_channels_bytes[stream_id][channel_indexes], axis=1
+        )
+        byte_columns = (
+            byte_starts[:, np.newaxis] + np.arange(EPHYS_SAMPLE_SIZE_BYTES)
+        ).reshape(-1)
+        # one copy: gather each requested channel's little-endian bytes, in the
+        # requested channel order
+        raw_unit16 = np.take(
+            self._raw_memmap[i_start:i_stop], byte_columns, axis=1
+        ).view("<i2")
 
         if stream_id == "ECU_analog":
             # automatically include the interleaved analog signals:
-            analog_multiplexed_data = self.get_analogsignal_multiplexed()[
-                i_start:i_stop, :
-            ]
+            analog_multiplexed_data = self.get_analogsignal_multiplexed(
+                i_start=i_start, i_stop=i_stop
+            )
             raw_unit16 = np.concatenate((raw_unit16, analog_multiplexed_data), axis=1)
 
         return raw_unit16
@@ -641,49 +870,131 @@ class SpikeGadgetsRawIO(BaseRawIO):
         np.ndarray, shape (n_samples,)
             Array of timestamps for the analog signal data.
         """
-        if not self.interpolate_dropped_packets:
-            # no interpolation
-            raw_uint8 = self._raw_memmap[
-                i_start:i_stop,
-                self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES,
-            ]
-            raw_uint32 = (
-                raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
+        if self._packet_clock is None and not self.interpolate_dropped_packets:
+            # without a read of the whole file
+            return _copy_column(
+                self._timestamp_column(i_start, i_stop), self.n_read_threads
             )
-            return raw_uint32
+        return self.trodes_timestamps(slice(i_start, i_stop))
 
+    @property
+    def packet_clock(self) -> PacketClock:
+        """The clock of the packets, read from the file on the first use."""
+        return self._packet_clock or self.load_packet_clock()
+
+    @property
+    def counter(self) -> CounterRuns:
+        """The Trodes timestamp of every packet.
+
+        The first use reads the whole file, unless `load_packet_clock` was called,
+        and with `interpolate_dropped_packets` fills in the single dropped packets,
+        here and in the data.
+        """
+        self._prepare_counter()
+        return self._counter
+
+    def _prepare_counter(self) -> None:
+        if self._packet_clock is None:
+            self.load_packet_clock()
         if self.interpolate_dropped_packets and self.interpolate_index is None:
-            # first call in a interpolation iterator, needs to find the dropped packets
-            # has to run through the entire file to find missing packets
-            raw_uint8 = self._raw_memmap[
-                :, self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES
-            ]
-            raw_uint32 = (
-                raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
-            )
-            self.interpolate_index = np.where(
-                np.diff(raw_uint32) == EXPECTED_TIMESTAMP_DIFF_DROP
-            )[
-                0
-            ]  # find locations of single dropped packets
-            self._interpolate_raw_memmap()  # interpolates in the memmap
+            self.interpolate_index = self._counter.dropped_after
+            self._counter = self._counter.filled()
+            self._interpolate_raw_memmap()
 
-        # subsequent calls in a interpolation iterator don't remake the interpolated memmap, start here
-        if i_stop is None:
-            i_stop = self._raw_memmap.shape[0]
+    def trodes_timestamps(self, rows: slice | np.ndarray) -> np.ndarray:
+        """The Trodes timestamps (uint32) of a slice or an array of packets."""
+        return self.counter[rows].astype(np.uint32)
+
+    def _timestamp_column(self, i_start: int, i_stop: int | None) -> np.ndarray:
+        """View of the packets' Trodes timestamps, shape (n_samples,)."""
         raw_uint8 = self._raw_memmap[
             i_start:i_stop,
             self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES,
         ]
-        raw_uint32 = raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
-        # add +1 to the inserted locations
-        inserted_locations = np.array(self._raw_memmap.inserted_locations) - i_start + 1
-        inserted_locations = inserted_locations[
-            (inserted_locations >= 0) & (inserted_locations < i_stop - i_start)
+        return raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
+
+    def _sys_clock_column(self, i_start: int, i_stop: int | None) -> np.ndarray:
+        """View of the packets' system clock, shape (n_samples,)."""
+        raw_uint8 = self._raw_memmap[
+            i_start:i_stop,
+            self.sysClock_byte : self.sysClock_byte + SYSCLOCK_SIZE_BYTES,
         ]
-        if len(inserted_locations) != 0:
-            raw_uint32[inserted_locations] += 1
-        return raw_uint32
+        return raw_uint8.view(dtype=np.int64).reshape(-1)
+
+    def load_packet_clock(
+        self, clock: PacketClock | None = None, keep_headers: bool = False
+    ) -> PacketClock:
+        """Takes the timestamps from memory from now on, and the clock fit.
+
+        Call it on a reader of a whole file, before its first read.
+
+        Parameters
+        ----------
+        clock : PacketClock, optional
+            The clock that another reader of the same file loaded. By default it
+            is read from the file.
+        keep_headers : bool, optional
+            Whether to keep the bytes before the ephys samples of each packet too,
+            when the clock is read from the file, by default False.
+
+        Returns
+        -------
+        PacketClock
+            The clock, to give to other readers of the file.
+        """
+        n_packets = self._raw_memmap.shape[0]
+        if clock is None:
+            clock = self._read_packet_clock(keep_headers)
+        elif len(clock.counter) != n_packets:
+            raise ValueError(
+                f"{self.filename} has {n_packets} packets, but the clock given for "
+                f"it has {len(clock.counter)}"
+            )
+        self._packet_clock = clock
+        self._counter = clock.counter
+        return clock
+
+    def _read_packet_clock(self, keep_headers: bool) -> PacketClock:
+        """Reads the clock, and the packet headers if asked, in one pass of the file."""
+        n_packets = self._raw_memmap.shape[0]
+        # the timestamp is the last thing before the ephys samples
+        header_size = self._timestamp_byte + TIMESTAMP_SIZE_BYTES
+        # smaller blocks than are read at a time, as later reads are of few packets
+        header_packets = COLUMN_BLOCK_PACKETS // 4
+        header_blocks = [None] * -(-n_packets // header_packets)
+        clock_blocks = [None] * -(-n_packets // COLUMN_BLOCK_PACKETS)
+
+        def read_block(block: slice) -> None:
+            # a copy, so that the packets are read from the file once
+            packets = np.array(self._raw_memmap[block, :header_size])
+            clock_blocks[block.start // COLUMN_BLOCK_PACKETS] = ClockBlock(
+                _packet_values(packets, self._timestamp_byte, np.uint32),
+                (
+                    _packet_values(packets, self.sysClock_byte, np.int64)
+                    if self.sysClock_byte
+                    else None
+                ),
+                ns_per_count=NANOSECONDS_PER_SECOND / self._sampling_rate,
+            )
+            if keep_headers:
+                for start in range(0, len(packets), header_packets):
+                    header_blocks[(block.start + start) // header_packets] = (
+                        PacketHeaders.compress(packets[start : start + header_packets])
+                    )
+
+        with releasing_gil():
+            _for_each_block(read_block, n_packets, self.n_read_threads)
+        headers = None
+        if keep_headers:
+            headers = PacketHeaders(
+                header_blocks, header_packets, (n_packets, header_size)
+            )
+        return PacketClock(*join_clock_blocks(clock_blocks), headers)
+
+    def read_from_headers(self) -> None:
+        """Reads all but ephys samples from memory, if the clock has the headers."""
+        if self._packet_clock is not None and self._packet_clock.headers is not None:
+            self._raw_memmap = self._packet_clock.headers
 
     def get_sys_clock(self, i_start: int, i_stop: int) -> np.ndarray:
         """Get system clock data from the raw memory map.
@@ -704,87 +1015,51 @@ class SpikeGadgetsRawIO(BaseRawIO):
             raise ValueError("sysClock not available")
         if i_stop is None:
             i_stop = self._raw_memmap.shape[0]
-        raw_uint8 = self._raw_memmap[
-            i_start:i_stop,
-            self.sysClock_byte : self.sysClock_byte + SYSCLOCK_SIZE_BYTES,
-        ]
-        raw_uint64 = raw_uint8.view(dtype=np.int64).reshape(-1)
-        return raw_uint64
+        return _copy_column(
+            self._sys_clock_column(i_start, i_stop), self.n_read_threads
+        )
 
-    @functools.lru_cache(maxsize=2)
     def get_analogsignal_multiplexed(
-        self, channel_names: list[str] | None = None
+        self,
+        channel_names: list[str] | None = None,
+        i_start: int | None = None,
+        i_stop: int | None = None,
     ) -> np.ndarray:
         """Retrieves multiplexed analog signal data.
 
-        If `channel_names` is provided, it retrieves data for the specified channels.
-        Otherwise, it fetches all multiplexed channels.
+        A multiplexed channel is only sent in some packets. In every other packet it
+        keeps the last value sent. Before a channel's first value arrives it reads
+        as the bytes the first packet holds at the channel's position. (A
+        `SpikeGadgetsRawIOPartial` with a previous state starts from that state
+        instead.)
 
         Parameters
         ----------
         channel_names : list of str, optional
             A list of channel names to retrieve. If `None`, fetches all channels.
+        i_start : int, optional
+            First packet to return, by default the first packet of the file.
+        i_stop : int, optional
+            Packet to stop before, by default (`None`) the end of the file.
 
         Returns
         -------
         np.ndarray, shape (n_samples, n_channels)
-            A NumPy array containing the multiplexed analog signal data.
+            The multiplexed analog signal data, int16, one column per name in
+            `channel_names`.
 
         Raises
         ------
         ValueError
             If any specified `channel_names` are not found in the file.
         """
-        print("compute multiplex cache", self.filename)
-        if channel_names is None:
-            # read all multiplexed channels
-            channel_names = list(self.multiplexed_channel_xml.keys())
-        else:
-            for ch_name in channel_names:
-                if ch_name not in self.multiplexed_channel_xml:
-                    raise ValueError(f"Channel name '{ch_name}' not found in file.")
-
-        # because of the encoding scheme, it is easiest to read all the data in sequence
-        # one packet at a time
-        num_packet = self._raw_memmap.shape[0]
-        analog_multiplexed_data = np.empty(
-            (num_packet, len(channel_names)), dtype=np.int16
+        channel_names = self._check_multiplexed_channel_names(channel_names)
+        return self._hold_multiplexed_values(
+            i_start,
+            i_stop,
+            channel_names,
+            self._multiplexed_start_values(channel_names),
         )
-
-        # precompute the static data offsets
-        data_offsets = np.empty((len(channel_names), 3), dtype=int)
-        for j, ch_name in enumerate(channel_names):
-            ch_xml = self.multiplexed_channel_xml[ch_name]
-            data_offsets[j, 0] = int(
-                self._multiplexed_byte_start + int(ch_xml.attrib["startByte"])
-            )
-            data_offsets[j, 1] = int(
-                self._multiplexed_byte_start
-                + int(ch_xml.attrib["interleavedDataIDByte"])
-            )
-            data_offsets[j, 2] = int(ch_xml.attrib["interleavedDataIDBit"])
-        interleaved_data_id_byte_values = self._raw_memmap[:, data_offsets[:, 1]]
-        interleaved_data_id_bit_values = (
-            interleaved_data_id_byte_values >> data_offsets[:, 2]
-        ) & 1
-        # calculate which packets encode for which channel
-        initialize_stream_mask = np.logical_or(
-            (np.arange(num_packet) == 0)[:, None], interleaved_data_id_bit_values == 1
-        )
-        # read the data into int16
-        data = (
-            self._raw_memmap[:, data_offsets[:, 0]].astype(np.int16)
-            + self._raw_memmap[:, data_offsets[:, 0] + 1].astype(np.int16)
-            * INT_16_CONVERSION
-        )
-        # initialize the first row
-        analog_multiplexed_data[0] = data[0]
-        # for packets that do not have an update for a channel, use the previous value
-        for i in range(1, num_packet):
-            analog_multiplexed_data[i] = np.where(
-                initialize_stream_mask[i], data[i], analog_multiplexed_data[i - 1]
-            )
-        return analog_multiplexed_data
 
     def get_analogsignal_multiplexed_partial(
         self,
@@ -793,9 +1068,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
         channel_names: list = None,
         padding: int = 30000,
     ) -> np.ndarray:
-        """Alternative method to access part of the multiplexed data.
-        Not memory efficient for many calls because it reads a buffer chunk before the requested data.
-        Better than get_analogsignal_multiplexed when need one call to specific time region
+        """Returns part of the multiplexed data, ignoring packets before the padding.
+
+        Unlike `get_analogsignal_multiplexed`, the values are decoded from `padding`
+        packets before `i_start`, without the packets before that. A channel that is
+        not sent within the padding reads as the bytes at its position in the first
+        padding packet until its next value. The whole file is still scanned once.
 
         Parameters
         ----------
@@ -806,184 +1084,362 @@ class SpikeGadgetsRawIO(BaseRawIO):
         channel_names : list[str], optional
             channels to get, by default None will get all multiplex channels
         padding : int, optional
-            how many packets before the desired series to load to ensure every channel receives update before requested,
-            by default 30000
+            How many packets before `i_start` to decode from (fewer if `i_start` is
+            closer to the start of the file), by default 30000. Values sent before
+            them are ignored.
 
         Returns
         -------
-        np.ndarray
-            multiplex data
+        np.ndarray, shape (n_samples, n_channels)
+            The multiplexed analog signal data, int16, one column per name in
+            `channel_names`.
 
         Raises
         ------
         ValueError
-            _description_
+            If any specified `channel_names` are not found in the file, or
+            `padding` is negative.
         """
-        print("compute multiplex cache", self.filename)
+        if padding < 0:
+            raise ValueError(f"padding must not be negative, got {padding}")
+        channel_names = self._check_multiplexed_channel_names(channel_names)
+        decode_start = max(i_start - padding, 0)
+        return self._hold_multiplexed_values(
+            i_start,
+            i_stop,
+            channel_names,
+            self._multiplexed_packet_values(decode_start, channel_names),
+            decode_start=decode_start,
+        )
+
+    def _check_multiplexed_channel_names(
+        self, channel_names: list[str] | None
+    ) -> list[str]:
+        """Returns the requested multiplexed channel names, by default all of them."""
         if channel_names is None:
-            # read all multiplexed channels
-            channel_names = list(self.multiplexed_channel_xml.keys())
-        else:
-            for ch_name in channel_names:
-                if ch_name not in self.multiplexed_channel_xml:
-                    raise ValueError(f"Channel name '{ch_name}' not found in file.")
-        # determine which packets to get from data
-        padding = min(padding, i_start)
-        i_start = i_start - padding
-        if i_stop is None:
-            i_stop = self._raw_memmap.shape[0]
+            return list(self.multiplexed_channel_xml.keys())
+        for ch_name in channel_names:
+            if ch_name not in self.multiplexed_channel_xml:
+                raise ValueError(f"Channel name '{ch_name}' not found in file.")
+        return list(channel_names)
 
-        # Make object to hold data
-        num_packet = i_stop - i_start
-        analog_multiplexed_data = np.empty(
-            (num_packet, len(channel_names)), dtype=np.int16
-        )
+    def _multiplexed_byte_offsets(self, channel_name: str) -> tuple[int, int, int]:
+        """Returns where a multiplexed channel sits in a packet.
 
-        # precompute the static data offsets
-        data_offsets = np.empty((len(channel_names), 3), dtype=int)
-        for j, ch_name in enumerate(channel_names):
-            ch_xml = self.multiplexed_channel_xml[ch_name]
-            data_offsets[j, 0] = int(
-                self._multiplexed_byte_start + int(ch_xml.attrib["startByte"])
-            )
-            data_offsets[j, 1] = int(
-                self._multiplexed_byte_start
-                + int(ch_xml.attrib["interleavedDataIDByte"])
-            )
-            data_offsets[j, 2] = int(ch_xml.attrib["interleavedDataIDBit"])
-        interleaved_data_id_byte_values = self._raw_memmap[
-            i_start:i_stop, data_offsets[:, 1]
-        ]
-        interleaved_data_id_bit_values = (
-            interleaved_data_id_byte_values >> data_offsets[:, 2]
-        ) & 1
-        # calculate which packets encode for which channel
-        initialize_stream_mask = np.logical_or(
-            (np.arange(num_packet) == 0)[:, None], interleaved_data_id_bit_values == 1
-        )
-        # read the data into int16
-        data = (
-            self._raw_memmap[i_start:i_stop, data_offsets[:, 0]].astype(np.int16)
-            + self._raw_memmap[i_start:i_stop, data_offsets[:, 0] + 1].astype(np.int16)
-            * INT_16_CONVERSION
-        )
-        # initialize the first row
-        analog_multiplexed_data[0] = data[0]
-        # for packets that do not have an update for a channel, use the previous value
-        # this method assumes that every channel has an update within the buffer
-        for i in range(1, num_packet):
-            analog_multiplexed_data[i] = np.where(
-                initialize_stream_mask[i], data[i], analog_multiplexed_data[i - 1]
-            )
-        return analog_multiplexed_data[padding:]
-
-    def get_digitalsignal(
-        self, stream_id: int, channel_id: int
-    ) -> tuple[np.ndarray, np.ndarray]:
+        Returns
+        -------
+        tuple of int
+            The first of the two bytes of its value, the byte holding its ID bit, and
+            the position of that bit. The bit is set in the packets that carry a new
+            value for the channel.
         """
-        Retrieves the digital signal changes for a given stream and channel.
+        ch_xml = self.multiplexed_channel_xml[channel_name]
+        start_byte = self._multiplexed_byte_start + int(ch_xml.attrib["startByte"])
+        id_byte = self._multiplexed_byte_start + int(
+            ch_xml.attrib["interleavedDataIDByte"]
+        )
+        id_bit = int(ch_xml.attrib["interleavedDataIDBit"])
+        packet_size = self._raw_memmap.shape[1]
+        if not (
+            0 <= start_byte <= packet_size - EPHYS_SAMPLE_SIZE_BYTES
+            and 0 <= id_byte < packet_size
+            and 0 <= id_bit < BITS_PER_BYTE
+        ):
+            raise ValueError(
+                f"{self.filename}: multiplexed channel '{channel_name}' has value "
+                f"bytes {start_byte}-{start_byte + EPHYS_SAMPLE_SIZE_BYTES - 1}, ID "
+                f"byte {id_byte} and ID bit {id_bit}, which do not fit in a "
+                f"{packet_size}-byte packet"
+            )
+        return start_byte, id_byte, id_bit
 
-        This method returns the timestamps and the change direction (0 to 1 or 1 to 0) for the specified channel in the stream.
+    def _multiplexed_packet_values(
+        self, packet: int, channel_names: list[str]
+    ) -> np.ndarray:
+        """Returns the int16 at each channel's position in one packet, shape (n_channels,)."""
+        packet_bytes = self._raw_memmap[packet]
+        value_bytes = np.array(
+            [
+                packet_bytes[start_byte : start_byte + EPHYS_SAMPLE_SIZE_BYTES]
+                for start_byte, _, _ in map(
+                    self._multiplexed_byte_offsets, channel_names
+                )
+            ],
+            dtype=np.uint8,
+        )
+        return value_bytes.view("int16").reshape(-1)
+
+    def _multiplexed_start_values(self, channel_names: list[str]) -> np.ndarray:
+        """Returns the value each channel holds from the first packet, shape (n_channels,)."""
+        return self._multiplexed_packet_values(0, channel_names)
+
+    def _multiplexed_updates(self) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        """Returns the packets that carry a new value for each multiplexed channel.
+
+        Read from the file a block of packets at a time, and kept on the reader.
+        It is much smaller than the decoded signal when channels are sent sparsely
+        (every 300th packet in lab files). Not a `functools.cached_property`,
+        which before Python 3.12 makes readers in different threads scan one at
+        a time.
+
+        Returns
+        -------
+        dict of str to (np.ndarray, np.ndarray)
+            For every multiplexed channel, the packet indices with the channel's ID
+            bit set, shape (n_updates,), and the int16 values those packets carry,
+            shape (n_updates,).
+        """
+        if self._multiplexed_update_cache is not None:
+            return self._multiplexed_update_cache
+        channel_names = list(self.multiplexed_channel_xml.keys())
+        offsets = [self._multiplexed_byte_offsets(name) for name in channel_names]
+        # channels often share an ID bit (an accelerometer's three axes do)
+        id_bits = {(id_byte, id_bit) for _, id_byte, id_bit in offsets}
+        first_id_byte = min((id_byte for id_byte, _ in id_bits), default=0)
+        stop_id_byte = max((id_byte + 1 for id_byte, _ in id_bits), default=0)
+        update_packets = [[] for _ in channel_names]
+        update_values = [[] for _ in channel_names]
+        n_packets = self._raw_memmap.shape[0]
+        for block_start in range(0, n_packets, MULTIPLEXED_BLOCK_PACKETS):
+            block = self._raw_memmap[
+                block_start : min(block_start + MULTIPLEXED_BLOCK_PACKETS, n_packets)
+            ]
+            # one pass over the block for the ID bytes; the values are then read
+            # only from the packets that carry one
+            id_byte_values = np.ascontiguousarray(block[:, first_id_byte:stop_id_byte])
+            updated_by_bit = {
+                (id_byte, id_bit): np.flatnonzero(
+                    (id_byte_values[:, id_byte - first_id_byte] >> id_bit) & 1
+                )
+                for id_byte, id_bit in id_bits
+            }
+            for j, (start_byte, id_byte, id_bit) in enumerate(offsets):
+                updated = updated_by_bit[id_byte, id_bit]
+                value_bytes = block[
+                    updated, start_byte : start_byte + EPHYS_SAMPLE_SIZE_BYTES
+                ]
+                update_packets[j].append(updated + block_start)
+                update_values[j].append(value_bytes.view("int16").reshape(-1))
+        self._multiplexed_update_cache = {
+            name: (np.concatenate(update_packets[j]), np.concatenate(update_values[j]))
+            for j, name in enumerate(channel_names)
+        }
+        return self._multiplexed_update_cache
+
+    def _hold_multiplexed_values(
+        self,
+        i_start: int | None,
+        i_stop: int | None,
+        channel_names: list[str],
+        start_values: np.ndarray,
+        decode_start: int = 0,
+    ) -> np.ndarray:
+        """Returns each channel's value in every packet of a range.
 
         Parameters
         ----------
-        stream_id : int
+        i_start : int, optional
+            First packet to return, by default the first packet of the file.
+        i_stop : int, optional
+            Packet to stop before, by default the end of the file.
+        channel_names : list of str
+            The multiplexed channels to return.
+        start_values : np.ndarray, shape (n_channels,)
+            The value each channel holds at packet `decode_start`, until the next
+            packet that carries a new value for it.
+        decode_start : int, optional
+            The packet the decoding starts from, by default 0. Values sent in or
+            before this packet are not used. It must not be after `i_start`.
+
+        Returns
+        -------
+        np.ndarray, shape (n_samples, n_channels)
+            The multiplexed analog signal data, int16.
+        """
+        i_start, i_stop, _ = slice(i_start, i_stop).indices(self._raw_memmap.shape[0])
+        held = np.empty((max(i_stop - i_start, 0), len(channel_names)), dtype=np.int16)
+        if held.shape[0] == 0:
+            return held
+        for j, name in enumerate(channel_names):
+            packets, values = self._multiplexed_updates()[name]
+            first_update = np.searchsorted(packets, decode_start, side="right")
+            # the updates after i_start and before i_stop each begin a run of
+            # packets holding one value; the run before them holds the value at i_start
+            run_first = np.searchsorted(packets, i_start, side="right")
+            run_stop = np.searchsorted(packets, i_stop, side="left")
+            value_at_start = (
+                values[run_first - 1] if run_first > first_update else start_values[j]
+            )
+            run_edges = np.concatenate(
+                ([i_start], packets[run_first:run_stop], [i_stop])
+            )
+            held[:, j] = np.repeat(
+                np.concatenate(([value_at_start], values[run_first:run_stop])),
+                np.diff(run_edges),
+            )
+        return held
+
+    def get_digitalsignal(
+        self, stream_id: str, channel_id: str
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Retrieves the digital signal changes for one channel of a stream.
+
+        The same as `get_digitalsignals` with one channel.
+
+        Parameters
+        ----------
+        stream_id : str
             The ID of the stream to retrieve the signal from.
-        channel_id : int
+        channel_id : str
             The ID of the channel within the stream.
 
         Returns
         -------
         tuple of np.ndarray
-            A tuple containing:
-            - An array of timestamps when the signal changed.
-            - An array of the change direction (0 or 1) for each timestamp.
+            - An array of timestamps when the signal changed, shape (n_changes + 1,).
+              The first is the time of the first packet.
+            - An array of the state after each change (0 or 1), shape
+              (n_changes + 1,). The first is the state in the first packet.
+            A `SpikeGadgetsRawIOPartial` leaves out the first entry of both.
         """
-        # stream_id = self.header["signal_streams"][stream_index]["id"]
+        return self.get_digitalsignals(stream_id, [channel_id])[0]
 
-        # for now, allow only reading the entire dataset
-        i_start = 0
-        i_stop = None
+    def get_digitalsignals(
+        self,
+        stream_id: str,
+        channel_ids: list[str],
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        """
+        Retrieves the digital signal changes for several channels of a stream.
 
-        channel_index = -1
-        for i, chan_id in enumerate(self._mask_channels_ids[stream_id]):
-            if chan_id == channel_id:
-                channel_index = i
-                break
-        assert (
-            channel_index >= 0
-        ), f"channel_id {channel_id} not found in stream {stream_id}"
+        The file is read once for all the channels, a block of packets at a time.
 
-        # num_chan = len(self._mask_channels_bytes[stream_id])
-        # re_order = None
-        # if channel_indexes is None:
-        #     # no loop : entire stream mask
-        #     stream_mask = self._mask_streams[stream_id]
-        # else:
-        #     # accumulate mask
-        #     if isinstance(channel_indexes, slice):
-        #         chan_inds = np.arange(num_chan)[channel_indexes]
-        #     else:
-        #         chan_inds = channel_indexes
+        Parameters
+        ----------
+        stream_id : str
+            The ID of the stream to retrieve the signals from.
+        channel_ids : list of str
+            The IDs of the channels within the stream.
 
-        #         if np.any(np.diff(channel_indexes) < 0):
-        #             # handle channel are not ordered
-        #             sorted_channel_indexes = np.sort(channel_indexes)
-        #             re_order = np.array(
-        #                 [
-        #                     list(sorted_channel_indexes).index(ch)
-        #                     for ch in channel_indexes
-        #                 ]
-        #             )
+        Returns
+        -------
+        list of tuple of np.ndarray
+            For each channel, in the order of `channel_ids`:
+            - An array of timestamps when the signal changed, shape (n_changes + 1,).
+              The first is the time of the first packet.
+            - An array of the state after each change (0 or 1), shape
+              (n_changes + 1,). The first is the state in the first packet.
+        """
+        if not channel_ids:
+            return []
+        n_packets = self._raw_memmap.shape[0]
+        stream_channel_ids = self._mask_channels_ids[stream_id]
+        byte_columns = []
+        bits = []
+        for channel_id in channel_ids:
+            assert (
+                channel_id in stream_channel_ids
+            ), f"channel_id {channel_id} not found in stream {stream_id}"
+            channel_index = stream_channel_ids.index(channel_id)
+            byte_mask = self._mask_channels_bytes[stream_id][channel_index]
+            bit_mask = self._mask_channels_bits[stream_id][channel_index]
+            if byte_mask.sum() != 1 or bit_mask.sum() != 1:
+                raise ValueError(
+                    f"Channel {channel_id} of stream {stream_id} in {self.filename} "
+                    "is not one bit of one byte, so it is not a digital channel."
+                )
+            byte_columns.append(int(np.argmax(byte_mask)))
+            # the bit mask is stored most significant bit first
+            bits.append(BITS_PER_BYTE - 1 - int(np.argmax(bit_mask)))
 
-        #     stream_mask = np.zeros(raw_packets.shape[1], dtype="bool")
-        #     for chan_ind in chan_inds:
-        #         chan_mask = self._mask_channels_bytes[stream_id][chan_ind]
-        #         stream_mask |= chan_mask
+        # one column per byte that holds a requested channel, and each channel's
+        # column among them
+        read_columns, channel_columns = np.unique(byte_columns, return_inverse=True)
+        # read the span of bytes from the first column to the last, which may
+        # include bytes with no requested channel, then keep the requested columns.
+        # A list of columns would fail on an InsertedMemmap (a reader that fills in
+        # dropped packets; add_dios reads without one): for rows that hold an
+        # inserted packet it indexes with an array of rows, which numpy pairs
+        # element by element with a list of columns.
+        column_span = slice(read_columns[0], read_columns[-1] + 1)
+        span_columns = read_columns - read_columns[0]
+        previous_bytes = None
+        change_packets = [[] for _ in channel_ids]
+        change_states = [[] for _ in channel_ids]
+        for block_start in range(0, n_packets, DIGITAL_BLOCK_PACKETS):
+            block_bytes = self._raw_memmap[
+                block_start : min(block_start + DIGITAL_BLOCK_PACKETS, n_packets),
+                column_span,
+            ][:, span_columns]
+            if previous_bytes is None:
+                # every bit differs from its complement, so the first packet
+                # gives each channel its first entry
+                previous_bytes = ~block_bytes[0]
+            # bits that differ from the packet before
+            changed_bits = block_bytes ^ np.concatenate(
+                (previous_bytes[np.newaxis], block_bytes[:-1])
+            )
+            previous_bytes = block_bytes[-1]
+            # the packets where each byte read changes, found once per byte
+            changed_rows = [
+                np.flatnonzero(changed_bits[:, column_index])
+                for column_index in range(len(read_columns))
+            ]
+            for j, (column_index, bit) in enumerate(zip(channel_columns, bits)):
+                changed = changed_rows[column_index]
+                rows = changed[((changed_bits[changed, column_index] >> bit) & 1) == 1]
+                change_packets[j].append(rows + block_start)
+                change_states[j].append((block_bytes[rows, column_index] >> bit) & 1)
 
-        # this copies the data from the memmap into memory
-        byte_mask = self._mask_channels_bytes[stream_id][channel_index]
-        raw_packets_masked = self._raw_memmap[i_start:i_stop, byte_mask]
+        return [
+            (
+                self.packet_times(np.concatenate(packets)),
+                np.concatenate(states).astype(np.uint8),
+            )
+            for packets, states in zip(change_packets, change_states)
+        ]
 
-        bit_mask = self._mask_channels_bits[stream_id][channel_index]
-        continuous_dio = np.unpackbits(raw_packets_masked, axis=1)[:, bit_mask].reshape(
-            -1
-        )
-        change_dir = np.diff(continuous_dio).astype(
-            np.int8
-        )  # possible values: [-1, 0, 1]
-        change_dir_trim = change_dir[change_dir != 0]  # keeps -1 and 1
-        change_dir_trim[change_dir_trim == -1] = 0  # change -1 to 0
-        # resulting array has 1 when there is a change from 0 to 1,
-        # 0 when there is change from 1 to 0
+    def packet_times(self, rows: slice | np.ndarray) -> np.ndarray:
+        """The time of some packets in seconds, float64.
 
-        # track the timestamps when there is a change from 0 to 1 or 1 to 0
+        From the fit to the system clock, or for a file without one, from the
+        file's creation time and the sampling rate.
+
+        Parameters
+        ----------
+        rows : slice or np.ndarray of int
+            The packets, consecutive for a slice.
+        """
         if self.sysClock_byte:
-            timestamps = self.get_regressed_systime(i_start, i_stop)
-        else:
-            timestamps = self.get_systime_from_trodes_timestamps(i_start, i_stop)
-        dio_change_times = timestamps[np.where(change_dir)[0] + 1]
+            return self.fitted_times(rows)
+        return self.times_from_creation(rows)
 
-        # insert the first timestamp with the first value
-        dio_change_times = np.insert(dio_change_times, 0, timestamps[0])
-        change_dir_trim = np.insert(change_dir_trim, 0, continuous_dio[0])
+    def fitted_times(self, rows: slice | np.ndarray) -> np.ndarray:
+        """The time of some packets from the fit to the system clock, in seconds."""
+        self.fit_regressed_systime()
+        times = self.counter[rows].astype(np.float64)
+        times *= self.regressed_systime_parameters["slope"]
+        times += self.regressed_systime_parameters["intercept"]
+        times /= NANOSECONDS_PER_SECOND
+        return times
 
-        change_dir_trim = change_dir_trim.astype(np.uint8)
+    def times_from_creation(self, rows: slice | np.ndarray) -> np.ndarray:
+        """The time of some packets, counted from the file's creation, in seconds."""
+        n_samples = self.counter[rows] - self.packet_clock.first_count
+        return (
+            n_samples * (1.0 / self._sampling_rate)
+            + int(self.system_time_at_creation) / MILLISECONDS_PER_SECOND
+        )
 
-        # if re_order is not None:
-        #     raw_unit16 = raw_unit16[:, re_order]
-
-        return dio_change_times, change_dir_trim
-
-    @functools.lru_cache(maxsize=1)
     def get_regressed_systime(
         self, i_start: int, i_stop: int | None = None
     ) -> np.ndarray:
         """
         Retrieves the regressed system time based on the Trodes timestamp and the system clock.
 
-        This method performs a linear regression between the Trodes timestamps and the system clock
-        to adjust the timestamps to the system time.
+        The system clock of the whole file is fitted to its Trodes timestamps by
+        linear regression, once. The times are the fit at the Trodes timestamps.
 
         Parameters
         ----------
@@ -997,27 +1453,22 @@ class SpikeGadgetsRawIO(BaseRawIO):
         np.ndarray
             A NumPy array containing the adjusted system timestamps.
         """
-        NANOSECONDS_PER_SECOND = 1e9
-        # get trodes timestamp values
-        trodestime = self.get_analogsignal_timestamps(i_start, i_stop)
-        # Convert
-        trodestime_index = np.asarray(trodestime, dtype=np.float64)
-        if not self.regressed_systime_parameters:
-            # get raw systime values
-            systime_seconds = self.get_sys_clock(i_start, i_stop)
-            # regress
-            slope, intercept, _, _, _ = linregress(trodestime_index, systime_seconds)
-            self.regressed_systime_parameters = {
-                "slope": slope,
-                "intercept": intercept,
-            }
-        else:
-            slope = self.regressed_systime_parameters["slope"]
-            intercept = self.regressed_systime_parameters["intercept"]
-        adjusted_timestamps = intercept + slope * trodestime_index
-        return (adjusted_timestamps) / NANOSECONDS_PER_SECOND
+        return self.fitted_times(slice(i_start, i_stop))
 
-    @functools.lru_cache(maxsize=1)
+    def fit_regressed_systime(self) -> None:
+        """Fits the system clock of the whole file, if that was not done yet.
+
+        Reads the clock of the whole file if it is not in memory.
+        """
+        if not self.regressed_systime_parameters:
+            clock = self.packet_clock
+            try:
+                self.regressed_systime_parameters = clock.fit(
+                    fill_dropped=self.interpolate_dropped_packets
+                )
+            except ValueError as error:
+                raise ValueError(f"{self.filename}: {error}") from error
+
     def get_systime_from_trodes_timestamps(
         self, i_start: int, i_stop: int | None = None
     ) -> np.ndarray:
@@ -1039,13 +1490,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         np.ndarray
             A NumPy array containing the computed system time values.
         """
-        MILLISECONDS_PER_SECOND = 1e3
-        # get values
-        trodestime = self.get_analogsignal_timestamps(i_start, i_stop)
-        initial_time = self.get_analogsignal_timestamps(0, 1)[0]
-        return (trodestime - initial_time) * (1.0 / self._sampling_rate) + int(
-            self.system_time_at_creation
-        ) / MILLISECONDS_PER_SECOND
+        return self.times_from_creation(slice(i_start, i_stop))
 
     def _interpolate_raw_memmap(
         self,
@@ -1053,6 +1498,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
         # """Interpolates single dropped packets in the analog data."""
         print("Interpolate memmap: ", self.filename)
         self._raw_memmap = InsertedMemmap(self._raw_memmap, self.interpolate_index)
+        # the multiplexed updates were found at the packet positions before the fill
+        self._multiplexed_update_cache = None
 
     def get_stream_index_from_id(self, stream_id: int) -> int:
         return np.where(self.header["signal_streams"]["id"] == stream_id)[0][0]
@@ -1083,12 +1530,11 @@ class InsertedMemmap:
         if inserted_index is None:
             inserted_index = np.array([])
         self._raw_memmap = _raw_memmap
-        self.mapped_index = np.arange(self._raw_memmap.shape[0])
-        self.mapped_index = np.insert(
-            self.mapped_index, inserted_index, self.mapped_index[inserted_index]
-        )
         self.inserted_locations = inserted_index + np.arange(len(inserted_index))
-        self.shape = (self.mapped_index.size, self._raw_memmap.shape[1])
+        self.shape = (
+            self._raw_memmap.shape[0] + len(inserted_index),
+            self._raw_memmap.shape[1],
+        )
 
     def __getitem__(self, index: int | slice | tuple) -> np.ndarray:
         """
@@ -1125,50 +1571,20 @@ class InsertedMemmap:
         np.ndarray
             A NumPy array of coordinates for the selected index or slice.
         """
-        if isinstance(index, int):
-            return self.mapped_index[index]
-        # if slice object
-        elif isinstance(index, slice):
-            # see if slice contains inserted values
-            if (
-                (
-                    (index.start is not None)
-                    and (index.stop is not None)
-                    and np.any(
-                        (self.inserted_locations >= index.start)
-                        & (self.inserted_locations < index.stop)
-                    )
-                )
-                | (
-                    (index.start is None)
-                    and (index.stop is not None)
-                    and np.any(self.inserted_locations < index.stop)
-                )
-                | (
-                    index.stop is None
-                    and (index.start is not None)
-                    and np.any(self.inserted_locations > index.start)
-                )
-                | (
-                    index.start is None
-                    and index.stop is None
-                    and len(self.inserted_locations) > 0
-                )
-            ):
-                # if so, need to use advanced indexing. return list of indeces
-                return self.mapped_index[index]
-            # if not, return slice object with coordinates adjusted
-            else:
-                return slice(
-                    index.start
-                    - np.searchsorted(self.inserted_locations, index.start, "right"),
-                    index.stop
-                    - np.searchsorted(self.inserted_locations, index.stop, "right"),
-                    index.step,
-                )
-        # if list of indeces
+        if isinstance(index, slice):
+            start, stop, step = index.indices(self.shape[0])
+            # inserted packets before the slice, and before its end. ``stop`` is
+            # exclusive: one inserted exactly there is not part of the slice.
+            n_before, n_until = np.searchsorted(self.inserted_locations, (start, stop))
+            if step == 1 and n_before == n_until:
+                return slice(start - n_before, max(start, stop) - n_before)
+            rows = np.arange(start, stop, step)
         else:
-            return self.mapped_index[index]
+            rows = np.asarray(index)
+            if not np.issubdtype(rows.dtype, np.integer):
+                raise IndexError("Index packets with a slice or with integers")
+            rows = np.where(rows < 0, rows + self.shape[0], rows)
+        return rows - np.searchsorted(self.inserted_locations, rows)
 
 
 class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
@@ -1193,7 +1609,9 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         stop_index : int
             Where this partial file stops in the complete file
         previous_multiplex_state : np.ndarray, optional
-            The last multiplex state in the previous partial file.
+            The last multiplex state in the previous partial file, shape
+            (n_multiplexed_channels,), in `multiplexed_channel_xml` order. It also
+            replaces a value sent in this part's first packet.
             If None, will default to behavior of SpikeGadgetsRawIO.
             Use None if first partial iterator for the rec file or if not accessing multiplex data.
             By default None
@@ -1207,6 +1625,7 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         # define some key information
         self.interpolate_index = None
         self.previous_multiplex_state = previous_multiplex_state
+        self._multiplexed_update_cache = None
 
         # copy conserved information from parsed_header from full_io
         self.header = full_io.header
@@ -1214,16 +1633,15 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self.timestamp_at_creation = full_io.timestamp_at_creation
         self._sampling_rate = full_io._sampling_rate
         self.sysClock_byte = full_io.sysClock_byte
+        self.n_read_threads = full_io.n_read_threads
         self._timestamp_byte = full_io._timestamp_byte
         self._mask_channels_ids = full_io._mask_channels_ids
         self._mask_channels_bytes = full_io._mask_channels_bytes
         self._mask_channels_bits = full_io._mask_channels_bits
         self.multiplexed_channel_xml = full_io.multiplexed_channel_xml
         self._multiplexed_byte_start = full_io._multiplexed_byte_start
-        self._mask_streams = full_io._mask_streams
         self.selected_streams = full_io.selected_streams
         self._generate_minimal_annotations()
-        self.regressed_systime_parameters = full_io.regressed_systime_parameters
 
         # crop key information to range of interest
         header_size = None
@@ -1243,110 +1661,64 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
             self._raw_memmap = full_io._raw_memmap._raw_memmap
         else:
             self._raw_memmap = full_io._raw_memmap
-        self._raw_memmap = self._raw_memmap[start_index:stop_index]
-        # ensure interpolation
-        if self.interpolate_dropped_packets and self.interpolate_index is None:
-            raw_uint8 = self._raw_memmap[
-                :, self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES
-            ]
-            raw_uint32 = (
-                raw_uint8.view("uint8").reshape(-1, 4).view("uint32").reshape(-1)
-            )
-            self.interpolate_index = np.where(
-                np.diff(raw_uint32) == EXPECTED_TIMESTAMP_DIFF_DROP
-            )[
-                0
-            ]  # find locations of single dropped packets
-            self._interpolate_raw_memmap()
-
-    @functools.lru_cache(maxsize=2)
-    def get_analogsignal_multiplexed(
-        self, channel_names: list[str] | None = None
-    ) -> np.ndarray:
-        """
-        Overide of the superclass to use the last state of the previous file segment
-        to define the first state of the current file segment.
-        """
-        print("compute multiplex cache", self.filename)
-        if channel_names is None:
-            # read all multiplexed channels
-            channel_names = list(self.multiplexed_channel_xml.keys())
+        if isinstance(self._raw_memmap, PacketHeaders):
+            self._raw_memmap = self._raw_memmap.part(start_index, stop_index)
         else:
-            for ch_name in channel_names:
-                if ch_name not in self.multiplexed_channel_xml:
-                    raise ValueError(f"Channel name '{ch_name}' not found in file.")
+            self._raw_memmap = self._raw_memmap[start_index:stop_index]
+        # from the whole file, so that the counter goes on from the parts before
+        self.load_packet_clock(full_io.packet_clock.part(start_index, stop_index))
+        if full_io.sysClock_byte:
+            full_io.fit_regressed_systime()
+        self.regressed_systime_parameters = full_io.regressed_systime_parameters
+        # fill in the dropped packets now, as that changes the length
+        if self.interpolate_dropped_packets:
+            self._prepare_counter()
 
-        # because of the encoding scheme, it is easiest to read all the data in sequence
-        # one packet at a time
-        num_packet = self._raw_memmap.shape[0]
-        analog_multiplexed_data = np.empty(
-            (num_packet, len(channel_names)), dtype=np.int16
-        )
-
-        # precompute the static data offsets
-        data_offsets = np.empty((len(channel_names), 3), dtype=int)
-        for j, ch_name in enumerate(channel_names):
-            ch_xml = self.multiplexed_channel_xml[ch_name]
-            data_offsets[j, 0] = int(
-                self._multiplexed_byte_start + int(ch_xml.attrib["startByte"])
-            )
-            data_offsets[j, 1] = int(
-                self._multiplexed_byte_start
-                + int(ch_xml.attrib["interleavedDataIDByte"])
-            )
-            data_offsets[j, 2] = int(ch_xml.attrib["interleavedDataIDBit"])
-        interleaved_data_id_byte_values = self._raw_memmap[:, data_offsets[:, 1]]
-        interleaved_data_id_bit_values = (
-            interleaved_data_id_byte_values >> data_offsets[:, 2]
-        ) & 1
-        # calculate which packets encode for which channel
-        initialize_stream_mask = np.logical_or(
-            (np.arange(num_packet) == 0)[:, None], interleaved_data_id_bit_values == 1
-        )
-        # read the data into int16
-        data = (
-            self._raw_memmap[:, data_offsets[:, 0]].astype(np.int16)
-            + self._raw_memmap[:, data_offsets[:, 0] + 1].astype(np.int16)
-            * INT_16_CONVERSION
-        )
-        # initialize the first row
-        # if no previous state, assume first segment. Default to superclass behavior
-        analog_multiplexed_data[0] = data[0]
-        if self.previous_multiplex_state is not None:
-            # if previous state, use it to initialize elements of first row not updated in that packet
-            ind = np.where(initialize_stream_mask[0])[0]
-            analog_multiplexed_data[0][ind] = self.previous_multiplex_state[ind]
-        # for packets that do not have an update for a channel, use the previous value
-        for i in range(1, num_packet):
-            analog_multiplexed_data[i] = np.where(
-                initialize_stream_mask[i], data[i], analog_multiplexed_data[i - 1]
-            )
-        return analog_multiplexed_data
-
-    def get_digitalsignal(
-        self, stream_id: int, channel_id: int
-    ) -> tuple[np.ndarray, np.ndarray]:
+    def _multiplexed_start_values(self, channel_names: list[str]) -> np.ndarray:
         """
-        Retrieves the digital signal changes for a given stream and channel.
+        Override of the superclass to use the last state of the previous file segment
+        to define the first state of the current file segment, also for a channel
+        sent in this segment's first packet.
+        """
+        if self.previous_multiplex_state is None:
+            # assume first segment. Default to superclass behavior
+            return super()._multiplexed_start_values(channel_names)
+        all_channel_names = list(self.multiplexed_channel_xml.keys())
+        return np.asarray(self.previous_multiplex_state)[
+            [all_channel_names.index(name) for name in channel_names]
+        ]
 
-        This method returns the timestamps and the change direction (0 to 1 or 1 to 0) for the specified channel in the stream.
+    def get_digitalsignals(
+        self,
+        stream_id: str,
+        channel_ids: list[str],
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        """
+        Retrieves the digital signal changes for several channels of a stream.
+
+        Unlike the superclass, the first entry of each channel, the state in this
+        part's first packet, is left out, also for a part that starts at packet 0.
+        A change at the part's first packet is not reported: that packet is not
+        compared with the packet before it.
 
         Parameters
         ----------
-        stream_id : int
-            The ID of the stream to retrieve the signal from.
-        channel_id : int
-            The ID of the channel within the stream.
+        stream_id : str
+            The ID of the stream to retrieve the signals from.
+        channel_ids : list of str
+            The IDs of the channels within the stream.
 
         Returns
         -------
-        tuple of np.ndarray
-            A tuple containing:
-            - An array of timestamps when the signal changed.
-            - An array of the change direction (0 or 1) for each timestamp.
+        list of tuple of np.ndarray
+            For each channel, in the order of `channel_ids`:
+            - An array of timestamps when the signal changed, shape (n_changes,).
+            - An array of the state after each change (0 or 1), shape (n_changes,).
         """
-        dio_change_times, change_dir_trim = super().get_digitalsignal(
-            stream_id, channel_id
-        )
         # clip the setting of the first state
-        return dio_change_times[1:], change_dir_trim[1:]
+        return [
+            (dio_change_times[1:], change_dir_trim[1:])
+            for dio_change_times, change_dir_trim in super().get_digitalsignals(
+                stream_id, channel_ids
+            )
+        ]

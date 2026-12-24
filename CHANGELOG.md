@@ -8,7 +8,26 @@
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Optogenetic epochs and non-PTP position now find an epoch's row of the
+  epochs table by the epoch number in its tag, not by its position. Sessions
+  whose epochs are not numbered 1..N (epoch 0, an epoch removed from the
+  folder, or an epoch with no `.rec` file) previously got another epoch's
+  times, or failed with an `IndexError`. An epoch with no row now raises a
+  `ValueError` naming the epoch and the file it came from. #222
 - Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
+- Read e-series samples from the `.rec` about five times faster (a full conversion about 2.5 times faster; analog slightly faster), with identical output: one copy from the `.rec` per read, scaling in place, and write buffers aligned with the HDF5 chunks #245
+- Raise an error naming the file and channel when a `.rec` header places an analog channel's bytes outside its device, or gives two analog channels the same byte, instead of reading samples from the wrong bytes or failing with an unrelated NumPy error #245
+- Read and scale the e-series samples with several threads (by default up to 8; set with `create_nwbs(n_read_threads=...)`), with identical output #301
+- Decode the multiplexed analog channels (headstage sensors, `Controller_Ain1`) several times faster and with less memory, with identical conversion output: each `.rec` is scanned once for the packets that carry a new value. `get_analogsignal_multiplexed` takes `i_start` and `i_stop`, and accepts a list of channel names #244
+- Fix a piece of a split `.rec` asked for some of its multiplexed channels starting each channel from another channel's previous state; the conversion asks for all channels and is not affected #244
+- Fix reads with `interpolate_dropped_packets=True` that came back one packet short when the read ended on a filled-in packet, and open-ended reads that raised `TypeError` #217
+- Read all DIO channels in one pass over each `.rec` instead of one pass per channel, with identical output #247
+- Read the DIO channels of the `.rec` files at the same time (up to 8 threads), without fitting each `.rec` to the system clock again, with identical output #305
+- Read the analog data with several threads too (`n_read_threads` now sets both, and `update_analog_data` takes it as well) and without one extra copy of each buffer, with identical output #306
+- Read the packet timestamps and system clock of the `.rec` files with the same threads (`create_nwbs(n_read_threads=...)`), with identical output #307
+- No longer hold the time, sample count and system clock of every packet in memory. The packet counter goes up by one per packet almost everywhere, so only the packets where it does not are kept, and times and sample counts are computed for the packets that are read or written. The fit to the system clock is now exact, which moves timestamps by less than a microsecond. The timestamps and sample counts are stored in chunks instead of one block. `RecFileDataChunkIterator.timestamps` and the result of `add_sample_count` are indexed like arrays, but computed when read #47
+- Count the times of a `.rec` without a system clock from the start of the file. In files of more than 30 min they started again every 30 min #308
+- Unwrap the uint32 Trodes timestamp counter, so that timestamps stay correct past its wrap after 39.8 h, also for a `.rec` read in parts and for one without a system clock. Each wrap is recorded in the description of the `sample_count` series, with the file, packet and time, and in a warning. Corrupt counter values are not taken for wraps. After a pause of more than half the time in which the counter wraps (19.9 h at 30 kHz), the system clock tells how often it wrapped; without one, pauses that add up to less than 39.6 h are measured right #169
 
 ### Optogenetics
 
