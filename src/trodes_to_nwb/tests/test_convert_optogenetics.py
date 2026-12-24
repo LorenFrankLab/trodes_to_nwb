@@ -21,7 +21,7 @@ from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.convert_intervals import add_epochs
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, session_data_path
 
 
 def test_add_optogenetic_devices():
@@ -54,7 +54,7 @@ def test_add_optogenetic_epochs():
     device_paths = convert.get_included_device_metadata_paths()
     metadata, device_metadata = convert_yaml.load_metadata(metadata_path, device_paths)
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
-    file_info = get_file_info(data_path)
+    file_info = get_file_info(session_data_path)
     file_info = file_info[file_info.animal == "sample"]
     file_info = file_info[file_info.date == 20230622]
     rec_dci = RecFileDataChunkIterator(

@@ -13,7 +13,11 @@ from pynwb.ecephys import ElectricalSeries
 
 from trodes_to_nwb import convert_rec_header
 
-from .spike_gadgets_raw_io import SpikeGadgetsRawIO, SpikeGadgetsRawIOPartial
+from .spike_gadgets_raw_io import (
+    SpikeGadgetsRawIO,
+    SpikeGadgetsRawIOPartial,
+    continues_recording,
+)
 
 MICROVOLTS_PER_VOLT = 1e6
 VOLTS_PER_MICROVOLT = 1e-6
@@ -158,19 +162,31 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             and len(self.nwb_hw_channel_order) < self.n_channel
         ):
             self.n_channel = len(self.nwb_hw_channel_order)
-        """split excessively large iterators into smaller ones
+        """split excessively large iterators into smaller ones, and wrap a
+        continuing file so its first iterator starts from the carried state
         """
-        iterator_size = [neo_io._raw_memmap.shape[0] for neo_io in self.neo_io]
-        iterator_size.reverse()
-        for i, size in enumerate(
-            iterator_size
-        ):  # iterate backwards so can insert new iterators
-            if size > MAXIMUM_ITERATOR_SIZE:
+        # iterate backwards so can insert new iterators
+        for iterator_loc in reversed(range(len(self.neo_io))):
+            # A file that directly continues the previous one (the next part of a
+            # recording Trodes split) starts with the multiplexed values the
+            # previous file ended on, rather than restarting them.
+            previous_multiplex_state = None
+            if self.n_multiplexed_channel > 0 and iterator_loc > 0:
+                previous_io = self.neo_io[iterator_loc - 1]
+                if continues_recording(previous_io, self.neo_io[iterator_loc]):
+                    previous_size = previous_io._raw_memmap.shape[0]
+                    previous_multiplex_state = (
+                        previous_io.get_analogsignal_multiplexed_partial(
+                            i_start=previous_size - 10,
+                            i_stop=previous_size,
+                            padding=30000,
+                        )[-1]
+                    )
+            size = self.neo_io[iterator_loc]._raw_memmap.shape[0]
+            if size > MAXIMUM_ITERATOR_SIZE or previous_multiplex_state is not None:
                 # split into smaller iterators
                 sub_iterators = []
                 j = 0
-                previous_multiplex_state = None
-                iterator_loc = len(iterator_size) - i - 1
                 # calculate systime regression on full epoch, parameters stored and inherited by partial iterators
                 if self.neo_io[iterator_loc].sysClock_byte:
                     self.neo_io[iterator_loc].get_regressed_systime(0, None)

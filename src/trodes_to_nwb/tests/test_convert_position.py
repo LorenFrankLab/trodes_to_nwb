@@ -24,7 +24,7 @@ from trodes_to_nwb.convert_position import (
     wrapped_digitize,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, session_data_path
 
 
 def test_wrapped_digitize():
@@ -207,7 +207,7 @@ def test_add_position(prior_position=False):
     probe_metadata = [data_path / "tetrode_12.5.yml"]
 
     # make session_df
-    path_df = get_file_info(data_path)
+    path_df = get_file_info(session_data_path)
     session_df = path_df[(path_df.animal == "sample")]
 
     # get metadata
@@ -304,7 +304,7 @@ def test_add_position_preexisting():
 
 def test_add_position_non_ptp():
     # make session_df
-    path_df = get_file_info(data_path)
+    path_df = get_file_info(session_data_path)
     session_df = path_df[(path_df.animal == "ginny")]
     # get metadata
     metadata_path = data_path / "nonptp_metadata.yml"

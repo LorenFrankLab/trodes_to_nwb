@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import shutil
+import tempfile
 
 yaml_path = Path(__file__).resolve().parent / "test_data"
 
@@ -21,3 +22,13 @@ else:
     data_path = yaml_path
 
 del yaml_path
+
+# The bulk data also holds behavior_only.rec, whose name does not follow the
+# session naming convention, so get_file_info rejects data_path as a whole.
+# Tests that scan a folder scan this view of it instead: a temporary folder of
+# symlinks to every entry of data_path except that file. It is removed at exit.
+_session_data_dir = tempfile.TemporaryDirectory()
+session_data_path = Path(_session_data_dir.name)
+for _entry in data_path.iterdir():
+    if _entry.name != "behavior_only.rec":
+        (session_data_path / _entry.name).symlink_to(_entry)

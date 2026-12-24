@@ -8,7 +8,7 @@ from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_yaml import initialize_nwb, load_metadata
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, session_data_path
 
 NANOSECONDS_PER_SECOND = 1e9
 
@@ -17,7 +17,7 @@ def test_add_epochs():
     metadata_path = data_path / "20230622_sample_metadata.yml"
     metadata, _ = load_metadata(metadata_path, [])
     nwbfile = initialize_nwb(metadata, default_test_xml_tree())
-    file_info = get_file_info(data_path)
+    file_info = get_file_info(session_data_path)
     file_info = file_info[file_info.animal == "sample"]
     file_info = file_info[file_info.date == 20230622]
     rec_to_nwb_file = data_path / "minirec20230622_.nwb"  # comparison file
