@@ -5,6 +5,7 @@ electrode mappings, and other essential metadata.
 
 import logging
 from pathlib import Path
+from typing import NamedTuple
 from xml.etree import ElementTree
 
 from ndx_franklab_novela import HeaderDevice
@@ -101,6 +102,17 @@ def add_header_device(nwbfile: NWBFile, rec_header: ElementTree.Element) -> None
     )
 
 
+def _channel_maps_by_ntrode(metadata: dict) -> dict[str, dict]:
+    """Index ``ntrode_electrode_group_channel_map`` by ntrode id (as str).
+
+    If an ntrode id appears more than once, its first entry is kept.
+    """
+    channel_maps = {}
+    for channel_map in metadata["ntrode_electrode_group_channel_map"]:
+        channel_maps.setdefault(str(channel_map["ntrode_id"]), channel_map)
+    return channel_maps
+
+
 def validate_yaml_header_electrode_map(
     metadata: dict, spike_config: ElementTree.Element
 ) -> None:
@@ -115,14 +127,10 @@ def validate_yaml_header_electrode_map(
     """
     # validate every ntrode in header corresponds with egroup in yaml
     validated_channel_maps = []
+    channel_maps = _channel_maps_by_ntrode(metadata)
     for group in spike_config:
         ntrode_id = group.attrib["id"]
-        # find appropriate channel map metadata
-        channel_map = None
-        for test_meta in metadata["ntrode_electrode_group_channel_map"]:
-            if str(test_meta["ntrode_id"]) == ntrode_id:
-                channel_map = test_meta
-                break
+        channel_map = channel_maps.get(ntrode_id)
         if channel_map is None:
             raise KeyError(
                 f"ntrode {ntrode_id} is present in the rec/reconfig header but has no "
@@ -170,14 +178,9 @@ def make_hw_channel_map(
         A dictionary of dictionaries mapping {nwb_group_id->{nwb_electrode_id->hwChan}}
     """
     hw_channel_map = {}  # {nwb_group_id->{nwb_electrode_id->hwChan}}
+    channel_maps = _channel_maps_by_ntrode(metadata)
     for group in spike_config:
-        ntrode_id = group.attrib["id"]
-        # find appropriate channel map metadata
-        channel_map = None
-        for test_meta in metadata["ntrode_electrode_group_channel_map"]:
-            if str(test_meta["ntrode_id"]) == ntrode_id:
-                channel_map = test_meta
-                break
+        channel_map = channel_maps[group.attrib["id"]]
         nwb_group_id = channel_map["electrode_group_id"]
         # make a dictinary for the nwbgroup to map nwb_electrode_id -> hwchan, may not be necessary for probes with multiple ntrode groups per nwb group
         if nwb_group_id not in hw_channel_map:
@@ -193,10 +196,38 @@ def make_hw_channel_map(
 
 
 def make_ref_electrode_map(
-    metadata: dict, spike_config: ElementTree.Element
-) -> dict[tuple]:
-    """Generates a dictionary mapping an nwb electrode group to its reference electrode tuple(nwb_group_id,electrode_id).
-    Values of -1 in the tuple indicate no reference electrode
+    metadata: dict,
+    spike_config: ElementTree.Element,
+    header_path: str | Path | None = None,
+) -> tuple[dict[str, tuple], str]:
+    """Map each ntrode to its reference electrode (nwb_group_id, electrode_id).
+
+    The .rec file stores unreferenced data. This map records the reference
+    configured in Trodes for display and spike detection, which becomes the
+    electrodes table's ``ref_elect_id``.
+
+    For each ntrode in ``spike_config``:
+
+    - If ``refOn`` is ``"0"`` (spike-band referencing off), the reference is
+      ``(-1, -1)``, whatever ``refNTrodeID`` and ``refChan`` say. A missing
+      ``refOn`` counts as on, as in Trodes. If the LFP or raw band is
+      referenced (``lfpRefOn`` or ``rawRefOn`` ``"1"``), the reference is
+      listed in ``note``.
+    - Otherwise the reference is channel ``refChan`` (1-based; 1 if missing, as
+      in Trodes) of ntrode ``refNTrodeID``, resolved to a probe electrode
+      through that ntrode's ``map`` in ``ntrode_electrode_group_channel_map``.
+      A ``refNTrodeID`` that is absent or <= 0 gives ``(-1, -1)``.
+    - A reference that cannot be stored as one electrode gives ``(-1, -1)`` and
+      is listed in ``note``: a common-average reference group (``groupRefOn``
+      ``"1"`` with ``refGroup`` > 0), a ``refNTrodeID`` > 0 that is not one of
+      the header's ntrodes (e.g. a workspace subset that left out the reference
+      ntrode), or a ``refChan`` outside the reference ntrode's channels (e.g.
+      a workspace whose reference ntrode was later shrunk; Trodes does
+      not check ``refChan`` either, so it has no behaviour to follow).
+
+    Expects a header and metadata already checked by
+    ``validate_yaml_header_electrode_map``, so every header ntrode has a
+    metadata entry.
 
     Parameters
     ----------
@@ -204,46 +235,196 @@ def make_ref_electrode_map(
         metadata from the yaml generator
     spike_config : xml.etree.ElementTree.Element
         Information from the xml header on ntrode grouping of channels and hwChan info for each
+    header_path : str or Path, optional
+        path of the rec/reconfig header file, named in messages
+
     Returns
     -------
-    ref_electrode_map: dict
-        A dictionary mapping a nwb_group_id to its ref electrode e.g. {nwb_group_id->(nwb_group_id,nwb_electrode_id)}
-    """
-    ref_electrode_map = {}  # {nwb_group_id -> ref_id = (nwbb_group_id,electid)}
-    # make dictionary for {ntrodeid:nwbid}
-    ntrode_id_to_nwb = {}
-    for test_meta in metadata["ntrode_electrode_group_channel_map"]:
-        ntrode_id_to_nwb[str(test_meta["ntrode_id"])] = str(
-            test_meta["electrode_group_id"]
-        )
+    ref_electrode_map : dict
+        {ntrode_id (str) -> (ref nwb_group_id (str), ref probe electrode id)}
+    note : str
+        The header's references that ``ref_electrode_map`` leaves out, for
+        ``add_electrode_groups`` to record in the NWB file; also logged as a
+        warning. Empty if there are none.
 
+    Raises
+    ------
+    ValueError
+        If an ntrode id appears more than once in the header.
+    """
+    ref_electrode_map = {}
+    left_out = {}  # ntrode id -> its reference and why it is not in the map
+    channel_maps = _channel_maps_by_ntrode(metadata)
     for group in spike_config:
-        # define the current ntrode group's nwb id
         ntrode_id = group.attrib["id"]
-        nwb_group_id = ntrode_id_to_nwb[ntrode_id]
-        if "refNTrodeID" in group.attrib:
-            ntrode_ref_group_id = group.attrib["refNTrodeID"]
-            # if reference defined on null ntrode value, set to -1
-            if int(ntrode_ref_group_id) <= 0:
-                ref_electrode_map[nwb_group_id] = (-1, -1)
-                continue
-            # find channel map for ref group
-            ref_channel_map = None
-            for test_meta in metadata["ntrode_electrode_group_channel_map"]:
-                if str(test_meta["ntrode_id"]) == ntrode_ref_group_id:
-                    ref_channel_map = test_meta
-                    break
-            # get the nwb group and electrode for the reference channel
-            ref_group_nwb = ntrode_id_to_nwb[ntrode_ref_group_id]
-            ref_electrode_nwb = ref_channel_map["map"][
-                str(int(group.attrib["refChan"]) - 1)
-            ]  # adjusted because trodes is 1-indexed
-            # add it to the map (only need one per group)
-            ref_electrode_map[nwb_group_id] = (ref_group_nwb, ref_electrode_nwb)
-        else:  # pragma: no cover
-            # no reference defined
-            ref_electrode_map[nwb_group_id] = (-1, -1)
-    return ref_electrode_map
+        if ntrode_id in ref_electrode_map:
+            raise ValueError(
+                f"Header {header_path}: ntrode {ntrode_id} appears more than once "
+                "in SpikeConfiguration. Save a header with unique ntrode ids "
+                "(e.g. from the Trodes workspace) and pass it to create_nwbs as "
+                "`header_reconfig_path`."
+            )
+        ref_electrode_map[ntrode_id] = (-1, -1)
+        reference = _header_reference(group)
+        if reference is None:
+            continue
+        if reference.only_bands:
+            left_out[ntrode_id] = str(reference)
+            continue
+        if reference.common_average_group is not None:
+            left_out[ntrode_id] = f"{reference}: not a single electrode"
+            continue
+        # every header ntrode has a metadata entry, so a missing one is not
+        # in the recording
+        ref_channel_map = channel_maps.get(reference.ntrode_id)
+        if ref_channel_map is None:
+            left_out[ntrode_id] = (
+                f"{reference}: ntrode {reference.ntrode_id} is not in this recording"
+            )
+            continue
+        # refChan is 1-based; map keys are 0-based ntrode-local channels
+        ref_channel = str(int(reference.channel) - 1)
+        if ref_channel not in ref_channel_map["map"]:
+            left_out[ntrode_id] = (
+                f"{reference}: ntrode {reference.ntrode_id} has channels 1 to "
+                f"{len(ref_channel_map['map'])}"
+            )
+            continue
+        ref_electrode_map[ntrode_id] = (
+            str(ref_channel_map["electrode_group_id"]),
+            ref_channel_map["map"][ref_channel],
+        )
+    if not left_out:
+        return ref_electrode_map, ""
+    note = (
+        "-1 for these ntrodes, although the rec/reconfig header has a reference "
+        f"for them: {_list_by_ntrode(left_out)}"
+    )
+    logging.getLogger("convert").warning(
+        f"Header {header_path}: ref_elect_id is {note}. Spyglass users should "
+        "pass `references` explicitly."
+    )
+    return ref_electrode_map, note
+
+
+def note_other_references(rec_filepaths: list[str | Path]) -> str:
+    """Say which recordings of a session have other references than the first.
+
+    An electrode has one ``ref_elect_id`` in the NWB file, taken from the first
+    recording, but a reference can be changed between recordings.
+
+    Parameters
+    ----------
+    rec_filepaths : list of str or Path
+        The session's .rec files, in recording order.
+
+    Returns
+    -------
+    str
+        Ntrodes of later recordings whose reference is not that of the first,
+        for ``add_electrode_groups`` to record in the NWB file; also logged as a
+        warning. Empty if there are none.
+    """
+    first, *others = [
+        {
+            group.attrib["id"]: str(_header_reference(group) or "no reference")
+            for group in read_header(path).find("SpikeConfiguration")
+        }
+        for path in rec_filepaths
+    ]
+    files_by_difference = {}
+    for path, references in zip(rec_filepaths[1:], others):
+        different = {
+            ntrode_id: reference
+            for ntrode_id, reference in references.items()
+            if reference != first.get(ntrode_id, reference)
+        }
+        if different:
+            files_by_difference.setdefault(_list_by_ntrode(different), []).append(
+                Path(path).name
+            )
+    if not files_by_difference:
+        return ""
+    note = f"Taken from {Path(rec_filepaths[0]).name}. " + ". ".join(
+        f"Different in {', '.join(names)}: {difference}"
+        for difference, names in files_by_difference.items()
+    )
+    logging.getLogger("convert").warning(
+        "The ntrodes' references change during the session, but the NWB file has "
+        f"one ref_elect_id per electrode. {note}"
+    )
+    return note
+
+
+class _Reference(NamedTuple):
+    """Reference that Trodes applied to one SpikeNTrode, as the header gives it."""
+
+    # common-average reference group, or None if the reference is one channel
+    common_average_group: str | None
+    # reference ntrode and its 1-based channel, or None for a common average
+    ntrode_id: str | None
+    channel: str | None
+    # the bands it was used for if the spike band is not one of them
+    only_bands: tuple[str, ...]
+
+    def __str__(self) -> str:
+        """e.g. ``"refNTrodeID 2, refChan 1, used for the LFP band only"``."""
+        if self.common_average_group is not None:
+            text = f"common-average reference group {self.common_average_group}"
+        else:
+            text = f"refNTrodeID {self.ntrode_id}, refChan {self.channel}"
+        if self.only_bands:
+            plural = "s" if len(self.only_bands) > 1 else ""
+            text += f", used for the {' and '.join(self.only_bands)} band{plural} only"
+        return text
+
+
+def _header_reference(group: ElementTree.Element) -> _Reference | None:
+    """Reference that Trodes applied to one SpikeNTrode, or None.
+
+    Trodes subtracts the same reference from each band whose switch is on:
+    ``refOn`` (spike; on if missing), ``lfpRefOn`` and ``rawRefOn``.
+    """
+    attributes = group.attrib
+    only_bands = ()
+    if attributes.get("refOn") == "0":
+        only_bands = tuple(
+            band
+            for band, switch in (("LFP", "lfpRefOn"), ("raw", "rawRefOn"))
+            if attributes.get(switch) == "1"
+        )
+        if not only_bands:
+            return None
+    ref_group = attributes.get("refGroup", "0")
+    if attributes.get("groupRefOn") == "1" and int(ref_group) > 0:
+        return _Reference(ref_group, None, None, only_bands)
+    ref_ntrode_id = attributes.get("refNTrodeID")
+    # no reference, or reference defined on the null ntrode
+    if ref_ntrode_id is None or int(ref_ntrode_id) <= 0:
+        return None
+    return _Reference(None, ref_ntrode_id, attributes.get("refChan", "1"), only_bands)
+
+
+def _list_by_ntrode(text_by_ntrode: dict[str, str]) -> str:
+    """List a text per ntrode on one line, ntrodes with the same text together.
+
+    Parameters
+    ----------
+    text_by_ntrode : dict
+        {ntrode_id (str) -> text}
+
+    Returns
+    -------
+    str
+        e.g. ``"ntrodes 1, 3 (refNTrodeID 9, refChan 1); ntrode 2 (none)"``
+    """
+    ntrodes_by_text = {}
+    for ntrode_id, text in text_by_ntrode.items():
+        ntrodes_by_text.setdefault(text, []).append(ntrode_id)
+    return "; ".join(
+        f"ntrode{'s' if len(ntrode_ids) > 1 else ''} {', '.join(ntrode_ids)} ({text})"
+        for text, ntrode_ids in ntrodes_by_text.items()
+    )
 
 
 def detect_ptp_from_header(header: ElementTree.ElementTree) -> bool:

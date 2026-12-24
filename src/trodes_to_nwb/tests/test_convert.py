@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 from pynwb import NWBHDF5IO
 
 from unittest.mock import MagicMock
@@ -414,3 +415,95 @@ def test_check_file_timing_parses_header():
         MockRawIO.return_value = mock_io
         check_file_timing(["file.rec"], logger=setup_logger("test", "test.log"))
         mock_io.parse_header.assert_called_once()
+
+
+def _copy_rec_with_header(source, target, edit_header):
+    """Copy the start of a .rec file (1 s of a 128-channel recording), with an
+    edited header."""
+    header_end = b"</Configuration>"
+    with open(source, "rb") as f:
+        start = f.read(12_000_000)
+    size = start.index(header_end) + len(header_end)
+    header = edit_header(start[:size].decode())
+    target.write_bytes(header.encode() + start[size:])
+
+
+@pytest.fixture
+def two_epochs_with_references(tmp_path):
+    """Session of two short recordings whose ntrodes' references differ: all of
+    them use ntrode 2 in the first recording and ntrode 3 in the second."""
+    for epoch, ref_ntrode in ((1, 2), (2, 3)):
+        _copy_rec_with_header(
+            data_path / f"20230622_sample_0{epoch}_a1.rec",
+            tmp_path / f"20230622_sample_0{epoch}_a1.rec",
+            lambda header, ref_ntrode=ref_ntrode: header.replace(
+                'refOn="0"', 'refOn="1"'
+            ).replace('refNTrodeID="1"', f'refNTrodeID="{ref_ntrode}"'),
+        )
+    shutil.copy(data_path / "20230622_sample_metadata.yml", tmp_path)
+    return tmp_path
+
+
+def _convert_electrodes(path, mocker, monkeypatch, **kwargs):
+    """Convert a session without its position, video, analog and ephys data, and
+    without inspecting it. Return the electrodes table and its ref_elect_id
+    description."""
+    for step in (
+        "add_associated_files",
+        "add_associated_video_files",
+        "add_raw_ephys",
+        "add_analog_data",
+        "add_position",
+        "_inspect_nwb",
+    ):
+        mocker.patch(f"trodes_to_nwb.convert.{step}")
+    monkeypatch.chdir(path)
+    output_dir = path / "nwb"
+    output_dir.mkdir()
+    create_nwbs(
+        path=path,
+        device_metadata_paths=get_included_device_metadata_paths(),
+        output_dir=str(output_dir),
+        video_directory=str(output_dir),
+        fs_gui_dir=data_path,
+        n_workers=1,
+        **kwargs,
+    )
+    with NWBHDF5IO(output_dir / "sample20230622.nwb") as io:
+        electrodes = io.read().electrodes
+        return electrodes.to_dataframe(), electrodes["ref_elect_id"].description
+
+
+def test_convert_takes_references_from_the_first_recording(
+    two_epochs_with_references, mocker, monkeypatch
+):
+    df, description = _convert_electrodes(
+        two_epochs_with_references, mocker, monkeypatch
+    )
+    # one tetrode per ntrode: ntrode 2, channel 1 is electrode 4
+    assert set(df["ref_elect_id"]) == {4}
+    assert "Taken from 20230622_sample_01_a1.rec." in description
+    assert "Different in 20230622_sample_02_a1.rec: ntrodes 1, 2, 3" in description
+    assert "refNTrodeID 3, refChan 1" in description
+
+
+def test_convert_takes_references_from_the_reconfig_header(
+    two_epochs_with_references, mocker, monkeypatch
+):
+    reconfig = two_epochs_with_references / "references.trodesconf"
+    # ntrode 4 for all, but one that is not in the recording for ntrode 1
+    _copy_rec_with_header(
+        two_epochs_with_references / "20230622_sample_01_a1.rec",
+        reconfig,
+        lambda header: header.replace(
+            'refNTrodeID="2"', 'refNTrodeID="999"', 1
+        ).replace('refNTrodeID="2"', 'refNTrodeID="4"'),
+    )
+    df, description = _convert_electrodes(
+        two_epochs_with_references, mocker, monkeypatch, header_reconfig_path=reconfig
+    )
+    assert set(df["ref_elect_id"]) == {-1, 12}
+    assert (df["ref_elect_id"] == -1).sum() == 4
+    assert "ntrode 999 is not in this recording" in description
+    # it replaces the recordings' headers, so they are not compared
+    assert "Different in" not in description

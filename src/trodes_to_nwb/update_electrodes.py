@@ -12,6 +12,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 from dateutil.tz import tzutc
+from hdmf.common import DynamicTable
 from pynwb import NWBFile
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
@@ -24,7 +25,10 @@ logger = logging.getLogger("convert")
 # used to match each existing row to the corrected metadata and must never be
 # modified (it is also the column the underlying ElectricalSeries data is
 # ordered by, so changing it would break the data <-> row binding).
-UPDATABLE_COLUMNS = [
+# ``ref_elect_id`` is the electrodes-table id of the reference electrode, so it
+# is not copied by value: it is carried as the reference's hwChan and turned
+# into the existing file's id after rows are matched.
+_VALUE_COLUMNS = [
     "group_name",
     "location",
     "rel_x",
@@ -35,12 +39,12 @@ UPDATABLE_COLUMNS = [
     "bad_channel",
     "probe_shank",
     "probe_electrode",
-    "ref_elect_id",
 ]
+UPDATABLE_COLUMNS = _VALUE_COLUMNS + ["ref_elect_id"]
 
 # Coercions applied to specific columns when reading the corrected electrode
 # table, so the returned mapping holds clean Python scalars. Columns in
-# UPDATABLE_COLUMNS that are not listed here are passed through unchanged.
+# _VALUE_COLUMNS that are not listed here are passed through unchanged.
 _COLUMN_COERCIONS = {
     "group_name": str,
     "rel_x": float,
@@ -130,16 +134,19 @@ def build_electrodes_from_config(
     -------
     dict
         A dictionary mapping a canonical hwChan key (str) to a dict of electrode
-        metadata fields. Each value contains ``hwChan`` plus every column in
-        ``UPDATABLE_COLUMNS`` (``group_name``, ``location``, ``rel_x``,
-        ``rel_y``, ``rel_z``, ``ntrode_id``, ``channel_id``, ``bad_channel``,
-        ``probe_shank``, ``probe_electrode``, ``ref_elect_id``), with string,
-        float, and bool coercions applied as appropriate. It also contains
-        ``probe_type``, which is used only for device-change detection and is
-        never written back to the file.
+        metadata fields. Each value contains ``hwChan``; every column in
+        ``UPDATABLE_COLUMNS`` except ``ref_elect_id``, with string, float, and
+        bool coercions applied as appropriate; ``ref_hwChan``, the canonical hwChan of the electrode's
+        reference electrode (None if it has none); and ``probe_type``, which is
+        used only for device-change detection and is never written back to the
+        file.
 
     Raises
     ------
+    KeyError, ValueError, IndexError
+        If the configuration's ntrodes do not match the metadata's
+        ``ntrode_electrode_group_channel_map`` (see
+        ``validate_yaml_header_electrode_map``).
     ValueError
         If the corrected configuration does not assign a unique hwChan to every
         electrode (hwChan must be a unique key for the remap to be well-defined).
@@ -149,6 +156,20 @@ def build_electrodes_from_config(
     Assumes each ``hwChan`` value is unique across the electrodes table; this is
     the invariant the whole remap relies on and it is enforced here.
     """
+    return _electrodes_by_hwchan(
+        _build_electrodes_table(metadata_path, probe_metadata_paths, trodesconf_path)
+    )
+
+
+def _build_electrodes_table(
+    metadata_path: str | Path,
+    probe_metadata_paths: list[str | Path],
+    trodesconf_path: str | Path,
+) -> DynamicTable:
+    """Electrodes table that a conversion with this configuration would write.
+
+    Parameters are those of ``build_electrodes_from_config``.
+    """
     metadata, probe_metadata = convert_yaml.load_metadata(
         metadata_path, probe_metadata_paths
     )
@@ -156,9 +177,10 @@ def build_electrodes_from_config(
     rec_header = convert_rec_header.read_header(trodesconf_path)
     spike_config = rec_header.find("SpikeConfiguration")
 
+    convert_rec_header.validate_yaml_header_electrode_map(metadata, spike_config)
     hw_channel_map = convert_rec_header.make_hw_channel_map(metadata, spike_config)
-    ref_electrode_map = convert_rec_header.make_ref_electrode_map(
-        metadata, spike_config
+    ref_electrode_map, ref_note = convert_rec_header.make_ref_electrode_map(
+        metadata, spike_config, header_path=trodesconf_path
     )
 
     tmp_nwbfile = NWBFile(
@@ -175,21 +197,31 @@ def build_electrodes_from_config(
         hw_channel_map,
         ref_electrode_map,
         metadata_path=metadata_path,
+        ref_note=ref_note,
     )
+    return tmp_nwbfile.electrodes
 
-    # Read the electrode table from the temporary NWBFile
-    electrode_df = tmp_nwbfile.electrodes.to_dataframe()
+
+def _electrodes_by_hwchan(electrodes: DynamicTable) -> dict:
+    """Mapping that ``build_electrodes_from_config`` returns, from its table."""
+    electrode_df = electrodes.to_dataframe()
 
     # Build the hwChan-keyed mapping from the electrode table
-    # UPDATABLE_COLUMNS is the single source of truth for which fields are
+    # _VALUE_COLUMNS is the single source of truth for which fields are
     # carried; _COLUMN_COERCIONS supplies the per-field scalar coercion.
     hw_chan_to_metadata = {}
     for _, row in electrode_df.iterrows():
         hw_chan = _canonical_hwchan(row["hwChan"])
         entry = {"hwChan": hw_chan}
-        for col in UPDATABLE_COLUMNS:
+        for col in _VALUE_COLUMNS:
             coerce = _COLUMN_COERCIONS.get(col)
             entry[col] = coerce(row[col]) if coerce else row[col]
+        ref_id = row["ref_elect_id"]
+        entry["ref_hwChan"] = (
+            None
+            if ref_id == -1
+            else _canonical_hwchan(electrode_df.loc[ref_id, "hwChan"])
+        )
         entry["probe_type"] = row["group"].device.probe_type
         hw_chan_to_metadata[hw_chan] = entry
 
@@ -299,8 +331,8 @@ def update_electrodes_from_config(
         metadata matches a device type in the configuration.
     KeyError
         If a hardware channel in the existing file cannot be found in the new
-        config, or a required column is missing from the existing electrodes
-        table.
+        config, a row's reference electrode is not in the existing file, or a
+        required column is missing from the existing electrodes table.
     ValueError
         If the new configuration would reassign an electrode to a different
         probe device (group_name); if the existing table is empty or
@@ -323,9 +355,10 @@ def update_electrodes_from_config(
         raise FileNotFoundError(f"NWB file not found: {nwb_file_path}")
 
     # Build the correct electrode metadata from the new config
-    hw_chan_to_metadata = build_electrodes_from_config(
+    new_electrodes = _build_electrodes_table(
         metadata_path, probe_metadata_paths, trodesconf_path
     )
+    hw_chan_to_metadata = _electrodes_by_hwchan(new_electrodes)
 
     # Open existing NWB file and update electrodes table in-place
     electrodes_path = "/general/extracellular_ephys/electrodes"
@@ -345,6 +378,8 @@ def update_electrodes_from_config(
 
         # Build new column data arrays, keyed by hwChan, in existing row order.
         new_data = {col: [] for col in UPDATABLE_COLUMNS}
+        existing_id = dict(zip(existing_hw_chans, electrodes_group["id"][:]))
+        existing_id[None] = -1  # no reference
         # probe_type is not an updatable column, but is needed for the
         # device-change check below.
         new_data["probe_type"] = []
@@ -355,8 +390,15 @@ def update_electrodes_from_config(
                     f"in the new trodes configuration."
                 )
             meta = hw_chan_to_metadata[hw_chan]
-            for col in UPDATABLE_COLUMNS:
+            for col in _VALUE_COLUMNS:
                 new_data[col].append(meta[col])
+            ref_hw_chan = meta["ref_hwChan"]
+            if ref_hw_chan not in existing_id:
+                raise KeyError(
+                    f"The reference electrode (hwChan {ref_hw_chan}) of hardware "
+                    f"channel {hw_chan} is not in the existing NWB file."
+                )
+            new_data["ref_elect_id"].append(existing_id[ref_hw_chan])
             new_data["probe_type"].append(meta["probe_type"])
 
         # Refuse to silently move an electrode to a different probe device.
@@ -436,6 +478,10 @@ def update_electrodes_from_config(
         # All columns validated; perform the writes. This loop cannot raise.
         for col, arr in prepared.items():
             electrodes_group[col][...] = arr
+        # the description lists the references that the new values leave out
+        electrodes_group["ref_elect_id"].attrs["description"] = new_electrodes[
+            "ref_elect_id"
+        ].description
 
     logger.info(
         f"Successfully updated electrodes table in {nwb_file_path} "

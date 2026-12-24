@@ -25,6 +25,7 @@ from trodes_to_nwb.convert_rec_header import (
     detect_ptp_from_header,
     make_hw_channel_map,
     make_ref_electrode_map,
+    note_other_references,
     read_header,
     validate_yaml_header_electrode_map,
 )
@@ -352,9 +353,16 @@ def _create_nwb(
     hw_channel_map = make_hw_channel_map(
         metadata, reconfig_header.find("SpikeConfiguration")
     )
-    ref_electrode_map = make_ref_electrode_map(
-        metadata, reconfig_header.find("SpikeConfiguration")
-    )
+    if not behavior_only:
+        ref_electrode_map, ref_note = make_ref_electrode_map(
+            metadata,
+            reconfig_header.find("SpikeConfiguration"),
+            header_path=header_reconfig_path or rec_filepaths[0],
+        )
+        # a reconfig header replaces those of all recordings
+        if header_reconfig_path is None:
+            other_references = note_other_references(rec_filepaths)
+            ref_note = ". ".join(filter(None, (ref_note, other_references)))
     logger.info("CREATING METADATA ENTRIES")
     # make the nwbfile with the basic entries
     nwb_file = initialize_nwb(metadata, first_epoch_config=rec_header)
@@ -377,6 +385,7 @@ def _create_nwb(
             hw_channel_map,
             ref_electrode_map,
             metadata_path=metadata_filepaths,
+            ref_note=ref_note,
         )
         logger.info("ADDING EPHYS DATA")
         # add rec file data

@@ -4,6 +4,7 @@ import pytest
 from ndx_franklab_novela import HeaderDevice
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
+from trodes_to_nwb.convert_rec_header import note_other_references
 from trodes_to_nwb.tests.utils import data_path
 
 
@@ -186,3 +187,60 @@ def test_validate_yaml_header_electrode_map_error_messages():
     assert "1" in msg  # the ntrode id present in header but missing from YAML
     assert "header" in msg.lower()
     assert "yaml" in msg.lower()
+
+
+def _write_rec_header(path, *ntrodes: str):
+    """Write a .rec file that holds only a header with these SpikeNTrode attributes."""
+    path.write_text(
+        "<Configuration><SpikeConfiguration>"
+        + "".join(f"<SpikeNTrode {ntrode}/>" for ntrode in ntrodes)
+        + "</SpikeConfiguration></Configuration>\n"
+    )
+    return path
+
+
+def test_references_of_other_recordings_are_noted(tmp_path, caplog):
+    first = _write_rec_header(
+        tmp_path / "20250101_rat_01_r1.rec",
+        'id="1" refNTrodeID="3" refChan="1"',
+        'id="2" refNTrodeID="3" refChan="1"',
+        'id="3" refNTrodeID="0"',
+    )
+    # ntrodes 1 and 2 changed, ntrode 3 has no reference in either way of saying it
+    changed = [
+        _write_rec_header(
+            tmp_path / f"20250101_rat_0{epoch}_s1.rec",
+            'id="1" refNTrodeID="3" refChan="2"',
+            'id="2" refOn="0" refNTrodeID="3" refChan="1"',
+            'id="3" refOn="0" refNTrodeID="3" refChan="1"',
+        )
+        for epoch in (2, 3)
+    ]
+    # an ntrode that the first recording does not have has nothing to compare with
+    same = _write_rec_header(
+        tmp_path / "20250101_rat_04_r2.rec",
+        'id="1" refNTrodeID="3" refChan="1"',
+        'id="4" refNTrodeID="3" refChan="1"',
+    )
+    with caplog.at_level("WARNING", logger="convert"):
+        note = note_other_references([first, *changed, same])
+    assert note == (
+        "Taken from 20250101_rat_01_r1.rec. "
+        "Different in 20250101_rat_02_s1.rec, 20250101_rat_03_s1.rec: "
+        "ntrode 1 (refNTrodeID 3, refChan 2); ntrode 2 (no reference)"
+    )
+    assert len(caplog.records) == 1
+    assert note in caplog.text
+
+
+def test_equal_references_give_no_note(tmp_path, caplog):
+    paths = [
+        _write_rec_header(
+            tmp_path / f"20250101_rat_0{epoch}_r1.rec",
+            'id="1" refNTrodeID="3" refChan="1"',
+        )
+        for epoch in (1, 2)
+    ]
+    assert note_other_references(paths) == ""
+    assert note_other_references(paths[:1]) == ""
+    assert not caplog.records
