@@ -1,3 +1,4 @@
+import logging
 import os
 from datetime import datetime, timezone
 
@@ -9,6 +10,7 @@ from pynwb.behavior import BehavioralEvents, Position
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import (
+    _get_position_timestamps_no_ptp,
     add_position,
     convert_datafile_to_pandas,
     correct_timestamps_for_camera_to_mcu_lag,
@@ -507,3 +509,36 @@ def test_add_position_non_ptp_epoch_missing_from_epochs_table_raises(non_ptp_pre
     """Position files for an epoch that add_epochs skipped (no .rec file)."""
     with pytest.raises(ValueError, match=r"Epoch 1 .*20211027_ginny_01_s1"):
         add_position_non_ptp_renumbered(non_ptp_prep, {1: 1, 2: 2}, table_epochs=[2])
+
+
+def test_get_position_timestamps_no_ptp_keeps_frames_on_epoch_boundaries():
+    """Epochs start and stop on their first and last packets."""
+    sampling_rate = 30_000
+    samples_per_frame = 1_000  # 30 frames/s
+    n_per_epoch = 30 * samples_per_frame + 1
+    # two epochs of samples separated by a 20 s gap
+    sample_count = np.arange(2 * n_per_epoch) + 5_000
+    rec_dci_timestamps = 1.7e9 + np.arange(2 * n_per_epoch) / sampling_rate
+    rec_dci_timestamps[n_per_epoch:] += 20.0
+    # frames of the second epoch, from its first to its last sample
+    frame_rows = np.arange(n_per_epoch, 2 * n_per_epoch, samples_per_frame)
+    assert frame_rows[-1] == 2 * n_per_epoch - 1
+    video_timestamps = pd.DataFrame(
+        {
+            "HWframeCount": np.arange(frame_rows.size),
+            "non_repeat_timestamp_labels": 0,
+        },
+        index=pd.Index(sample_count[frame_rows], name="trodes_timestamp"),
+    )
+
+    position_df = _get_position_timestamps_no_ptp(
+        rec_dci_timestamps=rec_dci_timestamps,
+        video_timestamps=video_timestamps,
+        logger=logging.getLogger("test"),
+        dio_camera_timestamps=rec_dci_timestamps[frame_rows],
+        sample_count=sample_count,
+        epoch_interval=list(rec_dci_timestamps[frame_rows[[0, -1]]]),
+        non_repeat_timestamp_labels_id=np.array([0]),
+    )
+
+    np.testing.assert_array_equal(position_df.HWframeCount, np.arange(frame_rows.size))

@@ -94,6 +94,15 @@ class CounterRuns:
             stop - start,
         )
 
+    @property
+    def first(self) -> int:
+        """The value of the first row, from the first run of more than one row.
+
+        A run of one row can be a corrupt value.
+        """
+        lengths = np.diff(self.starts, append=self._n_rows)
+        return int(self.offsets[np.argmax(lengths > 1)])
+
     def _skips_one(self) -> np.ndarray:
         """Whether one value is missing before each run, shape (n_runs,)."""
         return np.diff(self.offsets, prepend=self.offsets[:1]) == 1

@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from pynwb import NWBHDF5IO
 
+from trodes_to_nwb import convert_ephys
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.convert_intervals import (
     add_epochs,
@@ -13,7 +14,7 @@ from trodes_to_nwb.convert_intervals import (
 from trodes_to_nwb.convert_yaml import initialize_nwb, load_metadata
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, open_rec, remove_system_clock
 
 NANOSECONDS_PER_SECOND = 1e9
 
@@ -41,8 +42,53 @@ def test_add_epochs():
     assert len(epochs_df) == 2
     assert list(epochs_df.index) == [0, 1]
     assert list(epochs_df.tags) == [["01_a1"], ["02_a1"]]
-    assert list(epochs_df.start_time) == [1687474797.888, 1687474821.109]
-    assert list(epochs_df.stop_time) == list(old_epochs_df.stop_time)
+    # from the first to the last packet, so that an epoch contains all its packets
+    file_ends = np.cumsum([len(io.counter) for io in rec_dci.neo_io])
+    file_starts = np.append(0, file_ends[:-1])
+    np.testing.assert_array_equal(epochs_df.start_time, rec_dci.timestamps[file_starts])
+    np.testing.assert_array_equal(
+        epochs_df.stop_time, rec_dci.timestamps[file_ends - 1]
+    )
+    # rec_to_nwb took the system clock itself, not the fit to it
+    np.testing.assert_allclose(
+        epochs_df[["start_time", "stop_time"]],
+        old_epochs_df[["start_time", "stop_time"]],
+        rtol=0,
+        atol=1e-3,
+    )
+
+
+@pytest.mark.parametrize("max_iterator_size", [100_000, 10**9])
+@pytest.mark.parametrize("fill_dropped", [False, True])
+def test_add_epochs_without_a_system_clock(
+    monkeypatch, max_iterator_size, fill_dropped
+):
+    """Epochs still start and stop at the times of their first and last packets."""
+    file_info = get_file_info(data_path)
+    file_info = file_info[(file_info.animal == "sample") & (file_info.date == 20230622)]
+    rec_files = sorted(file_info[file_info.file_extension == ".rec"].full_path)
+    clock_times = []
+    for file in rec_files:
+        sys_clock = open_rec(file).get_sys_clock(0, None)
+        clock_times.append(sys_clock[[0, -1]] / NANOSECONDS_PER_SECOND)
+    remove_system_clock(monkeypatch)
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+    rec_dci = RecFileDataChunkIterator(
+        rec_files, stream_id="trodes", interpolate_dropped_packets=fill_dropped
+    )
+    metadata, _ = load_metadata(data_path / "20230622_sample_metadata.yml", [])
+    nwbfile = initialize_nwb(metadata, default_test_xml_tree())
+
+    add_epochs(nwbfile, file_info, rec_dci.neo_io)
+
+    epochs = nwbfile.epochs.to_dataframe().sort_values("start_time")
+    epochs = epochs[["start_time", "stop_time"]].to_numpy()
+    times = rec_dci.timestamps[:]
+    second_file = np.argmax(np.diff(times)) + 1  # after the longest gap
+    np.testing.assert_array_equal(
+        epochs, [times[[0, second_file - 1]], times[[second_file, -1]]]
+    )
+    np.testing.assert_allclose(epochs, clock_times, rtol=0, atol=2e-3)
 
 
 def test_add_sample_count():

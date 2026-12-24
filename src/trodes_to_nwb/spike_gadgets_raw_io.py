@@ -24,6 +24,7 @@ from neo.rawio.baserawio import (  # TODO the import location was updated for th
 
 from .blosc2_threads import releasing_gil
 from .packet_times import (
+    UINT32_WRAP,
     ClockBlock,
     CounterRuns,
     FitSums,
@@ -31,6 +32,8 @@ from .packet_times import (
 )
 
 BITS_PER_BYTE = 8
+# enough to tell a corrupt first packet from the ones after it
+N_FIRST_PACKETS = 100
 TIMESTAMP_SIZE_BYTES = 4  # uint32
 SYSCLOCK_SIZE_BYTES = 8  # int64
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
@@ -195,8 +198,8 @@ class PacketClock:
     headers : PacketHeaders, optional
         The bytes before the ephys samples of each packet, if they were kept.
     first_count : int, optional
-        Trodes timestamp of the first packet of the file, from which times are
-        counted without a system clock. By default the first of `counter`.
+        Trodes timestamp of the first packet of the file, which tells how often the
+        counter wrapped since the file was created. By default the first of `counter`.
     """
 
     def __init__(
@@ -209,7 +212,7 @@ class PacketClock:
     ) -> None:
         self.counter = counter
         if first_count is None:
-            first_count = int(counter[:1][0]) if len(counter) > 0 else 0
+            first_count = counter.first if len(counter) > 0 else 0
         self.first_count = first_count
         self._sums = sums
         self._filled_sums = filled_sums
@@ -1404,7 +1407,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """The time of some packets in seconds, float64.
 
         From the fit to the system clock, or for a file without one, from the
-        file's creation time and the sampling rate.
+        header's creation time and the sampling rate.
 
         Parameters
         ----------
@@ -1425,12 +1428,72 @@ class SpikeGadgetsRawIO(BaseRawIO):
         return times
 
     def times_from_creation(self, rows: slice | np.ndarray) -> np.ndarray:
-        """The time of some packets, counted from the file's creation, in seconds."""
-        n_samples = self.counter[rows] - self.packet_clock.first_count
+        """The time of some packets, counted from the file's creation, in seconds.
+
+        The header has the time at which the file was created, systemTimeAtCreation,
+        and the Trodes timestamp then, timestampAtCreation. The first packet comes
+        seconds later.
+        """
+        first_count = self.packet_clock.first_count
+        delay = self._counts_before_first_packet(first_count)
+        return self._time_after_creation(self.counter[rows] - first_count + delay)
+
+    def seconds_from_creation_to_first_packet(self) -> float:
+        """How long after the file's creation its first packet comes."""
+        delay = self._counts_before_first_packet(self.packet_clock.first_count)
+        return delay / self._sampling_rate
+
+    def first_time_from_creation(self) -> float:
+        """The time of the first packet, without reading the clock of the whole file.
+
+        The same as `times_from_creation` gives, unless the first packet is corrupt.
+        Then it is the time that the packets after it imply.
+        """
+        timestamps = self.get_analogsignal_timestamps(0, N_FIRST_PACKETS)
+        ns_per_count = NANOSECONDS_PER_SECOND / self._sampling_rate
+        first_count = ClockBlock(timestamps, None, ns_per_count).counter.first
+        return float(
+            self._time_after_creation(self._counts_before_first_packet(first_count))
+        )
+
+    def _time_after_creation(self, counts: int | np.ndarray) -> float | np.ndarray:
+        """The time in seconds, some counts after the file's creation."""
         return (
-            n_samples * (1.0 / self._sampling_rate)
+            counts * (1.0 / self._sampling_rate)
             + int(self.system_time_at_creation) / MILLISECONDS_PER_SECOND
         )
+
+    def _counts_before_first_packet(self, first_count: int) -> int:
+        """How far the counter went from the file's creation to its first packet.
+
+        It may have wrapped in between. `first_count` is the Trodes timestamp of the
+        first packet.
+
+        Raises
+        ------
+        ValueError
+            If the header does not say which Trodes timestamp its time belongs to.
+        """
+        count_at_creation = int(self.timestamp_at_creation)
+        # Trodes writes 0 if it has no timestamp yet, as before streaming starts
+        if count_at_creation <= 0:
+            raise ValueError(
+                f"{self.filename}: the header's timestampAtCreation is "
+                f"{count_at_creation}, so it does not give the Trodes timestamp at "
+                "systemTimeAtCreation, and the file has no system clock. The times of "
+                "its packets cannot be determined."
+            )
+        delay = (first_count - count_at_creation) % UINT32_WRAP
+        # a first packet before the creation looks like a delay of nearly a wrap
+        if delay >= UINT32_WRAP // 2:
+            raise ValueError(
+                f"{self.filename}: the first Trodes timestamp "
+                f"({first_count % UINT32_WRAP}) is not after the header's "
+                f"timestampAtCreation ({count_at_creation}), so the header's time "
+                "cannot be used, and the file has no system clock. The times of its "
+                "packets cannot be determined."
+            )
+        return delay
 
     def get_regressed_systime(
         self, i_start: int, i_stop: int | None = None
@@ -1475,8 +1538,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """
         Retrieves system time based on Trodes timestamps.
 
-        This method computes the system time by using the Trodes timestamps
-        and the system time at creation.
+        From the Trodes timestamps, the sampling rate, and the time and Trodes
+        timestamp at which the file was created.
 
         Parameters
         ----------

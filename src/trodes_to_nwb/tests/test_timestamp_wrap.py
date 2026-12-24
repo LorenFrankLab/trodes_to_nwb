@@ -10,6 +10,7 @@ from pynwb.testing.mock.file import mock_NWBFile
 from trodes_to_nwb import convert_ephys, spike_gadgets_raw_io
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.convert_intervals import add_sample_count
+from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 from trodes_to_nwb.tests.utils import data_path, open_rec, remove_system_clock
 
 REC_FILES = [
@@ -42,11 +43,20 @@ def change_counter(monkeypatch, change: Callable[[np.ndarray], np.ndarray]) -> N
 def wrap_counter(monkeypatch, packet: int, file: str = REC_FILES[0]) -> None:
     """Reads the files as if the counter of one wrapped at `packet`.
 
-    Both files get the same number added.
+    Both files get the same number added, also to the timestamp in their headers.
     """
     reader = open_rec(file)
     added = 2**32 - int(reader.get_analogsignal_timestamps(packet, packet + 1)[0])
     change_counter(monkeypatch, lambda values: values + np.uint32(added))
+    parse_header = SpikeGadgetsRawIO._parse_header
+
+    def parse_shifted_header(self):
+        parse_header(self)
+        self.timestamp_at_creation = str(
+            (int(self.timestamp_at_creation) + added) % 2**32
+        )
+
+    monkeypatch.setattr(SpikeGadgetsRawIO, "_parse_header", parse_shifted_header)
 
 
 @pytest.mark.parametrize("max_iterator_size", [PART_PACKETS, 10**9])
@@ -69,7 +79,10 @@ def test_times_without_a_system_clock(monkeypatch, max_iterator_size):
     packets = np.arange(len(times))
     seconds = packets / 30_000 + 25 * 3600 * np.searchsorted(pauses, packets, "right")
     created = int(reader.system_time_at_creation) / 1000
-    np.testing.assert_allclose(times, created + seconds, rtol=0, atol=1e-6)
+    created_to_first = (first - int(reader.timestamp_at_creation)) / 30_000
+    np.testing.assert_allclose(
+        times, created + created_to_first + seconds, rtol=0, atol=1e-6
+    )
 
 
 @pytest.mark.parametrize("fill_dropped", [False, True])

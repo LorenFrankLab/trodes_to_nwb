@@ -4,6 +4,11 @@
 
 ### Release Notes
 
+- **Behaviour change (#215):** epochs now start at the first packet of their `.rec`, and the times of recordings without a system clock are now counted from the right packet. Both took the time in the header, at which the file was created, for the time of the first packet, which comes seconds later (1.8 s to 66.5 s in the test data). For files converted earlier:
+  - Recordings with a system clock: only epochs change, and the `optogenetic_epochs` copied from them. They start later by that delay. They stop at the time of the last packet in the data, which differs by microseconds from its system clock, used before.
+  - Recordings without a system clock: the ephys, analog, DIO, sample count and non-PTP position times and the epochs were early by that delay, `(first Trodes timestamp - timestampAtCreation) / sampling rate`. It differs between files, so the epochs of a session were also shifted against each other.
+  - Recordings without a system clock whose header has `timestampAtCreation` 0 now raise an error: the header does not say to which packet its time belongs. Trodes 1.8.2 writes 0 if the file is created before streaming starts.
+
 ### General
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
@@ -28,6 +33,8 @@
 - No longer hold the time, sample count and system clock of every packet in memory. The packet counter goes up by one per packet almost everywhere, so only the packets where it does not are kept, and times and sample counts are computed for the packets that are read or written. The fit to the system clock is now exact, which moves timestamps by less than a microsecond. The timestamps and sample counts are stored in chunks instead of one block. `RecFileDataChunkIterator.timestamps` and the result of `add_sample_count` are indexed like arrays, but computed when read #47
 - Count the times of a `.rec` without a system clock from the start of the file. In files of more than 30 min they started again every 30 min #308
 - Unwrap the uint32 Trodes timestamp counter, so that timestamps stay correct past its wrap after 39.8 h, also for a `.rec` read in parts and for one without a system clock. Each wrap is recorded in the description of the `sample_count` series, with the file, packet and time, and in a warning. Corrupt counter values are not taken for wraps. After a pause of more than half the time in which the counter wraps (19.9 h at 30 kHz), the system clock tells how often it wrapped; without one, pauses that add up to less than 39.6 h are measured right #169
+- Count the times of a `.rec` without a system clock from the time and Trodes timestamp at which the header says the file was created, and order such files by their first packet (see Release Notes). If the first packet comes more than 10 s after the file was created, log a warning and add it to the description of the `sample_count` series, as that time is then sometimes wrong #215
+- Start and stop epochs at the times of their first and last packets, so that they contain all their data (see Release Notes). Non-PTP position keeps the packet at which an epoch starts #215
 
 ### Optogenetics
 
