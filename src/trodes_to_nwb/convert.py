@@ -279,8 +279,8 @@ def create_nwbs(
     until the new one replaces it, so ``output_dir`` needs room for both while
     a session is written. If the ``strict`` inspection fails, the inspected
     file is kept for debugging as ``<name>.nwb.invalid`` (replacing any earlier
-    one) and no ``<name>.nwb`` is created. The inspector report is saved as
-    ``<name>_nwbinspector_report.txt`` in ``output_dir``.
+    one), and no ``<name>.nwb`` is created or replaced. The inspector report is
+    saved as ``<name>_nwbinspector_report.txt`` in ``output_dir``.
 
     """
 
@@ -617,8 +617,9 @@ def _write_nwb(
     checked with NWB Inspector. Only then is it moved into place with
     :func:`os.replace` (atomic: same directory, so same filesystem). If
     ``strict`` is True and the inspector reports a blocking problem (see
-    :func:`_is_blocking`), ``output_path`` is not created: the inspected file is
-    kept as ``<name>.nwb.invalid`` for debugging and a ``ValueError`` is raised.
+    :func:`_is_blocking`), ``output_path`` is not created or replaced: the
+    inspected file is kept as ``<name>.nwb.invalid`` for debugging and a
+    ``ValueError`` is raised.
     A successful write removes any ``.invalid`` left by an earlier failure.
     On any other failure the temporary file is removed and ``output_path`` is
     left as it was.
@@ -745,12 +746,17 @@ def _strict_failure_message(
     n_unlisted = len(blocking) - _MAX_LISTED_PROBLEMS
     if n_unlisted > 0:
         lines.append(f"  ... and {n_unlisted} more")
+    if output_path.exists():  # overwrite=True
+        outcome = f"The existing {output_path.name} was kept"
+        rerun = "strict=False and overwrite=True"
+    else:
+        outcome = f"{output_path.name} was not created"
+        rerun = "strict=False (overwrite=True is not needed)"
     lines.append(
-        f"{output_path.name} was not created; the inspected file was kept for "
-        f"debugging as {invalid_path}. Full report: {report_file_path}. "
-        f"To use it anyway, rename {invalid_path} to {output_path} (no "
-        "reconversion needed), or rerun this session with strict=False "
-        "(overwrite=True is not needed)."
+        f"{outcome}; the inspected file was kept for debugging as {invalid_path}. "
+        f"Full report: {report_file_path}. To use it anyway, rename {invalid_path} "
+        f"to {output_path} (no reconversion needed), or rerun this session with "
+        f"{rerun}."
     )
     return "\n".join(lines)
 

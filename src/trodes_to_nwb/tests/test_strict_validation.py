@@ -60,11 +60,11 @@ def _nwbfile(subject=True, external_video=None):
     return nwbfile
 
 
-def _write(nwbfile, tmp_path, *, strict):
+def _write(nwbfile, tmp_path, *, strict, overwrite=False):
     """Write ``nwbfile`` as ``tmp_path / _NAME`` through the real write path."""
     output_path = tmp_path / _NAME
     convert._write_nwb(
-        nwbfile, output_path, overwrite=False, logger=_LOGGER, strict=strict
+        nwbfile, output_path, overwrite=overwrite, logger=_LOGGER, strict=strict
     )
     return output_path
 
@@ -115,6 +115,21 @@ def test_strict_failure_keeps_invalid_file_and_lists_problems(tmp_path):
     assert str(invalid_path) in report
     assert ".partial" not in report
     assert "check_file_extension" not in report
+
+
+def test_strict_failure_with_overwrite_keeps_the_existing_file(tmp_path):
+    output_path = _write(_nwbfile(), tmp_path, strict=True)
+    existing = output_path.read_bytes()
+
+    with pytest.raises(ValueError) as excinfo:
+        _write(_nwbfile(subject=False), tmp_path, strict=True, overwrite=True)
+
+    assert output_path.read_bytes() == existing
+    message = str(excinfo.value)
+    assert f"The existing {_NAME} was kept" in message
+    assert "strict=False and overwrite=True" in message
+    assert "was not created" not in message
+    assert "not needed)" not in message
 
 
 def test_strict_false_writes_file_with_blocking_problem(tmp_path):
