@@ -202,10 +202,11 @@ def find_unconverted_camera_files(
 
     A ``.videoPositionTracking`` file, or a video that the metadata lists, gets
     its times from its ``.cameraHWSync`` file and cannot be converted without
-    it. Neither can be converted if the file that holds the tracking or the times
-    cannot be read, e.g. because it was cut short while copying. Tracking files after an epoch's first are not converted either; they
-    are left out here so that a second camera's tracking does not take the
-    place of a first one that has no times.
+    it. Neither can be converted if the file that holds the tracking or the
+    times cannot be read, e.g. because it was cut short while copying. Tracking
+    files after an epoch's first are not converted either; they are left out
+    here so that a second camera's tracking does not take the place of a first
+    one that cannot be converted.
 
     Parameters
     ----------
