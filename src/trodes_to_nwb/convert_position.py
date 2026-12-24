@@ -852,6 +852,7 @@ def get_position_timestamps(
     ]
 
     # Get position tracking information
+    tracking_columns = pd.Index([])
     try:
         position_tracking = pd.DataFrame(
             convert_datafile_to_pandas(read_trodes_datafile(position_tracking_filepath))
@@ -864,29 +865,21 @@ def get_position_timestamps(
         # online tracking can be started or stopped before video is stopped.
         # Additionally, for offline tracking, frames can be skipped if the
         # frame is labeled as bad.
-        # A file with no row at any frame time has no usable positions: Trodes
-        # 2.2.3 online tracking wrote a single zero record for the whole epoch.
-        if not position_tracking.index.isin(video_timestamps.index).any():
-            logger.warning(
-                f"{position_tracking_filepath} has no row at any camera frame"
-                f" time in {position_timestamps_filepath}; its positions are"
-                " unusable and are left out."
-            )
-        else:
-            video_timestamps = pd.merge(
-                video_timestamps,
-                position_tracking,
-                right_index=True,
-                left_index=True,
-                how="left",
-            )
+        video_timestamps = pd.merge(
+            video_timestamps,
+            position_tracking,
+            right_index=True,
+            left_index=True,
+            how="left",
+        )
+        tracking_columns = position_tracking.columns
     except (FileNotFoundError, TypeError):
         pass
 
     if ptp_enabled:
-        return _get_position_timestamps_ptp(video_timestamps, logger)
+        position_df = _get_position_timestamps_ptp(video_timestamps, logger)
     else:
-        return _get_position_timestamps_no_ptp(
+        position_df = _get_position_timestamps_no_ptp(
             rec_dci_timestamps,
             video_timestamps,
             logger,
@@ -895,6 +888,18 @@ def get_position_timestamps(
             epoch_interval,
             non_repeat_timestamp_labels_id,
         )
+
+    # Checked on the frames that are kept. None has a position when the tracking file
+    # has no rows, holds the single zero record of Trodes 2.2.3 online tracking, or
+    # belongs to another recording.
+    if len(tracking_columns) and position_df[tracking_columns].isna().all(axis=None):
+        logger.warning(
+            f"{position_tracking_filepath} has no row at the time of any frame"
+            f" used from {position_timestamps_filepath}; its positions are"
+            " unusable and are left out."
+        )
+        position_df = position_df.drop(columns=tracking_columns)
+    return position_df
 
 
 def find_camera_dio_channel_per_epoch(

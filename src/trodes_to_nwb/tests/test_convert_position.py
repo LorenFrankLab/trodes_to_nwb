@@ -147,13 +147,23 @@ def test_get_position_timestamps_merges_tracking(tmp_path, ptp_camera_hwsync):
     assert np.array_equal(position_df.video_frame_ind, np.arange(5, pos_timestamp.size))
 
 
+@pytest.mark.parametrize(
+    "tracking_times",
+    [
+        [0],  # the single zero record of Trodes 2.2.3 online tracking
+        [],
+        [5000, 6000],  # at frames 0 and 1, which are dropped before the pause
+    ],
+    ids=["zero_record", "empty", "only_before_pause"],
+)
 def test_get_position_timestamps_tracking_matches_no_frame(
-    tmp_path, ptp_camera_hwsync, caplog
+    tmp_path, ptp_camera_hwsync, caplog, tracking_times
 ):
-    """A tracking file with only one zero record (Trodes 2.2.3 online tracking)."""
     hwsync_path, pos_timestamp = ptp_camera_hwsync
+    rows = np.zeros(len(tracking_times), dtype=TRACKING_DTYPE)
+    rows["time"] = tracking_times
     tracking_path = tmp_path / "s.1.videoPositionTracking"
-    _write_trodes_datafile(tracking_path, np.zeros(1, dtype=TRACKING_DTYPE))
+    _write_trodes_datafile(tracking_path, rows)
 
     with caplog.at_level(logging.WARNING, logger="convert"):
         position_df = get_position_timestamps(hwsync_path, tracking_path)
