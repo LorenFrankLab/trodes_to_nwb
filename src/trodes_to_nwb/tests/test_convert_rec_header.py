@@ -301,7 +301,12 @@ def test_write_reconfig_trodesconf_out_of_range_refChan_warns_naming_file(
         convert_rec_header.write_reconfig_trodesconf(
             source, tmp_path / "out.trodesconf", PROBE_GROUPS
         )
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    # apart from the warning that the merged ntrodes have different references
+    warnings = [
+        message
+        for message in (r.getMessage() for r in caplog.records)
+        if "have different references" not in message
+    ]
     assert len(warnings) == 1
     assert str(source) in warnings[0]
     assert "source ntrode 1 (refNTrodeID 2, refChan 5" in warnings[0]
@@ -362,6 +367,34 @@ def test_generate_reconfig_header_retargets_references_to_merged_numbering(
         probe_reconfig_metadata, new_header.find("SpikeConfiguration")
     )
     assert {ref_group for ref_group, _ in ref_map.values()} == {"0"}
+
+
+@pytest.mark.parametrize("ref_on", ["1", "0"])
+def test_generate_reconfig_header_warns_about_different_references(ref_on, caplog):
+    """A merged ntrode can hold one reference, its first source ntrode's. If the
+    others have a different one, a warning names them; not if referencing is off."""
+    raw = default_test_xml_tree()
+    ntrodes = {nt.attrib["id"]: nt for nt in raw.find("SpikeConfiguration")}
+    for nt in ntrodes.values():
+        nt.attrib.update(refOn=ref_on, refNTrodeID="5", refChan="3")
+    ntrodes["2"].attrib["refChan"] = "4"
+    ntrodes["7"].attrib["refNTrodeID"] = "6"
+
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        new_header = convert_rec_header.generate_reconfig_header(
+            raw, PROBE_GROUPS, header_path="synthetic.rec"
+        )
+
+    assert _refs(new_header.find("SpikeConfiguration")[0]) == ("1", "19")
+    messages = [record.getMessage() for record in caplog.records]
+    if ref_on == "0":
+        assert not messages
+        return
+    (message,) = messages
+    assert "synthetic.rec" in message
+    assert "ntrode 1 (refNTrodeID 5, refChan 3)" in message
+    assert "2 (refNTrodeID 5, refChan 4)" in message
+    assert "7 (refNTrodeID 6, refChan 3)" in message
 
 
 @pytest.mark.parametrize(
@@ -466,7 +499,12 @@ def test_generate_reconfig_header_unretargetable_reference_never_resolves_wrongl
     ref_id, ref_chan = written_ref
     assert not (ref_id in channels and 1 <= int(ref_chan) <= channels[ref_id])
 
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    # apart from the warning that the merged ntrodes have different references
+    warnings = [
+        message
+        for message in (r.getMessage() for r in caplog.records)
+        if "have different references" not in message
+    ]
     if ref_on == "0":
         assert not warnings
     else:

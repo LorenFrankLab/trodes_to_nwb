@@ -92,6 +92,39 @@ def group_ntrodes_uniformly(n_source: int, per_group: int) -> list[list[int]]:
     ]
 
 
+def _active_reference(ntrode: ElementTree.Element) -> str:
+    """Describe the reference of a ``SpikeNTrode``; "no reference" if it has none
+    or its referencing is off."""
+    ref_id = ntrode.attrib.get("refNTrodeID")
+    if ref_id is None or int(ref_id) <= 0 or ntrode.attrib.get("refOn") == "0":
+        return "no reference"
+    return f"refNTrodeID {ref_id}, refChan {ntrode.attrib.get('refChan')}"
+
+
+def _warn_about_different_references(
+    source_by_id: dict[str, ElementTree.Element],
+    groups: list[list[str]],
+    header_path: Path | str | None,
+) -> None:
+    """Log one warning listing the source ntrodes whose reference is lost because
+    it differs from that of the first ntrode of their group."""
+    lost = []
+    for group in groups:
+        kept, *others = [
+            (src_id, _active_reference(source_by_id[src_id])) for src_id in group
+        ]
+        different = [f"{src_id} ({ref})" for src_id, ref in others if ref != kept[1]]
+        if different:
+            lost.append(f"ntrode {kept[0]} ({kept[1]}), not {', '.join(different)}")
+    if lost:
+        logging.getLogger("convert").warning(
+            f"Header {header_path}: the ntrodes merged into one have different "
+            "references, but a merged ntrode holds only one, so the NWB file will "
+            "name the wrong reference for the channels of the others. Kept the "
+            "reference of " + "; ".join(lost)
+        )
+
+
 def generate_reconfig_header(
     rec_header: ElementTree.Element,
     ntrode_groups: list[list[int]],
@@ -106,7 +139,8 @@ def generate_reconfig_header(
     function automates it by concatenating, in order, the channels of the source
     ntrodes in each group into a single new ntrode.
 
-    Each merged ntrode inherits the reference of its first source ntrode. Because
+    Each merged ntrode inherits the reference of its first source ntrode; a
+    warning lists the other source ntrodes whose reference differs. Because
     ntrodes are merged and renumbered, its ``refNTrodeID`` (the referenced
     ntrode's id) is repointed at the merged ntrode that now holds the referenced
     channel, and ``refChan`` (1-based within the referenced ntrode) is shifted by
@@ -222,6 +256,8 @@ def generate_reconfig_header(
             source_to_merged[src_id] = (new_id, len(merged))
             merged.extend(source_by_id[src_id])
         merged_ntrodes.append(merged)
+
+    _warn_about_different_references(source_by_id, groups, header_path)
 
     # Retarget each inherited reference to the merged numbering (see docstring).
     n_merged_channels = {merged.attrib["id"]: len(merged) for merged in merged_ntrodes}
