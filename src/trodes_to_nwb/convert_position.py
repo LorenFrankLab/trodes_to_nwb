@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -1115,21 +1116,25 @@ def add_position(
         )
 
 
-def partial_path(target: Path) -> Path:
-    """Hidden temporary path next to ``target``, for writing it atomically.
+@contextlib.contextmanager
+def written_when_complete(target: Path) -> Iterator[Path]:
+    """Gives a temporary path to write, and renames it to ``target`` at the end.
 
-    The path is in the same directory, so :func:`os.replace` onto ``target`` is
-    atomic. Its ``.partial`` suffix keeps a file left behind by a killed process
-    from being picked up by the data scanner. Such files are logged as warnings,
-    not removed: another conversion may be writing them.
+    If the block fails, the temporary file is removed and ``target`` is left as it
+    was, so that no incomplete file ever has its name.
+
+    The temporary file is hidden and in the same directory, so that the rename is
+    atomic. Its ``.partial`` suffix keeps one left behind by a killed process from
+    being picked up by the data scanner. Such files are logged as warnings, not
+    removed: another conversion may be writing them.
 
     Parameters
     ----------
     target : Path
         Final path of the file.
 
-    Returns
-    -------
+    Yields
+    ------
     Path
         Unique temporary path in ``target``'s directory.
     """
@@ -1143,7 +1148,12 @@ def partial_path(target: Path) -> Path:
                     "that was stopped, unless another one is writing it now. If not, "
                     "it can be deleted."
                 )
-    return target.with_name(f"{prefix}{uuid.uuid4().hex[:8]}.partial")
+    temp_path = target.with_name(f"{prefix}{uuid.uuid4().hex[:8]}.partial")
+    try:
+        yield temp_path
+        os.replace(temp_path, target)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def _count_video_frames(path: Path) -> int | None:
@@ -1246,26 +1256,21 @@ def convert_h264_to_mp4(file: str, video_directory: str) -> str:
             f"Video file {new_file_name} already exists but is incomplete: it has "
             f"{n_frames or 'no readable'} frames, fewer than {file}. Replacing it."
         )
-    temp_file_name = partial_path(new_file_name)
-    new_file_name = str(new_file_name)
 
     try:
-        # Construct the ffmpeg command
-        subprocess.run(
-            ["ffmpeg", "-i", file, "-f", "mp4", str(temp_file_name)], check=True
-        )
-        os.replace(temp_file_name, new_file_name)
+        with written_when_complete(new_file_name) as temp_path:
+            subprocess.run(
+                ["ffmpeg", "-i", file, "-f", "mp4", str(temp_path)], check=True
+            )
         logger.info(
             f"Video conversion completed. {file} has been converted to {new_file_name}"
         )
-        return new_file_name
+        return str(new_file_name)
     except subprocess.CalledProcessError as e:
         logger.error(
             f"Video conversion FAILED. {file} has NOT been converted to {new_file_name}"
         )
         raise e
-    finally:
-        temp_file_name.unlink(missing_ok=True)
 
 
 def copy_video_to_directory(file: str, video_directory: str) -> str:
@@ -1323,22 +1328,17 @@ def copy_video_to_directory(file: str, video_directory: str) -> str:
             f"Video file {new_file_name} already exists but is smaller ({size} "
             f"bytes) than {file} ({source_size} bytes). Replacing it."
         )
-    temp_file_name = partial_path(new_file_name)
-    new_file_name = str(new_file_name)
 
     try:
-        # Construct the ffmpeg command
-        subprocess.run(["cp", file, str(temp_file_name)], check=True)
-        os.replace(temp_file_name, new_file_name)
+        with written_when_complete(new_file_name) as temp_path:
+            subprocess.run(["cp", file, str(temp_path)], check=True)
         logger.info(f"Video copy completed. {file} has been copied to {new_file_name}")
-        return new_file_name
+        return str(new_file_name)
     except subprocess.CalledProcessError as e:
         logger.error(
             f"Video copy FAILED. {file} has NOT been copied to {new_file_name}"
         )
         raise e
-    finally:
-        temp_file_name.unlink(missing_ok=True)
 
 
 def add_associated_video_files(
