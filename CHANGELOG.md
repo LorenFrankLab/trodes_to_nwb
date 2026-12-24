@@ -9,6 +9,7 @@
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
 - Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
+- Read the metadata schema with the JSON parser instead of the YAML parser: about 0.01 s instead of 1 s per read
 
 ### Optogenetics
 
