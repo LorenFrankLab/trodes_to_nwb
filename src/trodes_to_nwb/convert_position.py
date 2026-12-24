@@ -3854,7 +3854,7 @@ MAX_LINE_CARRY_S = 60.0
 # clock to within this long (seconds; `_offset_across_pause`): at most 0.51 ms
 # on 1,164 non-PTP lab recordings with one channel pulsing. Another camera's
 # channel is off by any fraction of a frame period, as its camera pauses for
-# another time: by more than this in 180 of 188 lab recordings with two.
+# another time: by more than this in 179 of 191 lab recordings with two.
 MAX_PAUSE_OFFSET_S = 1e-3
 # Plus this much per second of camera clock across the pause: most camera
 # clocks run within 30 ppm of the .rec clock, but DSA01's 370 ppm fast.
