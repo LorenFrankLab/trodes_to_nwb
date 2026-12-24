@@ -1129,24 +1129,35 @@ def add_position(
         )
 
 
-def _temp_video_path(target: Path) -> Path:
+def partial_path(target: Path) -> Path:
     """Hidden temporary path next to ``target``, for writing it atomically.
 
     The path is in the same directory, so :func:`os.replace` onto ``target`` is
     atomic. Its ``.partial`` suffix keeps a file left behind by a killed process
-    from being picked up as a video by the data scanner.
+    from being picked up by the data scanner. Such files are logged as warnings,
+    not removed: another conversion may be writing them.
 
     Parameters
     ----------
     target : Path
-        Final path of the video file.
+        Final path of the file.
 
     Returns
     -------
     Path
         Unique temporary path in ``target``'s directory.
     """
-    return target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.partial")
+    prefix = f".{target.name}."
+    for path in target.parent.iterdir():
+        if path.name.startswith(prefix) and path.suffix == ".partial":
+            # another conversion that is writing it can finish at any time
+            with contextlib.suppress(FileNotFoundError):
+                logging.getLogger("convert").warning(
+                    f"{path} ({path.stat().st_size} bytes) was left by a conversion "
+                    "that was stopped, unless another one is writing it now. If not, "
+                    "it can be deleted."
+                )
+    return target.with_name(f"{prefix}{uuid.uuid4().hex[:8]}.partial")
 
 
 def _count_video_frames(path: Path) -> int | None:
@@ -1210,30 +1221,46 @@ def convert_h264_to_mp4(file: str, video_directory: str) -> str:
         If the ffmpeg command fails.
     OSError
         If the video directory cannot be created.
+    FileExistsError
+        If the output file exists and has more frames than the input, or those of
+        the input cannot be counted.
 
     Notes
     -----
-    An existing output file is reused only if it has the same number of frames
-    as the input (counted with ffprobe); otherwise it is replaced. The output is
-    written to a temporary file and renamed when complete, so an interrupted
-    conversion never leaves a partial file under the output name.
+    An existing output file is reused if it has the same number of frames as the
+    input (counted with ffprobe), and replaced if it has fewer or cannot be read,
+    as one left by an interrupted conversion. The output is written to a
+    temporary file and renamed when complete, so an interrupted conversion never
+    leaves a partial file under the output name.
     """
     new_file_name = Path(video_directory) / Path(file.replace(".h264", ".mp4")).name
 
     logger = logging.getLogger("convert")
     if new_file_name.exists():
-        n_frames = _count_video_frames(new_file_name)
-        if n_frames is not None and n_frames == _count_video_frames(Path(file)):
-            logger.info(
-                f"Video file {new_file_name} already exists with the same number "
-                f"of frames ({n_frames}) as {file}. Reusing it."
-            )
+        if new_file_name.samefile(file):
             return str(new_file_name)
+        n_frames = _count_video_frames(new_file_name)
+        if n_frames is not None:
+            n_source_frames = _count_video_frames(Path(file))
+            if n_frames == n_source_frames:
+                logger.info(
+                    f"Video file {new_file_name} already exists with the same number "
+                    f"of frames ({n_frames}) as {file}. Reusing it."
+                )
+                return str(new_file_name)
+            if n_source_frames is None or n_frames > n_source_frames:
+                raise FileExistsError(
+                    f"Video file {new_file_name} already exists with {n_frames} "
+                    f"frames, but {file} has "
+                    f"{n_source_frames or 'no frames that ffprobe can count'}, so it "
+                    "is not left by an interrupted conversion of it. Check which one "
+                    "is right, then move or rename the other."
+                )
         logger.warning(
-            f"Video file {new_file_name} already exists but its frame count "
-            f"({n_frames}) does not match {file}. Replacing it."
+            f"Video file {new_file_name} already exists but is incomplete: it has "
+            f"{n_frames or 'no readable'} frames, fewer than {file}. Replacing it."
         )
-    temp_file_name = _temp_video_path(new_file_name)
+    temp_file_name = partial_path(new_file_name)
     new_file_name = str(new_file_name)
 
     try:
@@ -1281,28 +1308,40 @@ def copy_video_to_directory(
         If the copy command fails.
     OSError
         If the video directory cannot be created.
+    FileExistsError
+        If a file with the same name exists and is larger than the input.
 
     Notes
     -----
-    An existing file with the same name is reused only if it has the same size
-    as the input; otherwise it is replaced. The copy is written to a temporary
-    file and renamed when complete, so an interrupted copy never leaves a
-    partial file under the output name.
+    An existing file with the same name is reused if it has the same size as the
+    input, and replaced if it is smaller, as one left by an interrupted copy. The
+    copy is written to a temporary file and renamed when complete, so an
+    interrupted copy never leaves a partial file under the output name.
     """
     new_file_name = Path(video_directory) / Path(file).name
     logger = logging.getLogger("convert")
     if new_file_name.exists():
-        if new_file_name.stat().st_size == Path(file).stat().st_size:
+        if new_file_name.samefile(file):
+            return str(new_file_name)
+        size, source_size = new_file_name.stat().st_size, Path(file).stat().st_size
+        if size == source_size:
             logger.info(
                 f"Video file {new_file_name} already exists with the same size "
                 f"as {file}. Reusing it."
             )
             return str(new_file_name)
+        if size > source_size:
+            raise FileExistsError(
+                f"Video file {new_file_name} already exists and is larger ({size} "
+                f"bytes) than {file} ({source_size} bytes), so it is not left by an "
+                "interrupted copy of it. Check which one is right, then move or "
+                "rename the other."
+            )
         logger.warning(
-            f"Video file {new_file_name} already exists but its size differs "
-            f"from {file}. Replacing it."
+            f"Video file {new_file_name} already exists but is smaller ({size} "
+            f"bytes) than {file} ({source_size} bytes). Replacing it."
         )
-    temp_file_name = _temp_video_path(new_file_name)
+    temp_file_name = partial_path(new_file_name)
     new_file_name = str(new_file_name)
 
     try:
