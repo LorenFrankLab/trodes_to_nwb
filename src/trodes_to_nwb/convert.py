@@ -7,7 +7,6 @@ and final NWB file writing and validation.
 
 import logging
 import os
-import uuid
 import warnings
 from pathlib import Path
 
@@ -26,6 +25,7 @@ from trodes_to_nwb.convert_position import (
     VideoCopies,
     add_associated_video_files,
     add_position,
+    partial_path,
 )
 from trodes_to_nwb.convert_rec_header import (
     add_header_device,
@@ -496,10 +496,9 @@ def _convert_session(
     # The datasets filled after the write exist at full size from the start, so an
     # incomplete file would open as a complete NWB file and read zeros where they
     # were not filled. It only gets the output file's name when it is complete,
-    # so that no incomplete file has that name even if this process is killed.
-    temp_path = output_path.with_name(
-        f".{output_path.name}.{uuid.uuid4().hex[:8]}.partial"
-    )
+    # with its videos, so that no incomplete file has that name even if this
+    # process is killed.
+    temp_path = partial_path(output_path)
     try:
         with warnings.catch_warnings():
             warnings.filterwarnings(
@@ -513,7 +512,7 @@ def _convert_session(
         video_copies.wait()
         os.replace(temp_path, output_path)
     except BaseException:
-        logger.exception(f"The write failed; removing the incomplete {temp_path}")
+        logger.exception(f"The conversion failed; removing the incomplete {temp_path}")
         temp_path.unlink(missing_ok=True)
         raise
 

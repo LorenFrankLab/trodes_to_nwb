@@ -1,6 +1,8 @@
 import os
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,6 +18,7 @@ from trodes_to_nwb import (
     convert,
     convert_analog,
     convert_ephys,
+    convert_position,
     parallel_compression,
     spike_gadgets_raw_io,
 )
@@ -203,7 +206,7 @@ def test_failed_write_keeps_an_earlier_output_file(tmp_path, mocker, caplog, err
     assert fills[-1] == "FILLING /processing/analog/analog/analog/data"
     assert len(fills) == 3
     failure = caplog.records[-1]
-    assert "The write failed" in failure.getMessage()
+    assert "The conversion failed" in failure.getMessage()
     assert failure.exc_info[0] is error
 
 
@@ -696,3 +699,55 @@ def test_failed_video_copy_fails_the_conversion(
         convert_sample_session(tmp_path)
     assert write.called != found_before_the_write
     assert not list(tmp_path.glob("*.nwb"))
+
+
+def test_nwb_file_gets_its_name_after_the_last_video_copy(
+    monkeypatch, tmp_path, mocker
+):
+    """A copy that fails once the NWB file is filled stops the conversion.
+
+    Until then an earlier file has the output name, also if the process is killed.
+    """
+    output_path = tmp_path / "sample20230622.nwb"
+    output_path.write_bytes(b"an earlier conversion")
+    is_filled = threading.Event()
+    wait = VideoCopies.wait
+
+    def copy_that_fails_late(file, video_directory, stop):
+        assert is_filled.wait(timeout=60)
+        time.sleep(0.2)  # so that the conversion has to wait for it
+        assert output_path.read_bytes() == b"an earlier conversion"
+        raise OSError("the video could not be copied")
+
+    def recording_wait(self):
+        is_filled.set()
+        wait(self)
+
+    monkeypatch.setattr(
+        convert_position, "copy_video_to_directory", copy_that_fails_late
+    )
+    monkeypatch.setattr(VideoCopies, "wait", recording_wait)
+    inspect = mocker.patch("trodes_to_nwb.convert._inspect_nwb")
+
+    with pytest.raises(OSError, match="the video could not be copied"):
+        convert_sample_session(tmp_path)
+
+    assert output_path.read_bytes() == b"an earlier conversion"
+    assert not list(tmp_path.glob(".*.partial"))
+    inspect.assert_not_called()
+
+
+def test_video_directory_that_cannot_be_written_stops_at_once(tmp_path):
+    """Not after the .rec files have been read."""
+    with VideoCopies() as copies, pytest.raises(PermissionError, match="missing"):
+        copies.start("a.h264", str(tmp_path / "missing"))
+
+
+def test_leaving_video_copies_waits_for_them_and_raises(monkeypatch, tmp_path):
+    def failing_copy(file, video_directory, stop):
+        time.sleep(0.2)
+        raise OSError("the video could not be copied")
+
+    monkeypatch.setattr(convert_position, "copy_video_to_directory", failing_copy)
+    with pytest.raises(OSError, match="could not be copied"), VideoCopies() as copies:
+        copies.start("a.h264", str(tmp_path))

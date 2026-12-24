@@ -1347,11 +1347,16 @@ def copy_video_to_directory(
     try:
         # Construct the ffmpeg command
         with subprocess.Popen(["cp", file, str(temp_file_name)]) as process:
-            while process.poll() is None:
-                if stop is not None and stop.is_set():
+            try:
+                while process.poll() is None:
+                    if stop is not None and stop.is_set():
+                        break
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        process.wait(STOP_CHECK_INTERVAL_S)
+            finally:
+                if process.poll() is None:  # told to stop, or interrupted
                     process.kill()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    process.wait(STOP_CHECK_INTERVAL_S)
+                    process.wait()
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, process.args)
         os.replace(temp_file_name, new_file_name)
@@ -1369,8 +1374,9 @@ def copy_video_to_directory(
 class VideoCopies:
     """Copies videos in the background, while the session is converted.
 
-    Use it as a context manager: if the block fails, the copies that still run are
-    stopped, and leave no partial files.
+    Use it as a context manager. If the block fails, the copies that still run are
+    stopped, and leave no partial files; otherwise it waits for them, and raises an
+    error if one failed.
     """
 
     def __init__(self) -> None:
@@ -1379,7 +1385,17 @@ class VideoCopies:
         self._stop = threading.Event()
 
     def start(self, file: str, video_directory: str) -> None:
-        """Starts to copy a video, as `copy_video_to_directory` does."""
+        """Starts to copy a video, as `copy_video_to_directory` does.
+
+        Raises
+        ------
+        PermissionError
+            If no file can be written to the directory, or it does not exist.
+        """
+        if not os.access(Path(video_directory), os.W_OK | os.X_OK):
+            raise PermissionError(
+                f"Videos cannot be written to {Path(video_directory).absolute()}"
+            )
         self._copies.append(
             self._pool.submit(
                 copy_video_to_directory, file, video_directory, self._stop
@@ -1401,9 +1417,12 @@ class VideoCopies:
         return self
 
     def __exit__(self, exception_type: type[BaseException] | None, *_: object) -> None:
-        if exception_type is not None:
+        try:
+            if exception_type is None:
+                self.wait()
+        finally:
             self._stop.set()
-        self._pool.shutdown(cancel_futures=exception_type is not None)
+            self._pool.shutdown(cancel_futures=True)
 
 
 def add_associated_video_files(
