@@ -1,76 +1,53 @@
-import datetime
 import logging
 from pathlib import Path
 
+import h5py
 import numpy as np
-from pynwb import NWBHDF5IO, NWBFile
-from pynwb.behavior import BehavioralEvents
-from pynwb.image import ImageSeries
 import pytest
 
-from trodes_to_nwb import camera_timing_check, check_camera_timing
+from trodes_to_nwb import camera_timing_check
+from trodes_to_nwb.camera_timing_check import check_camera_timing
 from trodes_to_nwb.convert import create_nwbs, get_included_device_metadata_paths
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
 from trodes_to_nwb.convert_position import read_trodes_datafile
+from trodes_to_nwb.tests.test_convert_position import (
+    SAMPLE_HW_SYNC,
+    _camera_data,
+    _remove_pause,
+    _shift_to_1970,
+    _write_camera_hw_sync,
+)
 from trodes_to_nwb.tests.utils import data_path
 
-HW_SYNC = "20230622_sample_0{}_a1.1.videoTimeStamps.cameraHWSync"
-HOUR_NS = 3600 * 10**9
 LATE_LOCK_FRAMES = 50  # camera clock in 1970 for the first 50 frames
 SAMPLE = "animal == 'sample'"
 
 
-def _hw_seconds(path):
-    return read_trodes_datafile(path)["data"]["HWTimestamp"][:, 0] / 1e9
+def _link_sample(folder, *skip):
+    """Links in `folder` to the sample session's files, except those in `skip`."""
+    for source in data_path.glob("20230622_sample_*"):
+        if source.name not in skip:
+            (folder / source.name).symlink_to(source)
 
 
 def _perturbed_folder(folder, perturb):
     """The sample session in `folder` with epoch 1's .cameraHWSync changed in
     place by `perturb(hw_ns, pos)`; the other files are links to the sample's."""
-    for source in data_path.glob("20230622_sample_*"):
-        if source.name != HW_SYNC.format(1):
-            (folder / source.name).symlink_to(source)
-    source = data_path / HW_SYNC.format(1)
-    raw = source.read_bytes()
-    end_of_header = raw.index(b"<End settings>\n") + len(b"<End settings>\n")
+    source = data_path / SAMPLE_HW_SYNC[1]
+    _link_sample(folder, source.name)
     data = read_trodes_datafile(source)["data"].copy()
     perturb(data["HWTimestamp"][:, 0], data["PosTimestamp"][:, 0])
-    (folder / source.name).write_bytes(raw[:end_of_header] + data.tobytes())
+    _write_camera_hw_sync(source, folder / source.name, data)
     return folder
-
-
-def _late_lock(hw_ns, pos):
-    hw_ns[:LATE_LOCK_FRAMES] = hw_ns[:LATE_LOCK_FRAMES] - hw_ns[0] + HOUR_NS
 
 
 @pytest.fixture(scope="module")
 def late_lock_folder(tmp_path_factory):
     """Epoch 1's camera clock in 1970 for its first 50 frames."""
-    return _perturbed_folder(tmp_path_factory.mktemp("late_lock"), _late_lock)
-
-
-def _write_nwb(path, video_timestamps):
-    """NWB file with only the given video series, as conversion names them."""
-    nwbfile = NWBFile(
-        session_description="test",
-        identifier="test",
-        session_start_time=datetime.datetime.now(datetime.timezone.utc),
+    return _perturbed_folder(
+        tmp_path_factory.mktemp("late_lock"),
+        lambda hw_ns, pos: _shift_to_1970(hw_ns, slice(LATE_LOCK_FRAMES)),
     )
-    module = nwbfile.create_processing_module(name="video_files", description="")
-    video = BehavioralEvents(name="video")
-    for name, timestamps in video_timestamps.items():
-        video.add_timeseries(
-            ImageSeries(
-                name=name,
-                timestamps=timestamps,
-                external_file=[name],
-                format="external",
-                starting_frame=[0],
-            )
-        )
-    module.add(video)
-    with NWBHDF5IO(path, "w") as io:
-        io.write(nwbfile)
 
 
 def test_check_camera_timing_clean(caplog):
@@ -78,7 +55,7 @@ def test_check_camera_timing_clean(caplog):
         result = check_camera_timing(data_path, query_expression=SAMPLE)
     # no position tracking file is read, so nothing is logged as an error
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert list(result.camera_file) == [HW_SYNC.format(1), HW_SYNC.format(2)]
+    assert list(result.camera_file) == [SAMPLE_HW_SYNC[1], SAMPLE_HW_SYNC[2]]
     assert list(result.epoch) == [1, 2]
     assert list(result.n_frames) == [270, 277]
     assert list(result.action) == ["none", "none"]
@@ -101,16 +78,12 @@ def test_check_camera_timing_late_lock(late_lock_folder, tmp_path):
     """A camera clock in 1970 for the first 50 frames: partial fallback. An
     NWB file whose video has the camera clock times (what conversion wrote
     before the check) differs by decades for that camera only."""
-    hw_1 = _hw_seconds(late_lock_folder / HW_SYNC.format(1))
-    hw_2 = _hw_seconds(data_path / HW_SYNC.format(2))
     nwb_path = tmp_path / "old.nwb"
-    _write_nwb(
-        nwb_path,
-        {
-            "20230622_sample_01_a1.1.h264": hw_1,
-            "20230622_sample_02_a1.1.h264": hw_2,
-        },
-    )
+    with h5py.File(nwb_path, "w") as nwb_file:
+        for epoch, hw_sync in SAMPLE_HW_SYNC.items():
+            hw_ns, _ = _camera_data(late_lock_folder / hw_sync)
+            video = f"20230622_sample_0{epoch}_a1.1.h264"
+            nwb_file[f"processing/video_files/video/{video}/timestamps"] = hw_ns / 1e9
     result = check_camera_timing(late_lock_folder, SAMPLE, nwb_path=nwb_path)
     late, good = result.iloc[0], result.iloc[1]
     assert (late.action, late.reason) == ("partial_fallback", "clock_1970")
@@ -148,19 +121,10 @@ def test_check_camera_timing_matches_own_conversion(late_lock_folder, tmp_path):
 
 def test_check_camera_timing_no_pause(tmp_path):
     """No timing pause: the row reports conversion's error and the timing."""
-
-    def remove_pause(hw_ns, pos):
-        diff = np.diff(pos.astype(np.int64))
-        first = np.flatnonzero(diff > 0.4 * 30_000)[0] + 1
-        shift = pos[first] - pos[first - 1] - (pos[first - 1] - pos[first - 2])
-        pos[first:] -= shift
-        # the camera clock too, so the frames stay on PTP time
-        hw_ns[first:] -= np.uint64(int(shift) * 1_000_000_000 // 30_000)
-
-    folder = _perturbed_folder(tmp_path, remove_pause)
+    folder = _perturbed_folder(tmp_path, _remove_pause)
     result = check_camera_timing(folder, f"{SAMPLE} and epoch == 1")
     assert result.error.iloc[0].startswith(
-        f"{HW_SYNC.format(1)}: no acquisition timing pause"
+        f"{SAMPLE_HW_SYNC[1]}: no acquisition timing pause"
     )
     assert result.action.iloc[0] in ("none", "partial_fallback")
     assert result.n_frames.iloc[0] == 270
@@ -218,9 +182,7 @@ def test_rec_clock_matches_conversion(rec_files, behavior_only):
 
 def test_check_camera_timing_reads_only_camera_epochs(tmp_path, monkeypatch):
     """Only the .rec files of epochs with a camera file are read."""
-    for source in data_path.glob("20230622_sample_*"):
-        if source.name != HW_SYNC.format(1):
-            (tmp_path / source.name).symlink_to(source)
+    _link_sample(tmp_path, SAMPLE_HW_SYNC[1])
     read = []
 
     def spy(rec_filepaths):
@@ -231,7 +193,7 @@ def test_check_camera_timing_reads_only_camera_epochs(tmp_path, monkeypatch):
     monkeypatch.setattr(camera_timing_check, "_rec_clock", spy)
     result = check_camera_timing(tmp_path, SAMPLE)
     assert read == [["20230622_sample_02_a1.rec"]]
-    assert list(result.camera_file) == [HW_SYNC.format(2)]
+    assert list(result.camera_file) == [SAMPLE_HW_SYNC[2]]
     assert list(result.action) == ["none"]
 
 
@@ -239,11 +201,9 @@ def test_check_camera_timing_camera_epoch_without_rec(tmp_path):
     """A camera file whose epoch has no .rec file (the session's only .rec
     file is another epoch's): as in conversion, its camera clock is kept
     unchecked."""
-    for source in data_path.glob("20230622_sample_*"):
-        if source.name not in (HW_SYNC.format(1), "20230622_sample_02_a1.rec"):
-            (tmp_path / source.name).symlink_to(source)
+    _link_sample(tmp_path, SAMPLE_HW_SYNC[1], "20230622_sample_02_a1.rec")
     result = check_camera_timing(tmp_path, SAMPLE)
-    assert list(result.camera_file) == [HW_SYNC.format(2)]
+    assert list(result.camera_file) == [SAMPLE_HW_SYNC[2]]
     assert list(result.action) == ["not_checked"]
     assert list(result.error) == [""]
     assert list(result.reason) == ["outside_rec"]
@@ -253,9 +213,7 @@ def test_check_camera_timing_camera_epoch_without_rec(tmp_path):
 def test_check_camera_timing_rec_files_out_of_order(tmp_path):
     """.rec files that conversion rejects (here out of order): every camera
     file's row gets conversion's error, and its frames are not timed."""
-    for source in data_path.glob("20230622_sample_*"):
-        if source.suffix != ".rec":
-            (tmp_path / source.name).symlink_to(source)
+    _link_sample(tmp_path, "20230622_sample_01_a1.rec", "20230622_sample_02_a1.rec")
     # epoch 1's .rec file is epoch 2's recording and vice versa
     (tmp_path / "20230622_sample_01_a1.rec").symlink_to(
         data_path / "20230622_sample_02_a1.rec"
@@ -264,7 +222,7 @@ def test_check_camera_timing_rec_files_out_of_order(tmp_path):
         data_path / "20230622_sample_01_a1.rec"
     )
     result = check_camera_timing(tmp_path, SAMPLE)
-    assert list(result.camera_file) == [HW_SYNC.format(1), HW_SYNC.format(2)]
+    assert list(result.camera_file) == [SAMPLE_HW_SYNC[1], SAMPLE_HW_SYNC[2]]
     assert list(result.action) == ["error", "error"]
     assert all(error.startswith("Files are out of order") for error in result.error)
     assert result.n_frames.isna().all()

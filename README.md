@@ -159,12 +159,12 @@ Known limitations:
 
 ### Checking recordings and converted NWB files
 
-`check_camera_timing` runs the same check on the `.rec` and `.cameraHWSync` files without converting them, including the search for the timing pause, and returns one row per camera file: `epoch`, `camera_file`, `n_frames`, `n_bad` (frames not on PTP time), `bad_seconds` and `n_stretches` (what conversion times from the `.rec` clock), `latency`, `latency_vs_session_median` (`latency` minus the median over the session's camera files; NaN with fewer than two: the window is wide, and a camera off its rig's usual latency stands out here), `reason`, `action` (`none`, `partial_fallback`, `untimed` when no frame gets a time, `not_checked` when no frame has a `.rec` arrival time, e.g. the epoch has no `.rec` file, or `error`), `max_abs_offset` (seconds; the largest de-jittered offset, camera clock minus its segment's line, as used for the window, not the raw per-frame difference) and `error` (the error conversion would raise for that camera file, such as no timing pause, or for the session's `.rec` files, such as files out of order or only some with SysClock, in which case the frames are not timed; or empty). Sessions whose `.rec` header does not enable PTP are skipped. `.rec` files with and without ephys (behavior-only) are both handled.
+`check_camera_timing` runs the same check on the `.rec` and `.cameraHWSync` files without converting them, including the search for the timing pause. It returns one row per camera file: how many frames are not on PTP time and why, what conversion would do with them (`action`), the camera's latency and how far it is from the session's other cameras (a camera whose clock is off by less than the wide window stands out there), and the error conversion would raise, if any. `help(check_camera_timing)` describes every column. Sessions whose `.rec` header does not enable PTP are skipped. `.rec` files with and without ephys (behavior-only) are both handled.
 
-The check reads only the `.rec` files of epochs that have a `.cameraHWSync` file, but it reads each of those in full (every packet's Trodes timestamp and SysClock), which takes about as long as copying them once, or twice that for a file larger than the computer's free memory (the two are read in separate passes; on a 32 GB file, the first took 290–305 s and the second 0.3–1.3 s from memory). For large sessions, or data on slow network storage, select epochs with `query_expression`:
+The check reads only the `.rec` files of epochs that have a `.cameraHWSync` file, but it reads each of those in full, which takes about as long as copying it. For large sessions, or data on slow network storage, select epochs with `query_expression`:
 
 ```python
-from trodes_to_nwb import check_camera_timing
+from trodes_to_nwb.camera_timing_check import check_camera_timing
 
 check_camera_timing("/path/to/your/data", query_expression="animal == 'beans'")
 # only epochs 2 and 4 of one day

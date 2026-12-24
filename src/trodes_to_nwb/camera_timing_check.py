@@ -13,15 +13,14 @@ import h5py
 import numpy as np
 import pandas as pd
 
-from trodes_to_nwb.convert import check_file_timing
+from trodes_to_nwb.convert import _get_file_paths, check_file_timing
 from trodes_to_nwb.convert_position import (
     DEFAULT_PTP_OFFSET_WINDOW_S,
     CameraTiming,
     RecClock,
-    _get_camera_timing,
     _get_epoch_filepaths,
+    _time_camera_file,
     get_position_timestamps,
-    read_trodes_datafile,
 )
 from trodes_to_nwb.convert_rec_header import detect_ptp_from_header, read_header
 from trodes_to_nwb.data_scanner import get_file_info
@@ -59,10 +58,12 @@ def _stored_video_timestamps(nwb_path: Path) -> dict[str, np.ndarray]:
 
 
 def _rec_clock(rec_filepaths: list[str]) -> RecClock:
-    """The .rec clock of .rec files, as conversion builds it for a session.
+    """The .rec clock of .rec files, as conversion builds it for a session, but
+    without NWB times if the files have SysClock: they are not reported here,
+    and need SysClock of every packet.
 
-    Only the packets' Trodes timestamps and SysClock are read, so this works
-    for .rec files with and without ephys alike.
+    Only the packets' Trodes timestamps (and SysClock where it is needed) are
+    read, so this works for .rec files with and without ephys alike.
 
     Parameters
     ----------
@@ -83,9 +84,11 @@ def _rec_clock(rec_filepaths: list[str]) -> RecClock:
     sample_count = np.concatenate(
         [io.get_analogsignal_timestamps(0, None) for io in neo_io]
     )
+    if all(io.sysClock_byte for io in neo_io):
+        return RecClock(neo_io, sample_count)
     # the converter's timestamps (RecFileDataChunkIterator): SysClock regressed
     # on the Trodes counter per file, or without SysClock the counter at the
-    # header sampling rate; this reads SysClock of every packet too
+    # header sampling rate
     rec_timestamps = np.concatenate(
         [
             (
@@ -179,10 +182,9 @@ def check_camera_timing(
     are both read.
 
     Only the .rec files of epochs with a .cameraHWSync file are read, but each
-    of those is read in full (the Trodes timestamp and SysClock of every
-    packet, in two passes), which takes about as long as copying it once, or
-    twice that if the file does not fit in free memory. For large sessions, or slow
-    network storage, select epochs with ``query_expression``, e.g.
+    of those is read in full (the Trodes timestamp of every packet), which
+    takes about as long as copying it. For large sessions, or slow network
+    storage, select epochs with ``query_expression``, e.g.
     ``"animal == 'beans' and date == 20230622 and epoch in [2, 4]"``.
 
     Parameters
@@ -204,7 +206,7 @@ def check_camera_timing(
 
     Returns
     -------
-    pd.DataFrame, shape (n_camera_files, 11 or 13)
+    pd.DataFrame, shape (n_camera_files, 12 or 14)
         One row per camera file:
 
         - ``epoch``, ``camera_file`` (.cameraHWSync file name);
@@ -222,8 +224,9 @@ def check_camera_timing(
           lab span about 0 to -200 ms), so a camera whose clock is off by a
           fraction of it passes the check; within a session the cameras
           usually agree to a few ms, so such a file stands out here;
-        - ``reason``: ``"clock_1970"``, ``"clock_offset"``, both
-          (comma-separated) or ``""``;
+        - ``reason``: the reasons of the file's rows in the
+          ``camera_timing_fallback`` table, comma-separated (e.g.
+          ``"clock_1970"``, ``"clock_offset"``, ``"outside_rec"``), or ``""``;
         - ``action``: ``"none"``, ``"partial_fallback"`` (those frames get
           their fitted arrival time plus the latency), ``"untimed"`` (no
           frame gets a time: too few frames on PTP time to estimate the
@@ -271,14 +274,12 @@ def check_camera_timing(
     )
 
     logger = logging.getLogger("convert")
-    rows, row_session = [], []
+    rows = []
     for session_ind, (session, session_df) in enumerate(sessions):
-        is_rec = session_df.file_extension == ".rec"
-        if not is_rec.any():
+        rec_filepaths = _get_file_paths(session_df, ".rec")
+        if not rec_filepaths:
             continue
-        if not detect_ptp_from_header(
-            read_header(session_df[is_rec].full_path.iloc[0])
-        ):
+        if not detect_ptp_from_header(read_header(rec_filepaths[0])):
             logger.info(f"{session}: PTP not enabled in the .rec header; skipped")
             continue
         camera_files = session_df[session_df.file_extension == ".cameraHWSync"]
@@ -288,9 +289,9 @@ def check_camera_timing(
         session_error = ""
         try:
             check_file_timing(
-                session_df[
-                    is_rec & session_df.epoch.isin(camera_files.epoch)
-                ].full_path.to_list(),
+                _get_file_paths(
+                    session_df[session_df.epoch.isin(camera_files.epoch)], ".rec"
+                ),
                 logger,
             )
         except ValueError as timing_error:
@@ -314,16 +315,12 @@ def check_camera_timing(
                     # the same steps as conversion: time the frames (raises if
                     # they cannot be timed, e.g. times go backwards; an epoch
                     # without a .rec file keeps the camera clock unchecked) ...
-                    timing = _get_camera_timing(
+                    timing = _time_camera_file(
                         camera.full_path,
-                        read_trodes_datafile(camera.full_path)["data"],
-                        rec_clock=rec_clock,
-                        epoch_slice=(
-                            rec_clock.epoch_slice(epoch_rec_filepaths)
-                            if epoch_rec_filepaths
-                            else None
-                        ),
-                        offset_window=ptp_offset_window,
+                        session_df,
+                        camera.epoch,
+                        rec_clock,
+                        ptp_offset_window,
                     )
                     # ... then position, including the timing pause (raises if
                     # it is not found; the frames are timed anyway), unless no
@@ -338,43 +335,33 @@ def check_camera_timing(
                 except ValueError as conversion_error:
                     error = str(conversion_error)
             row = {
+                "session": session_ind,
                 "epoch": camera.epoch,
                 "camera_file": camera_file,
-                **(
-                    {
-                        "n_frames": len(timing.frame_timestamps),
-                        "n_bad": timing.n_bad,
-                        "bad_seconds": timing.fallback_seconds,
-                        "n_stretches": timing.n_stretches,
-                        "latency": timing.latency,
-                        "reason": ",".join(sorted(set(timing.fallback_runs.reason))),
-                        "action": timing.action,
-                        "max_abs_offset": timing.max_abs_offset,
-                    }
-                    if timing is not None
-                    else {
-                        "n_frames": np.nan,
-                        "n_bad": np.nan,
-                        "bad_seconds": np.nan,
-                        "n_stretches": np.nan,
-                        "latency": np.nan,
-                        "reason": "",
-                        "action": "error",
-                        "max_abs_offset": np.nan,
-                    }
-                ),
+                "reason": "",
+                "action": "error",
                 "error": error,
-            }
+            }  # the other columns are NaN without timing
+            if timing is not None:
+                row |= {
+                    "n_frames": len(timing.frame_timestamps),
+                    "n_bad": timing.n_bad,
+                    "bad_seconds": timing.fallback_seconds,
+                    "n_stretches": timing.n_stretches,
+                    "latency": timing.latency,
+                    "reason": ",".join(sorted(set(timing.fallback_runs.reason))),
+                    "action": timing.action,
+                    "max_abs_offset": timing.max_abs_offset,
+                }
             row |= _nwb_differences(
                 camera_file, timing, position_frames, stored_timestamps
             )
             rows.append(row)
-            row_session.append(session_ind)
     columns = CAMERA_TIMING_CHECK_COLUMNS + (
         NWB_DIFFERENCE_COLUMNS if nwb_path is not None else []
     )
-    report = pd.DataFrame(rows, columns=columns)
-    session_latency = report.latency.groupby(np.array(row_session, dtype=int))
+    report = pd.DataFrame(rows, columns=["session", *columns])
+    session_latency = report.latency.groupby(report.pop("session"))
     report["latency_vs_session_median"] = report.latency - session_latency.transform(
         "median"
     ).where(session_latency.transform("count") >= 2)

@@ -1149,8 +1149,9 @@ class RecClock:
     sample_count : np.ndarray, shape (n_packets,)
         Trodes timestamp of each packet of the session, in the same order.
     rec_dci_timestamps : np.ndarray, shape (n_packets,), optional
-        The converter's timestamp (seconds) of each packet, used as the host
-        clock only for recordings without SysClock, and required for them.
+        The converter's timestamp (seconds) of each packet: the NWB time
+        (:meth:`nwb_time`, NaN if not given), and the host clock for recordings
+        without SysClock, which require it.
 
     Raises
     ------
@@ -1286,9 +1287,13 @@ class RecClock:
         np.ndarray, shape (n,)
             The converter's timestamps (seconds) of the packets: SysClock
             regressed on the Trodes counter, or without SysClock the counter
-            at the header sampling rate.
+            at the header sampling rate. NaN if the clock was made without
+            them.
         """
-        return self._timestamps[np.asarray(packet_ind)]
+        packet_ind = np.asarray(packet_ind)
+        if self._timestamps is None:
+            return np.full(len(packet_ind), np.nan)
+        return self._timestamps[packet_ind]
 
 
 def _arrival_times(
@@ -3352,6 +3357,25 @@ def _get_video_filepaths(
     return video_path, video_timestamps_filepaths[0]
 
 
+def _time_camera_file(
+    camera_filepath: str,
+    session_df: pd.DataFrame,
+    epoch: int,
+    rec_clock: RecClock | None,
+    offset_window: tuple[float, float],
+) -> CameraTiming:
+    """Read a PTP camera file and time it against its epoch's .rec files
+    (:func:`_get_camera_timing`). ``rec_clock`` is only used if there are any."""
+    rec_filepaths = _get_epoch_filepaths(session_df, epoch, ".rec")
+    return _get_camera_timing(
+        camera_filepath,
+        read_trodes_datafile(camera_filepath)["data"],
+        rec_clock=rec_clock,
+        epoch_slice=rec_clock.epoch_slice(rec_filepaths) if rec_filepaths else None,
+        offset_window=offset_window,
+    )
+
+
 def get_camera_timing(
     metadata: dict[str, Any],
     session_df: pd.DataFrame,
@@ -3402,15 +3426,8 @@ def get_camera_timing(
 
     def add_timing(camera_filepath: str, epoch: int) -> None:
         if camera_filepath not in camera_timing:
-            rec_filepaths = _get_epoch_filepaths(session_df, epoch, ".rec")
-            camera_timing[camera_filepath] = _get_camera_timing(
-                camera_filepath,
-                read_trodes_datafile(camera_filepath)["data"],
-                rec_clock=rec_clock,
-                epoch_slice=(
-                    rec_clock.epoch_slice(rec_filepaths) if rec_filepaths else None
-                ),
-                offset_window=offset_window,
+            camera_timing[camera_filepath] = _time_camera_file(
+                camera_filepath, session_df, epoch, rec_clock, offset_window
             )
 
     for epoch in session_df.epoch.unique():
