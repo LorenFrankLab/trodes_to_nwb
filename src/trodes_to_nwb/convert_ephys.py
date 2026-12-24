@@ -4,6 +4,7 @@ into an NWB ElectricalSeries object. Includes a DataChunkIterator for efficient 
 
 import logging
 from collections.abc import Callable
+from functools import cached_property
 from warnings import warn
 
 import hdf5plugin
@@ -428,7 +429,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                     j += MAXIMUM_ITERATOR_SIZE
                 self.neo_io.pop(iterator_loc)
                 self.neo_io[iterator_loc:iterator_loc] = sub_iterators
-        if self.is_analog:
+        if self.n_multiplexed_channel:
             # Find the multiplexed channels' values now, once for each reader:
             # threads that read data at the same time would each do it.
             for neo_io in self.neo_io:
@@ -510,7 +511,6 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 min(selection[1].stop, self.n_channel),
                 selection[1].step,
             )
-        channel_ids = [str(x) for x in self.nwb_hw_channel_order[selection_list[1]]]
         data = []
         first_row = 0  # of the file
         for io_stream, n_rows in enumerate(self.n_time):
@@ -522,7 +522,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                         io_stream,
                         i_start=i_start,
                         i_stop=i_stop,
-                        channel_ids=channel_ids,
+                        channels=selection_list[1],
                     )
                 )
             first_row += n_rows
@@ -561,8 +561,21 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
 
         return data
 
+    @cached_property
+    def _channel_indexes(self) -> list[np.ndarray]:
+        """Where each reader in `self.neo_io` has the channels, in output order.
+
+        Looked up once: for hundreds of channels, that takes milliseconds.
+        """
+        # without the multiplexed channels, which `add_analog_data` appends
+        channel_ids = [str(x) for x in self.nwb_hw_channel_order[: self.n_channel]]
+        return [
+            neo_io.channel_id_to_index(self.stream_index, channel_ids)
+            for neo_io in self.neo_io
+        ]
+
     def _read_scaled(
-        self, io_stream: int, i_start: int, i_stop: int, channel_ids: list[str]
+        self, io_stream: int, i_start: int, i_stop: int, channels: slice
     ) -> np.ndarray:
         """Read rows of one file, scaled and truncated to int16.
 
@@ -578,20 +591,19 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             First row of the file to read.
         i_stop : int
             Row of the file to stop before.
-        channel_ids : list[str]
-            Ids of the channels to read, in output column order.
+        channels : slice
+            The channels to read, of those in `self.nwb_hw_channel_order`.
 
         Returns
         -------
-        np.ndarray, shape (i_stop - i_start, len(channel_ids) + n_multiplexed_channel)
+        np.ndarray, shape (i_stop - i_start, n_channels + n_multiplexed_channel)
             The scaled data as int16. With `is_analog`, the multiplexed channels
             follow the requested ones and are scaled too.
         """
         neo_io = self.neo_io[io_stream]
-        # resolved once here, not once per block
-        channel_indexes = neo_io.channel_id_to_index(self.stream_index, channel_ids)
+        channel_indexes = self._channel_indexes[io_stream][channels]
         scaled = np.empty(
-            (i_stop - i_start, len(channel_ids) + self.n_multiplexed_channel),
+            (i_stop - i_start, len(channel_indexes) + self.n_multiplexed_channel),
             dtype="int16",
         )
 
