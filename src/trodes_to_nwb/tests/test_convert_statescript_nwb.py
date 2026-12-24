@@ -244,9 +244,21 @@ def test_add_statescript_no_event_inside_recording_raises(tmp_path, side):
         _add_statescript(_empty_nwb(), _session_df((1, log), (1, SAMPLE_REC)))
 
 
-def test_add_statescript_epoch_without_rec_raises():
-    with pytest.raises(ValueError, match=SAMPLE_LOG.name):
-        _add_statescript(_empty_nwb(), _session_df((1, SAMPLE_LOG)))
+def test_add_statescript_leaves_out_log_of_epoch_without_rec(caplog):
+    """Without a .rec file in its epoch, a log's times cannot be mapped to NWB
+    time. It is left out with a warning that names it; other epochs' logs are
+    still added."""
+    nwbfile = _empty_nwb()
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        _add_statescript(
+            nwbfile,
+            _session_df((1, SAMPLE_LOG), (2, SAMPLE_LOG_2), (2, SAMPLE_REC_2)),
+        )
+    table = nwbfile.processing["behavior"]["statescript_events"]
+    assert set(table["epoch"].data) == {2}
+    (warning,) = [r.getMessage() for r in caplog.records]
+    assert str(SAMPLE_LOG) in warning
+    assert "no .rec file" in warning
 
 
 # --- writer ------------------------------------------------------------------

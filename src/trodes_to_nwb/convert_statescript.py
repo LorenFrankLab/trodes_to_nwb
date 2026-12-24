@@ -889,14 +889,8 @@ def _statescript_times_to_nwb(
     Raises
     ------
     ValueError
-        If the epoch has no .rec file, or no log time lies inside the epoch's
-        recorded range.
+        If no log time lies inside the epoch's recorded range.
     """
-    if not rec_paths:
-        raise ValueError(
-            f"StateScript log {log_path} has no .rec file in its epoch, so its "
-            "times (milliseconds on the Trodes clock) cannot be mapped to NWB time."
-        )
     # The readers of each file, in order: the first starts at the file's first
     # packet (the header-formula anchor), the last ends at its last packet.
     file_io = [[io for io in neo_io if io.filename == path] for path in rec_paths]
@@ -979,8 +973,9 @@ def add_statescript(
         The NWB file being assembled.
     session_df : pd.DataFrame
         File-info table for the session (from ``data_scanner.get_file_info``),
-        containing ``epoch``, ``file_extension`` and ``full_path`` columns. Every
-        epoch with a ``.stateScriptLog`` must also have a ``.rec`` file.
+        containing ``epoch``, ``file_extension`` and ``full_path`` columns. The log
+        of an epoch without a ``.rec`` file is left out with a warning, because
+        its times cannot be mapped to NWB time.
     neo_io : List[SpikeGadgetsRawIO]
         Parsed readers of the session's ``.rec`` files, as in
         ``RecFileDataChunkIterator.neo_io`` (which has already fitted their
@@ -1007,6 +1002,13 @@ def add_statescript(
             & (session_df["file_extension"] == ".rec"),
             "full_path",
         ].tolist()
+        if not rec_paths:
+            logger.warning(
+                f"StateScript log {log_path} has no .rec file in its epoch, so its "
+                "times (milliseconds on the Trodes clock) cannot be mapped to NWB "
+                "time; its events are left out."
+            )
+            continue
         events_df["timestamp_sync"] = _statescript_times_to_nwb(
             events_df["trodes_timestamp"].to_numpy(dtype=np.int64),
             rec_paths,
