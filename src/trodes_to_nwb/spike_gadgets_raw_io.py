@@ -27,8 +27,7 @@ TIMESTAMP_SIZE_BYTES = 4  # uint32
 SYSCLOCK_SIZE_BYTES = 8  # int64
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 EXPECTED_TIMESTAMP_DIFF_DROP = 2  # Indicates a single dropped packet
-# Trodes de-interleaves Intan ephys data by 32-channel cards, whatever the
-# header's chanPerChip says (SpikeConfiguration::convertHWchan).
+# Trodes interleaves Intan ephys data across 32-channel cards
 CHANNELS_PER_CARD = 32
 
 
@@ -74,82 +73,45 @@ class SpikeGadgetsRawIO(BaseRawIO):
     @staticmethod
     def _produce_ephys_channel_ids(
         n_total_channels: int,
-        n_channels_recorded: int,
-        hw_channels_recorded: list[str] = None,
+        hw_channels_recorded: list[str] | None = None,
     ) -> list[int]:
         """Computes the hardware channel IDs for ephys data.
 
-        Follows Trodes' ``SpikeConfiguration::convertHWchan``
+        Inverts Trodes' ``SpikeConfiguration::convertHWchan``
         (Trodes/src-config/configuration.cpp:3197 at 2.5.3, 295ecadb; the same
-        at 1.8.2, 9a3e37c) for an Intan device; `_parse_header` refuses the
-        others. The samples in each packet are
-        interleaved across 32-channel cards: channel 0 of card 0, channel 0 of
-        card 1, ..., channel 0 of card N, channel 1 of card 0, ... That is, the
-        hwChan ``h`` is stored at position
-        ``(h % 32) * (n_total_channels // 32) + h // 32``. Trodes uses
-        32-channel cards whatever the header's ``chanPerChip`` says, so that
-        attribute is not used here. For 128 channels (4 cards) the channel IDs
-        are: 0, 32, 64, 96, 1, 33, 65, 97, ..., 127.
-
-        Trodes refuses to load a file whose ``numChannels`` is not a multiple
-        of 32 (``HardwareConfiguration::loadFromXML``, configuration.cpp:808
-        at 295ecadb).
+        at 1.8.2, 9a3e37c) for an Intan device: the hwChan ``h`` is stored at
+        position ``(h % 32) * (n_total_channels // 32) + h // 32``, whatever the
+        header's ``chanPerChip`` says. For 128 channels the channel IDs are:
+        0, 32, 64, 96, 1, 33, 65, 97, ..., 127.
 
         Parameters
         ----------
         n_total_channels : int
             Total number of ephys channels in the hardware configuration
-            (HardwareConfiguration ``numChannels``). Must be a multiple of 32.
-        n_channels_recorded : int
-            Total number of ephys channels recorded.
+            (HardwareConfiguration ``numChannels``), a multiple of 32.
         hw_channels_recorded : list of str, optional
-            List of hardware channel IDs that were actually recorded. If `None`, all channels are assumed
-            to be recorded. This is used to filter the returned list if `n_total_channels`
-            is not equal to `n_channels_recorded`.
+            Hardware channel IDs in the packets, if those are not all of the
+            hardware's channels.
 
         Returns
         -------
         list[int]
             List of hardware channel IDs in the order they appear in the data
-            packets. Returns an empty list if `n_total_channels` is 0.
-
-        Raises
-        ------
-        ValueError
-            If `n_total_channels` is not a multiple of 32, or if
-            `hw_channels_recorded` is missing or has the wrong length when not all
-            channels are recorded.
+            packets.
 
         See Also
         --------
         https://github.com/NeuralEnsemble/python-neo/issues/1215 : Discussion
             on SpikeGadgets channel ordering in Neo.
         """
-        if n_total_channels == 0:
-            return []  # Handle edge case of zero channels
-
-        if n_total_channels % CHANNELS_PER_CARD != 0:
-            raise ValueError(
-                f"numChannels ({n_total_channels}) must be a multiple of "
-                f"{CHANNELS_PER_CARD}"
-            )
-        n_cards = n_total_channels // CHANNELS_PER_CARD
-        channel_names = [
-            k + i * CHANNELS_PER_CARD
-            for k in range(CHANNELS_PER_CARD)
-            for i in range(n_cards)
+        channel_ids = [
+            channel + card * CHANNELS_PER_CARD
+            for channel in range(CHANNELS_PER_CARD)
+            for card in range(n_total_channels // CHANNELS_PER_CARD)
         ]
-
-        if n_total_channels == n_channels_recorded:
-            # case where all channels are recorded, no censoring required
-            return channel_names
-
-        if not hw_channels_recorded or len(hw_channels_recorded) != n_channels_recorded:
-            raise ValueError(
-                "If n_total_channels != n_channels_recorded, "
-                "hw_channels_recorded must be provided to censor the returned list."
-            )
-        return [x for x in channel_names if str(x) in hw_channels_recorded]
+        if hw_channels_recorded is None:
+            return channel_ids
+        return [x for x in channel_ids if str(x) in hw_channels_recorded]
 
     def _parse_header(self):
         """
@@ -443,14 +405,17 @@ class SpikeGadgetsRawIO(BaseRawIO):
                     )
                 usable.remove(hw_chan)
 
-            try:
-                channel_ids = self._produce_ephys_channel_ids(
-                    num_chip_channels,
-                    num_ephy_channels,
-                    hw_channels_recorded,
+            # Trodes refuses to load these too (HardwareConfiguration::loadFromXML,
+            # configuration.cpp:808 at 295ecadb)
+            if num_chip_channels % CHANNELS_PER_CARD != 0:
+                raise ValueError(
+                    f"{self.filename}: numChannels ({num_chip_channels}) must be a "
+                    f"multiple of {CHANNELS_PER_CARD}"
                 )
-            except ValueError as err:
-                raise ValueError(f"{self.filename}: {err}") from err
+            all_recorded = num_ephy_channels == num_chip_channels
+            channel_ids = self._produce_ephys_channel_ids(
+                num_chip_channels, None if all_recorded else hw_channels_recorded
+            )
 
             chan_ind = 0
             for chan_ind in range(len(channel_ids)):

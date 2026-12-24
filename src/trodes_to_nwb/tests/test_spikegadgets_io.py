@@ -383,36 +383,22 @@ def test_produce_ephys_channel_ids():
     Test the static method _produce_ephys_channel_ids for various configurations.
 
     Verifies that Intan channels are de-interleaved by 32-channel cards as
-    Trodes' convertHWchan does, and the edge and error cases.
+    Trodes' convertHWchan does.
     """
     # Intan: 128 channels (4 cards), 64 channels (2 cards), 32 channels (1 card)
     for n_total in (128, 64, 32):
-        result = SpikeGadgetsRawIO._produce_ephys_channel_ids(n_total, n_total)
+        result = SpikeGadgetsRawIO._produce_ephys_channel_ids(n_total)
         assert result == _trodes_channel_order(n_total)
-    ids = SpikeGadgetsRawIO._produce_ephys_channel_ids(128, 128)
+    ids = SpikeGadgetsRawIO._produce_ephys_channel_ids(128)
     assert ids[:8] == [0, 32, 64, 96, 1, 33, 65, 97]
 
     # Not all channels recorded
     recorded = [x for x in range(128) if x != 2]
     ids = SpikeGadgetsRawIO._produce_ephys_channel_ids(
-        128, 127, hw_channels_recorded=[str(x) for x in recorded]
+        128, hw_channels_recorded=[str(x) for x in recorded]
     )
     assert ids == [x for x in _trodes_channel_order(128) if x in recorded]
 
-    # --- Edge Cases ---
-    assert SpikeGadgetsRawIO._produce_ephys_channel_ids(0, 0) == []
-
-    # --- Error Cases ---
-    for n_total in (127, 65):
-        with pytest.raises(ValueError, match="must be a multiple of 32"):
-            SpikeGadgetsRawIO._produce_ephys_channel_ids(n_total, n_total)
-    with pytest.raises(ValueError, match="hw_channels_recorded must be provided"):
-        SpikeGadgetsRawIO._produce_ephys_channel_ids(64, 63)
-    with pytest.raises(ValueError, match="hw_channels_recorded must be provided"):
-        SpikeGadgetsRawIO._produce_ephys_channel_ids(64, 63, ["1", "2", "3"])
-
-
-# --- Channel order from the header (#280) ---
 
 # --- Known value per hardware channel ---
 
