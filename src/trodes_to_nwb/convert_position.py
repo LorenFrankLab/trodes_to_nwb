@@ -3,6 +3,7 @@
 and ImageSeries. Includes logic for PTP and non-PTP timestamp alignment.
 """
 
+import contextlib
 import datetime
 import logging
 import os
@@ -1114,7 +1115,7 @@ def add_position(
         )
 
 
-def _partial_path(target: Path) -> Path:
+def partial_path(target: Path) -> Path:
     """Hidden temporary path next to ``target``, for writing it atomically.
 
     The path is in the same directory, so :func:`os.replace` onto ``target`` is
@@ -1135,11 +1136,13 @@ def _partial_path(target: Path) -> Path:
     prefix = f".{target.name}."
     for path in target.parent.iterdir():
         if path.name.startswith(prefix) and path.suffix == ".partial":
-            logging.getLogger("convert").warning(
-                f"{path} ({path.stat().st_size} bytes) was left by a conversion that "
-                "was stopped, unless another one is writing it now. If not, it can "
-                "be deleted."
-            )
+            # another conversion that is writing it can finish at any time
+            with contextlib.suppress(FileNotFoundError):
+                logging.getLogger("convert").warning(
+                    f"{path} ({path.stat().st_size} bytes) was left by a conversion "
+                    "that was stopped, unless another one is writing it now. If not, "
+                    "it can be deleted."
+                )
     return target.with_name(f"{prefix}{uuid.uuid4().hex[:8]}.partial")
 
 
@@ -1212,9 +1215,9 @@ def convert_h264_to_mp4(file: str, video_directory: str) -> str:
     -----
     An existing output file is reused if it has the same number of frames as the
     input (counted with ffprobe), and replaced if it has fewer or cannot be read,
-    as one left by an interrupted conversion. The output is
-    written to a temporary file and renamed when complete, so an interrupted
-    conversion never leaves a partial file under the output name.
+    as one left by an interrupted conversion. The output is written to a
+    temporary file and renamed when complete, so an interrupted conversion never
+    leaves a partial file under the output name.
     """
     new_file_name = Path(video_directory) / Path(file.replace(".h264", ".mp4")).name
 
@@ -1243,7 +1246,7 @@ def convert_h264_to_mp4(file: str, video_directory: str) -> str:
             f"Video file {new_file_name} already exists but is incomplete: it has "
             f"{n_frames or 'no readable'} frames, fewer than {file}. Replacing it."
         )
-    temp_file_name = _partial_path(new_file_name)
+    temp_file_name = partial_path(new_file_name)
     new_file_name = str(new_file_name)
 
     try:
@@ -1294,9 +1297,8 @@ def copy_video_to_directory(file: str, video_directory: str) -> str:
     -----
     An existing file with the same name is reused if it has the same size as the
     input, and replaced if it is smaller, as one left by an interrupted copy. The
-    copy is written to a temporary
-    file and renamed when complete, so an interrupted copy never leaves a
-    partial file under the output name.
+    copy is written to a temporary file and renamed when complete, so an
+    interrupted copy never leaves a partial file under the output name.
     """
     new_file_name = Path(video_directory) / Path(file).name
     logger = logging.getLogger("convert")
@@ -1321,7 +1323,7 @@ def copy_video_to_directory(file: str, video_directory: str) -> str:
             f"Video file {new_file_name} already exists but is smaller ({size} "
             f"bytes) than {file} ({source_size} bytes). Replacing it."
         )
-    temp_file_name = _partial_path(new_file_name)
+    temp_file_name = partial_path(new_file_name)
     new_file_name = str(new_file_name)
 
     try:
