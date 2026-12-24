@@ -2,9 +2,11 @@ import os
 
 import numpy as np
 import pynwb
+import pytest
 
-from trodes_to_nwb import convert_rec_header, convert_yaml
-from trodes_to_nwb.convert_ephys import add_raw_ephys
+from trodes_to_nwb import convert_ephys, convert_rec_header, convert_yaml
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
+from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
 
@@ -250,3 +252,43 @@ def test_add_raw_ephys_two_epoch():
             )
 
     os.remove(filename)
+
+
+@pytest.fixture(scope="module")
+def rec_without_sysclock(tmp_path_factory):
+    """A 192-packet .rec file without a system clock, missing 7 of its packets."""
+    source = data_path / "20210710_j16_02_r1.rec"
+    raw_io = SpikeGadgetsRawIO(str(source))
+    raw_io.parse_header()
+    # single packets, which can be interpolated, and a gap of 5, which cannot
+    packets = np.delete(raw_io._raw_memmap, [20, 70, 71, 72, 73, 74, 130], axis=0)
+    header = source.read_bytes()[: raw_io._raw_memmap.offset]
+    assert header.count(b'name="SysClock"') == 1
+    header = header.replace(b'name="SysClock"', b'name="NotClock"')
+    path = tmp_path_factory.mktemp("rec") / source.name
+    path.write_bytes(header + packets.tobytes())
+    return str(path)
+
+
+@pytest.mark.parametrize("interpolate", [False, True])
+def test_long_rec_without_sysclock_has_continuous_times(
+    rec_without_sysclock, monkeypatch, interpolate
+):
+    def read():
+        return RecFileDataChunkIterator(
+            [rec_without_sysclock],
+            stream_id="trodes",
+            interpolate_dropped_packets=interpolate,
+        )
+
+    whole = read()
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", 50)
+    split = read()
+    assert len(whole.neo_io) == 1 and len(split.neo_io) == 4
+
+    np.testing.assert_array_equal(split.timestamps, whole.timestamps)
+    # 185 packets are left, and 2 can be interpolated
+    assert len(split.timestamps) == (187 if interpolate else 185)
+    creation_time = int(whole.neo_io[0].system_time_at_creation) / 1e3
+    assert split.timestamps[0] == creation_time
+    assert split.timestamps[-1] - creation_time == pytest.approx(191 / 30000, abs=1e-6)

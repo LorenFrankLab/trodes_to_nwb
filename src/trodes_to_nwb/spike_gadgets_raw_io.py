@@ -231,6 +231,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
         num_packet = raw_memmap.size // packet_size
         raw_memmap = raw_memmap[: num_packet * packet_size]
         self._raw_memmap = raw_memmap.reshape(-1, packet_size)
+        # Without a system clock, times are counted from the file's first packet, also
+        # in a SpikeGadgetsRawIOPartial. A slice, as a file can be without packets.
+        self._first_packet = self._raw_memmap[:1]
 
         # create signal channels - parallel lists
         stream_ids = []
@@ -1042,7 +1045,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
         MILLISECONDS_PER_SECOND = 1e3
         # get values
         trodestime = self.get_analogsignal_timestamps(i_start, i_stop)
-        initial_time = self.get_analogsignal_timestamps(0, 1)[0]
+        initial_time = self._first_packet[
+            0, self._timestamp_byte : self._timestamp_byte + TIMESTAMP_SIZE_BYTES
+        ].view("uint32")[0]
         return (trodestime - initial_time) * (1.0 / self._sampling_rate) + int(
             self.system_time_at_creation
         ) / MILLISECONDS_PER_SECOND
@@ -1215,6 +1220,7 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self._sampling_rate = full_io._sampling_rate
         self.sysClock_byte = full_io.sysClock_byte
         self._timestamp_byte = full_io._timestamp_byte
+        self._first_packet = full_io._first_packet
         self._mask_channels_ids = full_io._mask_channels_ids
         self._mask_channels_bytes = full_io._mask_channels_bytes
         self._mask_channels_bits = full_io._mask_channels_bits
