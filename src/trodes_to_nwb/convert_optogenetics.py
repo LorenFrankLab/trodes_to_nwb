@@ -535,6 +535,7 @@ def compile_opto_entries(
             "theta_filter_phase_in_deg": -1,
             "theta_filter_reference_ntrode": -1,
         }
+        geometry_filter_metadata_list = []  # from the trigger and the conditions
         if "trigger_id" in opto_metadata:
             trigger_id = opto_metadata["trigger_id"]["data"]["value"]
             trigger_metadata = protocol_metadata[trigger_id]
@@ -562,6 +563,13 @@ def compile_opto_entries(
                 trigger_dict["theta_filter_reference_ntrode"] = trigger_metadata[
                     "reference_ntrode"
                 ]
+            # stimulation while the animal is in a zone: what the NWB format calls
+            # the spatial filter
+            elif trigger_metadata["type_id"] == "geometry-filter-type":
+                geometry_filter_metadata_list.append(trigger_metadata)
+                trigger_dict["spatial_filter_lockout_period_in_samples"] = (
+                    opto_metadata["lockout_time"]
+                )
         else:
             print("WARNING: Trigger info can not be pulled from statescript")
 
@@ -569,7 +577,6 @@ def compile_opto_entries(
         condition_dict = {}
         condition_ids = get_condition_ids(opto_metadata.get("condition_id", None))
         condition_ids.extend(get_condition_ids(opto_metadata.get("filter_id", None)))
-        geometry_filter_metadata_list = []
         for condition_id in condition_ids:
             condition_metadata = protocol_metadata[condition_id]
 

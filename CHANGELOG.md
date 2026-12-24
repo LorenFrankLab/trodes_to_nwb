@@ -16,3 +16,4 @@
 
 - fix hfpy write error when different number of spatial node regions between epochs #135
 - Run `add_optogenetic_epochs` in the create nwb function #135
+- Record stimulation that is triggered by the animal being in a zone as the spatial filter; before, the epoch was written without any trigger or filter

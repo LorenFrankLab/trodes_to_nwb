@@ -1,7 +1,9 @@
 import re
+import shutil
 
 import numpy as np
 import pytest
+import yaml
 from ndx_franklab_novela import CameraDevice
 from ndx_ophys_devices import (
     ExcitationSource,
@@ -16,7 +18,7 @@ from ndx_optogenetics import (
     OptogeneticViruses,
     OptogeneticVirusInjections,
 )
-from pynwb import TimeSeries
+from pynwb import NWBHDF5IO, TimeSeries
 from pynwb.behavior import BehavioralEvents
 
 from trodes_to_nwb import convert, convert_optogenetics, convert_yaml
@@ -184,6 +186,70 @@ def test_geometry_files_that_differ_only_in_case_are_ambiguous(tmp_path):
         convert_optogenetics.compile_geometry_filters(
             [_geometry_filter("box.trackgeometry")], tmp_path
         )
+
+
+@pytest.fixture
+def write_script(tmp_path):
+    """Write the sample's ripple script with other filters, in the folder of its
+    track geometry file.
+
+    The sample's stimulation is triggered by a ripple, on the condition that the
+    animal is slow and in one of three zones.
+    """
+    shutil.copy(data_path / "fsgui_geometry.trackgeometry", tmp_path)
+    protocol = yaml.safe_load((data_path / "fsgui_ripple_trigger.yaml").read_text())
+    (action,) = [x for x in protocol["nodes"] if "action-type" in x["type_id"]]
+    speed, zones = action["condition_id"]["children"]
+    ripple_trigger = action["trigger_id"]
+
+    def write(name, trigger="ripple", conditions=()):
+        action["trigger_id"] = (
+            zones["children"][0] if trigger == "zone" else ripple_trigger
+        )
+        children = [{"speed": speed, "zones": zones}[x] for x in conditions]
+        action["condition_id"] = {"data": {"value": "gate-and"}, "children": children}
+        if not children:
+            action["condition_id"] = None
+        path = tmp_path / name
+        path.write_text(yaml.safe_dump(protocol))
+        return str(path)
+
+    return write
+
+
+def _written_epochs(tmp_path, scripts):
+    """The optogenetic epochs table of an NWB file, with one script per epoch."""
+    metadata, device_metadata = _sample_metadata()
+    metadata["fs_gui_yamls"] = [
+        metadata["fs_gui_yamls"][1] | {"name": script, "epochs": [epoch]}
+        for epoch, script in enumerate(scripts, start=1)
+    ]
+    nwbfile = _nwbfile_with_epochs(metadata, len(scripts))
+    convert_yaml.add_subject(nwbfile, metadata)
+    convert_optogenetics.add_optogenetics(nwbfile, metadata, device_metadata)
+    convert_optogenetics.add_optogenetic_epochs(nwbfile, metadata, tmp_path)
+    path = tmp_path / "opto.nwb"
+    with NWBHDF5IO(path, "w") as io:
+        io.write(nwbfile)
+    with NWBHDF5IO(path, "r") as io:
+        return io.read().intervals["optogenetic_epochs"].to_dataframe()
+
+
+def test_zone_trigger_is_recorded_as_spatial_filter(tmp_path, write_script):
+    epochs = _written_epochs(tmp_path, [write_script("zone.yaml", trigger="zone")])
+
+    (row,) = epochs.itertuples()
+    assert row.spatial_filter_on
+    assert not row.ripple_filter_on and not row.theta_filter_on
+    assert row.spatial_filter_lockout_period_in_samples == 250
+    # only zone 54, the trigger's
+    assert row.spatial_filter_region_node_coordinates_in_pixels.shape == (1, 4, 2)
+    assert [camera.name for camera in row.spatial_filter_cameras] == ["camera_device 0"]
+
+
+def test_epochs_without_filters_have_no_filter_columns(tmp_path, write_script):
+    epochs = _written_epochs(tmp_path, [write_script("none.yaml")])
+    assert not [name for name in epochs if name.startswith(("speed", "spatial"))]
 
 
 def test_missing_geometry_file_names_directory(tmp_path):
