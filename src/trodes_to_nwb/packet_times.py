@@ -394,7 +394,8 @@ def describe_disagreement(
     jumps = np.maximum(np.abs(np.diff(counter_s)), np.abs(np.diff(sys_clock_s)))
     where = f"after packet {first_packet + around.start + int(np.argmax(jumps))}"
     # at least one of them advances by this much
-    min_jump_s = min(MIN_CLOCK_JUMP_S, abs(counter_jump - sys_clock_jump) / 2)
+    difference = sys_clock_jump - counter_jump
+    min_jump_s = min(MIN_CLOCK_JUMP_S, abs(difference) / 2)
     counter_text = _format_seconds(counter_jump, "+")
     sys_clock_text = _format_seconds(sys_clock_jump, "+")
     if abs(counter_jump) < min_jump_s:
@@ -410,7 +411,8 @@ def describe_disagreement(
         )
     return (
         f"Both clocks jump {where}, but not by the same time: the Trodes counter by "
-        f"{counter_text} and the system clock by {sys_clock_text}."
+        f"{counter_text} and the system clock by {sys_clock_text}, "
+        f"{_format_seconds(abs(difference))} {'more' if difference > 0 else 'less'}."
     )
 
 
@@ -531,9 +533,10 @@ def describe_fit_errors(
         f"fitted to it and the Trodes counter (median over {CLOCK_CHECK_PACKETS} "
         f"packets from packet {start}, {start / len(counter):.0%} into the "
         f"file){limit}. The two clocks disagree in part of the file. All times are "
-        "computed from the line, so they may be off by as much anywhere in it, and "
-        f"intervals by up to {_format_seconds(interval_error)}. {causes} garbage "
-        "packets at the end of the file (#235) or single corrupt packets (#272)."
+        "computed from the line, so they may be off by as much or more anywhere in "
+        f"it, and intervals by {_format_seconds(interval_error)} or more. {causes} "
+        "garbage packets at the end of the file (#235) or single corrupt packets "
+        "(#272)."
     )
 
 

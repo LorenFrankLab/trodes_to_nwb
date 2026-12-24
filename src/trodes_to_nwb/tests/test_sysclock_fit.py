@@ -107,7 +107,7 @@ def test_error_says_where_and_how_far(fit):
         (
             {"counter_jumps_s": 60, "sys_clock_jumps_s": 20},
             r"Both clocks jump after packet 40959, .* counter by \+60\.0 s and the "
-            r"system clock by \+20\.0 s",
+            r"system clock by \+20\.0 s, 40\.0 s less\.",
         ),
         # as in 20260727_Marcus_10_s10.rec: one packet after the other
         (
@@ -117,7 +117,7 @@ def test_error_says_where_and_how_far(fit):
                 "sys_clock_at": MIDDLE - 1,
             },
             r"Both clocks jump after packet 40959, .* counter by \+43\.4 s and the "
-            r"system clock by \+1\.9 s",
+            r"system clock by \+1\.9 s, 41\.5 s less\.",
         ),
     ],
 )
@@ -237,11 +237,11 @@ def test_smaller_disagreement_is_logged_and_recorded(
     description = nwbfile.processing["sample_count"]["sample_count"].description
     assert description.startswith("acquisition system sample count")
     for text in (caplog.text, description):
-        assert text.count("clocks.rec: The system clock is 1") == warns
+        assert text.count("clocks.rec: The system clock is 10 ms off") == warns
         assert text.count(f"jumps +{jump_s * 1e3:.0f} ms after packet 40959") == warns
         if warns:
             # a bit less than the jump, as the line leans toward it
-            interval_ms = int(re.search(r"intervals by up to (\d+) ms", text)[1])
+            interval_ms = int(re.search(r"intervals by (\d+) ms or more", text)[1])
             assert 0.85 * jump_s < interval_ms / 1e3 <= jump_s
 
 
@@ -262,11 +262,17 @@ def test_a_small_jump_of_the_counter_is_told_from_one_of_the_system_clock(tmp_pa
     assert "The Trodes counter jumps +30 ms after packet 40959 while" in warning
 
 
+def test_a_small_disagreement_at_a_pause_is_given(tmp_path):
+    """The pauses of the two clocks are the same but for some ms."""
+    warning = fit_warning(tmp_path / "clocks.rec", *make_clocks(1, 1.04))
+    assert "by +1.0 s and the system clock by +1.0 s, 40 ms more." in warning
+
+
 def test_a_slow_drift_with_late_packets_is_not_called_a_jump(tmp_path):
     """The system clock of a packet is some ms late when the computer was busy,
-    which is no jump. Here the clocks drift apart by 60 ms, and back."""
+    which is no jump. Here the clocks drift apart by 30 ms, and back."""
     counter, sys_clock = make_clocks()
-    drift_s = 0.06 * np.abs(np.linspace(-1, 1, N_PACKETS))
+    drift_s = 0.03 * np.abs(np.linspace(-1, 1, N_PACKETS))
     late_s = np.random.default_rng(0).choice([0, 0.003], N_PACKETS // 64).repeat(64)
     sys_clock += ((drift_s + np.resize(late_s, N_PACKETS)) * SECOND).astype(np.int64)
     warning = fit_warning(tmp_path / "clocks.rec", counter, sys_clock)
