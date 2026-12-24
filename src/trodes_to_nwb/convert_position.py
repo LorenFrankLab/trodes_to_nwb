@@ -203,8 +203,9 @@ def get_trodes_camera_names(
     Raises
     ------
     ValueError
-        If a camera file's settings block cannot be read, or if the files of
-        one camera id name different cameras. Also raised, as are
+        If the settings block of a ``.cameraHWSync`` file cannot be read (an
+        unreadable ``.videoTimeStamps`` file is ignored with a warning), or if the
+        files of one camera id name different cameras. Also raised, as are
         FileNotFoundError and IndexError, by `find_video_files` when a
         video or its ``.cameraHWSync`` file is missing.
     """
@@ -221,6 +222,12 @@ def get_trodes_camera_names(
                 with open(path, "rb") as file:
                     camera_name = read_trodes_settings(file).get("camera_name")
             except Exception as e:  # bare Exception from read_trodes_settings
+                if path == timestamps_path:  # read only for the camera name
+                    logger.warning(
+                        f"{path}: could not read the Trodes settings block, so its "
+                        f"camera name is not used: {e}"
+                    )
+                    continue
                 raise ValueError(
                     f"{path}: could not read the Trodes settings block: {e}"
                 ) from e

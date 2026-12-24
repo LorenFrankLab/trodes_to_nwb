@@ -451,9 +451,24 @@ def test_get_trodes_camera_names_ignores_unusable_name(
     assert (str(path) in caplog.text) == warns
 
 
-def test_get_trodes_camera_names_unreadable_file_names_path(tmp_path):
+@pytest.mark.parametrize("content", [b"", b"<Start settings>\nCamera_name: \xff\n"])
+def test_get_trodes_camera_names_skips_unreadable_video_timestamps(
+    tmp_path, caplog, content
+):
+    # The conversion reads the .videoTimeStamps only for the camera name, which
+    # the .cameraHWSync has too.
     _write_video(tmp_path, "20250101_rat_01_s1.1", b"Cam A (1)")
     path = tmp_path / "20250101_rat_01_s1.1.videoTimeStamps"
+    path.write_bytes(content)
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        names = _camera_names(tmp_path, ("20250101_rat_01_s1.1", 0))
+    assert names == {0: ("Cam A (1)", f"{path}.cameraHWSync")}
+    assert str(path) in caplog.text
+
+
+def test_get_trodes_camera_names_unreadable_hw_sync_names_path(tmp_path):
+    _write_video(tmp_path, "20250101_rat_01_s1.1", b"Cam A (1)")
+    path = tmp_path / "20250101_rat_01_s1.1.videoTimeStamps.cameraHWSync"
     path.write_bytes(b"")  # no settings block
     with pytest.raises(ValueError, match=str(path)):
         _camera_names(tmp_path, ("20250101_rat_01_s1.1", 0))
