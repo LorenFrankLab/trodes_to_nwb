@@ -475,7 +475,7 @@ def add_associated_files(nwbfile: NWBFile, metadata: dict) -> None:
     FileNotFoundError
         If a file listed in ``associated_files`` does not exist.
     """
-    if "associated_files" not in metadata:
+    if metadata.get("associated_files") is None:
         return
 
     # create_nwbs has run check_associated_files, which names the metadata file

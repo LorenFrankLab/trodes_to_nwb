@@ -1,6 +1,7 @@
 import os
 import shutil
 from datetime import datetime
+from unittest.mock import MagicMock
 
 import pytest
 from hdmf.common.table import DynamicTable, VectorData
@@ -426,3 +427,10 @@ def test_add_associated_video_files_raises_without_matching_hw_sync(tmp_path):
         add_associated_video_files(
             nwbfile, metadata, session_df, video_directory=str(tmp_path)
         )
+
+
+def test_add_associated_files_blank_in_metadata():
+    """``associated_files:`` with nothing after it reads as None."""
+    nwbfile = MagicMock()
+    convert_yaml.add_associated_files(nwbfile, {"associated_files": None})
+    nwbfile.create_processing_module.assert_not_called()

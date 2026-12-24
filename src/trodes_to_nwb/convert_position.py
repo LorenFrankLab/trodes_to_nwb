@@ -175,30 +175,39 @@ def _read_settings(file: BinaryIO, filename: Path) -> dict[str, str]:
     )
 
 
-def read_trodes_settings(filename: Path) -> dict[str, str]:
-    """Read only the settings header of a trodes binary file.
+def check_trodes_datafile(filename: Path, fields: tuple[str, ...]) -> None:
+    """Raise if a trodes binary file cannot be read or has no data.
 
     Parameters
     ----------
     filename : Path
         Path to the trodes binary file.
-
-    Returns
-    -------
-    dict
-        The settings, keyed by lower-case setting name.
+    fields : tuple[str, ...]
+        Fields that the file must have.
 
     Raises
     ------
     OSError
         If the file cannot be opened or read. The message names the file.
     ValueError
-        If the settings header is not supported, has a malformed line, or ends
-        before ``<End settings>`` (e.g. a truncated file). The message names the
-        file.
+        If the settings header is not supported, has a malformed line, ends
+        before ``<End settings>`` (e.g. a truncated file) or does not describe
+        ``fields``, or if no data follows it. The message names the file.
     """
     with open(filename, "rb") as file:
-        return _read_settings(file, filename)
+        settings = _read_settings(file, filename)
+        try:
+            dtype = parse_dtype(settings["fields"])
+        except (KeyError, AttributeError, IndexError) as err:
+            raise ValueError(
+                f"The settings header of {filename} has no usable 'Fields' line: "
+                f"{settings.get('fields')!r}."
+            ) from err
+        for field in fields:
+            if field not in dtype.names:
+                raise ValueError(f"{filename} has no field {field!r}.")
+        if len(file.read(dtype.itemsize)) < dtype.itemsize:
+            raise ValueError(f"{filename} has no data after its settings header.")
 
 
 def read_trodes_datafile(filename: Path) -> dict[str, Any]:
@@ -1314,6 +1323,34 @@ def copy_video_to_directory(file: str, video_directory: str) -> str:
         raise e
 
 
+def find_associated_video(session_df: pd.DataFrame, name: str) -> str:
+    """Find the video file of an ``associated_video_files`` entry.
+
+    Parameters
+    ----------
+    session_df : pd.DataFrame
+        Session files, as returned by `get_file_info`.
+    name : str
+        The entry's ``name``. Its extension is ignored: a video listed as .h264
+        may have been converted to .mp4.
+
+    Returns
+    -------
+    str
+        Path of the first .h264 or .mp4 file whose path contains the name.
+
+    Raises
+    ------
+    FileNotFoundError
+        If there is none.
+    """
+    videos = session_df.full_path[session_df.file_extension.isin([".h264", ".mp4"])]
+    for path in videos:
+        if name.rsplit(".", 1)[0] in path:
+            return path
+    raise FileNotFoundError(f"Could not find video file {name} in session_df")
+
+
 def add_associated_video_files(
     nwb_file: NWBFile,
     metadata: dict[str, Any],
@@ -1356,20 +1393,7 @@ def add_associated_video_files(
     for video_metadata in metadata["associated_video_files"]:
         epoch = video_metadata["task_epochs"][0]
         # get the video file path
-        video_path = None
-        for file in session_df[
-            np.logical_or(
-                session_df.file_extension == ".h264",
-                session_df.file_extension == ".mp4",
-            )
-        ].full_path:
-            if video_metadata["name"].rsplit(".", 1)[0] in file:
-                video_path = file
-                break
-        if video_path is None:
-            raise FileNotFoundError(
-                f"Could not find video file {video_metadata['name']} in session_df"
-            )
+        video_path = find_associated_video(session_df, video_metadata["name"])
 
         # get timestamps for this video
         video_timestamps_filepath = find_camera_hw_sync(session_df, video_path)
