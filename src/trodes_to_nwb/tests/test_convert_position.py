@@ -598,28 +598,6 @@ def test_interrupted_copy_stops_the_copy_command(tmp_path):
     assert list(videos.iterdir()) == []
 
 
-def _mp4_header_frame_count(video_path) -> int:
-    """Frame count stored in an mp4 header (ffprobe nb_frames)."""
-    out = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=nb_frames",
-            "-of",
-            "csv=p=0",
-            str(video_path),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
-    return int(out)
-
-
 @pytest.mark.skipif(
     shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
     reason="ffmpeg/ffprobe not on PATH",
@@ -632,7 +610,7 @@ def test_convert_h264_to_mp4_replaces_stale_and_reuses_complete(tmp_path, caplog
         assert convert_h264_to_mp4(str(H264_PATH), str(tmp_path)) == str(target)
     assert "Replacing it" in caplog.text
     # 270 frames in the source h264 (ffprobe -count_packets)
-    assert _mp4_header_frame_count(target) == 270
+    assert convert_position._count_video_frames(target) == 270
     assert [path.name for path in tmp_path.iterdir()] == [target.name]
 
     caplog.clear()

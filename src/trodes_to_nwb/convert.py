@@ -25,7 +25,7 @@ from trodes_to_nwb.convert_position import (
     VideoCopies,
     add_associated_video_files,
     add_position,
-    partial_path,
+    written_when_complete,
 )
 from trodes_to_nwb.convert_rec_header import (
     add_header_device,
@@ -250,6 +250,7 @@ def create_nwbs(
         CPUs this process may run on, capped at 8. With ``n_workers > 1`` each worker
         converts up to 20 sessions at once, each with its own read threads, so a
         smaller value keeps the total number of threads near the number of CPUs.
+        Each session also copies up to four videos at the same time.
 
     """
 
@@ -498,22 +499,20 @@ def _convert_session(
     # were not filled. It only gets the output file's name when it is complete,
     # with its videos, so that no incomplete file has that name even if this
     # process is killed.
-    temp_path = partial_path(output_path)
     try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore", message=r".*does not end in '\.nwb'", category=UserWarning
-            )
-            io = NWBHDF5IO(temp_path, "w")
-        with io:
-            io.write(nwb_file)
-            fill_deferred_writes(deferred_writes, logger, n_read_threads)
-        logger.info("WAITING FOR VIDEO COPIES")
-        video_copies.wait()
-        os.replace(temp_path, output_path)
+        with written_when_complete(output_path) as temp_path:
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message=r".*does not end in '\.nwb'", category=UserWarning
+                )
+                io = NWBHDF5IO(temp_path, "w")
+            with io:
+                io.write(nwb_file)
+                fill_deferred_writes(deferred_writes, logger, n_read_threads)
+            logger.info("WAITING FOR VIDEO COPIES")
+            video_copies.wait()
     except BaseException:
-        logger.exception(f"The conversion failed; removing the incomplete {temp_path}")
-        temp_path.unlink(missing_ok=True)
+        logger.exception(f"The conversion failed; {output_path} was not written")
         raise
 
     # run NWB Inspector to validate file for best practices before upload to DANDI

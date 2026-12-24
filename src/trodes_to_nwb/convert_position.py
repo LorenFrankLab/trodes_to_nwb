@@ -12,6 +12,7 @@ import subprocess
 import threading
 import uuid
 from bisect import bisect_right
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -1129,21 +1130,25 @@ def add_position(
         )
 
 
-def partial_path(target: Path) -> Path:
-    """Hidden temporary path next to ``target``, for writing it atomically.
+@contextlib.contextmanager
+def written_when_complete(target: Path) -> Iterator[Path]:
+    """Gives a temporary path to write, and renames it to ``target`` at the end.
 
-    The path is in the same directory, so :func:`os.replace` onto ``target`` is
-    atomic. Its ``.partial`` suffix keeps a file left behind by a killed process
-    from being picked up by the data scanner. Such files are logged as warnings,
-    not removed: another conversion may be writing them.
+    If the block fails, the temporary file is removed and ``target`` is left as it
+    was, so that no incomplete file ever has its name.
+
+    The temporary file is hidden and in the same directory, so that the rename is
+    atomic. Its ``.partial`` suffix keeps one left behind by a killed process from
+    being picked up by the data scanner. Such files are logged as warnings, not
+    removed: another conversion may be writing them.
 
     Parameters
     ----------
     target : Path
         Final path of the file.
 
-    Returns
-    -------
+    Yields
+    ------
     Path
         Unique temporary path in ``target``'s directory.
     """
@@ -1157,7 +1162,12 @@ def partial_path(target: Path) -> Path:
                     "that was stopped, unless another one is writing it now. If not, "
                     "it can be deleted."
                 )
-    return target.with_name(f"{prefix}{uuid.uuid4().hex[:8]}.partial")
+    temp_path = target.with_name(f"{prefix}{uuid.uuid4().hex[:8]}.partial")
+    try:
+        yield temp_path
+        os.replace(temp_path, target)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def _count_video_frames(path: Path) -> int | None:
@@ -1260,26 +1270,35 @@ def convert_h264_to_mp4(file: str, video_directory: str) -> str:
             f"Video file {new_file_name} already exists but is incomplete: it has "
             f"{n_frames or 'no readable'} frames, fewer than {file}. Replacing it."
         )
-    temp_file_name = partial_path(new_file_name)
-    new_file_name = str(new_file_name)
 
     try:
-        # Construct the ffmpeg command
-        subprocess.run(
-            ["ffmpeg", "-i", file, "-f", "mp4", str(temp_file_name)], check=True
-        )
-        os.replace(temp_file_name, new_file_name)
+        with written_when_complete(new_file_name) as temp_path:
+            subprocess.run(
+                ["ffmpeg", "-i", file, "-f", "mp4", str(temp_path)], check=True
+            )
         logger.info(
             f"Video conversion completed. {file} has been converted to {new_file_name}"
         )
-        return new_file_name
+        return str(new_file_name)
     except subprocess.CalledProcessError as e:
         logger.error(
             f"Video conversion FAILED. {file} has NOT been converted to {new_file_name}"
         )
         raise e
-    finally:
-        temp_file_name.unlink(missing_ok=True)
+
+
+def _run_until_stopped(command: list[str], stop: threading.Event | None) -> None:
+    """Runs a command as `subprocess.run` does, but kills it when ``stop`` is set."""
+    with subprocess.Popen(command) as process:
+        try:
+            while process.poll() is None and not (stop and stop.is_set()):
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(STOP_CHECK_INTERVAL_S)
+        finally:  # does nothing if the command has finished
+            process.kill()
+            process.wait()
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command)
 
 
 def copy_video_to_directory(
@@ -1341,34 +1360,17 @@ def copy_video_to_directory(
             f"Video file {new_file_name} already exists but is smaller ({size} "
             f"bytes) than {file} ({source_size} bytes). Replacing it."
         )
-    temp_file_name = partial_path(new_file_name)
-    new_file_name = str(new_file_name)
 
     try:
-        # Construct the ffmpeg command
-        with subprocess.Popen(["cp", file, str(temp_file_name)]) as process:
-            try:
-                while process.poll() is None:
-                    if stop is not None and stop.is_set():
-                        break
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        process.wait(STOP_CHECK_INTERVAL_S)
-            finally:
-                if process.poll() is None:  # told to stop, or interrupted
-                    process.kill()
-                    process.wait()
-        if process.returncode:
-            raise subprocess.CalledProcessError(process.returncode, process.args)
-        os.replace(temp_file_name, new_file_name)
+        with written_when_complete(new_file_name) as temp_path:
+            _run_until_stopped(["cp", file, str(temp_path)], stop)
         logger.info(f"Video copy completed. {file} has been copied to {new_file_name}")
-        return new_file_name
+        return str(new_file_name)
     except subprocess.CalledProcessError as e:
         logger.error(
             f"Video copy FAILED. {file} has NOT been copied to {new_file_name}"
         )
         raise e
-    finally:
-        temp_file_name.unlink(missing_ok=True)
 
 
 class VideoCopies:
@@ -1453,8 +1455,8 @@ def add_associated_video_files(
         If True, convert H.264 videos to MP4 using ffmpeg.
         If False (default), copy original video files.
     video_copies : VideoCopies, optional
-        Copies the videos in the background. The caller must wait for them. By
-        default they are copied before this returns. Converting them to MP4 is
+        Copies the videos in the background; leaving its ``with`` block waits
+        for them. By default they are copied before this returns. Converting them to MP4 is
         never done in the background, as it takes many CPUs.
 
     Raises
