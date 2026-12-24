@@ -85,25 +85,23 @@ def test_read_trodes_datafile_correct_settings(tmp_path):
     assert np.array_equal(expected_data.field2, np.array([2, 4], dtype=np.uint32))
 
 
+def _write_trodes_datafile(path, rows):
+    """Write the structured array `rows` as a Trodes binary data file."""
+    fields = "".join(f"<{name} {rows.dtype[name]}>" for name in rows.dtype.names)
+    with open(path, "wb") as file:
+        file.write(f"<Start settings>\nfields: {fields}\n<End settings>\n".encode())
+        file.write(rows.tobytes())
+
+
 def test_convert_datafile_to_pandas_one_row(tmp_path):
     filename = tmp_path / "one_row.videoPositionTracking"
-    content = "<Start settings>\nfields: <time uint32><xloc uint16><yloc uint16>\n<End settings>\n"
-    row = np.array([(7, 100, 200)], dtype=[("t", "<u4"), ("x", "<u2"), ("y", "<u2")])
-    with open(filename, "wb") as file:
-        file.write(content.encode())
-        file.write(row.tobytes())
+    dtype = [("time", "<u4"), ("xloc", "<u2"), ("yloc", "<u2")]
+    _write_trodes_datafile(filename, np.array([(7, 100, 200)], dtype=dtype))
 
     result = convert_datafile_to_pandas(read_trodes_datafile(filename))
 
     assert result.shape == (1, 3)
     assert result.iloc[0].tolist() == [7, 100, 200]
-
-
-def _write_trodes_datafile(path, fields, rows):
-    """Write a Trodes binary data file with the given `fields` header and rows."""
-    with open(path, "wb") as file:
-        file.write(f"<Start settings>\nfields: {fields}\n<End settings>\n".encode())
-        file.write(rows.tobytes())
 
 
 @pytest.fixture
@@ -116,19 +114,22 @@ def ptp_camera_hwsync(tmp_path):
     pos_timestamp = np.arange(n_frames, dtype=np.uint32) * 1000 + 5000
     hw_timestamp = 1.7e18 + np.arange(n_frames) * 33_000_000
     hw_timestamp[5:] += 1_000_000_000
-    rows = np.zeros(n_frames, dtype=[("p", "<u4"), ("f", "<u4"), ("h", "<u8")])
-    rows["p"], rows["f"], rows["h"] = pos_timestamp, np.arange(n_frames), hw_timestamp
+    dtype = [("PosTimestamp", "<u4"), ("HWframeCount", "<u4"), ("HWTimestamp", "<u8")]
+    rows = np.zeros(n_frames, dtype=dtype)
+    rows["PosTimestamp"] = pos_timestamp
+    rows["HWframeCount"] = np.arange(n_frames)
+    rows["HWTimestamp"] = hw_timestamp
     path = tmp_path / "s.1.videoTimeStamps.cameraHWSync"
-    _write_trodes_datafile(
-        path, "<PosTimestamp uint32><HWframeCount uint32><HWTimestamp uint64>", rows
-    )
+    _write_trodes_datafile(path, rows)
     return path, pos_timestamp
 
 
-TRACKING_FIELDS = "<time uint32><xloc uint16><yloc uint16><xloc2 uint16><yloc2 uint16>"
 TRACKING_DTYPE = [
-    (c, "<u4" if c == "time" else "<u2")
-    for c in ("time", "xloc", "yloc", "xloc2", "yloc2")
+    ("time", "<u4"),
+    ("xloc", "<u2"),
+    ("yloc", "<u2"),
+    ("xloc2", "<u2"),
+    ("yloc2", "<u2"),
 ]
 
 
@@ -137,7 +138,7 @@ def test_get_position_timestamps_merges_tracking(tmp_path, ptp_camera_hwsync):
     rows = np.zeros(pos_timestamp.size, dtype=TRACKING_DTYPE)
     rows["time"], rows["xloc"] = pos_timestamp, np.arange(pos_timestamp.size) + 10
     tracking_path = tmp_path / "s.1.videoPositionTracking"
-    _write_trodes_datafile(tracking_path, TRACKING_FIELDS, rows)
+    _write_trodes_datafile(tracking_path, rows)
 
     position_df = get_position_timestamps(hwsync_path, tracking_path)
 
@@ -152,9 +153,7 @@ def test_get_position_timestamps_tracking_matches_no_frame(
     """A tracking file with only one zero record (Trodes 2.2.3 online tracking)."""
     hwsync_path, pos_timestamp = ptp_camera_hwsync
     tracking_path = tmp_path / "s.1.videoPositionTracking"
-    _write_trodes_datafile(
-        tracking_path, TRACKING_FIELDS, np.zeros(1, dtype=TRACKING_DTYPE)
-    )
+    _write_trodes_datafile(tracking_path, np.zeros(1, dtype=TRACKING_DTYPE))
 
     with caplog.at_level(logging.WARNING, logger="convert"):
         position_df = get_position_timestamps(hwsync_path, tracking_path)
