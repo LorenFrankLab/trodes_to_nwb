@@ -247,6 +247,26 @@ def test_zone_trigger_is_recorded_as_spatial_filter(tmp_path, write_script):
     assert [camera.name for camera in row.spatial_filter_cameras] == ["camera_device 0"]
 
 
+@pytest.mark.parametrize("filtered_first", [True, False])
+def test_epochs_with_and_without_filters(tmp_path, write_script, filtered_first):
+    scripts = [
+        write_script("both.yaml", conditions=["speed", "zones"]),
+        write_script("none.yaml"),
+    ]
+    epochs = _written_epochs(tmp_path, scripts if filtered_first else scripts[::-1])
+
+    rows = list(epochs.itertuples())
+    filtered, unfiltered = rows if filtered_first else rows[::-1]
+    assert filtered.speed_filter_on and filtered.spatial_filter_on
+    assert filtered.speed_filter_threshold_in_cm_per_s == 8.0
+    assert len(filtered.spatial_filter_cameras) == 1
+    assert not unfiltered.speed_filter_on and not unfiltered.spatial_filter_on
+    assert np.isnan(unfiltered.speed_filter_threshold_in_cm_per_s)
+    assert not unfiltered.speed_filter_on_above_threshold
+    assert len(unfiltered.spatial_filter_cameras) == 0
+    assert len(unfiltered.spatial_filter_cameras_cm_per_pixel) == 0
+
+
 def test_epochs_without_filters_have_no_filter_columns(tmp_path, write_script):
     epochs = _written_epochs(tmp_path, [write_script("none.yaml")])
     assert not [name for name in epochs if name.startswith(("speed", "spatial"))]

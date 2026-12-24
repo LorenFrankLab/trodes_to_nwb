@@ -28,6 +28,18 @@ from ndx_optogenetics import (
 )
 from pynwb import NWBFile
 
+# Values of the optional filter columns for an epoch that does not use the filter
+# (the node coordinates are padded in `add_optogenetic_epochs`)
+UNUSED_FILTER_VALUES = {
+    "speed_filter_on": False,
+    "speed_filter_threshold_in_cm_per_s": np.nan,
+    "speed_filter_on_above_threshold": False,
+    "spatial_filter_on": False,
+    "spatial_filter_lockout_period_in_samples": -1,
+    "spatial_filter_cameras": [],
+    "spatial_filter_cameras_cm_per_pixel": [],
+}
+
 
 def add_optogenetics(nwbfile: NWBFile, metadata: dict, device_metadata: list[dict]):
     """
@@ -397,6 +409,13 @@ def add_optogenetic_epochs(
             file_dir=file_dir,
         )
         rows.extend(new_rows)
+
+    # every row needs the same columns: mark filters as off where only other rows
+    # use them
+    for column, value in UNUSED_FILTER_VALUES.items():
+        if any(column in row for row in rows):
+            for row in rows:
+                row.setdefault(column, value)
 
     # ensure spatial geometry nodes have same shape in each row
     max_shape = [0, 0, 0]  # n_regions, n_nodes, 2 (x,y)
