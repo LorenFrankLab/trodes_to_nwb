@@ -688,34 +688,40 @@ def compile_geometry_filters(
     if len(geometry_filter_metadata_list) == 0:
         return {}
 
-    geometry_dict = {"spatial_filter_on": True}
-    geometry_file_path = geometry_filter_metadata_list[0]["trackgeometry"]["filename"]
-    target_zones = [
-        x["trackgeometry"]["zone_id"] for x in geometry_filter_metadata_list
-    ]
-    geometry_zones_info = get_geometry_zones_info(
-        geometry_file_path, target_zones, file_dir
-    )
+    zones_per_file = {}
+    for filter_metadata in geometry_filter_metadata_list:
+        geometry = filter_metadata["trackgeometry"]
+        zones_per_file.setdefault(geometry["filename"], []).append(geometry["zone_id"])
+    zones_info = {
+        filename: get_geometry_zones_info(filename, zone_ids, file_dir)
+        for filename, zone_ids in zones_per_file.items()
+    }
 
-    n_nodes = [len(data["nodes_x"]) for data in geometry_zones_info.values()]
-    max_nodes = max(n_nodes)
+    # the trigger's zone can also be a condition: one region per zone
+    regions = {}
+    for filter_metadata in geometry_filter_metadata_list:
+        geometry = filter_metadata["trackgeometry"]
+        filename, zone_id = geometry["filename"], geometry["zone_id"]
+        zone = zones_info[filename][zone_id]
+        regions[filename, zone_id] = np.column_stack(
+            (
+                np.array(zone["nodes_x"]) * filter_metadata["cameraWidth"],
+                np.array(zone["nodes_y"]) * filter_metadata["cameraHeight"],
+            )
+        )
 
     node_data = np.full(
-        (len(geometry_zones_info), max_nodes, 2),
+        (len(regions), max(len(nodes) for nodes in regions.values()), 2),
         NODE_COORDINATE_PADDING_VALUE,
         dtype=int,
     )
-    n_pixels_x = geometry_filter_metadata_list[0]["cameraWidth"]
-    n_pixels_y = geometry_filter_metadata_list[0]["cameraHeight"]
-    for i, zone_id in enumerate(target_zones):
-        nodes_x = np.array(geometry_zones_info[zone_id]["nodes_x"])
-        nodes_y = np.array(geometry_zones_info[zone_id]["nodes_y"])
-        node_data[i, : len(nodes_x), 0] = nodes_x * n_pixels_x
-        node_data[i, : len(nodes_y), 1] = nodes_y * n_pixels_y
+    for region_data, nodes in zip(node_data, regions.values()):
+        region_data[: len(nodes)] = nodes
 
-    geometry_dict["spatial_filter_region_node_coordinates_in_pixels"] = node_data
-
-    return geometry_dict
+    return {
+        "spatial_filter_on": True,
+        "spatial_filter_region_node_coordinates_in_pixels": node_data,
+    }
 
 
 def _find_geometry_file(geometry_file_path: str, script_dir: Path) -> Path:
@@ -783,6 +789,9 @@ def get_geometry_zones_info(geometry_file_path, target_zones, file_dir):
 
     Returns:
     - A dictionary with zone IDs as keys and their respective node relative coordinates.
+
+    Raises:
+    - ValueError: if the file lacks a zone or its nodes.
     """
     zones = {i: {} for i in target_zones}
     geometry_file_path = _find_geometry_file(geometry_file_path, Path(file_dir))
@@ -805,6 +814,12 @@ def get_geometry_zones_info(geometry_file_path, target_zones, file_dir):
                 zones[zone_id]["nodes_y"] = nodes_y
                 continue
 
+    missing = [zone_id for zone_id, nodes in zones.items() if len(nodes) < 2]
+    if missing:
+        raise ValueError(
+            f"Zone ids {missing} of the fs_gui yaml are not in the track geometry file "
+            f"{geometry_file_path}, or have no nodes_x or nodes_y there"
+        )
     return zones
 
 

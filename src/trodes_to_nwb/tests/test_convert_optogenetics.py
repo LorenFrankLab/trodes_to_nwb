@@ -302,7 +302,37 @@ def test_epochs_with_and_without_filters(tmp_path, write_script, filtered_first)
     assert np.isnan(unfiltered.speed_filter_threshold_in_cm_per_s)
     assert not unfiltered.speed_filter_on_above_threshold
     assert len(unfiltered.spatial_filter_cameras) == 0
+    assert np.all(unfiltered.spatial_filter_region_node_coordinates_in_pixels == -1)
     assert len(unfiltered.spatial_filter_cameras_cm_per_pixel) == 0
+
+
+def test_trigger_zone_that_is_also_a_condition_is_one_region(tmp_path, write_script):
+    script = write_script("zone.yaml", trigger="zone", conditions=["zones"])
+    (row,) = _written_epochs(tmp_path, [script]).itertuples()
+    # the trigger's zone 54, then the other two of the condition
+    assert row.spatial_filter_region_node_coordinates_in_pixels.shape == (3, 4, 2)
+    assert np.all(row.spatial_filter_region_node_coordinates_in_pixels >= 0)
+
+
+def test_each_zone_is_read_from_its_own_file_and_scaled_by_its_own_camera(tmp_path):
+    (tmp_path / "a.trackgeometry").write_text(ZONE_7)
+    (tmp_path / "b.trackgeometry").write_text(
+        "Zone id: 7\nnodes_x: 0.4 0.5\nnodes_y: 0.1 0.2\n"
+    )
+    filters = [_geometry_filter(f"{name}.trackgeometry") for name in "ab"]
+    filters[1] |= {"cameraWidth": 10, "cameraHeight": 20}
+    nodes = convert_optogenetics.compile_geometry_filters(filters, tmp_path)[
+        "spatial_filter_region_node_coordinates_in_pixels"
+    ]
+    assert nodes[1].tolist() == [[4, 2], [5, 4], [-1, -1]]
+
+
+def test_zone_that_is_not_in_the_geometry_file_raises(tmp_path):
+    (tmp_path / "a.trackgeometry").write_text(ZONE_7)
+    zone_99 = _geometry_filter("a.trackgeometry")
+    zone_99["trackgeometry"]["zone_id"] = 99
+    with pytest.raises(ValueError, match=r"\[99\].*a\.trackgeometry"):
+        convert_optogenetics.compile_geometry_filters([zone_99], tmp_path)
 
 
 def test_epochs_without_filters_have_no_filter_columns(tmp_path, write_script):
