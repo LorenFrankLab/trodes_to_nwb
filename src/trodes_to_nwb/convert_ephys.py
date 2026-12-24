@@ -530,37 +530,23 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 selection[1].step,
             )
         channel_ids = [str(x) for x in self.nwb_hw_channel_order[selection_list[1]]]
-        # what global index each file starts at
-        file_start_ind = np.append(np.zeros(1), np.cumsum(self.n_time))
-        # the time indexes we want
-        time_index = np.arange(selection_list[0].start, selection_list[0].stop)[
-            :: selection_list[0].step
-        ]
+        # the row each file starts at, and the row after the last file
+        file_start = np.concatenate(([0], np.cumsum(self.n_time, dtype=int)))
+        row = selection[0].start
+        stop = min(selection[0].stop, self._get_maxshape()[0])
         data = []
-        i = time_index[0]
-        while i < min(time_index[-1], self._get_maxshape()[0]):
-            # find the stream where this piece of slice begins
-            io_stream = np.argmin(i >= file_start_ind) - 1
-            # get the data from that stream
+        while row < stop:
+            io_stream = int(np.searchsorted(file_start, row, side="right")) - 1
+            row_stop = min(stop, int(file_start[io_stream + 1]))
             data.append(
                 self._read_scaled(
                     io_stream,
-                    i_start=int(i - file_start_ind[io_stream]),
-                    i_stop=int(
-                        min(
-                            time_index[-1] - file_start_ind[io_stream],
-                            self.n_time[io_stream],
-                        )
-                    )
-                    + 1,
+                    i_start=int(row - file_start[io_stream]),
+                    i_stop=int(row_stop - file_start[io_stream]),
                     channel_ids=channel_ids,
                 )
             )
-            i += min(
-                self.n_time[io_stream]
-                - (i - file_start_ind[io_stream]),  # if added up to the end of stream
-                time_index[-1] - i,  # if finished in this stream
-            )
+            row = row_stop
 
         data = data[0] if len(data) == 1 else np.concatenate(data)
         # Handle the appended multiplex data
