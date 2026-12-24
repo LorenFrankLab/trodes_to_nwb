@@ -680,6 +680,53 @@ def compile_geometry_filters(
     return geometry_dict
 
 
+def _find_geometry_file(geometry_file_path: str, script_dir: Path) -> Path:
+    """Find the track geometry file that an fs_gui yaml names.
+
+    The yaml often gives the file's path on the recording computer. If there is no
+    file at that path, look for its name in the yaml's folder and then in the folder
+    above, first as written and then ignoring upper and lower case.
+
+    Parameters
+    ----------
+    geometry_file_path : str
+        Path to the geometry file, as given in the fs_gui yaml.
+    script_dir : Path
+        Directory containing the fs_gui yaml.
+
+    Returns
+    -------
+    Path
+
+    Raises
+    ------
+    FileNotFoundError
+        If there is no such file, or several whose names differ only in case.
+    """
+    given_path = script_dir / geometry_file_path
+    if given_path.is_file():
+        return given_path
+    name = given_path.name
+    if (script_dir / name).is_file():
+        return script_dir / name
+    for folder in (script_dir, script_dir.absolute().parent):
+        same_name = [
+            path for path in folder.iterdir() if path.name.lower() == name.lower()
+        ]
+        exact = [path for path in same_name if path.name == name]
+        found = exact or same_name
+        if len(found) == 1:
+            logging.getLogger("convert").warning(
+                f"Track geometry file {given_path} not found; using {found[0]}"
+            )
+            return found[0]
+    raise FileNotFoundError(
+        f"Track geometry file {given_path} not found, nor one file named {name!r} in "
+        f"{script_dir.absolute()} or the folder above; put it in the directory "
+        "containing the fs_gui yaml"
+    )
+
+
 def get_geometry_zones_info(geometry_file_path, target_zones, file_dir):
     """
     Extracts zone information from a geometry file for specified zones.
@@ -693,19 +740,7 @@ def get_geometry_zones_info(geometry_file_path, target_zones, file_dir):
     - A dictionary with zone IDs as keys and their respective node relative coordinates.
     """
     zones = {i: {} for i in target_zones}
-    # The yaml may give the file's path on the recording computer, so also look for
-    # the file by name next to the yaml.
-    candidates = [
-        Path(file_dir) / geometry_file_path,
-        Path(file_dir) / Path(geometry_file_path).name,
-    ]
-    geometry_file_path = next((path for path in candidates if path.is_file()), None)
-    if geometry_file_path is None:
-        raise FileNotFoundError(
-            f"Track geometry file {candidates[0]} not found, nor "
-            f"{candidates[1].name!r} in {Path(file_dir).absolute()}; put it in the "
-            "directory containing the fs_gui yaml"
-        )
+    geometry_file_path = _find_geometry_file(geometry_file_path, Path(file_dir))
 
     with open(geometry_file_path, encoding="utf-8") as f:
         zone_id = None

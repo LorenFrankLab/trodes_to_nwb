@@ -106,6 +106,9 @@ def test_compile_opto_entries_missing_yaml_names_directory(tmp_path):
         )
 
 
+ZONE_7 = "Zone id: 7\nnodes_x: 0.1 0.2 0.3\nnodes_y: 0.5 0.6 0.7\n"
+
+
 def _geometry_filter(filename):
     return {
         "trackgeometry": {"filename": filename, "zone_id": 7},
@@ -118,9 +121,7 @@ def test_geometry_file_is_found_next_to_fs_gui_yaml(tmp_path):
     """The yaml names the file by its path on the recording computer. The name used
     here is that of a sample file with other zones, which must not be read."""
     name = "fsgui_geometry.trackgeometry"
-    (tmp_path / name).write_text(
-        "Zone id: 7\nnodes_x: 0.1 0.2 0.3\nnodes_y: 0.5 0.6 0.7\n"
-    )
+    (tmp_path / name).write_text(ZONE_7)
     nodes = convert_optogenetics.compile_geometry_filters(
         [_geometry_filter(f"/not/on/this/computer/{name}")], tmp_path
     )["spatial_filter_region_node_coordinates_in_pixels"]
@@ -158,6 +159,31 @@ def test_geometry_file_is_found_next_to_fs_gui_yaml_outside_file_dir(tmp_path):
     )
     nodes = row["spatial_filter_region_node_coordinates_in_pixels"]
     assert nodes.shape == (3, 4, 2)
+
+
+@pytest.mark.parametrize(
+    "location", ["metadata/fsgui/BOX.trackgeometry", "metadata/box.trackgeometry"]
+)
+def test_geometry_file_with_other_case_or_in_the_folder_above(tmp_path, location):
+    script_dir = tmp_path / "metadata" / "fsgui"
+    script_dir.mkdir(parents=True)
+    (tmp_path / location).write_text(ZONE_7)
+    found = convert_optogenetics._find_geometry_file(
+        "/not/here/box.trackgeometry", script_dir
+    )
+    assert found.samefile(tmp_path / location)
+
+
+def test_geometry_files_that_differ_only_in_case_are_ambiguous(tmp_path):
+    names = ["BOX.trackgeometry", "Box.trackgeometry"]
+    for name in names:
+        (tmp_path / name).write_text(ZONE_7)
+    if len(list(tmp_path.iterdir())) == 1:
+        pytest.skip("the file system ignores case")
+    with pytest.raises(FileNotFoundError, match="box.trackgeometry"):
+        convert_optogenetics.compile_geometry_filters(
+            [_geometry_filter("box.trackgeometry")], tmp_path
+        )
 
 
 def test_missing_geometry_file_names_directory(tmp_path):
