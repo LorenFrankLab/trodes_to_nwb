@@ -265,9 +265,9 @@ def main(argv: list[str] | None = None) -> int:
     for path in args.nwb_paths:
         try:
             defects = check_nwb(path, check_timestamps=args.timestamps)
-        except OSError as err:  # go on with the other files
+        except Exception as err:  # unreadable or malformed: go on with the others
             found = True
-            print(f"{path}: could not be checked: {err}")
+            print(f"{path}: could not be checked: {type(err).__name__}: {err}")
             continue
         if not defects:
             print(f"{path}: no known defects found")

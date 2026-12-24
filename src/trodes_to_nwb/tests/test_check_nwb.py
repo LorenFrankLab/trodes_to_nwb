@@ -240,6 +240,19 @@ def test_command_line_goes_on_after_a_file_it_cannot_read(clean_nwb, tmp_path, c
     assert lines[2] == f"{clean_nwb}: no known defects found"
 
 
+def test_command_line_goes_on_after_a_malformed_file(clean_nwb, tmp_path, capsys):
+    """A readable HDF5 file without the expected layout does not stop the scan."""
+    malformed = tmp_path / "malformed.nwb"
+    with h5py.File(malformed, "w") as nwb:
+        nwb.create_group(cn.ANALOG_PATH)  # no "data"
+
+    assert cn.main([str(malformed), str(clean_nwb)]) == 1
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith(f"{malformed}: could not be checked: KeyError")
+    assert lines[1] == f"{clean_nwb}: no known defects found"
+
+
 def test_command_line_timestamp_scan_is_opt_in(tmp_path):
     ts = T0 + np.arange(N_PACKETS) / 30_000
     ts[100] -= 1.0
