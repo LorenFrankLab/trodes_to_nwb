@@ -249,6 +249,35 @@ def test_update_electrodes_swapped_keeps_reference_electrode(tmp_path):
     assert reference_hwchan(updated_df) == reference_hwchan(original_df)
 
 
+def test_update_electrodes_replaces_the_reference_note(tmp_path):
+    """The ref_elect_id description belongs to the values, so it is updated too."""
+    text = TRODESCONF_FILE.read_text().replace('refOn="0"', 'refOn="1"')
+    good = tmp_path / "good.trodesconf"
+    good.write_text(text)
+    missing = tmp_path / "missing.trodesconf"
+    missing.write_text(text.replace('refNTrodeID="1"', 'refNTrodeID="9"'))
+    nwb_path = tmp_path / "test.nwb"
+    _create_test_nwb(nwb_path, trodesconf_path=good)
+
+    def update(trodesconf_path):
+        update_electrodes_from_config(
+            nwb_path, METADATA_PATH, PROBE_METADATA_PATHS, trodesconf_path
+        )
+        with NWBHDF5IO(str(nwb_path), "r") as io:
+            electrodes = io.read().electrodes
+            return (
+                set(electrodes["ref_elect_id"][:]),
+                electrodes["ref_elect_id"].description,
+            )
+
+    ids, description = update(missing)
+    assert ids == {-1}
+    assert "ntrode 9 is not in this recording" in description
+    ids, description = update(good)
+    assert -1 not in ids
+    assert description == "Experimenter selected reference electrode id"
+
+
 def test_build_electrodes_header_ntrode_missing_from_metadata_raises(tmp_path):
     """The header is checked against the metadata, as in create_nwbs."""
     trodesconf_path = tmp_path / "renumbered.trodesconf"

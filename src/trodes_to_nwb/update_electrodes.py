@@ -12,6 +12,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 from dateutil.tz import tzutc
+from hdmf.common import DynamicTable
 from pynwb import NWBFile
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
@@ -150,14 +151,26 @@ def build_electrodes_from_config(
         ``validate_yaml_header_electrode_map``).
     ValueError
         If the corrected configuration does not assign a unique hwChan to every
-        electrode (hwChan must be a unique key for the remap to be well-defined),
-        or an ntrode's reference (``refNTrodeID``/``refChan``) cannot be
-        resolved to an electrode.
+        electrode (hwChan must be a unique key for the remap to be well-defined).
 
     Notes
     -----
     Assumes each ``hwChan`` value is unique across the electrodes table; this is
     the invariant the whole remap relies on and it is enforced here.
+    """
+    return _electrodes_by_hwchan(
+        _build_electrodes_table(metadata_path, probe_metadata_paths, trodesconf_path)
+    )
+
+
+def _build_electrodes_table(
+    metadata_path: str | Path,
+    probe_metadata_paths: list[str | Path],
+    trodesconf_path: str | Path,
+) -> DynamicTable:
+    """Electrodes table that a conversion with this configuration would write.
+
+    Parameters are those of ``build_electrodes_from_config``.
     """
     metadata, probe_metadata = convert_yaml.load_metadata(
         metadata_path, probe_metadata_paths
@@ -168,7 +181,7 @@ def build_electrodes_from_config(
 
     convert_rec_header.validate_yaml_header_electrode_map(metadata, spike_config)
     hw_channel_map = convert_rec_header.make_hw_channel_map(metadata, spike_config)
-    ref_electrode_map, _ = convert_rec_header.make_ref_electrode_map(
+    ref_electrode_map, ref_note = convert_rec_header.make_ref_electrode_map(
         metadata, spike_config, header_path=trodesconf_path
     )
 
@@ -186,10 +199,14 @@ def build_electrodes_from_config(
         hw_channel_map,
         ref_electrode_map,
         metadata_path=metadata_path,
+        ref_note=ref_note,
     )
+    return tmp_nwbfile.electrodes
 
-    # Read the electrode table from the temporary NWBFile
-    electrode_df = tmp_nwbfile.electrodes.to_dataframe()
+
+def _electrodes_by_hwchan(electrodes: DynamicTable) -> dict:
+    """Mapping that ``build_electrodes_from_config`` returns, from its table."""
+    electrode_df = electrodes.to_dataframe()
 
     # Build the hwChan-keyed mapping from the electrode table
     # _VALUE_COLUMNS is the single source of truth for which fields are
@@ -340,9 +357,10 @@ def update_electrodes_from_config(
         raise FileNotFoundError(f"NWB file not found: {nwb_file_path}")
 
     # Build the correct electrode metadata from the new config
-    hw_chan_to_metadata = build_electrodes_from_config(
+    new_electrodes = _build_electrodes_table(
         metadata_path, probe_metadata_paths, trodesconf_path
     )
+    hw_chan_to_metadata = _electrodes_by_hwchan(new_electrodes)
 
     # Open existing NWB file and update electrodes table in-place
     electrodes_path = "/general/extracellular_ephys/electrodes"
@@ -463,6 +481,10 @@ def update_electrodes_from_config(
         # All columns validated; perform the writes. This loop cannot raise.
         for col, arr in prepared.items():
             electrodes_group[col][...] = arr
+        # the description lists the references that the new values leave out
+        electrodes_group["ref_elect_id"].attrs["description"] = new_electrodes[
+            "ref_elect_id"
+        ].description
 
     logger.info(
         f"Successfully updated electrodes table in {nwb_file_path} "
