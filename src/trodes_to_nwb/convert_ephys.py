@@ -162,32 +162,27 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             and len(self.nwb_hw_channel_order) < self.n_channel
         ):
             self.n_channel = len(self.nwb_hw_channel_order)
-        # A file that directly continues the previous one (the next part of a
-        # recording Trodes split) starts with the multiplexed values the
-        # previous file ended on, rather than restarting them.
-        initial_multiplex_state = [None] * len(self.neo_io)
-        if self.n_multiplexed_channel > 0:
-            for k in range(1, len(self.neo_io)):
-                previous_io = self.neo_io[k - 1]
-                if continues_recording(previous_io, self.neo_io[k]):
+        """split excessively large iterators into smaller ones, and wrap a
+        continuing file so its first iterator starts from the carried state
+        """
+        # iterate backwards so can insert new iterators
+        for iterator_loc in reversed(range(len(self.neo_io))):
+            # A file that directly continues the previous one (the next part of a
+            # recording Trodes split) starts with the multiplexed values the
+            # previous file ended on, rather than restarting them.
+            previous_multiplex_state = None
+            if self.n_multiplexed_channel > 0 and iterator_loc > 0:
+                previous_io = self.neo_io[iterator_loc - 1]
+                if continues_recording(previous_io, self.neo_io[iterator_loc]):
                     previous_size = previous_io._raw_memmap.shape[0]
-                    initial_multiplex_state[k] = (
+                    previous_multiplex_state = (
                         previous_io.get_analogsignal_multiplexed_partial(
                             i_start=previous_size - 10,
                             i_stop=previous_size,
                             padding=30000,
                         )[-1]
                     )
-        """split excessively large iterators into smaller ones, and wrap a
-        continuing file so its first iterator starts from the carried state
-        """
-        iterator_size = [neo_io._raw_memmap.shape[0] for neo_io in self.neo_io]
-        iterator_size.reverse()
-        for i, size in enumerate(
-            iterator_size
-        ):  # iterate backwards so can insert new iterators
-            iterator_loc = len(iterator_size) - i - 1
-            previous_multiplex_state = initial_multiplex_state[iterator_loc]
+            size = self.neo_io[iterator_loc]._raw_memmap.shape[0]
             if size > MAXIMUM_ITERATOR_SIZE or previous_multiplex_state is not None:
                 # split into smaller iterators
                 sub_iterators = []

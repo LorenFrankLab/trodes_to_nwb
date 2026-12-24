@@ -21,10 +21,6 @@ VALID_FILE_EXTENSIONS = [
     "trackgeometry",  # used if using Trodes linearization
 ]
 
-# The convention every session file follows, in one place so the parser and the
-# user-facing error message describe the same thing.
-SESSION_FILENAME_CONVENTION = "{date}_{animal}_{epoch}_{tag}.{ext}"
-
 # Extensions that other files share: probe and device metadata yamls, fsgui
 # track geometry, and .mp4 videos written by other tools (e.g. DeepLabCut).
 # Those files do not follow the session naming convention, so a non-conforming
@@ -45,9 +41,7 @@ REC_PART_PATTERN = re.compile(r"(?P<base>[^.]+)\.part(?P<part>[2-9]|[1-9][0-9]+)
 
 def _process_path(
     path: Path,
-) -> tuple[
-    int | None, str | None, int | None, str | None, int | None, str | None, str | None
-]:
+) -> tuple[int, str, int, str, int, str, str] | None:
     """Process a file path into its components.
 
     Parameters
@@ -57,18 +51,8 @@ def _process_path(
 
     Returns
     -------
-    date : int or None
-    animal_name : str or None
-    epoch : int or None
-    tag : str or None
-    tag_index : int or None
-    extension : str or None
-    full_path : str or None
-
-    Notes
-    -----
-    The seven values are returned together: either all are populated, or all are
-    ``None`` when the filename does not match the naming convention.
+    date, animal_name, epoch, tag, tag_index, extension, full_path : tuple
+        None if the file name does not match the naming convention.
 
     """
     parts = path.stem.split("_")
@@ -102,18 +86,12 @@ def _process_path(
                 tag, *camera = tag.split(".")
                 tag_index = int(camera[0]) if camera else 1
         if not animal_name.strip():
-            # An empty animal token (e.g. "20230622__01_a1") has the right arity
-            # and integer date/epoch, so the unpack succeeds -- but it is not a
-            # real session. Treat it as unparseable so get_file_info raises it
-            # (a session file) or skips it (auxiliary) rather than emitting a
-            # phantom (date, "") session downstream.
+            # "20230622__01_a1" has four tokens, but no animal
             raise ValueError("empty animal name")
     except ValueError:
-        # Wrong token count (the strict unpack), an empty animal name, or a
-        # non-integer date/epoch/tag_index. Return all-None; get_file_info
-        # decides whether that is a botched session file (raise) or an auxiliary
-        # file to skip.
-        return (None, None, None, None, None, None, None)
+        # Wrong token count, empty animal name, or non-integer date, epoch or
+        # tag_index
+        return None
 
     return (
         date,
@@ -204,15 +182,13 @@ def get_file_info(path: Path) -> pd.DataFrame:
         "full_path",
     ]
 
-    # Walk the tree once and keep files whose final extension is recognised,
-    # rather than globbing the whole tree once per extension.
-    # A link to a missing file (as on a disk that is not mounted) is kept: opening
-    # it fails, whereas leaving it out would drop its epoch without a word.
-    valid_extensions = set(VALID_FILE_EXTENSIONS)
+    # Walk the tree once. A link to a missing file (as on a disk that is not mounted)
+    # is kept: opening it fails, whereas leaving it out would drop its epoch without
+    # a word.
     paths = [
         p
         for p in path.rglob("*")
-        if p.suffix[1:] in valid_extensions and not p.is_dir()
+        if p.suffix[1:] in VALID_FILE_EXTENSIONS and not p.is_dir()
     ]
 
     parsed = []
@@ -220,7 +196,7 @@ def get_file_info(path: Path) -> pd.DataFrame:
     skipped = []  # non-conforming files of shared extensions -> log and ignore
     for p in paths:
         row = _process_path(p)
-        if row[0] is not None:
+        if row is not None:
             parsed.append(row)
         elif p.suffix[1:] in TRODES_FILE_EXTENSIONS:
             misnamed.append(p)
@@ -239,25 +215,21 @@ def get_file_info(path: Path) -> pd.DataFrame:
             re.search(r"\.part\d+\.", p.name) for p in misnamed if p.suffix != ".rec"
         ):
             advice = (
-                " Do not rename the video, position, sync and StateScript files with "
-                "'.part2', '.part3', ... in their name: Trodes can split these with "
-                "the recording, but only the .rec files can be read in parts. "
-                "Position is read from the first tracking file of an epoch, so under "
-                "another camera number the other parts would be left out without a "
-                f"warning. Move them out of {path}; the NWB file will not have the "
-                "video and position of these parts."
+                " Do not rename files with '.part2', '.part3', ... in their name: "
+                "only the .rec files can be read in parts, and under another camera "
+                "number their position would be left out without a warning. Move "
+                "them out; the NWB file will not have the video and position of "
+                "these parts."
             )
         raise ValueError(
             f"{len(misnamed)} Trodes file(s) do not match the naming convention "
-            f"'{SESSION_FILENAME_CONVENTION}' (date YYYYMMDD, animal without '_', "
-            "epoch an integer; the later parts of a split recording are "
-            "'{date}_{animal}_{epoch}_{tag}.part2.rec', '.part3.rec', ...). "
-            "Converting would leave out their recording, "
-            "video or position data. Rename them to the convention, or move them "
-            f"out of {path}.{advice} Every file under {path} is checked, before "
-            "`query_expression` is applied, so to convert some sessions without "
-            "renaming these files, point `path` at a folder holding only those "
-            f"sessions:\n{listing}"
+            "'{date}_{animal}_{epoch}_{tag}.{ext}' (date YYYYMMDD, animal without "
+            "'_', epoch an integer; the later parts of a split recording end in "
+            "'.part2.rec', '.part3.rec', ...), so their recording, video or position "
+            f"data would be left out. Rename them, or move them out of {path}."
+            f"{advice} Every file there is checked before `query_expression` is "
+            "applied, so to convert only some sessions, point `path` at a folder "
+            f"holding just those:\n{listing}"
         )
 
     # Every .rec left here parsed (a misnamed one raised above).
