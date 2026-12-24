@@ -109,4 +109,15 @@ Developers should install from source.
     + `n_workers`: Number of workers to use for parallel processing. Defaults to 1.
     + `query_expression`: A query expression to select which files to convert. For example, if you have several animals in your folder, you could write `"animal == 'sample'"` to select only the sample animal. Defaults to `None` which converts all files in the directory.
 
+    To check which files will be found before converting (see step 1), `describe_sessions` lists the files per epoch, raises on the same duplicate files as `create_nwbs`, and notes epochs that have no `.rec` file or several, or whose files have several tags or are in several folders, and sessions without exactly one metadata file:
+
+    ```python
+    from trodes_to_nwb.session_report import describe_sessions
+
+    report = describe_sessions(path, query_expression=None)
+    print(report[report.notes != ""].to_string())  # epochs worth a look
+    ```
+
+    The conversion also logs a warning for each epoch that has several `.rec` files, and the NWB file's epochs table lists each epoch's `.rec` file names in its `rec_files` column.
+
     For complete example code of the conversion, see the [tutorial notebook](notebooks/conversion_tutorial.ipynb)
