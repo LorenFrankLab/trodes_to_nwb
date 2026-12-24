@@ -1,3 +1,5 @@
+import re
+
 import numpy as np
 import pytest
 
@@ -363,113 +365,210 @@ def test_interpolation_read_data_chunk(raw_io_interpolated):
     assert data_chunk.shape == (n_samples_to_read, num_channels)
 
 
+def _trodes_channel_order(n_total: int) -> list[int]:
+    """hwChan IDs in packet order, inverting Trodes' convertHWchan.
+
+    convertHWchan maps hwChan ``h`` to packet position
+    ``(h % 32) * (n_total // 32) + h // 32``.
+    """
+    n_cards = n_total // 32
+    order = [None] * n_total
+    for hw_chan in range(n_total):
+        order[(hw_chan % 32) * n_cards + hw_chan // 32] = hw_chan
+    return order
+
+
 def test_produce_ephys_channel_ids():
     """
     Test the static method _produce_ephys_channel_ids for various configurations.
 
-    Verifies the correct interleaved channel ID order is generated for different
-    total channel counts and channels per chip, including edge cases and
-    error handling.
+    Verifies that Intan channels are de-interleaved by 32-channel cards as
+    Trodes' convertHWchan does.
     """
-    # Case 1: Standard 128 channels, 32 per chip (4 chips)
-    n_total_1 = 128
-    n_per_chip_1 = 32
-    full_expected_1 = []
-    for k in range(n_per_chip_1):
-        full_expected_1.extend(
-            [k + i * n_per_chip_1 for i in range(n_total_1 // n_per_chip_1)]
-        )
-    result_1 = SpikeGadgetsRawIO._produce_ephys_channel_ids(
-        n_total_1, n_total_1, n_per_chip_1
+    # Intan: 128 channels (4 cards), 64 channels (2 cards), 32 channels (1 card)
+    for n_total in (128, 64, 32):
+        result = SpikeGadgetsRawIO._produce_ephys_channel_ids(n_total)
+        assert result == _trodes_channel_order(n_total)
+    ids = SpikeGadgetsRawIO._produce_ephys_channel_ids(128)
+    assert ids[:8] == [0, 32, 64, 96, 1, 33, 65, 97]
+
+    # Not all channels recorded
+    recorded = [x for x in range(128) if x != 2]
+    ids = SpikeGadgetsRawIO._produce_ephys_channel_ids(
+        128, hw_channels_recorded=[str(x) for x in recorded]
     )
-    assert result_1 == full_expected_1
-    assert len(result_1) == n_total_1
+    assert ids == [x for x in _trodes_channel_order(128) if x in recorded]
 
-    # Case 2: Smaller case - 64 channels, 32 per chip (2 chips)
-    n_total_2 = 64
-    n_per_chip_2 = 32
-    full_expected_2 = []
-    for k in range(n_per_chip_2):
-        full_expected_2.extend(
-            [k + i * n_per_chip_2 for i in range(n_total_2 // n_per_chip_2)]
-        )
-    result_2 = SpikeGadgetsRawIO._produce_ephys_channel_ids(
-        n_total_2, n_total_2, n_per_chip_2
+
+# --- Known value per hardware channel ---
+
+N_SYNTHETIC_CHANNELS = 128
+N_SYNTHETIC_PACKETS = 10
+
+
+def _synthetic_values(hw_chans: list[int]) -> np.ndarray:
+    """What each hwChan holds in a synthetic file, shape (n_packets, n_channels)."""
+    return np.arange(N_SYNTHETIC_PACKETS)[:, None] + 100 * np.array(hw_chans)
+
+
+def _write_synthetic_rec(
+    path,
+    hw_chans: list[int],
+    written: list[int],
+    save_displayed_chan_only: str | None = "1",
+    device: str = '<Device name="Controller_DIO" numBytes="1"/>',
+    spike_attrs: str = 'device="intan"',
+    num_channels: int = N_SYNTHETIC_CHANNELS,
+) -> SpikeGadgetsRawIO:
+    """Write a .rec with ``hw_chans`` configured and ``written`` in its packets.
+
+    ``written`` lists the hwChans in packet order.
+    """
+    flag = (
+        ""
+        if save_displayed_chan_only is None
+        else f'saveDisplayedChanOnly="{save_displayed_chan_only}"'
     )
-    assert result_2 == full_expected_2
-    assert len(result_2) == n_total_2
-
-    # Case 3: Different chip size - 64 channels, 16 per chip (4 chips)
-    n_total_3 = 64
-    n_per_chip_3 = 16
-    full_expected_3 = []
-    for k in range(n_per_chip_3):
-        full_expected_3.extend(
-            [k + i * n_per_chip_3 for i in range(n_total_3 // n_per_chip_3)]
-        )
-
-    result_3 = SpikeGadgetsRawIO._produce_ephys_channel_ids(
-        n_total_3, n_total_3, n_per_chip_3
+    ntrodes = "".join(
+        f'<SpikeNTrode id="{i}"><SpikeChannel hwChan="{hw}"/></SpikeNTrode>'
+        for i, hw in enumerate(hw_chans, start=1)
     )
-    assert result_3 == full_expected_3
-    assert len(result_3) == n_total_3
-
-    # Case 4: Single chip - 32 channels, 32 per chip (1 chip)
-    n_total_4 = 32
-    n_per_chip_4 = 32
-    expected_4 = list(range(32))  # Should just be 0, 1, 2, ..., 31
-    result_4 = SpikeGadgetsRawIO._produce_ephys_channel_ids(
-        n_total_4, n_total_4, n_per_chip_4
+    header = (
+        "<Configuration>"
+        f'<GlobalConfiguration systemTimeAtCreation="0" timestampAtCreation="0" {flag}/>'
+        f'<HardwareConfiguration samplingRate="30000" numChannels="{num_channels}">'
+        f"{device}</HardwareConfiguration>"
+        f"<SpikeConfiguration {spike_attrs}>{ntrodes}</SpikeConfiguration>\n"
+        "</Configuration>\n"
     )
-    assert result_4 == expected_4
-    assert len(result_4) == n_total_4
+    packets = np.zeros(
+        N_SYNTHETIC_PACKETS,
+        dtype=[
+            ("sync", "u1"),
+            ("dio", "u1"),
+            ("timestamp", "<u4"),
+            ("ephys", "<i2", (len(written),)),
+        ],
+    )
+    packets["sync"] = 0x55
+    packets["timestamp"] = np.arange(N_SYNTHETIC_PACKETS)
+    packets["ephys"] = _synthetic_values(written)
+    path.write_bytes(header.encode("utf8") + packets.tobytes())
+    io = SpikeGadgetsRawIO(filename=str(path))
+    io._parse_header()
+    return io
 
-    # case 5: Not all channels recorded
-    n_total_5 = 128
-    n_recorded_5 = 127
-    n_per_chip_5 = 32
-    missing_hw_channel = 2
 
-    full_expected_5 = []
-    for k in range(n_per_chip_5):
-        full_expected_5.extend(
-            [k + i * n_per_chip_5 for i in range(n_total_5 // n_per_chip_5)]
-        )
-    full_expected_5 = [x for x in full_expected_5 if x != missing_hw_channel]
-    hw_channels_recorded_5 = [
-        str(x) for x in np.arange(n_total_5) if x != missing_hw_channel
+def _ephys(io: SpikeGadgetsRawIO, channel_ids=None) -> tuple[list[str], np.ndarray]:
+    stream_index = io.get_stream_index_from_id("trodes")
+    channels = io.header["signal_channels"]
+    ids = channels[channels["stream_id"] == "trodes"]["id"].tolist()
+    data = io.get_analogsignal_chunk(
+        0, 0, 0, N_SYNTHETIC_PACKETS, stream_index, channel_ids=channel_ids
+    )
+    return ids, data
+
+
+def _shuffled_hw_chans(n_channels: int) -> list[int]:
+    rng = np.random.default_rng(0)
+    return rng.permutation(N_SYNTHETIC_CHANNELS)[:n_channels].tolist()
+
+
+@pytest.mark.parametrize(
+    "n_configured, save_displayed_chan_only",
+    [
+        (128, "1"),
+        (16, "1"),
+        # Trodes then writes every hardware channel, configured or not
+        (16, "0"),
+        (16, None),  # the attribute's default in Trodes is "0"
+    ],
+)
+def test_each_hw_channel_reads_its_own_samples(
+    tmp_path, n_configured, save_displayed_chan_only
+):
+    """Every configured hwChan gets the samples that were written for it."""
+    hw_chans = _shuffled_hw_chans(n_configured)
+    written = [
+        hw
+        for hw in _trodes_channel_order(N_SYNTHETIC_CHANNELS)
+        if hw in hw_chans or save_displayed_chan_only != "1"
     ]
-    result_5 = SpikeGadgetsRawIO._produce_ephys_channel_ids(
-        n_total_5,
-        n_recorded_5,
-        n_per_chip_5,
-        hw_channels_recorded=hw_channels_recorded_5,
+    io = _write_synthetic_rec(
+        tmp_path / "synthetic.rec", hw_chans, written, save_displayed_chan_only
     )
-    assert result_5 == full_expected_5
-    assert len(result_5) == n_recorded_5
 
-    # --- Edge Cases ---
-    result_6 = SpikeGadgetsRawIO._produce_ephys_channel_ids(0, 0, 32)
-    assert result_6 == []
-    result_7 = SpikeGadgetsRawIO._produce_ephys_channel_ids(128, 128, 0)
-    assert result_7 == []
-    result_8 = SpikeGadgetsRawIO._produce_ephys_channel_ids(0, 0, 0)
-    assert result_8 == []
+    ids, data = _ephys(io)
+    assert ids == [str(hw) for hw in written]
+    np.testing.assert_array_equal(data, _synthetic_values(written))
 
-    # --- Error Cases ---
-    with pytest.raises(ValueError) as excinfo:
-        SpikeGadgetsRawIO._produce_ephys_channel_ids(127, 127, 32)
-    assert "multiple of channels per chip" in str(excinfo.value)
-    with pytest.raises(ValueError) as excinfo:
-        SpikeGadgetsRawIO._produce_ephys_channel_ids(65, 65, 16)
-    assert "multiple of channels per chip" in str(excinfo.value)
-    with pytest.raises(ValueError) as excinfo:
-        SpikeGadgetsRawIO._produce_ephys_channel_ids(
-            64,
-            63,
-            16,
+    # a few channels, in the order of the configuration rather than the packet
+    _, data = _ephys(io, channel_ids=[str(hw) for hw in hw_chans[3:10]])
+    np.testing.assert_array_equal(data, _synthetic_values(hw_chans[3:10]))
+
+
+@pytest.mark.parametrize("n_configured", [16, 128])
+@pytest.mark.parametrize("bad_hw_chan", ["duplicate", "out of range"])
+def test_unusable_hw_channel_raises(tmp_path, bad_hw_chan, n_configured):
+    """Trodes writes fewer channels than are configured, so the rest would shift."""
+    hw_chans = _shuffled_hw_chans(n_configured)
+    hw_chans[5] = (
+        hw_chans[6] if bad_hw_chan == "duplicate" else N_SYNTHETIC_CHANNELS + 1
+    )
+    path = tmp_path / "bad_hw_chan.rec"
+    with pytest.raises(
+        ValueError, match=re.escape(f"{path}: ") + f".*hwChan {hw_chans[5]}"
+    ):
+        _write_synthetic_rec(path, hw_chans, hw_chans)
+
+
+@pytest.mark.parametrize(
+    "spike_attrs",
+    [
+        'device="intan" chanPerChip="64"',
+        'device="intan" chanPerChip="1541263592"',
+        'chanPerChip="64"',  # missing device: Trodes default
+    ],
+)
+def test_channel_order_ignores_chan_per_chip(tmp_path, spike_attrs):
+    """chanPerChip does not change the channel order; Trodes uses 32-channel cards."""
+    written = _trodes_channel_order(N_SYNTHETIC_CHANNELS)
+    io = _write_synthetic_rec(
+        tmp_path / "chan_per_chip.rec", written, written, spike_attrs=spike_attrs
+    )
+    ids, data = _ephys(io)
+    assert ids == [str(hw) for hw in written]
+    np.testing.assert_array_equal(data, _synthetic_values(written))
+
+
+def test_channel_order_rejects_non_multiple_of_32(tmp_path):
+    """Intan numChannels that is not a multiple of 32 raises naming the file."""
+    hw_chans = list(range(16))
+    with pytest.raises(ValueError, match=r"bad_num_channels\.rec.*multiple of 32"):
+        _write_synthetic_rec(
+            tmp_path / "bad_num_channels.rec", hw_chans, hw_chans, num_channels=144
         )
-    assert "hw_channels_recorded must be provided" in str(excinfo.value)
-    with pytest.raises(ValueError) as excinfo:
-        SpikeGadgetsRawIO._produce_ephys_channel_ids(64, 63, 16, ["1", "2", "3"])
-    assert "hw_channels_recorded must be provided" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "spike_device, device",
+    [
+        ("neuropixels1", '<Device name="Controller_DIO" numBytes="1"/>'),
+        # its ephys devices have no numBytes; the error names the device, not that
+        ("neuropixelsNRIC", '<Device name="NeuroPixelsNRIC"/>'),
+    ],
+)
+def test_non_intan_device_raises(tmp_path, spike_device, device):
+    """A non-Intan ephys device raises naming the file."""
+    hw_chans = list(range(N_SYNTHETIC_CHANNELS))
+    path = tmp_path / "neuropixels.rec"
+    with pytest.raises(
+        ValueError, match=re.escape(f'{path}: ephys device "{spike_device}"')
+    ):
+        _write_synthetic_rec(
+            path,
+            hw_chans,
+            hw_chans,
+            device=device,
+            spike_attrs=f'device="{spike_device}"',
+        )
