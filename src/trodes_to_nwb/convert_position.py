@@ -861,8 +861,8 @@ def _get_position_timestamps_ptp(
     KeyError
         If 'HWTimestamp' column is missing from the input DataFrame.
     ValueError
-        If the camera file is untimed, there is no timing pause in the first
-        100 frames, or no video frame matches any position-tracking row.
+        If the camera file is untimed, or there is no timing pause in the
+        first 100 frames.
     """
     if "HWTimestamp" not in video_timestamps.columns:
         raise KeyError(
@@ -916,16 +916,8 @@ def _get_position_timestamps_ptp(
     position_columns = [
         c for c in ("xloc", "yloc", "xloc2", "yloc2") if c in video_timestamps.columns
     ]
-    if position_columns:
-        is_matched = ~video_timestamps[position_columns].isna().all(axis=1).to_numpy()
-        if not is_matched.any():
-            raise ValueError(
-                f"No video frame in {camera_filepath} (after "
-                "acquisition-pause removal) matches any row of its position "
-                "tracking file, so the tracking file probably belongs to another "
-                "video. Replace it with this camera's tracking file, or remove it "
-                "from the data folder to convert without position."
-            )
+    is_matched = video_timestamps[position_columns].notna().any(axis=1).to_numpy()
+    if is_matched.any():
         first_matched, last_matched = np.flatnonzero(is_matched)[[0, -1]]
         n_leading = int(first_matched)
         n_trailing = len(is_matched) - 1 - int(last_matched)

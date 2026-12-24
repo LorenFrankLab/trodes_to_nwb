@@ -5,13 +5,12 @@ in the Trodes binary format and runs the full PTP path, so unmatched frames
 arise exactly as in real data: from the left-merge of camera frames onto
 tracking rows. The camera data contain an acquisition pause so that pause
 removal succeeds. Leading/trailing video frames with no tracking are trimmed,
-interior ones are kept as NaN rows, and no frame matching at all raises.
+interior ones are kept as NaN rows, and nothing is trimmed if no frame matches.
 """
 
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 from trodes_to_nwb.convert_position import (
     DEFAULT_PTP_OFFSET_WINDOW_S,
@@ -73,7 +72,6 @@ def _get_ptp_position(tmp_path, seconds, is_tracked=None, tracking_offset=0):
     Returns
     -------
     position_df : pd.DataFrame
-    timestamps_path : Path
     """
     n_frames = len(seconds)
     # the Trodes clock keeps running through the pause
@@ -129,7 +127,7 @@ def _get_ptp_position(tmp_path, seconds, is_tracked=None, tracking_offset=0):
         ptp_enabled=True,
         camera_timing={str(timestamps_path): timing},
     )
-    return position_df, timestamps_path
+    return position_df
 
 
 def test_only_leading_and_trailing_unmatched_frames_are_trimmed(tmp_path):
@@ -139,7 +137,7 @@ def test_only_leading_and_trailing_unmatched_frames_are_trimmed(tmp_path):
     trailing = [N_FRAMES - 3, N_FRAMES - 2, N_FRAMES - 1]  # camera ran past tracking
     is_tracked[leading + interior + trailing] = False
 
-    out, _ = _get_ptp_position(tmp_path, _ptp_seconds(), is_tracked)
+    out = _get_ptp_position(tmp_path, _ptp_seconds(), is_tracked)
 
     assert out.video_frame_ind.tolist() == list(
         range(N_PRE_PAUSE + len(leading), N_FRAMES - len(trailing))
@@ -150,13 +148,10 @@ def test_only_leading_and_trailing_unmatched_frames_are_trimmed(tmp_path):
     assert not out.loc[~is_nan_row, position_columns].isna().any().any()
 
 
-def test_no_frame_matching_tracking_raises(tmp_path):
-    # Tracking times that never coincide with a camera frame: the tracking file
-    # does not belong to this video.
-    with pytest.raises(
-        ValueError, match="(?s)matches any row.*Replace it.*or remove it"
-    ) as excinfo:
-        _get_ptp_position(
-            tmp_path, _ptp_seconds(), tracking_offset=SAMPLES_PER_FRAME // 2
-        )
-    assert "videoTimeStamps.cameraHWSync" in str(excinfo.value)
+def test_no_frame_matching_tracking_keeps_all_frames(tmp_path):
+    # Tracking times that never coincide with a camera frame, e.g. another
+    # recording's tracking file: the conversion goes on without position.
+    out = _get_ptp_position(
+        tmp_path, _ptp_seconds(), tracking_offset=SAMPLES_PER_FRAME // 2
+    )
+    assert out.video_frame_ind.tolist() == list(range(N_PRE_PAUSE, N_FRAMES))
