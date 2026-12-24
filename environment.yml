@@ -21,4 +21,5 @@ dependencies:
 - pip:
     - ndx-franklab-novela>=0.2.4
     - ndx-optogenetics>=0.3.0
+    - ndx-ophys-devices>=0.3.1,<0.4
     - neo>=0.13.4
