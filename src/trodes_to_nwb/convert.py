@@ -24,9 +24,9 @@ from trodes_to_nwb.convert_optogenetics import add_optogenetic_epochs, add_optog
 from trodes_to_nwb.convert_position import (
     add_associated_video_files,
     add_position,
-    check_trodes_datafile,
     find_associated_video,
     find_camera_hw_sync,
+    why_unreadable,
 )
 from trodes_to_nwb.convert_rec_header import (
     add_header_device,
@@ -244,23 +244,14 @@ def find_unconverted_camera_files(
         except FileNotFoundError:
             reasons[path] = "no matching .cameraHWSync file"
             continue
-        if problem := _why_unreadable(hw_sync, ("PosTimestamp", "HWTimestamp")):
+        if problem := why_unreadable(hw_sync):
             reasons[hw_sync] = problem
             reasons[path] = f"no frame times: {Path(hw_sync).name} is unreadable"
     for path in tracking.full_path[is_first]:
-        if problem := _why_unreadable(path, ("time", "xloc", "yloc")):
+        if problem := why_unreadable(path):
             reasons[path] = problem
     rows = session_df[session_df.full_path.isin(reasons.keys())]
     return rows.assign(reason=rows.full_path.map(reasons))
-
-
-def _why_unreadable(path: str, fields: tuple[str, ...]) -> str | None:
-    """Return why a camera file cannot be read, or None if it can."""
-    try:
-        check_trodes_datafile(path, fields)
-    except ValueError as err:  # includes UnicodeDecodeError
-        return f"unreadable: {err}".replace(path, Path(path).name)
-    return None
 
 
 def _drop_listed_videos(

@@ -140,7 +140,7 @@ def parse_dtype(fieldstr: str) -> np.dtype:
     return np.dtype(typearr)
 
 
-def _read_settings(file: BinaryIO, filename: Path) -> dict[str, str]:
+def _read_settings(file: BinaryIO, filename: Path | str) -> dict[str, str]:
     """Read the settings header of an open trodes binary file.
 
     Leaves ``file`` positioned at the data, after ``<End settings>``.
@@ -175,39 +175,53 @@ def _read_settings(file: BinaryIO, filename: Path) -> dict[str, str]:
     )
 
 
-def check_trodes_datafile(filename: Path, fields: tuple[str, ...]) -> None:
-    """Raise if a trodes binary file cannot be read or has no data.
+# fields that the conversion needs from each kind of camera file
+_CAMERA_FILE_FIELDS = {
+    ".cameraHWSync": ("PosTimestamp", "HWTimestamp"),
+    ".videoPositionTracking": ("time", "xloc", "yloc"),
+}
+
+
+def why_unreadable(path: str) -> str | None:
+    """Return why a camera file cannot be converted, or None if it can be.
+
+    Reads only the settings header and the first record.
 
     Parameters
     ----------
-    filename : Path
-        Path to the trodes binary file.
-    fields : tuple[str, ...]
-        Fields that the file must have.
+    path : str
+        Path to a ``.cameraHWSync`` or ``.videoPositionTracking`` file.
+
+    Returns
+    -------
+    str or None
+        The problem: the settings header is not supported, has a malformed line,
+        ends before ``<End settings>`` (e.g. a truncated file) or does not
+        describe the needed fields, or no data follows it.
 
     Raises
     ------
     OSError
         If the file cannot be opened or read. The message names the file.
-    ValueError
-        If the settings header is not supported, has a malformed line, ends
-        before ``<End settings>`` (e.g. a truncated file) or does not describe
-        ``fields``, or if no data follows it. The message names the file.
     """
-    with open(filename, "rb") as file:
-        settings = _read_settings(file, filename)
+    name = Path(path).name
+    with open(path, "rb") as file:
         try:
+            settings = _read_settings(file, name)
             dtype = parse_dtype(settings["fields"])
-        except (KeyError, AttributeError, IndexError) as err:
-            raise ValueError(
-                f"The settings header of {filename} has no usable 'Fields' line: "
-                f"{settings.get('fields')!r}."
-            ) from err
-        for field in fields:
+        except ValueError as err:  # includes UnicodeDecodeError
+            return f"unreadable: {err}"
+        except (KeyError, AttributeError, IndexError):
+            return (
+                f"unreadable: The settings header of {name} has no usable 'Fields' "
+                f"line: {settings.get('fields')!r}."
+            )
+        for field in _CAMERA_FILE_FIELDS[Path(path).suffix]:
             if field not in dtype.names:
-                raise ValueError(f"{filename} has no field {field!r}.")
+                return f"unreadable: {name} has no field {field!r}."
         if len(file.read(dtype.itemsize)) < dtype.itemsize:
-            raise ValueError(f"{filename} has no data after its settings header.")
+            return f"unreadable: {name} has no data after its settings header."
+    return None
 
 
 def read_trodes_datafile(filename: Path) -> dict[str, Any]:

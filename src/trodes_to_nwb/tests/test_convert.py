@@ -20,7 +20,7 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path, sample_session_dir
+from trodes_to_nwb.tests.utils import data_path, no_read_permission, sample_session_dir
 
 MICROVOLTS_PER_VOLT = 1e6
 
@@ -509,20 +509,50 @@ def _video_only_epoch_2_dir(tmp_path):
     return data_dir
 
 
-EPOCH_2_CAMERA_FILES = {
-    "20230622_sample_02_a1.1.h264",
-    "20230622_sample_02_a1.1.videoPositionTracking",
-    "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync",
-}
+TRACKING_2 = "20230622_sample_02_a1.1.videoPositionTracking"
+HW_SYNC_2 = "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync"
+EPOCH_2_CAMERA_FILES = {"20230622_sample_02_a1.1.h264", TRACKING_2, HW_SYNC_2}
 
 
-def test_create_nwbs_skips_video_only_epoch(tmp_path, caplog):
-    full_out, skip_out = tmp_path / "full_out", tmp_path / "skip_out"
-    for folder in ["full", "skip", "full_out", "skip_out"]:
-        (tmp_path / folder).mkdir()
-    _create_sample_nwbs(sample_session_dir(tmp_path / "full"), full_out)
+def _edit(path: Path, edit) -> None:
+    """Replace a linked file by a copy with its content passed through ``edit``."""
+    content = path.read_bytes()
+    path.unlink()
+    path.write_bytes(edit(content))
+
+
+@pytest.fixture(scope="module")
+def full_sample_nwb(tmp_path_factory):
+    """The sample session converted with all of its files."""
+    tmp_path = tmp_path_factory.mktemp("full_sample")
+    (tmp_path / "out").mkdir()
+    _create_sample_nwbs(sample_session_dir(tmp_path), tmp_path / "out")
+    return tmp_path / "out" / "sample20230622.nwb"
+
+
+def _assert_camera_data_equal(nwbfile, full, videos):
+    """Only epoch 1's position and only ``videos``, as in the full session."""
+    full_position = full.processing["behavior"]["position"].spatial_series
+    position = nwbfile.processing["behavior"]["position"].spatial_series
+    assert set(position) == {n for n in full_position if n.endswith("series_1")}
+    assert len(position) > 0
+    for name, series in position.items():
+        np.testing.assert_array_equal(
+            series.timestamps[:], full_position[name].timestamps[:]
+        )
+        np.testing.assert_array_equal(series.data[:], full_position[name].data[:])
+    full_videos = full.processing["video_files"]["video"].time_series
+    converted = nwbfile.processing["video_files"]["video"].time_series
+    assert set(converted) == videos
+    for name in videos:
+        np.testing.assert_array_equal(
+            converted[name].timestamps[:], full_videos[name].timestamps[:]
+        )
+
+
+def test_create_nwbs_skips_video_only_epoch(tmp_path, full_sample_nwb, caplog):
     with caplog.at_level("WARNING", logger="convert"):
-        _create_sample_nwbs(_video_only_epoch_2_dir(tmp_path / "skip"), skip_out)
+        _create_sample_nwbs(_video_only_epoch_2_dir(tmp_path), tmp_path)
 
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     skip_warnings = [m for m in warnings if "epoch has no .rec file" in m]
@@ -532,8 +562,8 @@ def test_create_nwbs_skips_video_only_epoch(tmp_path, caplog):
     assert not [m for m in warnings if "tasks list epochs [2" in m]
 
     with (
-        NWBHDF5IO(full_out / "sample20230622.nwb", "r") as full_io,
-        NWBHDF5IO(skip_out / "sample20230622.nwb", "r") as skip_io,
+        NWBHDF5IO(full_sample_nwb, "r") as full_io,
+        NWBHDF5IO(tmp_path / "sample20230622.nwb", "r") as skip_io,
     ):
         full, skip = full_io.read(), skip_io.read()
         skipped = skip.processing["skipped_inputs"]["skipped_files"].to_dataframe()
@@ -545,24 +575,7 @@ def test_create_nwbs_skips_video_only_epoch(tmp_path, caplog):
         assert skip.epochs.to_dataframe().tags.tolist() == [["01_a1"]]
 
         # epoch 1 is converted exactly as in the full session
-        full_videos = full.processing["video_files"]["video"].time_series
-        skip_videos = skip.processing["video_files"]["video"].time_series
-        assert set(skip_videos) == {"20230622_sample_01_a1.1.h264"}
-        np.testing.assert_array_equal(
-            skip_videos["20230622_sample_01_a1.1.h264"].timestamps[:],
-            full_videos["20230622_sample_01_a1.1.h264"].timestamps[:],
-        )
-        full_position = full.processing["behavior"]["position"].spatial_series
-        skip_position = skip.processing["behavior"]["position"].spatial_series
-        assert set(skip_position) == {
-            name for name in full_position if name.endswith("series_1")
-        }
-        assert len(skip_position) > 0
-        for name, series in skip_position.items():
-            np.testing.assert_array_equal(
-                series.timestamps[:], full_position[name].timestamps[:]
-            )
-            np.testing.assert_array_equal(series.data[:], full_position[name].data[:])
+        _assert_camera_data_equal(skip, full, {"20230622_sample_01_a1.1.h264"})
 
 
 @pytest.mark.parametrize("extension", ["h264", "mp4"])
@@ -591,46 +604,22 @@ def test_create_nwbs_converts_session_whose_only_video_is_skipped(tmp_path, exte
         assert set(skipped.reason[:]) == {"epoch has no .rec file"}
 
 
-@pytest.fixture(scope="module")
-def full_sample_nwb(tmp_path_factory):
-    """The sample session converted with all of its files."""
-    tmp_path = tmp_path_factory.mktemp("full_sample")
-    (tmp_path / "out").mkdir()
-    _create_sample_nwbs(sample_session_dir(tmp_path), tmp_path / "out")
-    return tmp_path / "out" / "sample20230622.nwb"
-
-
-def _truncate_settings_header(path: Path) -> None:
-    """Replace a linked camera file by a copy cut off inside its settings
-    header, before ``<End settings>``, as a file cut short while copying."""
-    content = path.read_bytes()
-    path.unlink()
-    path.write_bytes(content[: content.index(b"<End settings>") - 10])
-
-
 @pytest.mark.parametrize(
     ("truncated", "not_converted", "has_video_2"),
     [
         # tracking unreadable: no epoch-2 position; its video is still timed
-        (
-            "20230622_sample_02_a1.1.videoPositionTracking",
-            {"20230622_sample_02_a1.1.videoPositionTracking"},
-            True,
-        ),
+        (TRACKING_2, {TRACKING_2}, True),
         # camera timestamps unreadable: epoch-2 video and position cannot be
         # timed, so neither is converted
-        (
-            "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync",
-            EPOCH_2_CAMERA_FILES,
-            False,
-        ),
+        (HW_SYNC_2, EPOCH_2_CAMERA_FILES, False),
     ],
 )
 def test_create_nwbs_skips_and_records_unreadable_camera_file(
     tmp_path, full_sample_nwb, caplog, truncated, not_converted, has_video_2
 ):
     data_dir = sample_session_dir(tmp_path)
-    _truncate_settings_header(data_dir / truncated)
+    # cut inside the settings header, as a file cut short while copying
+    _edit(data_dir / truncated, lambda content: content.split(b"<End settings>")[0])
     with caplog.at_level("WARNING", logger="convert"):
         _create_sample_nwbs(data_dir, tmp_path)
 
@@ -651,25 +640,10 @@ def test_create_nwbs_skips_and_records_unreadable_camera_file(
             assert truncated in reasons[name]
 
         # epoch-2 position is gone; everything else is as in the full session
-        full_position = full.processing["behavior"]["position"].spatial_series
-        position = nwbfile.processing["behavior"]["position"].spatial_series
-        assert set(position) == {n for n in full_position if n.endswith("series_1")}
-        assert len(position) > 0
-        for name, series in position.items():
-            np.testing.assert_array_equal(
-                series.timestamps[:], full_position[name].timestamps[:]
-            )
-            np.testing.assert_array_equal(series.data[:], full_position[name].data[:])
-        full_videos = full.processing["video_files"]["video"].time_series
-        videos = nwbfile.processing["video_files"]["video"].time_series
-        expected_videos = {"20230622_sample_01_a1.1.h264"} | (
+        videos = {"20230622_sample_01_a1.1.h264"} | (
             {"20230622_sample_02_a1.1.h264"} if has_video_2 else set()
         )
-        assert set(videos) == expected_videos
-        for name in expected_videos:
-            np.testing.assert_array_equal(
-                videos[name].timestamps[:], full_videos[name].timestamps[:]
-            )
+        _assert_camera_data_equal(nwbfile, full, videos)
         # ephys and epochs are untouched
         assert nwbfile.epochs.to_dataframe().tags.tolist() == [["01_a1"], ["02_a1"]]
         assert (
@@ -681,16 +655,12 @@ def test_create_nwbs_skips_and_records_unreadable_camera_file(
 def test_unconverted_camera_files_raises_for_file_that_cannot_be_opened(tmp_path):
     """A permissions problem is for the user to fix, so it still raises."""
     data_dir = sample_session_dir(tmp_path)
-    hw_sync = data_dir / "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync"
-    content = hw_sync.read_bytes()
-    hw_sync.unlink()
-    hw_sync.write_bytes(content)
-    hw_sync.chmod(0)
-    try:
-        with pytest.raises(PermissionError, match=hw_sync.name):
-            find_unconverted_camera_files(*_sample_files_and_metadata(data_dir))
-    finally:
-        hw_sync.chmod(0o644)
+    _edit(data_dir / HW_SYNC_2, lambda content: content)
+    with (
+        no_read_permission(data_dir / HW_SYNC_2),
+        pytest.raises(PermissionError, match=HW_SYNC_2),
+    ):
+        find_unconverted_camera_files(*_sample_files_and_metadata(data_dir))
 
 
 @pytest.mark.parametrize("layout", ["other_folder", "same_folder_with_camera"])
@@ -952,17 +922,6 @@ def test_two_hw_sync_files_raise_before_rec_reads(tmp_path):
         _create_sample_nwbs(data_dir, tmp_path)
 
 
-TRACKING_2 = "20230622_sample_02_a1.1.videoPositionTracking"
-HW_SYNC_2 = "20230622_sample_02_a1.1.videoTimeStamps.cameraHWSync"
-
-
-def _edit(path: Path, edit) -> None:
-    """Replace a linked file by a copy with its content passed through ``edit``."""
-    content = path.read_bytes()
-    path.unlink()
-    path.write_bytes(edit(content))
-
-
 def _only_header(content: bytes) -> bytes:
     end = b"<End settings>\n"
     return content[: content.index(end) + len(end)]
@@ -978,6 +937,10 @@ def _only_header(content: bytes) -> bytes:
         (lambda content: content.replace(b" uint32>", b">", 1), "'Fields' line"),
         (lambda content: content.replace(b"Fields:", b"Other:"), "'Fields' line"),
         (
+            lambda content: content.replace(b"Fields:", b"Fields:<a uint8><a uint8>"),
+            "more than once",
+        ),
+        (
             lambda content: content.replace(b"HWTimestamp", b"HWTimestomp").replace(
                 b"<xloc ", b"<xlox "
             ),
@@ -991,6 +954,7 @@ def _only_header(content: bytes) -> bytes:
         "unknown type",
         "no type",
         "no fields",
+        "field twice",
         "missing field",
         "no data",
     ],

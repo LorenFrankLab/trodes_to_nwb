@@ -26,7 +26,7 @@ from trodes_to_nwb.convert_position import (
     wrapped_digitize,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import data_path, no_read_permission
 
 
 def test_wrapped_digitize():
@@ -147,15 +147,10 @@ SAMPLE_TRACKING = "20230622_sample_01_a1.1.videoPositionTracking"
 @pytest.fixture
 def unreadable_tracking_file(tmp_path):
     """A copy of a valid position tracking file with all permissions removed."""
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        pytest.skip("root can read files without read permission")
     locked = tmp_path / "locked.videoPositionTracking"
     shutil.copy(data_path / SAMPLE_TRACKING, locked)
-    os.chmod(locked, 0)
-    if os.access(locked, os.R_OK):
-        pytest.skip("file permissions are not enforced on this filesystem")
-    yield locked
-    os.chmod(locked, 0o644)
+    with no_read_permission(locked):
+        yield locked
 
 
 @pytest.fixture
