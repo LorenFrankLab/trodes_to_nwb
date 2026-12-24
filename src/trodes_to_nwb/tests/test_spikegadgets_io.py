@@ -635,7 +635,8 @@ def forbid_file_reads(monkeypatch):
     def fail(*args, **kwargs):
         raise AssertionError("read the clock from the file again")
 
-    monkeypatch.setattr(spike_gadgets_raw_io, "_for_each_block", fail)
+    monkeypatch.setattr(SpikeGadgetsRawIO, "_read_packet_clock", fail)
+    monkeypatch.setattr(spike_gadgets_raw_io, "_copy_column", fail)
 
 
 @pytest.mark.parametrize("n_read_threads", [1, 4])

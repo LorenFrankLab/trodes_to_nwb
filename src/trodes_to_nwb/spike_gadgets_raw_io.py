@@ -37,7 +37,8 @@ SYSCLOCK_SIZE_BYTES = 8  # int64
 EPHYS_SAMPLE_SIZE_BYTES = 2  # int16
 NANOSECONDS_PER_SECOND = 1e9
 MILLISECONDS_PER_SECOND = 1e3
-# packets read at a time when looking for multiplexed channel updates
+# packets read at a time when looking for multiplexed channel updates: each thread
+# holds the values of a block's packets before it takes those with an update
 MULTIPLEXED_BLOCK_PACKETS = 2**18
 # packets read at a time when looking for digital state changes
 DIGITAL_BLOCK_PACKETS = 2**20
@@ -71,7 +72,7 @@ def _copy_column(column: np.ndarray, n_threads: int) -> np.ndarray:
     def copy_block(block: slice) -> None:
         values[block] = column[block]
 
-    _for_each_block(copy_block, len(column), n_threads)
+    map_blocks(copy_block, len(column), COLUMN_BLOCK_PACKETS, n_threads)
     return values
 
 
@@ -81,29 +82,22 @@ def _packet_values(packets: np.ndarray, byte: int, dtype: type) -> np.ndarray:
     return packets[:, byte : byte + size].copy().view(dtype)[:, 0]
 
 
-def _map_blocks(
+def map_blocks(
     read_block: Callable[[slice], Any],
-    n_packets: int,
-    block_packets: int,
+    n_rows: int,
+    block_rows: int,
     n_threads: int,
 ) -> list:
-    """The results of `read_block` for each `block_packets` packets, read in threads."""
+    """The results of `read_block` for each `block_rows` rows, read in threads."""
     blocks = [
-        slice(start, min(start + block_packets, n_packets))
-        for start in range(0, n_packets, block_packets)
+        slice(start, min(start + block_rows, n_rows))
+        for start in range(0, n_rows, block_rows)
     ]
     if n_threads == 1 or len(blocks) <= 1:
         return [read_block(block) for block in blocks]
     # numpy releases the GIL while it copies, so the threads wait for storage together
     with ThreadPoolExecutor(min(n_threads, len(blocks))) as pool:
         return list(pool.map(read_block, blocks))  # raises if a read failed
-
-
-def _for_each_block(
-    read_block: Callable[[slice], None], n_packets: int, n_threads: int
-) -> None:
-    """Calls `read_block` with each COLUMN_BLOCK_PACKETS packets, in threads."""
-    _map_blocks(read_block, n_packets, COLUMN_BLOCK_PACKETS, n_threads)
 
 
 class PacketHeaders:
@@ -141,15 +135,16 @@ class PacketHeaders:
     @staticmethod
     def compress(packet_bytes: np.ndarray) -> bytes:
         """Compresses the bytes of some packets, shape (n_packets, n_bytes)."""
-        return blosc2.compress2(
-            packet_bytes,
-            codec=blosc2.Codec.ZSTD,
-            clevel=1,
-            # puts the same byte of all packets together
-            typesize=packet_bytes.shape[1],
-            filters=[blosc2.Filter.SHUFFLE],
-            nthreads=1,
-        )
+        with releasing_gil():  # so that threads compress at the same time
+            return blosc2.compress2(
+                packet_bytes,
+                codec=blosc2.Codec.ZSTD,
+                clevel=1,
+                # puts the same byte of all packets together
+                typesize=packet_bytes.shape[1],
+                filters=[blosc2.Filter.SHUFFLE],
+                nthreads=1,
+            )
 
     def part(self, start: int, stop: int) -> "PacketHeaders":
         """Some of the packets, without a copy."""
@@ -275,7 +270,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
         interpolate_dropped_packets : bool, optional
             If True, enables interpolation for dropped packets in analog data. Default is False.
         n_read_threads : int, optional
-            Number of threads that read the packet timestamps and the system clock. Default is 1.
+            Number of threads that read the packet timestamps, the system clock, the DIO
+            changes and the values of the multiplexed channels. Default is 1.
         """
         BaseRawIO.__init__(self)
         self.n_read_threads = n_read_threads
@@ -970,13 +966,11 @@ class SpikeGadgetsRawIO(BaseRawIO):
         header_size = self._timestamp_byte + TIMESTAMP_SIZE_BYTES
         # smaller blocks than are read at a time, as later reads are of few packets
         header_packets = COLUMN_BLOCK_PACKETS // 4
-        header_blocks = [None] * -(-n_packets // header_packets)
-        clock_blocks = [None] * -(-n_packets // COLUMN_BLOCK_PACKETS)
 
-        def read_block(block: slice) -> None:
+        def read_block(block: slice) -> tuple[ClockBlock, list[bytes]]:
             # a copy, so that the packets are read from the file once
             packets = np.array(self._raw_memmap[block, :header_size])
-            clock_blocks[block.start // COLUMN_BLOCK_PACKETS] = ClockBlock(
+            clock_block = ClockBlock(
                 _packet_values(packets, self._timestamp_byte, np.uint32),
                 (
                     _packet_values(packets, self.sysClock_byte, np.int64)
@@ -985,19 +979,24 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 ),
                 ns_per_count=NANOSECONDS_PER_SECOND / self._sampling_rate,
             )
-            if keep_headers:
-                for start in range(0, len(packets), header_packets):
-                    header_blocks[(block.start + start) // header_packets] = (
-                        PacketHeaders.compress(packets[start : start + header_packets])
-                    )
+            if not keep_headers:
+                return clock_block, []
+            return clock_block, [
+                PacketHeaders.compress(packets[start : start + header_packets])
+                for start in range(0, len(packets), header_packets)
+            ]
 
-        with releasing_gil():
-            _for_each_block(read_block, n_packets, self.n_read_threads)
+        blocks = map_blocks(
+            read_block, n_packets, COLUMN_BLOCK_PACKETS, self.n_read_threads
+        )
         headers = None
         if keep_headers:
             headers = PacketHeaders(
-                header_blocks, header_packets, (n_packets, header_size)
+                [header for _, block_headers in blocks for header in block_headers],
+                header_packets,
+                (n_packets, header_size),
             )
+        clock_blocks = [clock_block for clock_block, _ in blocks]
         return PacketClock(*join_clock_blocks(clock_blocks), headers)
 
     def read_from_headers(self) -> None:
@@ -1229,13 +1228,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 )
             return updates
 
-        with releasing_gil():
-            blocks = _map_blocks(
-                read_block,
-                self._raw_memmap.shape[0],
-                MULTIPLEXED_BLOCK_PACKETS,
-                self.n_read_threads,
-            )
+        blocks = map_blocks(
+            read_block,
+            self._raw_memmap.shape[0],
+            MULTIPLEXED_BLOCK_PACKETS,
+            self.n_read_threads,
+        )
         self._multiplexed_update_cache = {
             name: tuple(np.concatenate(parts) for parts in zip(*channel_updates))
             for name, channel_updates in zip(channel_names, zip(*blocks), strict=True)
@@ -1415,13 +1413,12 @@ class SpikeGadgetsRawIO(BaseRawIO):
                 changes.append((changed + rows.start, states))
             return changes
 
-        with releasing_gil():
-            blocks = _map_blocks(
-                read_changes,
-                self._raw_memmap.shape[0],
-                DIGITAL_BLOCK_PACKETS,
-                self.n_read_threads,
-            )
+        blocks = map_blocks(
+            read_changes,
+            self._raw_memmap.shape[0],
+            DIGITAL_BLOCK_PACKETS,
+            self.n_read_threads,
+        )
         return [
             (
                 self.packet_times(np.concatenate(packets)),

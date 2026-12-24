@@ -33,10 +33,10 @@ MAX_READ_THREADS = 8
 # one buffer again for the next: new memory for larger ones can stall a machine
 # whose memory is full of cached files.
 MAX_BUFFER_BYTES = 2**24
-# Most chunks along the first dimension read at a time from an iterator. With few
-# columns more fit in MAX_BUFFER_BYTES, and RecFileDataChunkIterator would read
-# them with more threads for each thread that reads here.
-MAX_BUFFER_CHUNKS = 4
+# Most rows read at a time from an iterator. With few columns more fit in
+# MAX_BUFFER_BYTES, and RecFileDataChunkIterator would read them with more threads
+# for each thread that reads here.
+MAX_BUFFER_ROWS = 2**16
 
 
 def _available_cpus() -> int:
@@ -206,7 +206,7 @@ def write_compressed_chunks(
         The data, with the dataset's shape and dtype. It is read in whole
         rows, every column at once: as many whole chunks along the first
         dimension as fit in ``MAX_BUFFER_BYTES``, and at least one; from an
-        iterator at most ``MAX_BUFFER_CHUNKS``, and no more bytes than its
+        iterator at most ``MAX_BUFFER_ROWS`` rows, and no more bytes than its
         buffer size. Several threads read from it at the same time.
     n_threads : int, optional
         Number of threads that compress, by default one per CPU this process
@@ -224,12 +224,13 @@ def write_compressed_chunks(
     n_rows, *row_shape = dataset.shape
     all_of_a_row = tuple(slice(0, n) for n in row_shape)
     itemsize = dataset.dtype.itemsize
+    row_bytes = int(np.prod(row_shape)) * itemsize
     if isinstance(data, GenericDataChunkIterator):
         data_shape = tuple(data.maxshape)
         buffer_bytes = min(
             int(np.prod(data.buffer_shape)) * itemsize,
             MAX_BUFFER_BYTES,
-            MAX_BUFFER_CHUNKS * dataset.chunks[0] * int(np.prod(row_shape)) * itemsize,
+            MAX_BUFFER_ROWS * row_bytes,
         )
 
         def read_rows(start: int, stop: int) -> np.ndarray:
@@ -255,7 +256,6 @@ def write_compressed_chunks(
     block_rows = _block_rows(chunk_shape, itemsize)
     cparams.blocksize = block_rows * int(np.prod(chunk_shape[1:])) * itemsize
     # as many whole chunks along the first dimension as fit in one buffer
-    row_bytes = int(np.prod(row_shape)) * itemsize
     buffer_rows = chunk_rows * max(1, buffer_bytes // (chunk_rows * row_bytes))
 
     def read(start: int) -> np.ndarray:

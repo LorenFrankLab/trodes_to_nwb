@@ -4,7 +4,6 @@ into an NWB ElectricalSeries object. Includes a DataChunkIterator for efficient 
 
 import logging
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from warnings import warn
 
 import hdf5plugin
@@ -19,13 +18,14 @@ from trodes_to_nwb import convert_rec_header
 from .packet_times import LazyConcatenation, distinct_steps
 from .parallel_compression import (
     MAX_BUFFER_BYTES,
-    MAX_BUFFER_CHUNKS,
+    MAX_BUFFER_ROWS,
     read_thread_count,
 )
 from .spike_gadgets_raw_io import (
     PacketClock,
     SpikeGadgetsRawIO,
     SpikeGadgetsRawIOPartial,
+    map_blocks,
 )
 
 MICROVOLTS_PER_VOLT = 1e6
@@ -200,7 +200,7 @@ def chunked_data_io(
 
 # Rows each thread reads and scales at a time: as many as the compressed data is
 # written in, so that each thread that asks for rows to write reads them itself.
-READ_BLOCK_TIME_DIM = MAX_BUFFER_CHUNKS * DEFAULT_CHUNK_TIME_DIM
+READ_BLOCK_TIME_DIM = MAX_BUFFER_ROWS
 
 
 def join_packets(
@@ -272,7 +272,8 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             indicate if file contains only behavior data (no e-phys), by default False
         n_read_threads : int, optional
             number of threads that read and scale the data, and that read the
-            packet timestamps and system clock of each file, at least 1. By
+            packet timestamps, system clock and multiplexed channels of each
+            file, at least 1. By
             default the number of CPUs this process may run on, capped at 8.
         packet_clocks : list[PacketClock], optional
             `packet_clocks` of another iterator over the same files, so that the
@@ -510,23 +511,21 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 selection[1].step,
             )
         channel_ids = [str(x) for x in self.nwb_hw_channel_order[selection_list[1]]]
-        # the row each file starts at, and the row after the last file
-        file_start = np.concatenate(([0], np.cumsum(self.n_time, dtype=int)))
-        row = selection[0].start
-        stop = min(selection[0].stop, self._get_maxshape()[0])
         data = []
-        while row < stop:
-            io_stream = int(np.searchsorted(file_start, row, side="right")) - 1
-            row_stop = min(stop, int(file_start[io_stream + 1]))
-            data.append(
-                self._read_scaled(
-                    io_stream,
-                    i_start=int(row - file_start[io_stream]),
-                    i_stop=int(row_stop - file_start[io_stream]),
-                    channel_ids=channel_ids,
+        first_row = 0  # of the file
+        for io_stream, n_rows in enumerate(self.n_time):
+            i_start = max(selection[0].start - first_row, 0)
+            i_stop = min(selection[0].stop - first_row, n_rows)
+            if i_start < i_stop:
+                data.append(
+                    self._read_scaled(
+                        io_stream,
+                        i_start=i_start,
+                        i_stop=i_stop,
+                        channel_ids=channel_ids,
+                    )
                 )
-            )
-            row = row_stop
+            first_row += n_rows
 
         data = data[0] if len(data) == 1 else np.concatenate(data)
         # Handle the appended multiplex data
@@ -578,20 +577,17 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         i_start : int
             First row of the file to read.
         i_stop : int
-            Row of the file to stop before. Rows past the end of the file are
-            left out.
+            Row of the file to stop before.
         channel_ids : list[str]
             Ids of the channels to read, in output column order.
 
         Returns
         -------
-        np.ndarray, shape (n_rows, len(channel_ids) + n_multiplexed_channel)
-            The scaled data as int16, with n_rows = min(i_stop, rows in the
-            file) - i_start. With `is_analog`, the multiplexed channels follow
-            the requested ones and are scaled too.
+        np.ndarray, shape (i_stop - i_start, len(channel_ids) + n_multiplexed_channel)
+            The scaled data as int16. With `is_analog`, the multiplexed channels
+            follow the requested ones and are scaled too.
         """
         neo_io = self.neo_io[io_stream]
-        i_stop = min(i_stop, self.n_time[io_stream])
         # resolved once here, not once per block
         channel_indexes = neo_io.channel_id_to_index(self.stream_index, channel_ids)
         scaled = np.empty(
@@ -599,8 +595,8 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             dtype="int16",
         )
 
-        def read_block(block_start: int) -> None:
-            block_stop = min(block_start + READ_BLOCK_TIME_DIM, i_stop)
+        def read_block(rows: slice) -> None:
+            block_start, block_stop = i_start + rows.start, i_start + rows.stop
             block = neo_io.get_analogsignal_chunk(
                 block_index=self.block_index,
                 seg_index=self.seg_index,
@@ -609,7 +605,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 stream_index=self.stream_index,
                 channel_indexes=channel_indexes,
             )
-            out = scaled[block_start - i_start : block_stop - i_start]
+            out = scaled[rows]
             # np.multiply would spread a single row or column over all of `out`
             if block.shape != out.shape:
                 raise ValueError(
@@ -618,14 +614,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 )
             np.multiply(block, self.conversion, out=out, casting="unsafe")
 
-        block_starts = range(i_start, i_stop, READ_BLOCK_TIME_DIM)
-        if self.n_read_threads == 1 or len(block_starts) == 1:
-            for block_start in block_starts:
-                read_block(block_start)
-        else:
-            with ThreadPoolExecutor(self.n_read_threads) as pool:
-                # list() raises here if a block failed
-                list(pool.map(read_block, block_starts))
+        map_blocks(read_block, len(scaled), READ_BLOCK_TIME_DIM, self.n_read_threads)
         return scaled
 
     def _get_maxshape(self) -> tuple[int, int]:

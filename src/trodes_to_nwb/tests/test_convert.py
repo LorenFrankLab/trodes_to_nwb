@@ -235,28 +235,18 @@ def test_create_nwbs_passes_n_read_threads_to_the_iterators(
     assert stopped.value.args == (NOT_THE_DEFAULT_THREADS,)
 
 
-def test_create_nwbs_passes_n_read_threads_to_dio_and_the_writer(tmp_path, monkeypatch):
+def test_create_nwbs_passes_n_read_threads_to_dio_and_the_writer(tmp_path, mocker):
     """The reads of the DIO, and of each dataset filled after the write."""
-    n_threads = {}
-
-    def record(module, name):
-        function = getattr(module, name)
-
-        def recorded(*args, **kwargs):
-            n_threads.setdefault(name, set()).add(kwargs["n_read_threads"])
-            return function(*args, **kwargs)
-
-        monkeypatch.setattr(module, name, recorded)
-
-    record(convert, "add_dios")
-    record(parallel_compression, "write_compressed_chunks")
+    spies = [
+        mocker.spy(convert, "add_dios"),
+        mocker.spy(parallel_compression, "write_compressed_chunks"),
+    ]
 
     convert_sample_session(tmp_path, n_read_threads=NOT_THE_DEFAULT_THREADS)
 
-    assert n_threads == {
-        "add_dios": {NOT_THE_DEFAULT_THREADS},
-        "write_compressed_chunks": {NOT_THE_DEFAULT_THREADS},
-    }
+    for spy in spies:
+        n_threads = {call.kwargs["n_read_threads"] for call in spy.call_args_list}
+        assert n_threads == {NOT_THE_DEFAULT_THREADS}
 
 
 def test_convert_full_with_inspector_error(mocker):
@@ -587,16 +577,22 @@ def test_conversion_reads_packet_headers_once(tmp_path, monkeypatch, max_iterato
     """
     monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
     monkeypatch.chdir(tmp_path)
-    for_each_block = spike_gadgets_raw_io._for_each_block
+    read_packet_clock = SpikeGadgetsRawIO._read_packet_clock
+    copy_column = spike_gadgets_raw_io._copy_column
     packets_read = []
 
-    def recording_for_each_block(read_block, n_packets, n_threads):
-        packets_read.append(n_packets)
-        for_each_block(read_block, n_packets, n_threads)
+    def recording_read_packet_clock(self, keep_headers):
+        packets_read.append(len(self._raw_memmap))
+        return read_packet_clock(self, keep_headers)
+
+    def recording_copy_column(column, n_threads):
+        packets_read.append(len(column))
+        return copy_column(column, n_threads)
 
     monkeypatch.setattr(
-        spike_gadgets_raw_io, "_for_each_block", recording_for_each_block
+        SpikeGadgetsRawIO, "_read_packet_clock", recording_read_packet_clock
     )
+    monkeypatch.setattr(spike_gadgets_raw_io, "_copy_column", recording_copy_column)
     sources = {"get_digitalsignals": set(), "_multiplexed_updates": set()}
     for name, seen in sources.items():
         method = getattr(SpikeGadgetsRawIO, name)

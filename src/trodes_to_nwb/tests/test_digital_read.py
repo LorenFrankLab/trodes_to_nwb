@@ -340,8 +340,7 @@ def test_a_file_without_packets_raises(tmp_path):
     header = REC_FILE.read_bytes()[: 2**20].split(b"</Configuration>")[0]
     path = tmp_path / "empty.rec"
     path.write_bytes(header + b"</Configuration>\n")
-    io = SpikeGadgetsRawIO(filename=path)
-    io.parse_header()
+    io = open_rec(path)
     stream_id, channels = next(iter(header_digital_channels(REC_FILE).items()))
     with pytest.raises(ValueError, match=r"empty\.rec has no packets"):
         io.get_digitalsignals(stream_id, list(channels))
@@ -356,4 +355,4 @@ def test_a_block_that_cannot_be_read_raises(n_threads):
             raise OSError("cannot be read")
 
     with pytest.raises(OSError, match="cannot be read"):
-        spike_gadgets_raw_io._map_blocks(read_block, 45, 10, n_threads)
+        spike_gadgets_raw_io.map_blocks(read_block, 45, 10, n_threads)

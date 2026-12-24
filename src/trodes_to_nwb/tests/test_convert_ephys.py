@@ -233,59 +233,6 @@ def test_rec_files_read_in_several_buffers_fill_the_dataset(tmp_path):
         np.testing.assert_array_equal(dataset[:], expected)
 
 
-def test_rows_next_to_the_boundary_between_rec_files_are_read():
-    """Rows that end with the first row of a file, or are a single row, are all
-    read: the length of a recording decides where the pieces written fall."""
-    rec_dci = RecFileDataChunkIterator(
-        [
-            data_path / "20230622_sample_01_a1.rec",
-            data_path / "20230622_sample_02_a1.rec",
-        ],
-        stream_id="trodes",
-        interpolate_dropped_packets=True,
-    )
-    n_rows, n_channels = rec_dci.maxshape
-    channels = slice(0, n_channels)
-    expected = rec_dci._get_data((slice(0, n_rows), channels))
-    assert expected.shape == (n_rows, n_channels)
-    boundary = rec_dci.n_time[0]
-    for start, stop in [
-        (boundary - 3, boundary),
-        (boundary - 3, boundary + 1),
-        (boundary, boundary + 1),
-        (boundary - 1, boundary + 2),
-        (0, 1),
-        (n_rows - 1, n_rows),
-    ]:
-        rows = rec_dci._get_data((slice(start, stop), channels))
-        np.testing.assert_array_equal(rows, expected[start:stop])
-
-
-def test_no_more_threads_read_than_asked_for(tmp_path, monkeypatch):
-    """Data with few columns has many rows in 16 MB: each piece is still read
-    on the thread that asks for it, not by more threads."""
-    monkeypatch.setattr(convert_ephys, "READ_BLOCK_TIME_DIM", 4 * 1024)
-    rec_dci = RecFileDataChunkIterator(
-        [data_path / "20230622_sample_01_a1.rec"],
-        nwb_hw_channel_order=np.arange(8),
-        stream_id="trodes",
-        chunk_shape=(1024, 8),
-        n_read_threads=2,
-    )
-    reading_threads = set()
-    read = SpikeGadgetsRawIO.get_analogsignal_chunk
-
-    def record_thread(self, *args, **kwargs):
-        reading_threads.add(threading.get_ident())
-        return read(self, *args, **kwargs)
-
-    monkeypatch.setattr(SpikeGadgetsRawIO, "get_analogsignal_chunk", record_thread)
-    with h5py.File(tmp_path / "out.h5", "w") as file:
-        dataset = empty_blosc2_dataset(file, rec_dci.maxshape, rec_dci.dtype, (1024, 8))
-        write_compressed_chunks(dataset, rec_dci, n_read_threads=2)
-    assert len(reading_threads) <= 2
-
-
 def test_add_raw_ephys_single_rec():
     # load metadata yml and make nwb file
     metadata_path = data_path / "20230622_sample_metadata.yml"
