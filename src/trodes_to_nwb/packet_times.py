@@ -8,6 +8,7 @@ from a few numbers per recording.
 from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
+from typing import NamedTuple
 
 import numpy as np
 
@@ -393,8 +394,8 @@ def describe_disagreement(
     sys_clock_jump = sys_clock_s[-1] - sys_clock_s[0] - normal_s
     jumps = np.maximum(np.abs(np.diff(counter_s)), np.abs(np.diff(sys_clock_s)))
     where = f"after packet {first_packet + around.start + int(np.argmax(jumps))}"
-    # at least one of them advances by this much
     difference = sys_clock_jump - counter_jump
+    # at least one of them jumps by half of the difference
     min_jump_s = min(MIN_CLOCK_JUMP_S, abs(difference) / 2)
     counter_text = _format_seconds(counter_jump, "+")
     sys_clock_text = _format_seconds(sys_clock_jump, "+")
@@ -672,29 +673,39 @@ def join_clock_blocks(
     return counter, sums, sums + added_sums
 
 
-def join_median_packets(
-    blocks: list[ClockBlock],
-) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+class MedianPackets(NamedTuple):
+    """The packet that stands for each stretch of CLOCK_CHECK_PACKETS packets of a
+    file when the fit is checked (`median_packets`).
+
+    Attributes
+    ----------
+    packets : np.ndarray of int64, shape (n_stretches,)
+        The packets, numbered in the file.
+    clocks : np.ndarray of int64, shape (n_stretches,)
+        Their system clock in ns.
+    rates : np.ndarray, shape (n_stretches,)
+        The `ns_per_count` with which each was chosen.
+    """
+
+    packets: np.ndarray
+    clocks: np.ndarray
+    rates: np.ndarray
+
+
+def join_median_packets(blocks: list[ClockBlock]) -> MedianPackets | None:
     """Joins the median packets of the blocks of a file, in order.
 
-    Every block but the last has a multiple of CLOCK_CHECK_PACKETS packets.
-
-    Returns
-    -------
-    packets, clocks : np.ndarray of int64, shape (n_stretches,), or None
-        The packet that stands for each stretch, numbered in the file, and its
-        system clock in ns, if there is one.
-    rates : np.ndarray, shape (n_stretches,), or None
-        The `ns_per_count` with which each packet was chosen.
+    Every block but the last has a multiple of CLOCK_CHECK_PACKETS packets. None
+    if there is no system clock.
     """
     if not blocks or blocks[0].sums is None:
-        return None, None, None
+        return None
     first_rows = np.cumsum([0, *(len(block.counter) for block in blocks[:-1])])
     packets = [
         first + block.median_packets
         for first, block in zip(first_rows, blocks, strict=True)
     ]
-    return (
+    return MedianPackets(
         np.concatenate(packets),
         np.concatenate([block.median_clocks for block in blocks]),
         np.repeat(

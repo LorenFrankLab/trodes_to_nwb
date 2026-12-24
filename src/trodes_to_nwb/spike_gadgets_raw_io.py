@@ -27,6 +27,7 @@ from .packet_times import (
     ClockBlock,
     CounterRuns,
     FitSums,
+    MedianPackets,
     check_fit,
     join_clock_blocks,
     join_median_packets,
@@ -199,11 +200,8 @@ class PacketClock:
     first_count : int, optional
         Trodes timestamp of the first packet of the file, from which times are
         counted without a system clock. By default the first of `counter`.
-    median_packets, median_clocks : np.ndarray of int64, shape (n_stretches,), optional
-        The packet that stands for each stretch of CLOCK_CHECK_PACKETS packets when
-        the fit is checked, and its system clock in ns.
-    median_rates : np.ndarray, shape (n_stretches,), optional
-        The time per count, in ns, with which each of these packets was chosen.
+    medians : MedianPackets, optional
+        The packets with which the fit is checked, if the file has a system clock.
     """
 
     def __init__(
@@ -214,17 +212,13 @@ class PacketClock:
         headers: PacketHeaders | None = None,
         first_count: int | None = None,
         *,
-        median_packets: np.ndarray | None = None,
-        median_clocks: np.ndarray | None = None,
-        median_rates: np.ndarray | None = None,
+        medians: MedianPackets | None = None,
     ) -> None:
         self.counter = counter
         if first_count is None:
             first_count = int(counter[:1][0]) if len(counter) > 0 else 0
         self.first_count = first_count
-        self.median_packets = median_packets
-        self.median_clocks = median_clocks
-        self.median_rates = median_rates
+        self.medians = medians
         self._sums = sums
         self._filled_sums = filled_sums
         self.headers = headers
@@ -256,8 +250,8 @@ class PacketClock:
 
         The median over each stretch of CLOCK_CHECK_PACKETS packets.
         """
-        fitted = self.counter[self.median_packets] * slope + intercept
-        return (self.median_clocks - fitted) / NANOSECONDS_PER_SECOND
+        fitted = self.counter[self.medians.packets] * slope + intercept
+        return (self.medians.clocks - fitted) / NANOSECONDS_PER_SECOND
 
     def part(self, start: int, stop: int) -> "PacketClock":
         """The timestamps of some of the packets."""
@@ -1013,13 +1007,10 @@ class SpikeGadgetsRawIO(BaseRawIO):
             headers = PacketHeaders(
                 header_blocks, header_packets, (n_packets, header_size)
             )
-        median_packets, median_clocks, median_rates = join_median_packets(clock_blocks)
         return PacketClock(
             *join_clock_blocks(clock_blocks),
             headers,
-            median_packets=median_packets,
-            median_clocks=median_clocks,
-            median_rates=median_rates,
+            medians=join_median_packets(clock_blocks),
         )
 
     def read_from_headers(self) -> None:
@@ -1505,7 +1496,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
                     clock.counter,
                     clock.fit_errors(**fit),
                     **fit,
-                    median_rates=clock.median_rates,
+                    median_rates=clock.medians.rates,
                     ns_per_count=NANOSECONDS_PER_SECOND / self._sampling_rate,
                     read_sys_clock=self._sys_clock_column,
                 )

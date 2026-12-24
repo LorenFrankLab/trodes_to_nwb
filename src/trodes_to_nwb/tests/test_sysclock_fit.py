@@ -172,21 +172,22 @@ def test_a_clock_that_does_not_run_with_the_other_raises(fit, rate):
         fit(counter, sys_clock)
 
 
+def forbid_sys_clock_read(monkeypatch) -> None:
+    """Fail if the system clock is read again after the first pass over the file."""
+
+    def no_read(*args):
+        raise AssertionError("the system clock was read again")
+
+    monkeypatch.setattr(SpikeGadgetsRawIO, "_sys_clock_column", no_read)
+
+
 def test_a_sampling_rate_1_5_times_too_high_passes(fit, monkeypatch):
     """As in the header of some lab files (#237). The system clock is read once."""
-    read_again = []
-    read = SpikeGadgetsRawIO._sys_clock_column
-
-    def read_and_note(io, start, stop):
-        read_again.append((start, stop))
-        return read(io, start, stop)
-
-    monkeypatch.setattr(SpikeGadgetsRawIO, "_sys_clock_column", read_and_note)
+    forbid_sys_clock_read(monkeypatch)
     counter, sys_clock = make_clocks()
     sys_clock = CREATED + (sys_clock - CREATED) * 3 // 2
     times = fit(counter, sys_clock)
     np.testing.assert_allclose(times, sys_clock / SECOND, rtol=0, atol=1e-5)
-    assert read_again == []
 
 
 @pytest.mark.parametrize("n_packets", [1000, CLOCK_CHECK_PACKETS])
@@ -248,8 +249,7 @@ def test_smaller_disagreement_is_logged_and_recorded(
 def fit_warning(path, counter, sys_clock):
     """The warning about the clocks of a .rec file with these clocks."""
     write_rec_with_clocks(path, SAMPLE_REC, counter, sys_clock)
-    io = SpikeGadgetsRawIO(filename=str(path))
-    io.parse_header()
+    io = open_rec(path)
     io.fit_regressed_systime()
     return io.clock_warning
 
@@ -274,7 +274,7 @@ def test_a_slow_drift_with_late_packets_is_not_called_a_jump(tmp_path):
     counter, sys_clock = make_clocks()
     drift_s = 0.03 * np.abs(np.linspace(-1, 1, N_PACKETS))
     late_s = np.random.default_rng(0).choice([0, 0.003], N_PACKETS // 64).repeat(64)
-    sys_clock += ((drift_s + np.resize(late_s, N_PACKETS)) * SECOND).astype(np.int64)
+    sys_clock += ((drift_s + late_s) * SECOND).astype(np.int64)
     warning = fit_warning(tmp_path / "clocks.rec", counter, sys_clock)
     assert "little by little" in warning
     assert "jumps" not in warning
@@ -349,9 +349,5 @@ def test_every_iterator_raises(
 
 def test_file_is_not_read_again_when_the_clocks_agree(fit, monkeypatch):
     """The check needs one packet of each stretch, found while reading the clock."""
-
-    def no_read(*args):
-        raise AssertionError("the system clock was read again")
-
-    monkeypatch.setattr(SpikeGadgetsRawIO, "_sys_clock_column", no_read)
+    forbid_sys_clock_read(monkeypatch)
     assert len(fit(*make_clocks())) == N_PACKETS
