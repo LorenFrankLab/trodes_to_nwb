@@ -28,6 +28,7 @@ SAMPLE_COUNT_TIMESTAMPS_PATH = "processing/sample_count/sample_count/timestamps"
 # almost never step from a non-zero value to exactly 0. In a scan of the lab's NWB files,
 # correct files had at most 8 such steps per 100k rows and #157-affected files at least 663.
 DEMUX_MAX_ZERO_STEP_RATE = 5e-4
+DEMUX_ROWS = 100_000  # analog rows checked, from the start
 # (channel read from the wrong bit, channel whose bit it was read from), see #282
 DIO_SHARED_BIT_PAIRS = (("Dout25", "Dout17"), ("Dout32", "Dout31"))
 UNIX_TIME_2000 = 946_684_800.0  # 2000-01-01T00:00:00Z, in seconds
@@ -53,9 +54,7 @@ class NwbDefect:
     message: str
 
 
-def check_nwb(
-    nwb_path: str | Path, n_rows: int = 100_000, check_timestamps: bool = False
-) -> list[NwbDefect]:
+def check_nwb(nwb_path: str | Path, check_timestamps: bool = False) -> list[NwbDefect]:
     """Check an NWB file written by trodes_to_nwb for known converter defects.
 
     The file is opened read-only.
@@ -64,11 +63,8 @@ def check_nwb(
     ----------
     nwb_path : str or Path
         Path to the NWB file.
-    n_rows : int, optional
-        Number of analog rows, from the start, used by the multiplexed-channel check.
-        By default 100_000.
     check_timestamps : bool, optional
-        Whether to scan all e-series timestamps for backward steps. This reads the
+        Whether to scan all timestamps of the recording for backward steps. This reads the
         whole timestamps array (8 bytes per sample, ~9 GB for 10 h at 30 kHz), so
         it takes minutes per large file on a network file server. Use it for single
         files you suspect, not for scanning an archive. By default False.
@@ -80,7 +76,7 @@ def check_nwb(
     """
     defects = []
     with h5py.File(nwb_path, "r") as nwb:
-        defects += _check_multiplexed_demux(nwb, n_rows)
+        defects += _check_multiplexed_demux(nwb)
         defects += _check_duplicate_dio(nwb)
         defects += _check_camera_epoch_time(nwb)
         if check_timestamps:
@@ -88,7 +84,7 @@ def check_nwb(
     return defects
 
 
-def _check_multiplexed_demux(nwb: h5py.File, n_rows: int) -> list[NwbDefect]:
+def _check_multiplexed_demux(nwb: h5py.File) -> list[NwbDefect]:
     """#157: headstage accelerometer/gyroscope columns read with the wrong update flag."""
     if ANALOG_PATH not in nwb:
         return []
@@ -98,7 +94,7 @@ def _check_multiplexed_demux(nwb: h5py.File, n_rows: int) -> list[NwbDefect]:
     if data.shape[1:] != (len(names),):
         return []  # column names can't be matched to columns
     columns = [i for i, name in enumerate(names) if "Accel" in name or "Gyro" in name]
-    n = min(n_rows, data.shape[0])
+    n = min(DEMUX_ROWS, data.shape[0])
     if not columns or n <= 1:
         return []
     block = data[:n, :]
@@ -212,17 +208,21 @@ def _check_camera_epoch_time(nwb: h5py.File) -> list[NwbDefect]:
 
 
 def _check_backward_timestamps(nwb: h5py.File) -> list[NwbDefect]:
-    """#172: e-series timestamps that go backward."""
-    if ESERIES_TIMESTAMPS_PATH not in nwb:
+    """#172: timestamps of the recording's samples that go backward."""
+    timestamps = _recording_timestamps(nwb)
+    if timestamps is None:
         return []
-    timestamps = nwb[ESERIES_TIMESTAMPS_PATH]
     n = timestamps.shape[0]
     n_backward, first_index = 0, None
     latest, max_drop = -np.inf, 0.0  # latest time so far; largest fall below it
     for start in range(0, max(n - 1, 0), TIMESTAMP_CHUNK):
         # one sample of overlap so steps across chunk boundaries are checked
         chunk = timestamps[start : min(start + TIMESTAMP_CHUNK + 1, n)]
-        backward = np.nonzero(np.diff(chunk) < 0)[0]
+        step = np.diff(chunk)
+        if chunk[0] >= latest and (step >= 0).all():  # nearly every chunk
+            latest = float(chunk[-1])
+            continue
+        backward = np.nonzero(step < 0)[0]
         if backward.size:
             n_backward += int(backward.size)
             if first_index is None:
@@ -235,9 +235,9 @@ def _check_backward_timestamps(nwb: h5py.File) -> list[NwbDefect]:
     return [
         NwbDefect(
             issue="#172",
-            location=ESERIES_TIMESTAMPS_PATH,
+            location=timestamps.name.removeprefix("/"),
             message=(
-                f"{n_backward} backward step(s) in the e-series timestamps, the first "
+                f"{n_backward} backward step(s) in the timestamps, the first "
                 f"into sample {first_index}. Timestamps fall up to {max_drop:.6f} s "
                 "below an earlier timestamp; times are wrong where they run backward."
             ),
@@ -257,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--timestamps",
         action="store_true",
-        help="also scan all e-series timestamps for backward steps (reads the "
+        help="also scan all timestamps of the recording for backward steps (reads the "
         "whole timestamps array: minutes per large file)",
     )
     args = parser.parse_args(argv)
