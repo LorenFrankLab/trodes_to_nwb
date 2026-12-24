@@ -1,5 +1,4 @@
 import re
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -97,10 +96,10 @@ def test_add_optogenetic_epochs():
     assert np.allclose(opto_df.wavelength_in_nm.values, np.array([488.0, 500.0]))
 
 
-def test_compile_opto_entries_missing_yaml_names_directory(tmp_path, monkeypatch):
-    # the default file_dir "" means the current directory; the error must say so
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(FileNotFoundError, match=re.escape(str(Path.cwd()))):
+def test_compile_opto_entries_missing_yaml_names_directory(tmp_path):
+    with pytest.raises(FileNotFoundError, match=re.escape(str(tmp_path))):
         convert_optogenetics.compile_opto_entries(
-            fs_gui_metadata={"name": "fsgui_theta_trigger.yaml"}, nwbfile=None
+            fs_gui_metadata={"name": "fsgui_theta_trigger.yaml"},
+            nwbfile=None,
+            file_dir=tmp_path,
         )

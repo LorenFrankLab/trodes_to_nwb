@@ -338,7 +338,7 @@ def get_optogenetic_source_device(source_name, device_metadata) -> dict:
 def add_optogenetic_epochs(
     nwbfile: NWBFile,
     metadata: dict,
-    file_dir: str = "",
+    file_dir: str,
 ):
     """
     Add optogenetic epochs to the NWB file.
@@ -354,8 +354,8 @@ def add_optogenetic_epochs(
         The NWB file to which the optogenetic epochs will be added.
     metadata : dict
         Metadata containing information about the optogenetic epochs.
-    file_dir : str, optional
-        Directory appended to the file path given in the metadata. Default is empty string.
+    file_dir : str
+        Directory containing the fs_gui yamls named in the metadata.
     """
     logger = logging.getLogger("convert")
     opto_epochs_metadata = metadata.get("fs_gui_yamls", [])
@@ -440,7 +440,7 @@ def add_optogenetic_epochs(
 def compile_opto_entries(
     fs_gui_metadata: dict,
     nwbfile: NWBFile,
-    file_dir: str = "",
+    file_dir: str,
 ) -> list[dict]:
     """
     Compile an entry for the optogenetic epochs table.
@@ -451,8 +451,8 @@ def compile_opto_entries(
         Metadata containing information about the optogenetic epochs.
     nwbfile : NWBFile
         The NWB file to which the optogenetic epochs will be added.
-    file_dir : str, optional
-        Directory appended to the file path given in the metadata. Default is empty string.
+    file_dir : str
+        Directory containing the fs_gui yamls named in the metadata.
 
     Returns
     -------
