@@ -245,7 +245,9 @@ def create_nwbs(
         converted) but not added to the NWB file. Each such camera file is
         logged as one warning and listed in
         ``nwbfile.intervals["camera_timing_fallback"]`` with reason
-        ``"no_camera_dio"`` and method ``"untimed"``.
+        ``"no_camera_dio"`` and method ``"untimed"``. So is a camera whose frames
+        cannot be matched to its camera DIO pulses, with reason
+        ``"no_dio_match"``.
     behavior_only : bool, optional
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.

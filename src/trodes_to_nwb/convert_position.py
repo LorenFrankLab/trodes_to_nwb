@@ -66,7 +66,7 @@ CAMERA_TIMING_FALLBACK_TABLE = "camera_timing_fallback"
 # a .rec file ("counter_restart") or they arrived late for a short time before
 # or after the camera stopped or restarted ("late_arrival"; see `_late_segments`);
 # or, without PTP, the frame is not timed by its own camera DIO pulse
-# ("no_camera_dio", "no_dio_pulse", "dio_pulse_off_line")
+# ("no_camera_dio", "no_dio_match", "no_dio_pulse", "dio_pulse_off_line")
 FALLBACK_REASONS = (
     "clock_1970",
     "clock_offset",
@@ -74,6 +74,7 @@ FALLBACK_REASONS = (
     "counter_restart",
     "late_arrival",
     "no_camera_dio",
+    "no_dio_match",
     "no_dio_pulse",
     "dio_pulse_off_line",
 )
@@ -1938,7 +1939,7 @@ class CameraTiming(NamedTuple):
         (frames not on PTP time get their fitted arrival time plus the
         latency), ``"untimed"`` (no frame has a time: too few frames on PTP
         time to estimate the latency, every frame in 1970 without an
-        arrival time, or no PTP and no camera DIO channel; the file's position
+        arrival time, or no PTP and no camera DIO pulses that match; its position
         is not written, nor its video added), ``"camera_dio"`` (a camera
         without PTP, timed by its camera DIO pulses; frames after the
         acquisition timing pause without a pulse are the fallback frames; see
@@ -2664,6 +2665,10 @@ def camera_timing_message(
                 "metadata's behavioral_events) to align the camera with, "
                 f"{cannot_time}"
             )
+        elif set(runs.reason) == {"no_dio_match"}:
+            why = (
+                f"its frames cannot be matched to the camera DIO pulses, {cannot_time}"
+            )
         elif camera_timing.n_bad:
             why = (
                 f"camera clock not on PTP time for {camera_timing.n_bad} frames, "
@@ -2867,7 +2872,8 @@ def add_camera_timing_fallback_intervals(
             "channel, no camera's frames can be timed to within 1 ms: each "
             "camera file is one 'untimed' row with reason 'no_camera_dio', "
             "spanning its epoch's .rec file(s), and its position and video are "
-            "not in this file. In a recording "
+            "not in this file. So is, with reason 'no_dio_match', a camera whose "
+            "frames cannot be matched to its camera DIO pulses. In a recording "
             "without PTP that has a camera DIO channel, each frame after the "
             "acquisition timing pause gets the time of its own camera DIO pulse, "
             "matched on a line of pulse time against camera clock; "
@@ -2902,7 +2908,9 @@ def add_camera_timing_fallback_intervals(
             "arrived late just before or after the camera stopped or restarted, "
             "which does not show that the camera clock was wrong; 'no_camera_dio' = "
             "recording without PTP and without a camera DIO channel ('camera "
-            "ticks') to align the camera with; "
+            "ticks') to align the camera with; 'no_dio_match' = recording without "
+            "PTP where the camera's frames cannot be matched to the pulses of its "
+            "camera DIO channel (the conversion log says why); "
             "'no_dio_pulse' = recording without PTP whose camera DIO channel has "
             "no pulse for the frames (exposed while the .rec file had no packets, "
             "as in a stall, or outside the recording); 'dio_pulse_off_line' = "
@@ -2920,7 +2928,8 @@ def add_camera_timing_fallback_intervals(
             "camera's latency (column latency), "
             f"{REC_TIME_PLUS_LATENCY_ACCURACY}; 'untimed' = not at all "
             "(too few frames on PTP time to estimate the latency, in 1970 "
-            "without a .rec arrival time, or without PTP or camera DIO); "
+            "without a .rec arrival time, or without PTP and camera DIO pulses "
+            "that match); "
             "'ptp_unchecked' = the camera clock, unchecked; "
             "'dio_pulse_line' = the line through the camera DIO pulse times of "
             "the matched frames around them against their camera clock"
@@ -2953,10 +2962,15 @@ def _epoch_span(rec_clock: RecClock, epoch_slice: slice | None) -> tuple[float, 
     )
 
 
-def _get_no_camera_dio_timing(
-    camera_filepath: Path | str, n_frames: int, *, epoch_span: tuple[float, float]
+def _get_untimed_camera_timing(
+    camera_filepath: Path | str,
+    n_frames: int,
+    *,
+    reason: str,
+    epoch_span: tuple[float, float],
+    details: str = "",
 ) -> CameraTiming:
-    """Timing of a camera file without PTP or a camera DIO channel: none.
+    """Timing of a camera file without PTP and without camera DIO pulses: none.
 
     By their arrival at the recording computer, its frames would be 40-100 ms
     late.
@@ -2967,15 +2981,19 @@ def _get_no_camera_dio_timing(
         The .cameraHWSync file, named in the warning.
     n_frames : int
         Number of frames in the file.
+    reason : str
+        ``"no_camera_dio"`` or ``"no_dio_match"``.
     epoch_span : tuple[float, float]
         NWB time (seconds) of the epoch's first and last .rec packet
         (:func:`_epoch_span`).
+    details : str, optional
+        More on the reason, to end the warning with.
 
     Returns
     -------
     CameraTiming
         Action ``"untimed"`` with one row (also for a file without frames) of
-        reason ``"no_camera_dio"``, logged as a warning.
+        this reason, logged as a warning.
     """
     start_time, stop_time = epoch_span
     camera_timing = CameraTiming(
@@ -2986,7 +3004,7 @@ def _get_no_camera_dio_timing(
                 "stop_frame": n_frames - 1,
                 "start_time": start_time,
                 "stop_time": stop_time,
-                "reason": "no_camera_dio",
+                "reason": reason,
                 "method": "untimed",
                 "latency": np.nan,
             },
@@ -2994,9 +3012,8 @@ def _get_no_camera_dio_timing(
         ),
         action="untimed",
     )
-    logging.getLogger("convert").warning(
-        camera_timing_message(camera_filepath, camera_timing)
-    )
+    message = camera_timing_message(camera_filepath, camera_timing)
+    logging.getLogger("convert").warning(f"{message} {details}".rstrip())
     return camera_timing
 
 
@@ -3241,8 +3258,9 @@ def get_camera_timing(
     (see :func:`_get_ptp_frame_timestamps`). Without PTP (``ptp=False``),
     each frame gets the time of its own camera DIO pulse (see
     :func:`_get_camera_dio_timing`) if ``nwb_file`` has a camera DIO channel
-    (:func:`has_camera_dio`), or else no frame is timed: the cameras'
-    position is not written, and their video files are copied but not added.
+    (:func:`has_camera_dio`). Without one, or if a camera's frames cannot be
+    matched to its pulses, no frame of the camera is timed: its position is
+    not written, and its video file is copied but not added.
 
     Parameters
     ----------
@@ -3294,38 +3312,42 @@ def get_camera_timing(
     def add_timing(camera_filepath: str, epoch: int) -> None:
         if camera_filepath in camera_timing:
             return
+        reason, details = "no_camera_dio", ""
         if use_camera_dio:
             epoch_interval, channels = _get_epoch_interval_and_camera_dio(
                 nwb_file, epoch_df, epoch
             )
-            camera_timing[camera_filepath] = _get_camera_dio_timing(
+            try:
+                camera_timing[camera_filepath] = _get_camera_dio_timing(
+                    camera_filepath,
+                    channels,
+                    epoch=epoch,
+                    epoch_interval=epoch_interval,
+                    rec_clock=rec_clock,
+                )
+                return
+            except UnmatchedCameraError as err:
+                reason, details = "no_dio_match", str(err)
+        rec_filepaths = _get_epoch_filepaths(session_df, epoch, ".rec")
+        epoch_slice = rec_clock.epoch_slice(rec_filepaths) if rec_filepaths else None
+        camera_data = read_trodes_datafile(camera_filepath)["data"]
+        if ptp:
+            timing = _get_camera_timing(
                 camera_filepath,
-                channels,
-                epoch=epoch,
-                epoch_interval=epoch_interval,
+                camera_data,
                 rec_clock=rec_clock,
+                epoch_slice=epoch_slice,
+                offset_window=offset_window,
             )
         else:
-            rec_filepaths = _get_epoch_filepaths(session_df, epoch, ".rec")
-            epoch_slice = (
-                rec_clock.epoch_slice(rec_filepaths) if rec_filepaths else None
+            timing = _get_untimed_camera_timing(
+                camera_filepath,
+                len(camera_data),
+                reason=reason,
+                epoch_span=_epoch_span(rec_clock, epoch_slice),
+                details=details,
             )
-            camera_data = read_trodes_datafile(camera_filepath)["data"]
-            if ptp:
-                timing = _get_camera_timing(
-                    camera_filepath,
-                    camera_data,
-                    rec_clock=rec_clock,
-                    epoch_slice=epoch_slice,
-                    offset_window=offset_window,
-                )
-            else:
-                timing = _get_no_camera_dio_timing(
-                    camera_filepath,
-                    len(camera_data),
-                    epoch_span=_epoch_span(rec_clock, epoch_slice),
-                )
-            camera_timing[camera_filepath] = timing
+        camera_timing[camera_filepath] = timing
 
     for epoch in session_df.epoch.unique():
         filepaths = _get_position_filepaths(session_df, epoch)
@@ -3372,7 +3394,7 @@ def get_position_timestamps(
     :func:`_get_ptp_frame_timestamps`). Without PTP, each frame gets the time
     of its own camera DIO pulse (see
     :func:`_match_frames_to_dio_pulses`); without camera DIO, no frame has a
-    time (:func:`_get_no_camera_dio_timing`), and this raises.
+    time (:func:`_get_untimed_camera_timing`), and this raises.
     Position drops the frames before the acquisition timing pause and frames
     without times; video (:func:`add_associated_video_files`) uses the same
     times for every frame.
@@ -3563,8 +3585,8 @@ def _match_camera_dio_channel(
         (:func:`_camera_dio_channels_per_epoch`).
     match : Callable
         Matches the camera's frames to a channel's pulses
-        (:func:`_match_frames`); raises a ``ValueError`` if
-        they do not match.
+        (:func:`_match_frames`); raises an ``UnmatchedCameraError`` or
+        ``OtherCameraPulsesError`` if they do not match.
     epoch : int
         The epoch, for errors.
     camera_filepath : Path or str
@@ -3577,20 +3599,24 @@ def _match_camera_dio_channel(
 
     Raises
     ------
+    UnmatchedCameraError
+        If the frames do not match the pulses of any channel, and those of at
+        least one may be the camera's own.
     ValueError
-        If the frames do not match the pulses of the only channel (as
-        ``match`` raises it), or of several channels match none, or more than
-        one equally well.
+        If the pulses of every channel are another camera's, or the frames
+        match more than one channel equally well.
     """
     if len(channels) == 1:
         return match(*channels.values())
     errors = {}  # as text: an exception would keep the match's arrays alive
+    is_unmatched = False
     matches = {}
     for name, pulses in channels.items():
         try:
             matches[name] = match(pulses)
-        except ValueError as err:
+        except (UnmatchedCameraError, OtherCameraPulsesError) as err:
             errors[name] = str(err)
+            is_unmatched |= isinstance(err, UnmatchedCameraError)
     # the closest first (an unknown offset, NaN, is last)
     offsets = {name: abs(found.pause_offset) for name, found in matches.items()}
     matching = sorted(
@@ -3613,7 +3639,8 @@ def _match_camera_dio_channel(
             f"({matching})."
         )
     reasons = "; ".join(f"{name!r}: {why}" for name, why in errors.items())
-    raise ValueError(
+    # if every channel is another camera's, the metadata lacks the right one
+    raise (UnmatchedCameraError if is_unmatched else ValueError)(
         f"{cannot}: its frames match the pulses of none of them ({reasons})."
     )
 
@@ -3646,9 +3673,15 @@ def _get_epoch_interval_and_camera_dio(
     return [epoch_start, epoch_end], channels
 
 
+class UnmatchedCameraError(ValueError):
+    """A camera's frames cannot be matched to its camera DIO pulses. Converting
+    again cannot change that, so the camera is left out (:func:`get_camera_timing`)."""
+
+
 class OtherCameraPulsesError(ValueError):
     """The camera DIO pulses are not those of the camera whose frames are
-    matched to them (:func:`_match_frames_to_dio_pulses`)."""
+    matched to them (:func:`_match_frames_to_dio_pulses`). The metadata can name
+    the right channel, so the conversion stops."""
 
     def __init__(self, name: str, why: str):
         super().__init__(
@@ -3894,7 +3927,7 @@ def _frame_count_runs(
 
     Raises
     ------
-    ValueError
+    UnmatchedCameraError
         If no two consecutive frames are one count apart, or the camera clock
         does not advance between them.
     """
@@ -3903,14 +3936,14 @@ def _frame_count_runs(
     hw_step = np.diff(hw_timestamps)
     is_one_frame = count_step == 1
     if not is_one_frame.any():
-        raise ValueError(
+        raise UnmatchedCameraError(
             f"{name}: no two consecutive frames have consecutive frame counts, "
             "so the camera's frame period is unknown and its frames cannot be "
             f"matched to the camera DIO pulses. {UNEXPECTED_DIO_TIMING}"
         )
     median_period = float(np.median(hw_step[is_one_frame]))
     if median_period <= 0:
-        raise ValueError(
+        raise UnmatchedCameraError(
             f"{name}: the camera clock does not advance from frame to frame, so "
             "its frames cannot be matched to the camera DIO pulses. "
             f"{UNEXPECTED_DIO_TIMING}"
@@ -4114,13 +4147,13 @@ def _check_carried_anchor(
 
     Raises
     ------
-    ValueError
+    UnmatchedCameraError
         If a check fails.
     """
     is_off = np.abs(residual) >= frame_period / 4
     if is_off.any():
         i = int(np.argmax(is_off))
-        raise ValueError(
+        raise UnmatchedCameraError(
             f"{cannot}: frame {frames[i]}'s pulse is {residual[i] * 1e3:+.1f} ms "
             f"off it, not within a quarter of the {frame_period * 1e3:.1f} ms "
             f"frame period. {UNEXPECTED_DIO_TIMING}"
@@ -4131,7 +4164,7 @@ def _check_carried_anchor(
     is_miscounted = is_regular & (np.diff(pulse_ind) != np.diff(count))
     if is_miscounted.any():
         i = int(np.argmax(is_miscounted))
-        raise ValueError(
+        raise UnmatchedCameraError(
             f"{cannot}: frames {frames[i]} and {frames[i + 1]} are "
             f"{count[i + 1] - count[i]} frame count(s) apart, but their pulses "
             f"{pulse_ind[i + 1] - pulse_ind[i]} pulse(s) of a regular stretch of "
@@ -4491,7 +4524,7 @@ def _match_frames_to_dio_pulses(
     ------
     OtherCameraPulsesError
         If the pulses are another camera's (as above).
-    ValueError
+    UnmatchedCameraError
         If a run cannot be anchored by counting pulses from a gap nor on a
         carried camera clock line; a pulse is more than a quarter of a frame
         period from the time predicted for its frame, other than in a short
@@ -4516,7 +4549,7 @@ def _match_frames_to_dio_pulses(
     first_run = min(1, len(run_start) - 1)
     if first_run and is_clock_step[: run_start[1]].any():
         frame = int(np.flatnonzero(is_clock_step[: run_start[1]])[0])
-        raise ValueError(
+        raise UnmatchedCameraError(
             f"{name}: before the acquisition timing pause, from frame {frame - 1} "
             f"to {frame} the camera clock advances "
             f"{hw[frame] - hw[frame - 1]:.4f} s but the frame count "
@@ -4551,7 +4584,7 @@ def _match_frames_to_dio_pulses(
     for r in range(first_run, len(run_start)):
         start, stop = run_start[r], run_stop[r]
         if count[start] < 1:
-            raise ValueError(
+            raise UnmatchedCameraError(
                 f"{name}: frames {start} to {stop - 1} cannot be anchored to the "
                 f"camera DIO pulses: their frame count starts at {count[start]}, "
                 f"not at 1 or more. {UNEXPECTED_DIO_TIMING}"
@@ -4649,7 +4682,7 @@ def _match_frames_to_dio_pulses(
                     if r == 1
                     else ""
                 )
-                raise ValueError(
+                raise UnmatchedCameraError(
                     f"{cannot}: {cannot_count[r]}, and no frame before them "
                     "is matched to a pulse to carry the camera clock line "
                     f"from{why}. {UNEXPECTED_DIO_TIMING}"
@@ -4692,7 +4725,7 @@ def _match_frames_to_dio_pulses(
                     - hw[first - 1]
                     - (count[first] - count[first - 1]) * frame_period
                 )
-                raise ValueError(
+                raise UnmatchedCameraError(
                     f"{name}: the camera clock steps from frame {first - 1} to "
                     f"{first} ({step:+.3f} s against the frame count), and a "
                     f"camera DIO pulse is missing between frame {base}, the last "
@@ -4707,7 +4740,7 @@ def _match_frames_to_dio_pulses(
                     f"frames {fit[0]} to {fit[-1]}"
                 )
                 if not anchored.any():
-                    raise ValueError(
+                    raise UnmatchedCameraError(
                         f"{line}: no pulse is within half the "
                         f"{frame_period * 1e3:.1f} ms frame period of it in the "
                         f"{MAX_LINE_CARRY_S:.0f} s of camera clock after frame "
@@ -4803,7 +4836,7 @@ def _match_frames_to_dio_pulses(
     is_off &= ~is_untrusted
     if is_off.any():
         frame = int(np.flatnonzero(is_off)[0])
-        raise ValueError(
+        raise UnmatchedCameraError(
             f"{name}: frame {frame}'s camera DIO pulse is "
             f"{residual[frame] * 1e3:+.1f} ms from the time its camera clock "
             f"predicts, more than a quarter of the {frame_period * 1e3:.1f} ms "
@@ -4849,7 +4882,7 @@ def _match_frames_to_dio_pulses(
         )
         if is_shifted.any():
             first = medians[is_shifted].iloc[0]
-            raise ValueError(
+            raise UnmatchedCameraError(
                 f"{name}: from frame {int(first['first'])}, after a gap in the "
                 "camera DIO pulse train, the frames arrive "
                 f"{shift[is_shifted].iloc[0] * 1e3:+.1f} ms later after their "
@@ -4880,7 +4913,7 @@ def _match_frames_to_dio_pulses(
     is_backwards = np.diff(frame_timestamps) <= 0
     if is_backwards.any():
         frame = int(np.flatnonzero(is_backwards)[0])
-        raise ValueError(
+        raise UnmatchedCameraError(
             f"{name}: matching the frames to the camera DIO pulses makes the "
             f"frame times go backwards at {int(is_backwards.sum())} frame(s), "
             f"first from frame {frame} to {frame + 1} "
@@ -5054,7 +5087,7 @@ def _match_frames(
 
     Raises
     ------
-    ValueError
+    UnmatchedCameraError or OtherCameraPulsesError
         If the frames cannot be matched to the pulses either way (see
         :func:`_match_frames_to_dio_pulses`).
     """
@@ -5067,9 +5100,7 @@ def _match_frames(
     )
     try:
         return match(arrival_time, pulses, is_recorded=rec_clock.has_packets_at)
-    except OtherCameraPulsesError:
-        raise
-    except ValueError as err:
+    except UnmatchedCameraError as err:
         if not rec_clock.has_sys_clock:
             raise
         moved = _time_base_minus_sys_clock(rec_clock, pulses)
@@ -5160,10 +5191,13 @@ def _get_camera_dio_timing(
 
     Raises
     ------
-    ValueError
+    UnmatchedCameraError
         If the frames cannot be matched to a channel's pulses (see
         :func:`_match_camera_dio_channel`), or to .rec packets for their
-        arrival times (see :func:`_dio_arrival_times`).
+        arrival times because the counter starts over in the epoch.
+    ValueError
+        If the camera DIO channels are another camera's, or several match, or
+        the .rec timestamps go backwards (see :func:`_dio_arrival_times`).
     """
     logger = logging.getLogger("convert")
     name = Path(camera_filepath).name
@@ -5177,7 +5211,7 @@ def _get_camera_dio_timing(
             epoch_interval,
         )
     except CounterRestartError as err:
-        raise ValueError(
+        raise UnmatchedCameraError(
             f"{name}: {err} (an epoch split across .rec files whose counter "
             "starts over), so the frames cannot be matched to .rec packets for "
             "the arrival times that anchor them to the camera DIO pulses. "

@@ -682,7 +682,7 @@ def test_add_associated_video_files_non_ptp_video_longer_than_recording(
 
 def test_add_associated_video_files_non_ptp_video_outside_recording(non_ptp_session):
     """A camera-clock video with no frame inside the epoch's recording cannot be
-    placed in time: raise naming its .cameraHWSync file."""
+    placed in time: it is left out, and the session's other video is not."""
     session_dir, metadata, video_dir = non_ptp_session
     stem = GINNY_VIDEOS[1]
     path = session_dir / f"{stem}{HW_SYNC_SUFFIX}"
@@ -695,19 +695,19 @@ def test_add_associated_video_files_non_ptp_video_outside_recording(non_ptp_sess
         )
         path.unlink()
         _write_camera_hw_sync(data_path / path.name, path, data)
-        with pytest.raises(ValueError, match=rf"{stem}{HW_SYNC_SUFFIX}"):
-            add_associated_video_files(
-                nwbfile,
-                metadata,
-                get_file_info(session_dir),
-                str(video_dir),
-                camera_timing=_non_ptp_camera_timing(
-                    nwbfile,
-                    metadata,
-                    get_file_info(session_dir),
-                    _non_ptp_kwargs(nwbfile),
-                ),
-            )
+        session_df = get_file_info(session_dir)
+        camera_timing = _non_ptp_camera_timing(
+            nwbfile, metadata, session_df, _non_ptp_kwargs(nwbfile)
+        )
+        add_associated_video_files(
+            nwbfile, metadata, session_df, str(video_dir), camera_timing=camera_timing
+        )
+    is_untimed = {Path(p).name: t.is_untimed for p, t in camera_timing.items()}
+    assert is_untimed == {
+        f"{name}{HW_SYNC_SUFFIX}": name == stem for name in GINNY_VIDEOS.values()
+    }
+    written = set(nwbfile.processing["video_files"]["video"].time_series)
+    assert written == {f"{name}.h264" for name in GINNY_VIDEOS.values() if name != stem}
 
 
 def test_add_associated_video_files_non_ptp_two_cameras_one_epoch(non_ptp_session):
@@ -2901,6 +2901,40 @@ def _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind):
     np.testing.assert_array_equal(frame_ind, np.arange(N_PRE_PAUSE, len(times)))
 
 
+def _assert_camera_is_left_out(tmp_path, caplog, session, why):
+    """The session converts without the camera: no position, and the video file
+    is copied but not added. The camera file is one 'untimed' row with reason
+    'no_dio_match', spanning the epoch's .rec packets, and one warning names it
+    and says why (a regular expression)."""
+    nwbfile, metadata, session_df, kwargs, *_ = session
+    video_dir = tmp_path / "videos"
+    video_dir.mkdir()
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        camera_timing = _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+        add_associated_video_files(
+            nwbfile, metadata, session_df, str(video_dir), camera_timing=camera_timing
+        )
+    assert "position" not in nwbfile.processing["behavior"].data_interfaces
+    assert "video_files" not in nwbfile.processing
+    assert [path.name for path in video_dir.iterdir()] == [f"{DIO_STEM}.1.h264"]
+
+    add_camera_timing_fallback_intervals(nwbfile, camera_timing, WINDOW)
+    intervals = nwbfile.intervals[FALLBACK_TABLE].to_dataframe()
+    camera_name = f"{DIO_STEM}.1{HW_SYNC_SUFFIX}"
+    assert list(intervals.camera_file) == [camera_name]
+    assert list(intervals.reason) == ["no_dio_match"]
+    assert list(intervals.method) == ["untimed"]
+    nwb_time = kwargs["rec_clock"].nwb_timestamps
+    assert list(intervals.start_time) == [nwb_time[0]]
+    assert list(intervals.stop_time) == [nwb_time[-1]]
+    (message,) = caplog.messages
+    assert message.startswith(
+        f"{camera_name}: its frames cannot be matched to the camera DIO pulses, so "
+    )
+    assert "its position is not written" in message
+    assert re.search(why, message)
+
+
 def test_non_ptp_camera_dio_frames_get_their_pulses(tmp_path, caplog):
     """Without PTP, with a camera DIO channel: every frame after the timing
     pause gets the time of its own pulse, not its arrival time
@@ -3142,38 +3176,38 @@ def test_non_ptp_camera_dio_pulses_resume_late_after_restart(tmp_path):
     assert (timing.fallback_runs.reason == "no_dio_pulse").all()
 
 
-def test_non_ptp_camera_dio_pulses_resume_too_late_after_restart_raises(tmp_path):
+def test_non_ptp_camera_dio_pulses_resume_too_late_after_restart(tmp_path, caplog):
     """As above, but the pulses resume 70 s after the restart: the camera
     clock line is not carried that far (it could drift off the pulses), so
-    raise naming the file and frames."""
+    leave the camera out, naming the frames."""
     session, _ = _pulses_resume_late_session(tmp_path, 70.0, restart=210.0)
-    nwbfile, metadata, session_df, kwargs, *_ = session
-    with pytest.raises(
-        ValueError,
-        match=rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: frames \d+ to \d+ cannot be "
+    _assert_camera_is_left_out(
+        tmp_path,
+        caplog,
+        session,
+        rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: frames \d+ to \d+ cannot be "
         r"anchored to the camera DIO pulses: .*, nor on the camera clock line of "
         r"frames \d+ to \d+: no pulse is within half the 33\.4 ms frame period "
         r"of it in the 60 s",
-    ):
-        _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+    )
 
 
-def test_non_ptp_camera_dio_pulses_resume_late_after_timing_pause_raises(tmp_path):
+def test_non_ptp_camera_dio_pulses_resume_late_after_timing_pause(tmp_path, caplog):
     """SC104 20250628 01_s1: the pulses resume 10.2 s after the timing pause.
     The frames before the pause are not matched to pulses (the last frames
     exposed before the pause can be missing from the camera file: two on
     each camera of the ginny sample, so counting back from the pause is
-    off), so there is no line to carry: raise naming the file and why."""
+    off), so there is no line to carry: leave the camera out and say why."""
     session, _ = _pulses_resume_late_session(tmp_path, 10.2)
-    nwbfile, metadata, session_df, kwargs, *_ = session
-    with pytest.raises(
-        ValueError,
-        match=rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: frames {N_PRE_PAUSE} to \d+ cannot "
+    _assert_camera_is_left_out(
+        tmp_path,
+        caplog,
+        session,
+        rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: frames {N_PRE_PAUSE} to \d+ cannot "
         r"be anchored to the camera DIO pulses: the camera restarts acquisition "
         rf"at frame {N_PRE_PAUSE} .*, and no frame before them is matched to a "
         r"pulse to carry the camera clock line from",
-    ):
-        _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+    )
 
 
 @pytest.mark.parametrize("drop_fraction", [0.0, 0.02])
@@ -3533,13 +3567,13 @@ def test_non_ptp_camera_dio_rec_stall_at_timing_pause_warns(tmp_path, caplog):
 
 
 @pytest.mark.parametrize("has_sys_clock", [True, False])
-def test_non_ptp_camera_dio_whole_frame_time_base_step(tmp_path, has_sys_clock):
+def test_non_ptp_camera_dio_whole_frame_time_base_step(tmp_path, caplog, has_sys_clock):
     """Issue #260 without PTP: the NWB time base steps forward by 3 frame
     periods across a .rec gap, so the pulses after it are that much later
     against the camera clock, and lie on its line: the frames would get
     pulses 3 frames off, but they arrive 3 periods later after those. SysClock
     does not step, so with it every frame gets its own pulse; without it,
-    raise naming the file."""
+    leave the camera out."""
     session = _camera_dio_session(
         tmp_path, rec_pauses=[(120.0, 122.0)], time_base_steps=[3 * DIO_FRAME_PERIOD]
     )
@@ -3551,12 +3585,13 @@ def test_non_ptp_camera_dio_whole_frame_time_base_step(tmp_path, has_sys_clock):
         np.testing.assert_array_equal(times[has_pulse], pulse[has_pulse])
         return
     kwargs["rec_clock"].has_sys_clock = False
-    with pytest.raises(
-        ValueError,
-        match=rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: from frame \d+, after a gap in the "
+    _assert_camera_is_left_out(
+        tmp_path,
+        caplog,
+        session,
+        rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: from frame \d+, after a gap in the "
         r"camera DIO pulse train, the frames arrive \+100\.\d ms later",
-    ):
-        _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+    )
 
 
 # SC127 20250923 04_r2: 32.885 ms frames whose one-frame camera clock steps
@@ -3608,23 +3643,24 @@ def test_non_ptp_camera_dio_camera_clock_step(tmp_path, step_s):
     _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind)
 
 
-def test_non_ptp_camera_dio_camera_clock_step_in_rec_pause_raises(tmp_path):
+def test_non_ptp_camera_dio_camera_clock_step_in_rec_pause(tmp_path, caplog):
     """The camera clock jumps 1.5 s during a .rec gap (a stall): the pulses of
     the frames exposed during the gap are missing, so the frames after the
     jump can be paired with pulses neither by count nor on the camera clock
-    line. Raise naming the file and frames."""
+    line. Leave the camera out, naming the frames."""
     session = _camera_dio_session(
         tmp_path, rec_pauses=[(120.0, 124.0)], clock_steps=[(122.0, 1.5)]
     )
     nwbfile, metadata, session_df, kwargs, *_ = session
-    with pytest.raises(
-        ValueError,
-        match=rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: the camera clock steps from frame "
+    _assert_camera_is_left_out(
+        tmp_path,
+        caplog,
+        session,
+        rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: the camera clock steps from frame "
         r"\d+ to \d+ \(\+1\.500 s against the frame count\), and a camera DIO "
         r"pulse is missing between frame \d+, the last frame matched to a "
         r"pulse before it, and the step",
-    ):
-        _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+    )
 
 
 @pytest.mark.parametrize(
@@ -3679,21 +3715,22 @@ def test_non_ptp_camera_dio_counter_step_without_rec_pause(
     assert 0 <= int(moved[1]) - jump <= frame_period * FS / PACKET_TICKS + 1
 
 
-def test_non_ptp_camera_dio_counter_step_without_sys_clock_raises(tmp_path):
+def test_non_ptp_camera_dio_counter_step_without_sys_clock(tmp_path, caplog):
     """As above (+22 ms), but the .rec file has no SysClock, so nothing says
-    whether a pulse is missing at the jump: raise naming the file."""
+    whether a pulse is missing at the jump: leave the camera out."""
     session = _camera_dio_session(
         tmp_path, rec_pauses=[(200.0, 200.0)], time_base_steps=[0.022]
     )
     nwbfile, metadata, session_df, kwargs, *_ = session
     kwargs["rec_clock"].has_sys_clock = False
-    with pytest.raises(
-        ValueError,
-        match=rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: frame \d+'s camera DIO pulse is "
+    _assert_camera_is_left_out(
+        tmp_path,
+        caplog,
+        session,
+        rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: frame \d+'s camera DIO pulse is "
         r"-11\.\d ms from the time its camera clock predicts.*the camera clock "
         "and the pulses disagree",
-    ):
-        _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+    )
 
 
 @pytest.mark.parametrize(
@@ -3876,11 +3913,11 @@ def test_non_ptp_camera_dio_epoch_split_across_rec_files(tmp_path):
     assert len(timing.fallback_runs) == 1
 
 
-def test_non_ptp_camera_dio_split_rec_counter_restart_raises(tmp_path):
+def test_non_ptp_camera_dio_split_rec_counter_restart(tmp_path, caplog):
     """As above, but the Trodes counter starts over in the second .rec file:
     a frame's PosTimestamp could then be a packet of either file, so its
-    arrival time, which anchors the frames to the pulses, is unknown. Raise
-    naming the file rather than fail in np.digitize."""
+    arrival time, which anchors the frames to the pulses, is unknown. Leave
+    the camera out rather than fail in np.digitize."""
     session = _camera_dio_session(
         tmp_path,
         rec_pauses=[(200.0, 205.0)],
@@ -3888,13 +3925,14 @@ def test_non_ptp_camera_dio_split_rec_counter_restart_raises(tmp_path):
         counter_restarts_at_split=True,
     )
     nwbfile, metadata, session_df, kwargs, *_ = session
-    with pytest.raises(
-        ValueError,
-        match=rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: the Trodes counter decreases at 1 "
+    _assert_camera_is_left_out(
+        tmp_path,
+        caplog,
+        session,
+        rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: the Trodes counter decreases at 1 "
         r"packet\(s\) of the run .* \(an epoch split across .rec files whose "
         "counter starts over\\)",
-    ):
-        _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+    )
 
 
 def _with_camera_dio_channels(nwbfile, channels):
@@ -3939,25 +3977,32 @@ def test_non_ptp_camera_dio_two_channels_picks_the_cameras(tmp_path, own_first):
 
 
 @pytest.mark.parametrize(
-    "shifts, reason",
+    "extra_pauses_s, reason",
     [
         ((0.0, 0.0), "its frames match the pulses of 2 of them"),
-        ((-3.0, 3.0), "its frames match the pulses of none of them"),
+        ((0.008, 0.012), "its frames match the pulses of none of them"),
     ],
-    ids=["both_match", "neither_matches"],
+    ids=["both_match", "both_another_cameras"],
 )
-def test_non_ptp_camera_dio_two_channels_ambiguous_raises(tmp_path, shifts, reason):
+def test_non_ptp_camera_dio_two_channels_ambiguous_raises(
+    tmp_path, extra_pauses_s, reason
+):
     """Two camera DIO channels pulse during the epoch, and the camera's frames
-    match the pulses of both (the camera's pulses on two channels) or of
-    neither (other cameras', started 3 s before and after it): the converter
-    cannot tell which channel is the camera's, so it raises naming the epoch,
+    match the pulses of both (the camera's pulses on two channels), or both
+    are other cameras' (which paused for another time): the metadata names
+    the wrong channels, which the user can change, so raise naming the epoch,
     the camera file and the channels."""
     session = _camera_dio_session(tmp_path, minutes=2.0)
     nwbfile, metadata, session_df, kwargs, *_ = session
     own = _own_camera_ticks(nwbfile)
+    is_after_pause = np.arange(len(own)) >= N_PRE_PAUSE
     names = ["camera ticks A", "camera ticks B"]
     nwbfile = _with_camera_dio_channels(
-        nwbfile, {name: own + shift for name, shift in zip(names, shifts)}
+        nwbfile,
+        {
+            name: own + extra_s * is_after_pause
+            for name, extra_s in zip(names, extra_pauses_s)
+        },
     )
     with pytest.raises(ValueError, match=reason) as error:
         _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
@@ -3966,6 +4011,17 @@ def test_non_ptp_camera_dio_two_channels_ambiguous_raises(tmp_path, shifts, reas
     assert f"{DIO_STEM}.1{HW_SYNC_SUFFIX}" in message
     assert "cannot tell which channel triggers the camera" in message
     assert all(name in message for name in names)
+
+
+def test_non_ptp_camera_dio_only_another_cameras_channel_raises(tmp_path):
+    """The only camera DIO channel is another camera's, which paused 12 ms
+    longer: the user can name the right one, so raise saying so."""
+    session = _camera_dio_session(tmp_path, minutes=2.0)
+    nwbfile, metadata, session_df, kwargs, *_ = session
+    other = _other_cameras_ticks(_own_camera_ticks(nwbfile), 0.012)
+    nwbfile = _with_camera_dio_channels(nwbfile, {"camera ticks": other})
+    with pytest.raises(ValueError, match="are not this camera's.*Check that the"):
+        _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
 
 
 def _other_cameras_ticks(own, extra_pause_s):
@@ -4002,9 +4058,10 @@ def test_non_ptp_camera_dio_two_cameras_restart_together(
     np.testing.assert_array_equal(times, pulse[N_PRE_PAUSE:])
 
 
-def test_non_ptp_camera_dio_defective_own_channel_is_not_replaced(tmp_path):
+def test_non_ptp_camera_dio_defective_own_channel_is_not_replaced(tmp_path, caplog):
     """The camera's own channel cannot be matched (its pulses jump 12 ms after
-    a minute): raise, rather than time the frames by the other camera's."""
+    a minute): leave the camera out, rather than time the frames by the other
+    camera's."""
     session = _camera_dio_session(tmp_path, minutes=3.0)
     nwbfile, metadata, session_df, kwargs, *_ = session
     own = _own_camera_ticks(nwbfile)
@@ -4013,8 +4070,10 @@ def test_non_ptp_camera_dio_defective_own_channel_is_not_replaced(tmp_path):
     nwbfile = _with_camera_dio_channels(
         nwbfile, {"camera ticks 1": own, "camera ticks 2": other}
     )
-    with pytest.raises(ValueError, match="its frames match the pulses of none of them"):
-        _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+    session = (nwbfile, *session[1:])
+    _assert_camera_is_left_out(
+        tmp_path, caplog, session, "its frames match the pulses of none of them"
+    )
 
 
 def test_match_camera_dio_channel_single_channel():
