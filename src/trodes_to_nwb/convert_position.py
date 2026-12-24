@@ -4208,7 +4208,14 @@ def _count_from_gap(
             f"count {count[first]}), so its pulse cannot be counted from the gap"
         )
     lag = arrival_time[first] - pulses[pulse]
-    if not 0 <= lag <= MAX_ANCHOR_LATENCY_S:
+    # (if the computer fell behind in the run's first minute, frame `first` is
+    # late, but the first frame can have arrived in time after the same gap)
+    earliest = int(known[0])
+    first_lag = arrival_time[earliest] - pulses[train + int(count[earliest]) - 1]
+    if not (
+        0 <= lag <= MAX_ANCHOR_LATENCY_S
+        or (lag > 0 and 0 <= first_lag <= MAX_ANCHOR_LATENCY_S)
+    ):
         return (
             f"frame {first} (frame count {count[first]}) arrived {lag:+.3f} s "
             f"after the pulse it would go with, {count[first] - 1} pulses "

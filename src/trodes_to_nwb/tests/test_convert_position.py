@@ -3309,6 +3309,17 @@ def test_match_frames_stale_arrival_at_restart_is_not_the_anchor():
     np.testing.assert_array_equal(match.frame_timestamps, expected.frame_timestamps)
 
 
+def test_match_frames_late_delivery_at_run_start():
+    """Like SC127 20250919 07_h2, camera 3: the first frames arrive on time,
+    then the computer falls behind by 1.3 s for over a minute. The frame that
+    agrees with the run's first minute is over 1 s late, but the first frame
+    goes with a pulse after the same gap: every frame gets its own pulse."""
+    hw, frame_count, arrival, pulses = _restart_camera()
+    arrival[12:2500] += np.minimum(1.3, 0.05 * np.arange(1, 2489))
+    match = _match_restart_camera(hw, frame_count, arrival, pulses)
+    np.testing.assert_array_equal(match.pulse_ind[7:], np.arange(7, len(hw)))
+
+
 def test_match_frames_no_agreeing_arrival_raises():
     """A run none of whose frames arrives within MAX_ARRIVAL_DEVIATION_S of
     its median arrival time minus camera clock cannot be anchored: raise
