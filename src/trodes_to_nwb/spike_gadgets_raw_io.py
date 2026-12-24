@@ -202,6 +202,8 @@ class PacketClock:
     median_packets, median_clocks : np.ndarray of int64, shape (n_stretches,), optional
         The packet that stands for each stretch of CLOCK_CHECK_PACKETS packets when
         the fit is checked, and its system clock in ns.
+    median_rates : np.ndarray, shape (n_stretches,), optional
+        The time per count, in ns, with which each of these packets was chosen.
     """
 
     def __init__(
@@ -214,6 +216,7 @@ class PacketClock:
         *,
         median_packets: np.ndarray | None = None,
         median_clocks: np.ndarray | None = None,
+        median_rates: np.ndarray | None = None,
     ) -> None:
         self.counter = counter
         if first_count is None:
@@ -221,6 +224,7 @@ class PacketClock:
         self.first_count = first_count
         self.median_packets = median_packets
         self.median_clocks = median_clocks
+        self.median_rates = median_rates
         self._sums = sums
         self._filled_sums = filled_sums
         self.headers = headers
@@ -1009,12 +1013,13 @@ class SpikeGadgetsRawIO(BaseRawIO):
             headers = PacketHeaders(
                 header_blocks, header_packets, (n_packets, header_size)
             )
-        median_packets, median_clocks = join_median_packets(clock_blocks)
+        median_packets, median_clocks, median_rates = join_median_packets(clock_blocks)
         return PacketClock(
             *join_clock_blocks(clock_blocks),
             headers,
             median_packets=median_packets,
             median_clocks=median_clocks,
+            median_rates=median_rates,
         )
 
     def read_from_headers(self) -> None:
@@ -1500,6 +1505,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
                     clock.counter,
                     clock.fit_errors(**fit),
                     **fit,
+                    median_rates=clock.median_rates,
                     ns_per_count=NANOSECONDS_PER_SECOND / self._sampling_rate,
                     read_sys_clock=self._sys_clock_column,
                 )

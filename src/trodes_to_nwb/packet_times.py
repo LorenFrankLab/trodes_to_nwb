@@ -419,6 +419,7 @@ def check_fit(
     errors: np.ndarray,
     slope: float,
     intercept: float,
+    median_rates: np.ndarray,
     ns_per_count: float,
     read_sys_clock: Callable[[int, int], np.ndarray],
 ) -> str:
@@ -433,6 +434,8 @@ def check_fit(
         `median_packets` chose for each stretch.
     slope, intercept : float
         The line, in ns.
+    median_rates : np.ndarray, shape (n_stretches,)
+        The `ns_per_count` with which `median_packets` chose the packets.
     ns_per_count : float
         Time in which the counter goes up by one, from the sampling rate.
     read_sys_clock : Callable
@@ -455,12 +458,11 @@ def check_fit(
     n_packets = len(counter)
     stretch_starts = np.arange(len(errors)) * CLOCK_CHECK_PACKETS
     stretch_stops = np.minimum(stretch_starts + CLOCK_CHECK_PACKETS, n_packets)
-    # The packets were chosen with the sampling rate, not with the slope of the
-    # line. That can change the median by the difference over the stretch, which is
-    # a lot only if there is a long pause in it. Where it matters, take the median
-    # of all packets.
+    # The packets were chosen with a rate that was known before the line. That can
+    # change the median by the difference over the stretch, which is a lot only if
+    # there is a long pause in it. Where it matters, take the median of all packets.
     counts = np.abs(counter[stretch_stops - 1] - counter[stretch_starts])
-    uncertainty = counts * abs(slope - ns_per_count) / 1e9
+    uncertainty = counts * np.abs(slope - median_rates) / 1e9
     limits = np.array([[WARN_CLOCK_FIT_ERROR_S], [MAX_CLOCK_FIT_ERROR_S]])
     distance_to_limit = np.abs(np.abs(errors) - limits).min(axis=0)
     errors = errors.copy()
@@ -669,7 +671,7 @@ def join_clock_blocks(
 
 def join_median_packets(
     blocks: list[ClockBlock],
-) -> tuple[np.ndarray | None, np.ndarray | None]:
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
     """Joins the median packets of the blocks of a file, in order.
 
     Every block but the last has a multiple of CLOCK_CHECK_PACKETS packets.
@@ -679,9 +681,11 @@ def join_median_packets(
     packets, clocks : np.ndarray of int64, shape (n_stretches,), or None
         The packet that stands for each stretch, numbered in the file, and its
         system clock in ns, if there is one.
+    rates : np.ndarray, shape (n_stretches,), or None
+        The `ns_per_count` with which each packet was chosen.
     """
     if not blocks or blocks[0].sums is None:
-        return None, None
+        return None, None, None
     first_rows = np.cumsum([0, *(len(block.counter) for block in blocks[:-1])])
     packets = [
         first + block.median_packets
@@ -690,6 +694,10 @@ def join_median_packets(
     return (
         np.concatenate(packets),
         np.concatenate([block.median_clocks for block in blocks]),
+        np.repeat(
+            [block.ns_per_count for block in blocks],
+            [len(block.median_packets) for block in blocks],
+        ),
     )
 
 

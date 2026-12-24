@@ -172,12 +172,21 @@ def test_a_clock_that_does_not_run_with_the_other_raises(fit, rate):
         fit(counter, sys_clock)
 
 
-def test_a_sampling_rate_1_5_times_too_high_passes(fit):
-    """As in the header of some lab files (#237)."""
+def test_a_sampling_rate_1_5_times_too_high_passes(fit, monkeypatch):
+    """As in the header of some lab files (#237). The system clock is read once."""
+    read_again = []
+    read = SpikeGadgetsRawIO._sys_clock_column
+
+    def read_and_note(io, start, stop):
+        read_again.append((start, stop))
+        return read(io, start, stop)
+
+    monkeypatch.setattr(SpikeGadgetsRawIO, "_sys_clock_column", read_and_note)
     counter, sys_clock = make_clocks()
     sys_clock = CREATED + (sys_clock - CREATED) * 3 // 2
     times = fit(counter, sys_clock)
     np.testing.assert_allclose(times, sys_clock / SECOND, rtol=0, atol=1e-5)
+    assert read_again == []
 
 
 @pytest.mark.parametrize("n_packets", [1000, CLOCK_CHECK_PACKETS])
