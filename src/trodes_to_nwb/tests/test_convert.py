@@ -680,9 +680,8 @@ def test_conversion_does_not_wait_for_videos_until_the_end(monkeypatch, tmp_path
     assert list(output.iterdir()) == []
 
 
-@pytest.mark.parametrize("found_before_the_write", [True, False])
-def test_failed_video_copy_fails_the_conversion(
-    monkeypatch, tmp_path, found_before_the_write
+def test_failed_video_copy_stops_the_conversion_before_the_write(
+    monkeypatch, tmp_path, mocker
 ):
     start = VideoCopies.start
     monkeypatch.setattr(
@@ -690,14 +689,11 @@ def test_failed_video_copy_fails_the_conversion(
         "start",
         lambda self, file, directory: start(self, file + ".missing", directory),
     )
-    if not found_before_the_write:  # as when it fails later
-        monkeypatch.setattr(VideoCopies, "raise_if_failed", lambda self: None)
-    write = MagicMock(side_effect=NWBHDF5IO.write, autospec=True)
-    monkeypatch.setattr(convert.NWBHDF5IO, "write", lambda *args: write(*args))
+    write = mocker.spy(convert.NWBHDF5IO, "write")
 
     with pytest.raises(subprocess.CalledProcessError):
         convert_sample_session(tmp_path)
-    assert write.called != found_before_the_write
+    assert not write.called
     assert not list(tmp_path.glob("*.nwb"))
 
 

@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 import shutil
 import signal
 import subprocess
-from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -573,7 +572,7 @@ def test_partial_files_of_a_stopped_copy_are_reported(tmp_path, caplog):
     assert left.exists()
 
 
-def test_interrupted_copy_stops_the_copy_command(tmp_path):
+def test_interrupted_copy_stops_the_copy_command(tmp_path, mocker):
     """As by Ctrl-C while the video is copied, which can take many minutes."""
 
     class Interrupt:
@@ -584,17 +583,12 @@ def test_interrupted_copy_stops_the_copy_command(tmp_path):
     os.mkfifo(source)  # nothing writes to it, so that its copy never ends
     videos = tmp_path / "videos"
     videos.mkdir()
-    processes = []
-    popen = subprocess.Popen
+    popen = mocker.spy(subprocess, "Popen")
 
-    def recording_popen(*args, **kwargs):
-        processes.append(popen(*args, **kwargs))
-        return processes[-1]
-
-    with patch("subprocess.Popen", recording_popen), pytest.raises(KeyboardInterrupt):
+    with pytest.raises(KeyboardInterrupt):
         copy_video_to_directory(str(source), str(videos), stop=Interrupt())
 
-    assert processes[0].returncode == -signal.SIGKILL
+    assert popen.spy_return.returncode == -signal.SIGKILL
     assert list(videos.iterdir()) == []
 
 
