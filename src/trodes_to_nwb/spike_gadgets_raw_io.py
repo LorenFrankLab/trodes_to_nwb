@@ -27,7 +27,10 @@ from .packet_times import (
     ClockBlock,
     CounterRuns,
     FitSums,
+    MedianPackets,
+    check_fit,
     join_clock_blocks,
+    join_median_packets,
 )
 
 BITS_PER_BYTE = 8
@@ -197,6 +200,8 @@ class PacketClock:
     first_count : int, optional
         Trodes timestamp of the first packet of the file, from which times are
         counted without a system clock. By default the first of `counter`.
+    medians : MedianPackets, optional
+        The packets with which the fit is checked, if the file has a system clock.
     """
 
     def __init__(
@@ -206,11 +211,14 @@ class PacketClock:
         filled_sums: FitSums | None = None,
         headers: PacketHeaders | None = None,
         first_count: int | None = None,
+        *,
+        medians: MedianPackets | None = None,
     ) -> None:
         self.counter = counter
         if first_count is None:
             first_count = int(counter[:1][0]) if len(counter) > 0 else 0
         self.first_count = first_count
+        self.medians = medians
         self._sums = sums
         self._filled_sums = filled_sums
         self.headers = headers
@@ -236,6 +244,14 @@ class PacketClock:
             raise ValueError("sysClock not available")
         slope, intercept = sums.line()
         return {"slope": slope, "intercept": intercept}
+
+    def fit_errors(self, slope: float, intercept: float) -> np.ndarray:
+        """The system clock minus the fit, in seconds, shape (n_stretches,).
+
+        The median over each stretch of CLOCK_CHECK_PACKETS packets.
+        """
+        fitted = self.counter[self.medians.packets] * slope + intercept
+        return (self.medians.clocks - fitted) / NANOSECONDS_PER_SECOND
 
     def part(self, start: int, stop: int) -> "PacketClock":
         """The timestamps of some of the packets."""
@@ -733,6 +749,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
 
         # initialize systime parameters as empty dict so can check if they have been set in a fit_regressed_systime call
         self.regressed_systime_parameters = {}
+        # what to tell the user about a fit that passes, but not well
+        self.clock_warning = ""
 
         self._generate_minimal_annotations()
         # info from GlobalConfiguration in xml are copied to block and seg annotations
@@ -989,7 +1007,11 @@ class SpikeGadgetsRawIO(BaseRawIO):
             headers = PacketHeaders(
                 header_blocks, header_packets, (n_packets, header_size)
             )
-        return PacketClock(*join_clock_blocks(clock_blocks), headers)
+        return PacketClock(
+            *join_clock_blocks(clock_blocks),
+            headers,
+            medians=join_median_packets(clock_blocks),
+        )
 
     def read_from_headers(self) -> None:
         """Reads all but ephys samples from memory, if the clock has the headers."""
@@ -1459,15 +1481,28 @@ class SpikeGadgetsRawIO(BaseRawIO):
         """Fits the system clock of the whole file, if that was not done yet.
 
         Reads the clock of the whole file if it is not in memory.
+
+        Raises
+        ------
+        ValueError
+            If the two clocks disagree, so that all times may be wrong (#260), see
+            `check_fit`.
         """
         if not self.regressed_systime_parameters:
             clock = self.packet_clock
             try:
-                self.regressed_systime_parameters = clock.fit(
-                    fill_dropped=self.interpolate_dropped_packets
+                fit = clock.fit(fill_dropped=self.interpolate_dropped_packets)
+                self.clock_warning = check_fit(
+                    clock.counter,
+                    clock.fit_errors(**fit),
+                    **fit,
+                    median_rates=clock.medians.rates,
+                    ns_per_count=NANOSECONDS_PER_SECOND / self._sampling_rate,
+                    read_sys_clock=self._sys_clock_column,
                 )
             except ValueError as error:
                 raise ValueError(f"{self.filename}: {error}") from error
+            self.regressed_systime_parameters = fit
 
     def get_systime_from_trodes_timestamps(
         self, i_start: int, i_stop: int | None = None
@@ -1670,6 +1705,7 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         if full_io.sysClock_byte:
             full_io.fit_regressed_systime()
         self.regressed_systime_parameters = full_io.regressed_systime_parameters
+        self.clock_warning = full_io.clock_warning
         # fill in the dropped packets now, as that changes the length
         if self.interpolate_dropped_packets:
             self._prepare_counter()

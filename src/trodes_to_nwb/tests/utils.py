@@ -5,6 +5,8 @@ from pathlib import Path
 import shutil
 from types import ModuleType
 
+import numpy as np
+
 from trodes_to_nwb.convert_ephys import MAX_READ_THREADS
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
@@ -69,3 +71,32 @@ def remove_system_clock(monkeypatch, file_name: str | None = None) -> None:
     monkeypatch.setattr(
         SpikeGadgetsRawIO, "_parse_header", parse_header_without_system_clock
     )
+
+
+def write_rec_with_clocks(
+    path: Path, sample_rec: Path, counter: np.ndarray, sys_clock: np.ndarray
+) -> None:
+    """Write a .rec with the header and packets of another, but the clocks given.
+
+    Parameters
+    ----------
+    path : Path
+        The .rec to write.
+    sample_rec : Path
+        The .rec to take the header and the first ``len(counter)`` packets from.
+    counter : np.ndarray of int, shape (n_packets,)
+        Trodes counter of each packet; its lowest 32 bits are written.
+    sys_clock : np.ndarray of int64, shape (n_packets,)
+        System clock of each packet in ns.
+    """
+    io = open_rec(sample_rec)
+    packets = np.array(io._raw_memmap[: len(counter)])
+    assert len(packets) == len(counter)
+    for byte, values in [
+        (io._timestamp_byte, counter.astype(np.uint32)),
+        (io.sysClock_byte, sys_clock.astype(np.int64)),
+    ]:
+        values = values.view(np.uint8).reshape(len(packets), -1)
+        packets[:, byte : byte + values.shape[1]] = values
+    header = Path(sample_rec).read_bytes()[: io._raw_memmap.offset]
+    path.write_bytes(header + packets.tobytes())
