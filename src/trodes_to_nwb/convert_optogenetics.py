@@ -4,7 +4,6 @@ Manages virus injections, optical fibers, and stimulation epoch tracking.
 """
 
 import logging
-import os
 from pathlib import Path
 
 import numpy as np
@@ -28,8 +27,6 @@ from ndx_optogenetics import (
     OptogeneticVirusInjections,
 )
 from pynwb import NWBFile
-
-from trodes_to_nwb.tests.utils import data_path
 
 
 def add_optogenetics(nwbfile: NWBFile, metadata: dict, device_metadata: list[dict]):
@@ -590,7 +587,9 @@ def compile_opto_entries(
                 condition_dict["speed_filter_on_above_threshold"] = condition_metadata[
                     "threshold_above"
                 ]
-        geometry_dict = compile_geometry_filters(geometry_filter_metadata_list)
+        geometry_dict = compile_geometry_filters(
+            geometry_filter_metadata_list, file_dir
+        )
 
         # add camera information if speed or spatial filter is on
         if "speed_filter_on" in condition_dict or "spatial_filter_on" in geometry_dict:
@@ -648,7 +647,9 @@ def get_epoch_info_entry(
     return value
 
 
-def compile_geometry_filters(geometry_filter_metadata_list: list[str]) -> dict:
+def compile_geometry_filters(
+    geometry_filter_metadata_list: list[dict], file_dir: str
+) -> dict:
     if len(geometry_filter_metadata_list) == 0:
         return {}
 
@@ -657,7 +658,9 @@ def compile_geometry_filters(geometry_filter_metadata_list: list[str]) -> dict:
     target_zones = [
         x["trackgeometry"]["zone_id"] for x in geometry_filter_metadata_list
     ]
-    geometry_zones_info = get_geometry_zones_info(geometry_file_path, target_zones)
+    geometry_zones_info = get_geometry_zones_info(
+        geometry_file_path, target_zones, file_dir
+    )
 
     n_nodes = [len(data["nodes_x"]) for data in geometry_zones_info.values()]
     max_nodes = max(n_nodes)
@@ -676,27 +679,32 @@ def compile_geometry_filters(geometry_filter_metadata_list: list[str]) -> dict:
     return geometry_dict
 
 
-def get_geometry_zones_info(geometry_file_path, target_zones):
+def get_geometry_zones_info(geometry_file_path, target_zones, file_dir):
     """
     Extracts zone information from a geometry file for specified zones.
 
     Parameters:
-    - geometry_file_path: Path to the geometry file.
+    - geometry_file_path: Path to the geometry file, as given in the fs_gui yaml.
     - target_zones: List of zone IDs to extract information for.
+    - file_dir: Directory containing the fs_gui yaml.
 
     Returns:
     - A dictionary with zone IDs as keys and their respective node relative coordinates.
     """
     zones = {i: {} for i in target_zones}
-    if not os.path.exists(geometry_file_path):
-        try:
-            geometry_file_path = Path(data_path) / Path(geometry_file_path).name
-            os.path.exists(geometry_file_path)
-        except Exception as e:
-            raise FileNotFoundError(
-                f"Geometry file {geometry_file_path} not found. "
-                "Please check the path and try again."
-            ) from e
+    # The yaml may give the file's path on the recording computer, so also look for
+    # the file by name next to the yaml.
+    candidates = [
+        Path(file_dir) / geometry_file_path,
+        Path(file_dir) / Path(geometry_file_path).name,
+    ]
+    geometry_file_path = next((path for path in candidates if path.is_file()), None)
+    if geometry_file_path is None:
+        raise FileNotFoundError(
+            f"Track geometry file {candidates[0]} not found, nor "
+            f"{candidates[1].name!r} in {Path(file_dir).absolute()}; put it in the "
+            "directory containing the fs_gui yaml"
+        )
 
     with open(geometry_file_path, encoding="utf-8") as f:
         zone_id = None

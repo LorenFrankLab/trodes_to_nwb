@@ -103,3 +103,31 @@ def test_compile_opto_entries_missing_yaml_names_directory(tmp_path):
             nwbfile=None,
             file_dir=tmp_path,
         )
+
+
+def _geometry_filter(filename):
+    return {
+        "trackgeometry": {"filename": filename, "zone_id": 7},
+        "cameraWidth": 100,
+        "cameraHeight": 10,
+    }
+
+
+def test_geometry_file_is_found_next_to_fs_gui_yaml(tmp_path):
+    """The yaml names the file by its path on the recording computer. The name used
+    here is that of a sample file with other zones, which must not be read."""
+    name = "fsgui_geometry.trackgeometry"
+    (tmp_path / name).write_text(
+        "Zone id: 7\nnodes_x: 0.1 0.2 0.3\nnodes_y: 0.5 0.6 0.7\n"
+    )
+    nodes = convert_optogenetics.compile_geometry_filters(
+        [_geometry_filter(f"/not/on/this/computer/{name}")], tmp_path
+    )["spatial_filter_region_node_coordinates_in_pixels"]
+    np.testing.assert_allclose(nodes, [[[10, 5], [20, 6], [30, 7]]])
+
+
+def test_missing_geometry_file_names_directory(tmp_path):
+    with pytest.raises(FileNotFoundError, match=re.escape(str(tmp_path))):
+        convert_optogenetics.compile_geometry_filters(
+            [_geometry_filter("fsgui_geometry.trackgeometry")], tmp_path
+        )
