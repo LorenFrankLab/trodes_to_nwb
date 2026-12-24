@@ -345,3 +345,15 @@ def test_a_file_without_packets_raises(tmp_path):
     stream_id, channels = next(iter(header_digital_channels(REC_FILE).items()))
     with pytest.raises(ValueError, match=r"empty\.rec has no packets"):
         io.get_digitalsignals(stream_id, list(channels))
+
+
+@pytest.mark.parametrize("n_threads", [1, 3])
+def test_a_block_that_cannot_be_read_raises(n_threads):
+    """Its changes would otherwise be missing without notice."""
+
+    def read_block(rows: slice) -> None:
+        if rows.start == 20:
+            raise OSError("cannot be read")
+
+    with pytest.raises(OSError, match="cannot be read"):
+        spike_gadgets_raw_io._map_blocks(read_block, 45, 10, n_threads)

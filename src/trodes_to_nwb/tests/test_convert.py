@@ -73,7 +73,7 @@ def test_get_included_device_metadata_paths():
     assert all(probe.exists() for probe in probes)
 
 
-def convert_sample_session(output_dir: Path, compress: bool = True) -> Path:
+def convert_sample_session(output_dir: Path, compress: bool = True, **kwargs) -> Path:
     """Convert the sample session, writing the NWB file and videos to ``output_dir``.
 
     Returns the path of the NWB file.
@@ -88,6 +88,7 @@ def convert_sample_session(output_dir: Path, compress: bool = True) -> Path:
         query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
         fs_gui_dir=data_path,
         compress=compress,
+        **kwargs,
     )
     return output_dir / "sample20230622.nwb"
 
@@ -232,6 +233,30 @@ def test_create_nwbs_passes_n_read_threads_to_the_iterators(
             n_read_threads=NOT_THE_DEFAULT_THREADS,
         )
     assert stopped.value.args == (NOT_THE_DEFAULT_THREADS,)
+
+
+def test_create_nwbs_passes_n_read_threads_to_dio_and_the_writer(tmp_path, monkeypatch):
+    """The reads of the DIO, and of each dataset filled after the write."""
+    n_threads = {}
+
+    def record(module, name):
+        function = getattr(module, name)
+
+        def recorded(*args, **kwargs):
+            n_threads.setdefault(name, set()).add(kwargs["n_read_threads"])
+            return function(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, recorded)
+
+    record(convert, "add_dios")
+    record(parallel_compression, "write_compressed_chunks")
+
+    convert_sample_session(tmp_path, n_read_threads=NOT_THE_DEFAULT_THREADS)
+
+    assert n_threads == {
+        "add_dios": {NOT_THE_DEFAULT_THREADS},
+        "write_compressed_chunks": {NOT_THE_DEFAULT_THREADS},
+    }
 
 
 def test_convert_full_with_inspector_error(mocker):
