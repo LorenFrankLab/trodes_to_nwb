@@ -4152,6 +4152,29 @@ def test_non_ptp_camera_dio_only_another_cameras_channel_raises(tmp_path):
         _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
 
 
+def test_non_ptp_own_channel_without_enough_ticks_leaves_out_its_camera(
+    tmp_path, caplog
+):
+    """The camera's own channel is named but has too few ticks in the epoch, and
+    another camera's channel is active: the names are right, so the camera is
+    left out instead of stopping the conversion."""
+    session = _camera_dio_session(tmp_path, minutes=2.0)
+    own = _own_camera_ticks(session[0])
+    nwbfile = _with_camera_dio_channels(
+        session[0],
+        {
+            "camera ticks 1": own[:20],
+            "camera ticks 2": _other_cameras_ticks(own, 0.012),
+        },
+    )
+    _assert_camera_is_left_out(
+        tmp_path,
+        caplog,
+        (nwbfile, *session[1:]),
+        "are not this camera's.*at most 100 ticks in epoch 1.*'camera ticks 1'",
+    )
+
+
 def _other_cameras_ticks(own, extra_pause_s):
     """Rising edges of another camera at the same rate as `own`'s, paused
     `extra_pause_s` longer at the timing pause."""

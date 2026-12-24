@@ -3335,6 +3335,14 @@ def get_camera_timing(
             except UnmatchedCameraError as err:
                 _raise_if_no_epoch_has_camera_dio(nwb_file, epoch_df)
                 why_unmatched = str(err)
+            except OtherCameraPulsesError as err:
+                silent = [n for n in _camera_dio_names(nwb_file) if n not in channels]
+                if not silent:
+                    raise
+                why_unmatched = (
+                    f"{err} Its own channel may be one with at most 100 ticks in "
+                    f"epoch {epoch}: {silent}."
+                )
         rec_filepaths = _get_epoch_filepaths(session_df, epoch, ".rec")
         epoch_slice = rec_clock.epoch_slice(rec_filepaths) if rec_filepaths else None
         camera_data = read_trodes_datafile(camera_filepath)["data"]
@@ -3740,7 +3748,9 @@ class UnmatchedCameraError(ValueError):
 class OtherCameraPulsesError(ValueError):
     """The camera DIO pulses are not those of the camera whose frames are
     matched to them (:func:`_match_frames_to_dio_pulses`). The metadata can name
-    the right channel, so the conversion stops."""
+    the right channel, so the conversion stops, unless another channel named
+    'camera ticks' has too few pulses in the epoch: that one may be the camera's,
+    so the camera is left out (:func:`get_camera_timing`)."""
 
     def __init__(self, name: str, why: str):
         super().__init__(
