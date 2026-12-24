@@ -13,7 +13,6 @@ from unittest.mock import MagicMock
 
 from trodes_to_nwb.convert import (
     check_file_timing,
-    check_session_inputs,
     create_nwbs,
     find_unconverted_camera_files,
     find_video_only_epochs,
