@@ -3320,29 +3320,23 @@ def get_camera_timing(
             return
         why_unmatched = ""
         if use_camera_dio:
+            epoch_interval, channels, silent = _get_epoch_interval_and_camera_dio(
+                nwb_file, epoch_df, epoch
+            )
+            if not channels:
+                _raise_if_no_epoch_has_camera_dio(nwb_file, epoch_df)
             try:
-                epoch_interval, channels = _get_epoch_interval_and_camera_dio(
-                    nwb_file, epoch_df, epoch
-                )
                 camera_timing[camera_filepath] = _get_camera_dio_timing(
                     camera_filepath,
                     channels,
+                    silent,
                     epoch=epoch,
                     epoch_interval=epoch_interval,
                     rec_clock=rec_clock,
                 )
                 return
             except UnmatchedCameraError as err:
-                _raise_if_no_epoch_has_camera_dio(nwb_file, epoch_df)
                 why_unmatched = str(err)
-            except OtherCameraPulsesError as err:
-                silent = [n for n in _camera_dio_names(nwb_file) if n not in channels]
-                if not silent:
-                    raise
-                why_unmatched = (
-                    f"{err} Its own channel may be one with at most 100 ticks in "
-                    f"epoch {epoch}: {silent}."
-                )
         rec_filepaths = _get_epoch_filepaths(session_df, epoch, ".rec")
         epoch_slice = rec_clock.epoch_slice(rec_filepaths) if rec_filepaths else None
         camera_data = read_trodes_datafile(camera_filepath)["data"]
@@ -3521,12 +3515,12 @@ def has_camera_dio(nwb_file: NWBFile) -> bool:
 
 
 def _camera_dio_channels_per_epoch(
-    nwb_file: NWBFile, epoch_start: float, epoch_end: float, epoch: int
-) -> dict[str, np.ndarray]:
+    nwb_file: NWBFile, epoch_start: float, epoch_end: float
+) -> tuple[dict[str, np.ndarray], dict[str, int]]:
     """The camera DIO channels active in an epoch, and their pulses there.
 
-    Searches through DIO channels with "camera ticks" in the name, and keeps
-    those with more than 100 state changes within the epoch interval.
+    Searches through DIO channels with "camera ticks" in the name. Those with
+    more than 100 state changes within the epoch interval are active.
 
     Parameters
     ----------
@@ -3536,23 +3530,21 @@ def _camera_dio_channels_per_epoch(
         Timestamp (seconds) of the start of the epoch.
     epoch_end : float
         Timestamp (seconds) of the end of the epoch.
-    epoch : int
-        The epoch, for errors.
 
     Returns
     -------
-    dict[str, np.ndarray]
-        For each such channel, in the order of the NWB file's
+    channels : dict[str, np.ndarray]
+        For each active channel, in the order of the NWB file's
         behavioral_events, its rising edge times (seconds) within the epoch,
         shape (n_pulses,): one per camera exposure (the channel also holds
         the falling edges).
+    silent : dict[str, int]
+        The number of state changes in the epoch of each of the other channels.
 
     Raises
     ------
     ValueError
         If no DIO channel's name contains "camera ticks".
-    UnmatchedCameraError
-        If none has more than 100 state changes in the epoch.
     KeyError
         If the 'behavior' processing module or 'behavioral_events' interface is missing.
     """
@@ -3562,7 +3554,7 @@ def _camera_dio_channels_per_epoch(
             "No camera dio channel found by name. Check metadata YAML. Name must contain 'camera ticks'"
         )
     channels = {}
-    n_ticks = {}
+    silent = {}
     for camera in dio_camera_list:
         series = nwb_file.processing["behavior"]["behavioral_events"].time_series[
             camera
@@ -3571,17 +3563,14 @@ def _camera_dio_channels_per_epoch(
         epoch_ind = np.logical_and(
             dio_camera_timestamps >= epoch_start, dio_camera_timestamps <= epoch_end
         )
-        n_ticks[camera] = int(np.sum(epoch_ind))
-        if n_ticks[camera] > 100:
+        n_ticks = int(np.sum(epoch_ind))
+        if n_ticks > 100:
             channels[camera] = dio_camera_timestamps[
                 epoch_ind & (np.asarray(series.data) == 1)
             ]
-    if not channels:
-        raise UnmatchedCameraError(
-            f"Epoch {epoch}: no camera DIO channel has more than 100 ticks in the "
-            f"epoch ({n_ticks})."
-        )
-    return channels
+        else:
+            silent[camera] = n_ticks
+    return channels, silent
 
 
 def _raise_if_no_epoch_has_camera_dio(
@@ -3605,14 +3594,10 @@ def _raise_if_no_epoch_has_camera_dio(
     ValueError
         If no camera DIO channel has more than 100 state changes in any epoch.
     """
-    for ind, start, stop in zip(
-        epoch_df.index, epoch_df["start_time"], epoch_df["stop_time"]
-    ):
-        try:
-            _camera_dio_channels_per_epoch(nwb_file, start, stop, ind + 1)
+    for epoch in epoch_df.index + 1:
+        _, channels, _ = _get_epoch_interval_and_camera_dio(nwb_file, epoch_df, epoch)
+        if channels:
             return
-        except UnmatchedCameraError:
-            continue
     raise ValueError(
         f"No camera DIO channel ({_camera_dio_names(nwb_file)}) has more than 100 "
         "ticks in any epoch. Check that the 'camera ticks' channels of the "
@@ -3625,6 +3610,7 @@ def _raise_if_no_epoch_has_camera_dio(
 
 def _match_camera_dio_channel(
     channels: dict[str, np.ndarray],
+    silent: dict[str, int],
     match: Callable[[np.ndarray], "DioMatch"],
     *,
     epoch: int,
@@ -3644,6 +3630,9 @@ def _match_camera_dio_channel(
         Rising edge times (seconds), shape (n_pulses,), of each camera DIO
         channel active in the epoch, by name
         (:func:`_camera_dio_channels_per_epoch`).
+    silent : dict[str, int]
+        The number of ticks in the epoch of the other camera DIO channels: too few
+        to match, but one of them may be the camera's own.
     match : Callable
         Matches the camera's frames to a channel's pulses
         (:func:`_match_frames`); raises an ``UnmatchedCameraError`` or
@@ -3661,16 +3650,17 @@ def _match_camera_dio_channel(
     Raises
     ------
     UnmatchedCameraError
-        If the frames do not match the pulses of any channel, and those of at
-        least one may be the camera's own.
+        If the frames do not match the pulses of any channel, and at least one,
+        active or silent, may be the camera's own.
     ValueError
         If the pulses of every channel are another camera's, or the frames
         match more than one channel equally well.
     """
-    if len(channels) == 1:
+    if len(channels) == 1 and not silent:
         return match(*channels.values())
-    errors = {}  # as text: an exception would keep the match's arrays alive
-    is_unmatched = False
+    # as text: an exception would keep the match's arrays alive
+    errors = {name: f"only {n} ticks in the epoch" for name, n in silent.items()}
+    is_unmatched = bool(silent)
     matches = {}
     for name, pulses in channels.items():
         try:
@@ -3689,8 +3679,9 @@ def _match_camera_dio_channel(
     ):
         return matches[matching[0]]
     cannot = (
-        f"Epoch {epoch}: {len(channels)} camera DIO channels ('camera ticks') have "
-        f"more than 100 ticks in the epoch: {list(channels)}. The converter cannot "
+        f"Epoch {epoch}: {len(channels)} of {len(channels) + len(silent)} camera DIO "
+        f"channels ('camera ticks') have more than 100 ticks in the epoch: "
+        f"{list(channels)}. The converter cannot "
         "tell which channel triggers the camera of "
         f"{Path(camera_filepath).name}"
     )
@@ -3708,7 +3699,7 @@ def _match_camera_dio_channel(
 
 def _get_epoch_interval_and_camera_dio(
     nwb_file: NWBFile, epoch_df: pd.DataFrame, epoch: int
-) -> tuple[list[float], dict[str, np.ndarray]]:
+) -> tuple[list[float], dict[str, np.ndarray], dict[str, int]]:
     """Get an epoch's interval and its camera DIO pulses for non-PTP alignment.
 
     Parameters
@@ -3727,16 +3718,13 @@ def _get_epoch_interval_and_camera_dio(
     channels : dict[str, np.ndarray]
         Rising edge times (seconds) of each camera DIO channel active in the
         epoch (:func:`_camera_dio_channels_per_epoch`).
-
-    Raises
-    ------
-    UnmatchedCameraError
-        If no camera DIO channel is active in the epoch.
+    silent : dict[str, int]
+        The number of state changes in the epoch of each of the others.
     """
     epoch_start = epoch_df[epoch_df.index == epoch - 1]["start_time"].iloc[0]
     epoch_end = epoch_df[epoch_df.index == epoch - 1]["stop_time"].iloc[0]
-    channels = _camera_dio_channels_per_epoch(nwb_file, epoch_start, epoch_end, epoch)
-    return [epoch_start, epoch_end], channels
+    channels, silent = _camera_dio_channels_per_epoch(nwb_file, epoch_start, epoch_end)
+    return [epoch_start, epoch_end], channels, silent
 
 
 class UnmatchedCameraError(ValueError):
@@ -3750,7 +3738,7 @@ class OtherCameraPulsesError(ValueError):
     matched to them (:func:`_match_frames_to_dio_pulses`). The metadata can name
     the right channel, so the conversion stops, unless another channel named
     'camera ticks' has too few pulses in the epoch: that one may be the camera's,
-    so the camera is left out (:func:`get_camera_timing`)."""
+    so the camera is left out (:func:`_match_camera_dio_channel`)."""
 
     def __init__(self, name: str, why: str):
         super().__init__(
@@ -5287,6 +5275,7 @@ def _match_frames(
 def _get_camera_dio_timing(
     camera_filepath: Path | str,
     channels: dict[str, np.ndarray],
+    silent: dict[str, int],
     *,
     epoch: int,
     epoch_interval: list[float],
@@ -5311,6 +5300,8 @@ def _get_camera_dio_timing(
     channels : dict[str, np.ndarray]
         Rising edge times (seconds), shape (n_pulses,), of each camera DIO
         channel active in the epoch, by name.
+    silent : dict[str, int]
+        The number of ticks in the epoch of the other camera DIO channels.
     epoch : int
         The epoch, for errors.
     epoch_interval : list[float]
@@ -5328,13 +5319,19 @@ def _get_camera_dio_timing(
     Raises
     ------
     UnmatchedCameraError
-        If the frames cannot be matched to a channel's pulses (see
+        If no channel is active, or the frames cannot be matched to a channel's
+        pulses (see
         :func:`_match_camera_dio_channel`), or to .rec packets for their
         arrival times because the counter starts over in the epoch.
     ValueError
         If the camera DIO channels are another camera's, or several match, or
         the .rec timestamps go backwards (see :func:`_dio_arrival_times`).
     """
+    if not channels:
+        raise UnmatchedCameraError(
+            f"Epoch {epoch}: no camera DIO channel has more than 100 ticks in the "
+            f"epoch ({silent})."
+        )
     logger = logging.getLogger("convert")
     name = Path(camera_filepath).name
     camera_data = read_trodes_datafile(camera_filepath)["data"]
@@ -5360,6 +5357,7 @@ def _get_camera_dio_timing(
         ) from err
     match = _match_camera_dio_channel(
         channels,
+        silent,
         lambda pulses: _match_frames(
             hw_timestamps,
             _frame_count(camera_data),

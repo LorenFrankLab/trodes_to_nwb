@@ -461,9 +461,10 @@ def _epoch_interval(nwbfile, epoch):
 
 def _camera_dio_pulses(nwbfile, epoch):
     """Rising edge times (seconds) of an epoch's only camera DIO channel."""
-    (pulses,) = _camera_dio_channels_per_epoch(
-        nwbfile, *_epoch_interval(nwbfile, epoch), epoch
-    ).values()
+    channels, _ = _camera_dio_channels_per_epoch(
+        nwbfile, *_epoch_interval(nwbfile, epoch)
+    )
+    (pulses,) = channels.values()
     return pulses
 
 
@@ -2983,15 +2984,15 @@ def test_non_ptp_epoch_without_enough_ticks_leaves_out_its_camera(
         shutil.copy(path, path.replace(DIO_STEM, stem))
     files["full_path"] = files.full_path.str.replace(DIO_STEM, stem, regex=False)
     session_df = pd.concat([session_df, files], ignore_index=True)
+    few = start + 1 + np.arange(n_changes // 2) / 30
+    nwbfile = _with_camera_dio_channels(
+        nwbfile, {"camera ticks": np.append(_own_camera_ticks(nwbfile), few)}
+    )
     nwbfile.add_epoch(start_time=start, stop_time=start + 5)
     metadata["tasks"][0]["task_epochs"].append(2)
     metadata["associated_video_files"].append(
         {"name": f"{stem}.1.h264", "camera_id": 0, "task_epochs": [2]}
     )
-    ticks = nwbfile.processing["behavior"]["behavioral_events"]["camera ticks"]
-    few = _camera_ticks("few", start + 1 + np.arange(n_changes // 2) / 30)
-    ticks.fields["data"] = np.concatenate((ticks.data, few.data))
-    ticks.fields["timestamps"] = np.concatenate((ticks.timestamps, few.timestamps))
 
     with caplog.at_level(logging.WARNING, logger="convert"):
         _, times, frame_ind = _time_camera_dio_session(
@@ -4135,7 +4136,7 @@ def test_non_ptp_camera_dio_two_channels_ambiguous_raises(
     with pytest.raises(ValueError, match=reason) as error:
         _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
     message = str(error.value)
-    assert message.startswith("Epoch 1: 2 camera DIO channels")
+    assert message.startswith("Epoch 1: 2 of 2 camera DIO channels")
     assert f"{DIO_STEM}.1{HW_SYNC_SUFFIX}" in message
     assert "cannot tell which channel triggers the camera" in message
     assert all(name in message for name in names)
@@ -4152,26 +4153,25 @@ def test_non_ptp_camera_dio_only_another_cameras_channel_raises(tmp_path):
         _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
 
 
+@pytest.mark.parametrize("n_others", [1, 2])
 def test_non_ptp_own_channel_without_enough_ticks_leaves_out_its_camera(
-    tmp_path, caplog
+    tmp_path, caplog, n_others
 ):
     """The camera's own channel is named but has too few ticks in the epoch, and
-    another camera's channel is active: the names are right, so the camera is
+    other cameras' channels are active: the names are right, so the camera is
     left out instead of stopping the conversion."""
     session = _camera_dio_session(tmp_path, minutes=2.0)
     own = _own_camera_ticks(session[0])
-    nwbfile = _with_camera_dio_channels(
-        session[0],
-        {
-            "camera ticks 1": own[:20],
-            "camera ticks 2": _other_cameras_ticks(own, 0.012),
-        },
-    )
+    channels = {"camera ticks 1": own[:20]}
+    for i in range(n_others):
+        channels[f"camera ticks {i + 2}"] = _other_cameras_ticks(own, 0.012 + 0.004 * i)
+    nwbfile = _with_camera_dio_channels(session[0], channels)
     _assert_camera_is_left_out(
         tmp_path,
         caplog,
         (nwbfile, *session[1:]),
-        "are not this camera's.*at most 100 ticks in epoch 1.*'camera ticks 1'",
+        "none of them .'camera ticks 1': only 40 ticks in the epoch; "
+        "'camera ticks 2': .* are not this camera's",
     )
 
 
@@ -4232,14 +4232,14 @@ def test_match_camera_dio_channel_single_channel():
     own error raised, whatever its offset across the timing pause."""
     channels = {"camera ticks": np.arange(200.0)}
     kwargs = {"epoch": 1, "camera_filepath": "camera.cameraHWSync"}
-    match = _match_camera_dio_channel(channels, lambda pulses: pulses, **kwargs)
+    match = _match_camera_dio_channel(channels, {}, lambda pulses: pulses, **kwargs)
     assert match is channels["camera ticks"]
 
     def no_match(pulses):
         raise ValueError("no pulse")
 
     with pytest.raises(ValueError, match="^no pulse$"):
-        _match_camera_dio_channel(channels, no_match, **kwargs)
+        _match_camera_dio_channel(channels, {}, no_match, **kwargs)
 
 
 def test_frame_count_runs_wrap_or_restart():
