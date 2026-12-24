@@ -4,6 +4,7 @@ Manages virus injections, optical fibers, and stimulation epoch tracking.
 """
 
 import logging
+import os
 from pathlib import Path
 
 import numpy as np
@@ -711,7 +712,7 @@ def _find_geometry_file(geometry_file_path: str, script_dir: Path) -> Path:
 
     The yaml often gives the file's path on the recording computer. If there is no
     file at that path, look for its name in the yaml's folder and then in the folder
-    above, first as written and then ignoring upper and lower case.
+    above. If neither has it, look in both again, ignoring upper and lower case.
 
     Parameters
     ----------
@@ -733,14 +734,21 @@ def _find_geometry_file(geometry_file_path: str, script_dir: Path) -> Path:
     if given_path.is_file():
         return given_path
     name = given_path.name
+    # abspath, as the parent of ".." must be the folder above it
+    script_dir = Path(os.path.abspath(script_dir))
     if (script_dir / name).is_file():
         return script_dir / name
-    for folder in (script_dir, script_dir.absolute().parent):
-        same_name = [
-            path for path in folder.iterdir() if path.name.lower() == name.lower()
-        ]
-        exact = [path for path in same_name if path.name == name]
-        found = exact or same_name
+    any_case = [
+        path
+        for folder in (script_dir, script_dir.parent)
+        for path in folder.iterdir()
+        if path.name.lower() == name.lower()
+    ]
+    for found in (
+        [path for path in any_case if path.name == name],
+        [path for path in any_case if path.parent == script_dir],
+        any_case,
+    ):
         if len(found) == 1:
             logging.getLogger("convert").warning(
                 f"Track geometry file {given_path} not found; using {found[0]}"
@@ -748,8 +756,8 @@ def _find_geometry_file(geometry_file_path: str, script_dir: Path) -> Path:
             return found[0]
     raise FileNotFoundError(
         f"Track geometry file {given_path} not found, nor one file named {name!r} in "
-        f"{script_dir.absolute()} or the folder above; put it in the directory "
-        "containing the fs_gui yaml"
+        f"{script_dir} or the folder above; put it in the directory containing the "
+        "fs_gui yaml"
     )
 
 
