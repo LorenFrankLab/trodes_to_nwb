@@ -111,7 +111,11 @@ def load_device_metadata(device_metadata_paths: list[str | Path]) -> list[dict]:
     """
     logger = logging.getLogger("convert")
     loaded = {}  # (name field, name) -> (path, device metadata)
-    for path in dict.fromkeys(Path(path).resolve() for path in device_metadata_paths):
+    paths = dict.fromkeys(Path(path).resolve() for path in device_metadata_paths)
+    # Included files first, so that a later file is always the one that overrides.
+    for path in sorted(
+        paths, key=lambda path: not path.is_relative_to(INCLUDED_DEVICE_METADATA_DIR)
+    ):
         with open(path) as stream:
             device = yaml.safe_load(stream)
         name_field = next(
@@ -123,25 +127,20 @@ def load_device_metadata(device_metadata_paths: list[str | Path]) -> list[dict]:
                 f"{DEVICE_METADATA_NAME_FIELDS} that name a device."
             )
         key = (name_field, device[name_field])
-        if key not in loaded:
-            loaded[key] = (path, device)
-            continue
-        other_path = loaded[key][0]
-        is_included = path.is_relative_to(INCLUDED_DEVICE_METADATA_DIR)
-        if is_included == other_path.is_relative_to(INCLUDED_DEVICE_METADATA_DIR):
-            raise ValueError(
-                f"Device metadata files {other_path} and {path} both define "
-                f"{name_field} {device[name_field]!r}. Pass only one of them."
+        if key in loaded:
+            other_path, _ = loaded[key]
+            if path.is_relative_to(
+                INCLUDED_DEVICE_METADATA_DIR
+            ) or not other_path.is_relative_to(INCLUDED_DEVICE_METADATA_DIR):
+                raise ValueError(
+                    f"Device metadata files {other_path} and {path} both define "
+                    f"{name_field} {device[name_field]!r}. Pass only one of them."
+                )
+            logger.info(
+                f"Device metadata file {path} overrides the included "
+                f"{other_path} for {name_field} {device[name_field]!r}"
             )
-        user_path, included_path = (
-            (other_path, path) if is_included else (path, other_path)
-        )
-        logger.info(
-            f"Device metadata file {user_path} overrides the included "
-            f"{included_path} for {name_field} {device[name_field]!r}"
-        )
-        if not is_included:
-            loaded[key] = (path, device)
+        loaded[key] = (path, device)
     return [device for _, device in loaded.values()]
 
 
