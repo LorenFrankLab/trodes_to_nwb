@@ -39,8 +39,7 @@ TRODES_FILE_EXTENSIONS = set(VALID_FILE_EXTENSIONS) - SHARED_FILE_EXTENSIONS
 # Trodes splits a long recording into "<base>.rec", "<base>.part2.rec",
 # "<base>.part3.rec", ... (it numbers the second file 2 and never writes
 # ".part1" or zero-padded numbers). The part number is the .rec tag_index; the
-# plain "<base>.rec" is part 1. The pattern matches a .rec stem, or its tag
-# token alone ("<tag>.part{N}"); either way "base" is what precedes ".part".
+# plain "<base>.rec" is part 1. The pattern matches the tag token of a .rec.
 REC_PART_PATTERN = re.compile(r"(?P<base>[^.]+)\.part(?P<part>[2-9]|[1-9][0-9]+)")
 
 
@@ -147,9 +146,10 @@ def _missing_rec_parts(rec_paths: list[Path]) -> dict[str, list[str]]:
     names = {p.name for p in rec_paths}
     last_part = {}
     for name in names:
-        rec_part = REC_PART_PATTERN.fullmatch(name.removesuffix(".rec"))
+        session, _, tag = name.removesuffix(".rec").rpartition("_")
+        rec_part = REC_PART_PATTERN.fullmatch(tag)
         if rec_part:
-            base = rec_part["base"]
+            base = f"{session}_{rec_part['base']}"
             last_part[base] = max(last_part.get(base, 0), int(rec_part["part"]))
     missing = {}
     for base, last in sorted(last_part.items()):

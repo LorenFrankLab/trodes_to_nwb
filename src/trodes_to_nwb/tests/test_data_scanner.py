@@ -283,6 +283,13 @@ def test_split_recording_with_missing_part_raises(present, missing, tmp_path):
     assert f"{SPLIT_BASE} (epoch 20): missing {missing_names}" in str(excinfo.value)
 
 
+def test_missing_part_is_found_for_an_animal_name_with_a_dot(tmp_path):
+    for name in ("20230622_a.b_01_r1.rec", "20230622_a.b_01_r1.part3.rec"):
+        (tmp_path / name).touch()
+    with pytest.raises(ValueError, match="missing 20230622_a.b_01_r1.part2.rec"):
+        get_file_info(tmp_path)
+
+
 def test_part_check_is_per_recording_not_per_epoch(tmp_path):
     # One epoch may hold several .rec files; only a recording that uses the
     # .part{N} naming must have all its parts. A second, unsplit recording in
