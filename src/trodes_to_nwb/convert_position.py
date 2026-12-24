@@ -3313,7 +3313,6 @@ def get_camera_timing(
     use_camera_dio = not ptp and has_camera_dio(nwb_file)
     if use_camera_dio:
         epoch_df = nwb_file.epochs.to_dataframe()
-        _raise_if_no_epoch_has_camera_dio(nwb_file, epoch_df)
     camera_timing = {}
 
     def add_timing(camera_filepath: str, epoch: int) -> None:
@@ -3334,6 +3333,7 @@ def get_camera_timing(
                 )
                 return
             except UnmatchedCameraError as err:
+                _raise_if_no_epoch_has_camera_dio(nwb_file, epoch_df)
                 why_unmatched = str(err)
         rec_filepaths = _get_epoch_filepaths(session_df, epoch, ".rec")
         epoch_slice = rec_clock.epoch_slice(rec_filepaths) if rec_filepaths else None

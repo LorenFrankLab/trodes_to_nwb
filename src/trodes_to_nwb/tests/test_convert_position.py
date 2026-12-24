@@ -2656,6 +2656,10 @@ def test_non_ptp_camera_dio_without_enough_ticks_raises(tmp_path):
     )
     with pytest.raises(ValueError, match="in any epoch.*remove 'camera ticks'"):
         _add_non_ptp_position(nwbfile, metadata, session_df, kwargs)
+    # without camera files there is nothing to time, so nothing to stop for
+    metadata["associated_video_files"] = []
+    session_df = session_df[session_df.file_extension == ".rec"]
+    assert _non_ptp_camera_timing(nwbfile, metadata, session_df, kwargs) == {}
 
 
 # A non-PTP session with a camera DIO channel: each exposure sends a pulse on
