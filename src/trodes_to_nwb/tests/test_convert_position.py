@@ -3646,7 +3646,8 @@ def test_non_ptp_camera_dio_counter_step_without_rec_pause(
     out they are on it, and every frame gets its own pulse, on the NWB time
     base, which jumps with them; the frames of a 2 s .rec gap after
     the jump get the line, jumped too, within 0.2 ms of their exposure. One
-    warning names the step, and one the frames without a pulse."""
+    warning names the step and the frames without a pulse, and the
+    descriptions in the NWB file name them too."""
     session = _camera_dio_session(
         tmp_path,
         frame_rate=1 / frame_period,
@@ -3661,14 +3662,18 @@ def test_non_ptp_camera_dio_counter_step_without_rec_pause(
     _assert_frames_get_their_pulses(times, pulse, exposure, frame_ind)
     timing = camera_timing[session_df.full_path.iloc[1]]
     assert list(timing.fallback_runs.reason) == ["no_dio_pulse"]
-    assert len(caplog.messages) == 2
-    assert "have no usable camera DIO pulse" in caplog.messages[1]
-    moved = re.fullmatch(
-        rf"{DIO_STEM}.1{HW_SYNC_SUFFIX}: the .rec time base \(the Trodes counter\) "
+    assert len(caplog.messages) == 1
+    assert caplog.messages[0].startswith(f"{DIO_STEM}.1{HW_SYNC_SUFFIX}: ")
+    assert "have no usable camera DIO pulse" in caplog.messages[0]
+    assert caplog.messages[0].endswith(timing.offset_warning)
+    assert _describe("Video", timing).endswith(f" {timing.offset_warning}")
+    assert "intervals across it are off by as much" in timing.offset_warning
+    moved = re.match(
+        r"The .rec time base \(the Trodes counter\) "
         rf"moves by up to {step_s * 1e3:.1f} ms against SysClock during the camera "
         rf"DIO pulses \(most at once: \+{step_s * 1e3:.1f} ms near packet (\d+) of "
-        rf"{DIO_STEM}.rec; issue #279\), .*",
-        caplog.messages[0],
+        rf"{DIO_STEM}.rec\), ",
+        timing.offset_warning,
     )
     # the first pulse after the jump
     assert 0 <= int(moved[1]) - jump <= frame_period * FS / PACKET_TICKS + 1

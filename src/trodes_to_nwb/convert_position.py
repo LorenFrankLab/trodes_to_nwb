@@ -1965,9 +1965,10 @@ class CameraTiming(NamedTuple):
         no pause or no frame. Position drops the frames before it.
     offset_warning : str
         Sentences on a camera clock that is suspect although it is within the
-        window (:func:`_offset_warning`), or if camera DIO pulses may be
-        missing where the camera (re)started, so that its times may be whole
-        frames late (:class:`DioMatch`), or "". The frame times are kept.
+        window (:func:`_offset_warning`), or, with camera DIO
+        (:class:`DioMatch`), if the .rec time base moves against SysClock or
+        if pulses may be missing where the camera (re)started, so that its
+        times may be whole frames late; else "". The frame times are kept.
     """
 
     frame_timestamps: np.ndarray
@@ -5103,14 +5104,15 @@ def _match_frames(
             on_time_base(found.frame_timestamps),
         ),
         time_base_warning=(
-            "the .rec time base (the Trodes counter) moves by up to "
+            "The .rec time base (the Trodes counter) moves by up to "
             f"{np.ptp(moved) * 1e3:.1f} ms against SysClock during the camera DIO "
             f"pulses (most at once: {steps[largest] * 1e3:+.1f} ms near packet "
-            f"{packet} of {filename}; issue #279), so the pulses shift against the "
-            "camera clock. The frames were matched to them with that movement taken "
-            "out. Each frame keeps its own pulse time, on the ephys time base, which "
-            "moves with the pulses. Frames without a pulse in a .rec gap can be off "
-            "by up to as much as the time base moves across it."
+            f"{packet} of {filename}), while the camera clock runs on with SysClock. "
+            "The frames were matched to their pulses with that movement taken out. "
+            "Their times are the pulses' own, on the ephys time base, so they stay "
+            "aligned with the ephys, but intervals across it are off by as much, in "
+            "the ephys too. Frames without a pulse in a .rec gap can be off by up to "
+            "as much as the time base moves across it."
         ),
     )
 
@@ -5232,7 +5234,9 @@ def _get_camera_dio_timing(
         fallback_seconds=fallback_seconds,
         n_stretches=n_stretches,
         first_frame_after_pause=first_frame_after_pause,
-        offset_warning=match.lost_pulse_warning,
+        offset_warning=" ".join(
+            filter(None, (match.time_base_warning, match.lost_pulse_warning))
+        ),
     )
     runs = (
         f"{int(match.run[-1])} acquisition run(s) after the timing pause "
@@ -5249,8 +5253,6 @@ def _get_camera_dio_timing(
     )
     for note in match.notes:
         logger.info(f"\t{note}")
-    if match.time_base_warning:
-        logger.warning(f"{name}: {match.time_base_warning}")
     if camera_timing.needs_report:
         logger.warning(camera_timing_message(camera_filepath, camera_timing))
     return camera_timing
