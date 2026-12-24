@@ -39,7 +39,9 @@ def test_describe_sessions_lists_files_per_epoch(tmp_path):
     assert report.loc[2, "tags"] == ["r1", "r1bad"]
     assert report.loc[2, "n_rec"] == 2
     assert report.loc[2, "n_folders"] == 2
-    assert report.loc[2, "notes"] == "combines 2 .rec files; files in 2 folders"
+    assert report.loc[2, "notes"] == (
+        "combines 2 .rec files; files in 2 folders; 2 tags"
+    )
     assert report.loc[2, "metadata"] == ["20250618_rat_metadata.yml"]
 
 
@@ -87,7 +89,7 @@ def test_describe_sessions_drops_links_to_listed_files(tmp_path):
 
     assert report.loc[0, "files"] == sorted(EPOCH_1)
     assert report.loc[0, "n_folders"] == 1
-    assert report.loc[0, "notes"] == ""
+    assert report.loc[0, "notes"] == "0 metadata files"
 
 
 def test_describe_sessions_counts_folders_of_symlinked_files(tmp_path):
@@ -106,4 +108,42 @@ def test_describe_sessions_counts_folders_of_symlinked_files(tmp_path):
 
     assert report.loc[0, "files"] == sorted(links)
     assert report.loc[0, "n_folders"] == 2
-    assert report.loc[0, "notes"] == "combines 2 .rec files; files in 2 folders"
+    assert report.loc[0, "notes"] == (
+        "combines 2 .rec files; files in 2 folders; 2 tags; 0 metadata files"
+    )
+
+
+def test_describe_sessions_notes_what_a_session_lacks(tmp_path):
+    _touch(
+        tmp_path,
+        EPOCH_1
+        + [
+            "20250618_rat_metadata.yml",
+            # a second attempt's camera file, in the same folder as epoch 1
+            "20250618_rat_01_s1/20250618_rat_01_s1bad.1.h264",
+            # epoch without a recording
+            "20250618_rat_03_s2.1.h264",
+            # two metadata files
+            "20250619_rat_01_s1.rec",
+            "20250619_rat_metadata.yml",
+            "20250619_rat_metadata2.yml",
+            # metadata only
+            "20250620_rat_metadata.yml",
+        ],
+    )
+
+    report = describe_sessions(tmp_path).set_index(["date", "epoch"])
+
+    assert report.notes.to_dict() == {
+        (20250618, 1): "2 tags",
+        (20250618, 3): "no .rec file",
+        (20250619, 1): "2 metadata files",
+        (20250620, 1): "no .rec file",
+    }
+    # each session has its own metadata
+    assert report.loc[(20250618, 1), "metadata"] == ["20250618_rat_metadata.yml"]
+
+
+def test_describe_sessions_missing_folder_raises(tmp_path):
+    with pytest.raises(FileNotFoundError, match="no_such_folder"):
+        describe_sessions(tmp_path / "no_such_folder")
