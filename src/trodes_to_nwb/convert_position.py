@@ -3711,6 +3711,9 @@ class DioMatch(NamedTuple):
         where the camera restarts acquisition (its frame counter restarts).
         Run 0 is before the acquisition timing pause and is not matched,
         unless it is the only run (the camera started after the pause).
+    count : np.ndarray of int, shape (n_frames,)
+        Frame count of each frame, unwrapped within its run
+        (:func:`_frame_count_runs`).
     residual : np.ndarray, shape (n_frames,)
         Pulse time minus the time predicted for the frame from its camera
         clock (seconds); NaN if it has no pulse.
@@ -3740,6 +3743,7 @@ class DioMatch(NamedTuple):
     frame_timestamps: np.ndarray
     pulse_ind: np.ndarray
     run: np.ndarray
+    count: np.ndarray
     residual: np.ndarray
     frame_period: float
     latency: float
@@ -4939,6 +4943,7 @@ def _match_frames_to_dio_pulses(
         frame_timestamps=frame_timestamps,
         pulse_ind=pulse_ind,
         run=run,
+        count=count,
         residual=residual,
         frame_period=frame_period,
         latency=float(np.nanmedian(latency_s)),
@@ -5051,9 +5056,7 @@ def _dio_arrival_times(
     return np.where(is_known, np.asarray(rec_dci_timestamps)[start + ind], np.nan)
 
 
-def _frames_off_the_count(
-    found: DioMatch, frame_count: np.ndarray, pulses: np.ndarray
-) -> np.ndarray:
+def _frames_off_the_count(found: DioMatch, pulses: np.ndarray) -> np.ndarray:
     """Frames that do not get the pulse that their frame count gives.
 
     Where the pulses are a frame period apart, none is missing, so from one frame to
@@ -5065,8 +5068,6 @@ def _frames_off_the_count(
     ----------
     found : DioMatch
         The frames' pulses.
-    frame_count : np.ndarray, shape (n_frames,)
-        ``HWframeCount`` of each frame.
     pulses : np.ndarray, shape (n_pulses,)
         Time of each pulse in seconds, on the .rec time base.
 
@@ -5078,7 +5079,7 @@ def _frames_off_the_count(
     """
     is_apart = np.abs(np.diff(pulses) - found.frame_period) > found.frame_period / 10
     n_before = np.append(0, np.cumsum(is_apart))  # irregular intervals before a pulse
-    count = _unwrap_frame_count(frame_count)
+    count = found.count
     frames = np.arange(len(count))
     is_off = np.zeros(len(count), dtype=bool)
     # each frame counted from the one before it, then from the one after it
@@ -5179,7 +5180,7 @@ def _match_frames(
             # to say that the metadata names the wrong channel
             raise err from None
         without = str(err)
-        is_off = _frames_off_the_count(found, frame_count, pulses)
+        is_off = _frames_off_the_count(found, pulses)
         if len(is_off):
             raise UnmatchedCameraError(
                 f"{without} With the .rec time base's movement against SysClock taken "

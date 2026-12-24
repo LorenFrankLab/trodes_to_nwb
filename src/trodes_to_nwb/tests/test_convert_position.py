@@ -34,6 +34,8 @@ from trodes_to_nwb.convert_position import (
     _get_epoch_filepaths,
     _get_position_filepaths,
     _untimed_runs,
+    FRAME_COUNT_PERIOD,
+    _frames_off_the_count,
     _unwrap_frame_count,
     add_camera_timing_fallback_intervals,
     add_associated_video_files,
@@ -3328,6 +3330,22 @@ def _match_restart_camera(hw, frame_count, arrival, pulses):
         camera_filepath="a.cameraHWSync",
         recording_start=-1.0,
     )
+
+
+def test_frames_off_the_count_after_a_long_delivery_gap():
+    """18 min of frames are missing from the camera file, but their pulses are
+    there, and the frame count wraps meanwhile. It goes back by less than half its
+    period, which the camera clock tells from a step back: every frame has the
+    pulse that its count gives."""
+    hw, frame_count, arrival, pulses = _restart_camera(n_after=66_100)
+    frame_count[7:] = (frame_count[7:] - 1) % FRAME_COUNT_PERIOD + 1
+    is_delivered = np.ones(len(hw), dtype=bool)
+    is_delivered[33_007:66_007] = False
+    match = _match_restart_camera(
+        hw[is_delivered], frame_count[is_delivered], arrival[is_delivered], pulses
+    )
+    np.testing.assert_array_equal(match.pulse_ind[7:], np.flatnonzero(is_delivered)[7:])
+    assert len(_frames_off_the_count(match, pulses)) == 0
 
 
 def test_match_frames_stale_arrival_at_restart_is_not_the_anchor():
