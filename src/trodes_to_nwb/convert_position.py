@@ -1114,24 +1114,33 @@ def add_position(
         )
 
 
-def _temp_video_path(target: Path) -> Path:
+def _partial_path(target: Path) -> Path:
     """Hidden temporary path next to ``target``, for writing it atomically.
 
     The path is in the same directory, so :func:`os.replace` onto ``target`` is
     atomic. Its ``.partial`` suffix keeps a file left behind by a killed process
-    from being picked up as a video by the data scanner.
+    from being picked up by the data scanner. Such files are logged as warnings,
+    not removed: another conversion may be writing them.
 
     Parameters
     ----------
     target : Path
-        Final path of the video file.
+        Final path of the file.
 
     Returns
     -------
     Path
         Unique temporary path in ``target``'s directory.
     """
-    return target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.partial")
+    prefix = f".{target.name}."
+    for path in target.parent.iterdir():
+        if path.name.startswith(prefix) and path.suffix == ".partial":
+            logging.getLogger("convert").warning(
+                f"{path} ({path.stat().st_size} bytes) was left by a conversion that "
+                "was stopped, unless another one is writing it now. If not, it can "
+                "be deleted."
+            )
+    return target.with_name(f"{prefix}{uuid.uuid4().hex[:8]}.partial")
 
 
 def _count_video_frames(path: Path) -> int | None:
@@ -1234,7 +1243,7 @@ def convert_h264_to_mp4(file: str, video_directory: str) -> str:
             f"Video file {new_file_name} already exists but is incomplete: it has "
             f"{n_frames or 'no readable'} frames, fewer than {file}. Replacing it."
         )
-    temp_file_name = _temp_video_path(new_file_name)
+    temp_file_name = _partial_path(new_file_name)
     new_file_name = str(new_file_name)
 
     try:
@@ -1312,7 +1321,7 @@ def copy_video_to_directory(file: str, video_directory: str) -> str:
             f"Video file {new_file_name} already exists but is smaller ({size} "
             f"bytes) than {file} ({source_size} bytes). Replacing it."
         )
-    temp_file_name = _temp_video_path(new_file_name)
+    temp_file_name = _partial_path(new_file_name)
     new_file_name = str(new_file_name)
 
     try:

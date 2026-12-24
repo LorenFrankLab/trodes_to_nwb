@@ -406,6 +406,21 @@ def test_copy_video_to_directory_keeps_a_larger_existing_video(tmp_path):
     assert target.read_bytes() == H264_PATH.read_bytes()
 
 
+def test_partial_files_of_a_stopped_copy_are_reported(tmp_path, caplog):
+    """A killed process leaves its hidden partial file, which can be large. It
+    is not removed, as another conversion may be writing it."""
+    left = tmp_path / f".{H264_PATH.name}.0123abcd.partial"
+    left.write_bytes(b"12345")
+    (tmp_path / ".another.h264.0123abcd.partial").touch()
+
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        copy_video_to_directory(str(H264_PATH), str(tmp_path))
+
+    assert len(caplog.messages) == 1
+    assert f"{left} (5 bytes)" in caplog.messages[0]
+    assert left.exists()
+
+
 def _mp4_header_frame_count(video_path) -> int:
     """Frame count stored in an mp4 header (ffprobe nb_frames)."""
     out = subprocess.run(
