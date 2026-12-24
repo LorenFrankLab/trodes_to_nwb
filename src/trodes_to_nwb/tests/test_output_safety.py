@@ -218,3 +218,21 @@ def test_create_nwbs_requires_output_dir(tmp_path):
 def test_create_nwb_requires_output_dir():
     with pytest.raises(TypeError, match="output_dir"):
         convert._create_nwb((20230101, "rat"), session_file_info([20230101]))
+
+
+def test_refused_rerun_keeps_the_log_of_the_earlier_conversion(tmp_path, monkeypatch):
+    # The log is in the current folder and is opened with mode "w".
+    monkeypatch.chdir(tmp_path)
+    log = tmp_path / "rat20230101_convert.log"
+    log.write_text("log of the finished conversion")
+    (tmp_path / "rat20230101.nwb").write_text("")
+
+    with pytest.raises(FileExistsError, match="overwrite=True"):
+        convert._create_nwb(
+            (20230101, "rat"),
+            session_file_info([20230101]),
+            output_dir=str(tmp_path),
+            strict=True,
+        )
+
+    assert log.read_text() == "log of the finished conversion"
