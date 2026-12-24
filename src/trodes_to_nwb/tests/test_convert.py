@@ -1030,9 +1030,14 @@ def test_second_camera_does_not_replace_unreadable_first(tmp_path, unreadable):
 
 
 def test_unconverted_camera_files_does_not_read_unused_files(tmp_path):
+    # links to nothing: reading one would raise
     data_dir = sample_session_dir(tmp_path)
-    (data_dir / HW_SYNC_2.replace("_a1.1.", "_a1.3.")).symlink_to(data_dir / "gone")
-    assert find_unconverted_camera_files(*_sample_files_and_metadata(data_dir)).empty
+    for name in (TRACKING_2, HW_SYNC_2):
+        (data_dir / name.replace("_a1.1.", "_a1.3.")).symlink_to(data_dir / "gone")
+    skipped = find_unconverted_camera_files(*_sample_files_and_metadata(data_dir))
+    assert [Path(path).name for path in skipped.full_path] == [
+        TRACKING_2.replace("_a1.1.", "_a1.3.")
+    ]
 
 
 def test_unreadable_hw_sync_skips_video_listed_with_the_other_extension(tmp_path):
