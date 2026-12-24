@@ -214,8 +214,13 @@ def convert_datafile_to_pandas(datafile: dict[str, Any]) -> pd.DataFrame:
     pd.DataFrame
         A pandas DataFrame containing the converted data.
     """
+    # Each field has shape (n_rows, 1); squeeze only axis 1 so a one-row file
+    # stays a one-row column instead of becoming a scalar.
     return pd.DataFrame(
-        {key: np.squeeze(datafile["data"][key]) for key in datafile["data"].dtype.names}
+        {
+            key: np.squeeze(datafile["data"][key], axis=1)
+            for key in datafile["data"].dtype.names
+        }
     )
 
 
@@ -847,6 +852,7 @@ def get_position_timestamps(
     ]
 
     # Get position tracking information
+    tracking_columns = pd.Index([])
     try:
         position_tracking = pd.DataFrame(
             convert_datafile_to_pandas(read_trodes_datafile(position_tracking_filepath))
@@ -866,13 +872,14 @@ def get_position_timestamps(
             left_index=True,
             how="left",
         )
+        tracking_columns = position_tracking.columns
     except (FileNotFoundError, TypeError):
         pass
 
     if ptp_enabled:
-        return _get_position_timestamps_ptp(video_timestamps, logger)
+        position_df = _get_position_timestamps_ptp(video_timestamps, logger)
     else:
-        return _get_position_timestamps_no_ptp(
+        position_df = _get_position_timestamps_no_ptp(
             rec_dci_timestamps,
             video_timestamps,
             logger,
@@ -881,6 +888,18 @@ def get_position_timestamps(
             epoch_interval,
             non_repeat_timestamp_labels_id,
         )
+
+    # Checked on the frames that are kept. None has a position when the tracking file
+    # has no rows, holds the single zero record of Trodes 2.2.3 online tracking, or
+    # belongs to another recording.
+    if len(tracking_columns) and position_df[tracking_columns].isna().all(axis=None):
+        logger.warning(
+            f"{position_tracking_filepath} has no row at the time of any frame"
+            f" used from {position_timestamps_filepath}; its positions are"
+            " unusable and are left out."
+        )
+        position_df = position_df.drop(columns=tracking_columns)
+    return position_df
 
 
 def find_camera_dio_channel_per_epoch(

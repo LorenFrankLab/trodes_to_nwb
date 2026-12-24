@@ -1,3 +1,4 @@
+import logging
 import os
 
 import numpy as np
@@ -18,6 +19,7 @@ from trodes_to_nwb.convert_position import (
     find_acquisition_timing_pause,
     find_large_frame_jumps,
     get_framerate,
+    get_position_timestamps,
     parse_dtype,
     read_trodes_datafile,
     remove_acquisition_timing_pause_non_ptp,
@@ -81,6 +83,101 @@ def test_read_trodes_datafile_correct_settings(tmp_path):
     assert expected_data["field2"].dtype == np.int32
     assert np.array_equal(expected_data.field1, np.array([1, 3], dtype=np.uint32))
     assert np.array_equal(expected_data.field2, np.array([2, 4], dtype=np.uint32))
+
+
+def _write_trodes_datafile(path, rows):
+    """Write the structured array `rows` as a Trodes binary data file."""
+    fields = "".join(f"<{name} {rows.dtype[name]}>" for name in rows.dtype.names)
+    with open(path, "wb") as file:
+        file.write(f"<Start settings>\nfields: {fields}\n<End settings>\n".encode())
+        file.write(rows.tobytes())
+
+
+def test_convert_datafile_to_pandas_one_row(tmp_path):
+    filename = tmp_path / "one_row.videoPositionTracking"
+    dtype = [("time", "<u4"), ("xloc", "<u2"), ("yloc", "<u2")]
+    _write_trodes_datafile(filename, np.array([(7, 100, 200)], dtype=dtype))
+
+    result = convert_datafile_to_pandas(read_trodes_datafile(filename))
+
+    assert result.shape == (1, 3)
+    assert result.iloc[0].tolist() == [7, 100, 200]
+
+
+@pytest.fixture
+def ptp_camera_hwsync(tmp_path):
+    """60 PTP camera frames with a 1 s acquisition pause after frame 4.
+
+    Returns the file path and the frames' PosTimestamp, shape (60,).
+    """
+    n_frames = 60
+    pos_timestamp = np.arange(n_frames, dtype=np.uint32) * 1000 + 5000
+    hw_timestamp = 1.7e18 + np.arange(n_frames) * 33_000_000
+    hw_timestamp[5:] += 1_000_000_000
+    dtype = [("PosTimestamp", "<u4"), ("HWframeCount", "<u4"), ("HWTimestamp", "<u8")]
+    rows = np.zeros(n_frames, dtype=dtype)
+    rows["PosTimestamp"] = pos_timestamp
+    rows["HWframeCount"] = np.arange(n_frames)
+    rows["HWTimestamp"] = hw_timestamp
+    path = tmp_path / "s.1.videoTimeStamps.cameraHWSync"
+    _write_trodes_datafile(path, rows)
+    return path, pos_timestamp
+
+
+TRACKING_DTYPE = [
+    ("time", "<u4"),
+    ("xloc", "<u2"),
+    ("yloc", "<u2"),
+    ("xloc2", "<u2"),
+    ("yloc2", "<u2"),
+]
+
+
+def test_get_position_timestamps_merges_tracking(tmp_path, ptp_camera_hwsync, caplog):
+    hwsync_path, pos_timestamp = ptp_camera_hwsync
+    is_tracked = np.arange(pos_timestamp.size) >= 20  # tracking started late
+    rows = np.zeros(is_tracked.sum(), dtype=TRACKING_DTYPE)
+    rows["time"] = pos_timestamp[is_tracked]
+    rows["xloc"] = np.flatnonzero(is_tracked) + 10
+    tracking_path = tmp_path / "s.1.videoPositionTracking"
+    _write_trodes_datafile(tracking_path, rows)
+
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        position_df = get_position_timestamps(hwsync_path, tracking_path)
+
+    # frames 0-4 precede the acquisition pause and are dropped
+    assert np.array_equal(position_df.video_frame_ind, np.arange(5, pos_timestamp.size))
+    expected = np.where(is_tracked, np.arange(pos_timestamp.size) + 10.0, np.nan)[5:]
+    np.testing.assert_array_equal(position_df.xloc, expected)
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    "tracking_times",
+    [
+        [0],  # the single zero record of Trodes 2.2.3 online tracking
+        [],
+        [5000, 6000],  # at frames 0 and 1, which are dropped before the pause
+    ],
+    ids=["zero_record", "empty", "only_before_pause"],
+)
+def test_get_position_timestamps_tracking_matches_no_frame(
+    tmp_path, ptp_camera_hwsync, caplog, tracking_times
+):
+    hwsync_path, pos_timestamp = ptp_camera_hwsync
+    rows = np.zeros(len(tracking_times), dtype=TRACKING_DTYPE)
+    rows["time"] = tracking_times
+    tracking_path = tmp_path / "s.1.videoPositionTracking"
+    _write_trodes_datafile(tracking_path, rows)
+
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        position_df = get_position_timestamps(hwsync_path, tracking_path)
+
+    assert not {"xloc", "yloc", "xloc2", "yloc2"} & set(position_df.columns)
+    assert np.array_equal(position_df.video_frame_ind, np.arange(5, pos_timestamp.size))
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert str(tracking_path) in warnings[0].getMessage()
 
 
 def test_read_trodes_datafile_incorrect_settings(tmp_path):
