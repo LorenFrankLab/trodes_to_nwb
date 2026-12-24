@@ -3663,7 +3663,7 @@ def test_non_ptp_camera_dio_whole_frame_time_base_step(tmp_path, caplog, has_sys
     session = _camera_dio_session(
         tmp_path, rec_pauses=[(120.0, 122.0)], time_base_steps=[3 * DIO_FRAME_PERIOD]
     )
-    nwbfile, metadata, session_df, kwargs, pulse, *_ = session
+    kwargs, pulse = session[3:5]
     if has_sys_clock:
         _, times, _ = _time_camera_dio_session(tmp_path, session)
         has_pulse = ~np.isnan(pulse)
@@ -3737,7 +3737,6 @@ def test_non_ptp_camera_dio_camera_clock_step_in_rec_pause(tmp_path, caplog):
     session = _camera_dio_session(
         tmp_path, rec_pauses=[(120.0, 124.0)], clock_steps=[(122.0, 1.5)]
     )
-    nwbfile, metadata, session_df, kwargs, *_ = session
     _assert_camera_is_left_out(
         tmp_path,
         caplog,
@@ -3807,8 +3806,7 @@ def test_non_ptp_camera_dio_counter_step_without_sys_clock(tmp_path, caplog):
     session = _camera_dio_session(
         tmp_path, rec_pauses=[(200.0, 200.0)], time_base_steps=[0.022]
     )
-    nwbfile, metadata, session_df, kwargs, *_ = session
-    kwargs["rec_clock"].has_sys_clock = False
+    session[3]["rec_clock"].has_sys_clock = False
     _assert_camera_is_left_out(
         tmp_path,
         caplog,
@@ -4010,7 +4008,6 @@ def test_non_ptp_camera_dio_split_rec_counter_restart(tmp_path, caplog):
         split_rec_after_pause=0,
         counter_restarts_at_split=True,
     )
-    nwbfile, metadata, session_df, kwargs, *_ = session
     _assert_camera_is_left_out(
         tmp_path,
         caplog,
@@ -4074,19 +4071,18 @@ def test_non_ptp_camera_dio_two_channels_ambiguous_raises(
     tmp_path, extra_pauses_s, reason
 ):
     """Two camera DIO channels pulse during the epoch, and the camera's frames
-    match the pulses of both (the camera's pulses on two channels), or both
+    match the pulses of both (they paused for the same time), or both
     are other cameras' (which paused for another time): the metadata names
     the wrong channels, which the user can change, so raise naming the epoch,
     the camera file and the channels."""
     session = _camera_dio_session(tmp_path, minutes=2.0)
     nwbfile, metadata, session_df, kwargs, *_ = session
     own = _own_camera_ticks(nwbfile)
-    is_after_pause = np.arange(len(own)) >= N_PRE_PAUSE
     names = ["camera ticks A", "camera ticks B"]
     nwbfile = _with_camera_dio_channels(
         nwbfile,
         {
-            name: own + extra_s * is_after_pause
+            name: _other_cameras_ticks(own, extra_s)
             for name, extra_s in zip(names, extra_pauses_s)
         },
     )
@@ -4149,7 +4145,7 @@ def test_non_ptp_camera_dio_defective_own_channel_is_not_replaced(tmp_path, capl
     a minute): leave the camera out, rather than time the frames by the other
     camera's."""
     session = _camera_dio_session(tmp_path, minutes=3.0)
-    nwbfile, metadata, session_df, kwargs, *_ = session
+    nwbfile = session[0]
     own = _own_camera_ticks(nwbfile)
     other = _other_cameras_ticks(own, 0.008)
     own[own > own[N_PRE_PAUSE] + 90] += 0.012

@@ -1969,7 +1969,8 @@ class CameraTiming(NamedTuple):
         window (:func:`_offset_warning`), or, with camera DIO
         (:class:`DioMatch`), if the .rec time base moves against SysClock or
         if pulses may be missing where the camera (re)started, so that its
-        times may be whole frames late; else "". The frame times are kept.
+        times may be whole frames late; else "". The frame times are kept. For
+        an untimed camera, why its frames do not match the camera DIO pulses.
     """
 
     frame_timestamps: np.ndarray
@@ -2968,9 +2969,8 @@ def _get_untimed_camera_timing(
     camera_filepath: Path | str,
     n_frames: int,
     *,
-    reason: str,
     epoch_span: tuple[float, float],
-    details: str = "",
+    why_unmatched: str = "",
 ) -> CameraTiming:
     """Timing of a camera file without PTP and without camera DIO pulses: none.
 
@@ -2983,19 +2983,18 @@ def _get_untimed_camera_timing(
         The .cameraHWSync file, named in the warning.
     n_frames : int
         Number of frames in the file.
-    reason : str
-        ``"no_camera_dio"`` or ``"no_dio_match"``.
     epoch_span : tuple[float, float]
         NWB time (seconds) of the epoch's first and last .rec packet
         (:func:`_epoch_span`).
-    details : str, optional
-        More on the reason, to end the warning with.
+    why_unmatched : str, optional
+        Why the frames cannot be matched to the camera DIO pulses; empty if there
+        is no camera DIO channel.
 
     Returns
     -------
     CameraTiming
         Action ``"untimed"`` with one row (also for a file without frames) of
-        this reason, logged as a warning.
+        reason ``"no_dio_match"`` or ``"no_camera_dio"``, logged as a warning.
     """
     start_time, stop_time = epoch_span
     camera_timing = CameraTiming(
@@ -3006,16 +3005,18 @@ def _get_untimed_camera_timing(
                 "stop_frame": n_frames - 1,
                 "start_time": start_time,
                 "stop_time": stop_time,
-                "reason": reason,
+                "reason": "no_dio_match" if why_unmatched else "no_camera_dio",
                 "method": "untimed",
                 "latency": np.nan,
             },
             index=[0],
         ),
         action="untimed",
+        offset_warning=why_unmatched,
     )
-    message = camera_timing_message(camera_filepath, camera_timing)
-    logging.getLogger("convert").warning(f"{message} {details}".rstrip())
+    logging.getLogger("convert").warning(
+        camera_timing_message(camera_filepath, camera_timing)
+    )
     return camera_timing
 
 
@@ -3314,7 +3315,7 @@ def get_camera_timing(
     def add_timing(camera_filepath: str, epoch: int) -> None:
         if camera_filepath in camera_timing:
             return
-        reason, details = "no_camera_dio", ""
+        why_unmatched = ""
         if use_camera_dio:
             epoch_interval, channels = _get_epoch_interval_and_camera_dio(
                 nwb_file, epoch_df, epoch
@@ -3329,7 +3330,7 @@ def get_camera_timing(
                 )
                 return
             except UnmatchedCameraError as err:
-                reason, details = "no_dio_match", str(err)
+                why_unmatched = str(err)
         rec_filepaths = _get_epoch_filepaths(session_df, epoch, ".rec")
         epoch_slice = rec_clock.epoch_slice(rec_filepaths) if rec_filepaths else None
         camera_data = read_trodes_datafile(camera_filepath)["data"]
@@ -3345,9 +3346,8 @@ def get_camera_timing(
             timing = _get_untimed_camera_timing(
                 camera_filepath,
                 len(camera_data),
-                reason=reason,
                 epoch_span=_epoch_span(rec_clock, epoch_slice),
-                details=details,
+                why_unmatched=why_unmatched,
             )
         camera_timing[camera_filepath] = timing
 
@@ -5078,7 +5078,7 @@ def _frames_off_the_count(found: DioMatch, pulses: np.ndarray) -> np.ndarray:
         left unmatched (``found.is_untrusted``).
     """
     is_apart = np.abs(np.diff(pulses) - found.frame_period) > found.frame_period / 10
-    n_before = np.append(0, np.cumsum(is_apart))  # irregular intervals before a pulse
+    stretch = _segment_of(is_apart)  # of pulses a frame period apart
     count = found.count
     frames = np.arange(len(count))
     is_off = np.zeros(len(count), dtype=bool)
@@ -5093,7 +5093,7 @@ def _frames_off_the_count(found: DioMatch, pulses: np.ndarray) -> np.ndarray:
             & (expected < len(pulses))
         )
         frame, start, expected = (x[is_counted] for x in (frame, start, expected))
-        is_regular = n_before[start] == n_before[expected]
+        is_regular = stretch[start] == stretch[expected]
         pulse = found.pulse_ind[frame]
         is_other = np.abs(pulses[pulse] - pulses[expected]) > found.frame_period / 2
         is_off[frame] |= is_regular & ((pulse < 0) | is_other)
@@ -5180,12 +5180,12 @@ def _match_frames(
             # to say that the metadata names the wrong channel
             raise err from None
         without = str(err)
-        is_off = _frames_off_the_count(found, pulses)
-        if len(is_off):
+        off_count = _frames_off_the_count(found, pulses)
+        if len(off_count):
             raise UnmatchedCameraError(
                 f"{without} With the .rec time base's movement against SysClock taken "
-                f"out, frame {is_off[0]} does not get the pulse that its frame count "
-                f"gives ({len(is_off)} frame(s)), as when SysClock is late because "
+                f"out, frame {off_count[0]} does not get the pulse that its frame count "
+                f"gives ({len(off_count)} frame(s)), as when SysClock is late because "
                 "the recording computer stalled."
             ) from None
     logging.getLogger("convert").info(
