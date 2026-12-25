@@ -5,19 +5,83 @@ import h5py
 import numpy as np
 import pynwb
 import pynwb.testing.mock.file
+import pytest
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
+from trodes_to_nwb.convert_analog import add_analog_data
 from trodes_to_nwb.convert_ephys import (
+    COMPRESSION,
     DEFAULT_CHUNK_1D,
     RecFileDataChunkIterator,
     add_raw_ephys,
-    written_in_blocks,
+    chunked_data_io,
+    compress_1d,
 )
-from trodes_to_nwb.packet_times import LazyConcatenation
+from trodes_to_nwb.convert_intervals import add_sample_count
+from trodes_to_nwb.parallel_compression import (
+    fill_deferred_writes,
+    write_compressed_chunks,
+)
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import (
+    LARGE_DATASETS,
+    data_path,
+    empty_blosc2_dataset,
+    hdf5_filters,
+)
 
 MICROVOLTS_PER_VOLT = 1e6
+
+
+def test_compress_1d_writes_empty_array(tmp_path):
+    """An empty array cannot be chunked, so it is written unchunked and uncompressed."""
+    nwbfile = pynwb.testing.mock.file.mock_NWBFile()
+    nwbfile.add_acquisition(
+        pynwb.TimeSeries(
+            name="empty",
+            data=compress_1d(np.zeros(0, dtype=np.int16), compress=True),
+            unit="n/a",
+            timestamps=compress_1d(np.zeros(0), compress=True),
+        )
+    )
+    filename = tmp_path / "empty.nwb"
+    with pynwb.NWBHDF5IO(filename, "w") as io:
+        io.write(nwbfile)
+
+    with pynwb.NWBHDF5IO(filename, "r") as io:
+        series = io.read().acquisition["empty"]
+        for dataset in (series.data, series.timestamps):
+            assert dataset.shape == (0,)
+            assert dataset.chunks is None
+            assert hdf5_filters(dataset) == {}
+
+
+def test_compress_1d_defers_a_compressed_array():
+    data = np.arange(10.0)
+    deferred_writes = []
+
+    data_io = compress_1d(data, compress=True, deferred_writes=deferred_writes)
+
+    # created empty, with the layout of the array, to be filled afterwards
+    assert data_io.data is None
+    assert data_io.shape == (10,)
+    assert data_io.dtype == np.dtype("float64")
+    assert data_io.io_settings["chunks"] == (10,)
+    assert len(deferred_writes) == 1
+    assert deferred_writes[0][0] is data_io
+    assert deferred_writes[0][1] is data
+
+
+@pytest.mark.parametrize(
+    "data, compress",
+    [(np.arange(10.0), False), (np.zeros(0), True)],
+    ids=["uncompressed", "empty"],
+)
+def test_compress_1d_does_not_defer_what_is_not_compressed(data, compress):
+    deferred_writes = []
+
+    assert compress_1d(data, compress, deferred_writes=deferred_writes) is data
+    assert deferred_writes == []
 
 
 def nwbfile_with_electrodes(rec_file: Path) -> pynwb.NWBFile:
@@ -38,36 +102,133 @@ def nwbfile_with_electrodes(rec_file: Path) -> pynwb.NWBFile:
     return nwbfile
 
 
-def test_lazy_arrays_are_written_in_blocks(tmp_path):
-    """They are stored whole, in chunks and without a filter; an empty one unchunked."""
-    timestamps = RecFileDataChunkIterator(
-        [data_path / "20230622_sample_01_a1.rec"], stream_id="trodes"
-    ).timestamps
-    assert isinstance(timestamps, LazyConcatenation)
-    assert len(timestamps) > DEFAULT_CHUNK_1D
-    empty = LazyConcatenation([], [], [], np.dtype("float64"))
-    nwbfile = pynwb.testing.mock.file.mock_NWBFile()
-    for name, values in (("times", timestamps), ("empty", empty)):
-        nwbfile.add_acquisition(
-            pynwb.TimeSeries(
-                name=name,
-                data=np.zeros(len(values), dtype=np.int8),
-                unit="n/a",
-                timestamps=written_in_blocks(values),
-            )
-        )
-    filename = tmp_path / "lazy.nwb"
+def _write_large_datasets(filename, compress, deferred_writes=None) -> int:
+    """Writes the e-series, analog and sample count of one .rec file.
+
+    With a list for ``deferred_writes``, their data and timestamps are written
+    as ``_create_nwb`` writes them: after the file, in compressed chunks.
+    Returns the number of datasets written that way.
+    """
+    recfile = [data_path / "20230622_sample_01_a1.rec"]
+    nwbfile = nwbfile_with_electrodes(recfile[0])
+    add_raw_ephys(
+        nwbfile,
+        recfile,
+        list(range(len(nwbfile.electrodes))),
+        compress=compress,
+        deferred_writes=deferred_writes,
+    )
+    add_analog_data(
+        nwbfile, recfile, compress=compress, deferred_writes=deferred_writes
+    )
+    add_sample_count(
+        nwbfile,
+        RecFileDataChunkIterator(recfile, stream_id="trodes"),
+        compress=compress,
+        deferred_writes=deferred_writes,
+    )
+    n_deferred = len(deferred_writes or [])
     with pynwb.NWBHDF5IO(filename, "w") as io:
         io.write(nwbfile)
+        fill_deferred_writes(deferred_writes or [])
+    return n_deferred
 
-    with h5py.File(filename, "r") as file:
-        stored = file["acquisition/times/timestamps"]
-        assert stored.dtype == np.float64
-        assert stored.chunks == (DEFAULT_CHUNK_1D,)
-        assert stored.id.get_create_plist().get_nfilters() == 0
-        np.testing.assert_array_equal(stored[:], timestamps[:])
-        assert file["acquisition/empty/timestamps"].shape == (0,)
-        assert file["acquisition/empty/timestamps"].chunks is None
+
+@pytest.fixture(scope="module")
+def large_dataset_files(tmp_path_factory) -> dict[str, Path]:
+    """The large datasets written through the filter and written uncompressed."""
+    directory = tmp_path_factory.mktemp("large_datasets")
+    files = {
+        "through_filter": directory / "through_filter.nwb",
+        "uncompressed": directory / "uncompressed.nwb",
+    }
+    _write_large_datasets(files["through_filter"], compress=True)
+    _write_large_datasets(files["uncompressed"], compress=False)
+    return files
+
+
+def test_compression_is_lossless(large_dataset_files):
+    """Every compressed dataset reads back equal to the uncompressed one."""
+    compressed = large_dataset_files["through_filter"]
+    uncompressed = large_dataset_files["uncompressed"]
+
+    with h5py.File(compressed, "r") as fc, h5py.File(uncompressed, "r") as fu:
+        for name in LARGE_DATASETS:
+            assert list(hdf5_filters(fc[name])) == [COMPRESSION.filter_id], name
+            assert hdf5_filters(fu[name]) == {}, name
+            assert fc[name].dtype == fu[name].dtype, name
+            if fc[name].ndim == 1:
+                chunks = (min(len(fc[name]), DEFAULT_CHUNK_1D),)
+                assert fc[name].chunks == fu[name].chunks == chunks, name
+            np.testing.assert_array_equal(fc[name][:], fu[name][:], err_msg=name)
+
+
+def test_deferred_compressed_write_matches_the_filter_write(
+    tmp_path, large_dataset_files
+):
+    """Chunks compressed by threads give the file that the HDF5 filter gives."""
+    deferred = tmp_path / "deferred.nwb"
+    through_filter = large_dataset_files["through_filter"]
+    deferred_writes = []
+    n_deferred = _write_large_datasets(
+        deferred, compress=True, deferred_writes=deferred_writes
+    )
+
+    # the data and the timestamps of the e-series, analog and sample count
+    assert n_deferred == len(LARGE_DATASETS) == 6
+    with h5py.File(deferred, "r") as fd, h5py.File(through_filter, "r") as ff:
+        for name in LARGE_DATASETS:
+            assert fd[name].shape == ff[name].shape, name
+            assert fd[name].dtype == ff[name].dtype, name
+            assert fd[name].chunks == ff[name].chunks, name
+            assert fd[name].maxshape == ff[name].maxshape, name
+            assert hdf5_filters(fd[name]) == hdf5_filters(ff[name]), name
+            assert fd[name].id.get_num_chunks() == ff[name].id.get_num_chunks(), name
+            assert set(fd[name].attrs) == set(ff[name].attrs), name
+            for attribute in set(fd[name].attrs) - {"object_id"}:
+                assert fd[name].attrs[attribute] == ff[name].attrs[attribute], name
+            np.testing.assert_array_equal(fd[name][:], ff[name][:], err_msg=name)
+
+
+def test_chunked_data_io_does_not_defer_what_is_not_compressed():
+    data = np.zeros((10, 4), dtype=np.int16)
+    deferred_writes = []
+
+    data_io = chunked_data_io(
+        data, chunks=(5, 4), compress=False, deferred_writes=deferred_writes
+    )
+
+    # written with the rest of the file, chunked and unfiltered
+    assert data_io.data is data
+    assert data_io.io_settings == {"chunks": (5, 4)}
+    assert deferred_writes == []
+
+
+def test_rec_files_read_in_several_buffers_fill_the_dataset(tmp_path):
+    """Reads ahead of the compression cross the boundary between two .rec files."""
+    recfiles = [
+        data_path / "20230622_sample_01_a1.rec",
+        data_path / "20230622_sample_02_a1.rec",
+    ]
+    kwargs = {"stream_id": "trodes", "interpolate_dropped_packets": True}
+    whole = RecFileDataChunkIterator(recfiles, **kwargs)
+    expected = whole._get_data(tuple(slice(0, n) for n in whole.maxshape))
+    # three chunks of rows per buffer
+    rec_dci = RecFileDataChunkIterator(
+        recfiles, chunk_shape=(16384, 32), buffer_shape=(3 * 16384, 128), **kwargs
+    )
+    first_file_rows = rec_dci.n_time[0]
+    # the boundary is inside a buffer, not at its edge
+    assert first_file_rows % (3 * 16384) not in (0, 1)
+    assert rec_dci.maxshape[0] > 2 * 3 * 16384
+
+    with h5py.File(tmp_path / "direct.h5", "w") as file:
+        dataset = empty_blosc2_dataset(
+            file, rec_dci.maxshape, rec_dci.dtype, (16384, 32)
+        )
+        write_compressed_chunks(dataset, rec_dci)
+
+        np.testing.assert_array_equal(dataset[:], expected)
 
 
 def test_add_raw_ephys_single_rec():
@@ -111,7 +272,8 @@ def test_add_raw_ephys_single_rec():
     with pynwb.NWBHDF5IO(filename, "r", load_namespaces=True) as io:
         read_nwbfile = io.read()
         assert "e-series" in read_nwbfile.acquisition
-        assert read_nwbfile.acquisition["e-series"].data.chunks == (16384, 32)
+        eseries = read_nwbfile.acquisition["e-series"]
+        assert eseries.data.chunks == (16384, 32)
 
         with pynwb.NWBHDF5IO(rec_to_nwb_file, "r", load_namespaces=True) as io2:
             old_nwbfile = io2.read()

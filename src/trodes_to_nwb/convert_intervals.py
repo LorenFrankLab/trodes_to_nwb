@@ -11,8 +11,8 @@ from pynwb import NWBFile, TimeSeries
 
 from trodes_to_nwb.convert_ephys import (
     RecFileDataChunkIterator,
+    compress_1d,
     join_packets,
-    written_in_blocks,
 )
 from trodes_to_nwb.packet_times import LazyConcatenation
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
@@ -167,6 +167,8 @@ def _describe_counter_wraps(rec_dci: RecFileDataChunkIterator) -> str:
 def add_sample_count(
     nwbfile: NWBFile,
     rec_dci: RecFileDataChunkIterator,
+    compress: bool = True,
+    deferred_writes: list | None = None,
 ) -> LazyConcatenation:
     """add sample counts to nwbfile
 
@@ -178,6 +180,12 @@ def add_sample_count(
     rec_dci: RecFileDataChunkIterator
         rec file iterator with all the rec files for the session already in it,
         which read their clock and does not fill in dropped packets
+    compress : bool, optional
+        Whether to compress the sample counts and timestamps with
+        ``convert_ephys.COMPRESSION``, by default True.
+    deferred_writes : list, optional
+        Collects the compressed datasets to fill after the file is written;
+        see ``convert_ephys.chunked_data_io``. By default None.
 
     Returns
     -------
@@ -209,8 +217,8 @@ def add_sample_count(
             name="sample_count",
             description="acquisition system sample count"
             + _describe_counter_wraps(rec_dci),
-            data=written_in_blocks(trodes_sample),
-            timestamps=written_in_blocks(rec_dci.timestamps),
+            data=compress_1d(trodes_sample, compress, deferred_writes),
+            timestamps=compress_1d(rec_dci.timestamps, compress, deferred_writes),
             unit="int64",
         )
     )

@@ -5,11 +5,14 @@ from xml.etree import ElementTree
 import h5py
 import numpy as np
 import pynwb
-from hdmf.backends.hdf5 import H5DataIO
 from pynwb import NWBFile
 
 from trodes_to_nwb import convert_rec_header
-from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, written_in_blocks
+from trodes_to_nwb.convert_ephys import (
+    RecFileDataChunkIterator,
+    chunked_data_io,
+    compress_1d,
+)
 from trodes_to_nwb.spike_gadgets_raw_io import PacketClock
 
 DEFAULT_CHUNK_TIME_DIM = 16384
@@ -37,6 +40,8 @@ def add_analog_data(
     rec_file_path: list[str],
     timestamps: np.ndarray = None,
     behavior_only: bool = False,
+    compress: bool = True,
+    deferred_writes: list | None = None,
     n_read_threads: int | None = None,
     packet_clocks: list[PacketClock] | None = None,
     **kwargs,
@@ -53,6 +58,13 @@ def add_analog_data(
         Array of timestamps for the analog data.
     behavior_only : bool, optional
         Whether to process only behavior data, by default False.
+    compress : bool, optional
+        Whether to compress the data and timestamps with
+        ``convert_ephys.COMPRESSION``, by default True.
+    deferred_writes : list, optional
+        If given and ``compress``, the data and the timestamps are not written
+        with the rest of the file; an ``(H5DataIO, source)`` pair for each is
+        appended. See ``convert_ephys.chunked_data_io``. By default None.
     n_read_threads : int, optional
         Number of threads that read and scale the data, at least 1. By default
         the number of CPUs this process may run on, capped at 8.
@@ -85,14 +97,14 @@ def add_analog_data(
 
     # (16384, 32) chunks of dtype int16 (2 bytes) is 1 MB, which is recommended
     # by studies by the NWB team.
-    # could also add compression here. zstd/blosc-zstd are recommended by the NWB team, but
-    # they require the hdf5plugin library to be installed. gzip is available by default.
-    data_data_io = H5DataIO(
+    data_data_io = chunked_data_io(
         rec_dci,
         chunks=(
             DEFAULT_CHUNK_TIME_DIM,
             min(len(analog_channel_ids), DEFAULT_CHUNK_MAX_CHANNEL_DIM),
         ),
+        compress=compress,
+        deferred_writes=deferred_writes,
     )
 
     # make the objects to add to the nwb file
@@ -107,7 +119,7 @@ def add_analog_data(
                 analog_channel_ids
             ),  # NOTE: matches rec_to_nwb system
             data=data_data_io,
-            timestamps=written_in_blocks(rec_dci.timestamps),
+            timestamps=compress_1d(rec_dci.timestamps, compress, deferred_writes),
             unit="-1",
         )
     )

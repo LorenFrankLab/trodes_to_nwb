@@ -78,6 +78,10 @@ def test_add_sample_count():
                 read_nwbfile.processing["sample_count"]["sample_count"].data[:]
                 == old_nwbfile.processing["sample_count"]["sample_count"].data[:]
             ).all()
+            np.testing.assert_array_equal(
+                read_nwbfile.processing["sample_count"]["sample_count"].data[:],
+                trodes_sample,
+            )
             assert np.allclose(
                 read_nwbfile.processing["sample_count"]["sample_count"].timestamps[:]
                 * NANOSECONDS_PER_SECOND,  # Account for error in old file timestamps

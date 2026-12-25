@@ -8,6 +8,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from warnings import warn
 
+import hdf5plugin
 import numpy as np
 from hdmf.backends.hdf5 import H5DataIO
 from hdmf.data_utils import GenericDataChunkIterator
@@ -17,6 +18,7 @@ from pynwb.ecephys import ElectricalSeries
 from trodes_to_nwb import convert_rec_header
 
 from .packet_times import LazyConcatenation, distinct_steps
+from .parallel_compression import ARRAY_BUFFER_BYTES
 from .spike_gadgets_raw_io import (
     PacketClock,
     SpikeGadgetsRawIO,
@@ -41,37 +43,75 @@ DEFAULT_CHUNK_TIME_DIM = 16384
 DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
 # chunk length of the 1-D timestamp and sample count arrays (1 MB of float64)
 DEFAULT_CHUNK_1D = 131072
-# a lazy array is computed and written this many bytes at a time
-ARRAY_BUFFER_BYTES = 2**27
+
+# HDF5 filter for the large datasets: Blosc2 with zstd level 6 and bit shuffle.
+# Readers must import hdf5plugin (or set HDF5_PLUGIN_PATH) to read these datasets.
+COMPRESSION = hdf5plugin.Blosc2(
+    cname="zstd", clevel=6, filters=hdf5plugin.Blosc2.BITSHUFFLE
+)
 
 
-def written_in_blocks(
+def compression_kwargs(compress: bool) -> dict:
+    """Returns the ``H5DataIO`` keyword arguments that select the compression.
+
+    Parameters
+    ----------
+    compress : bool
+        Whether the dataset is to be compressed.
+
+    Returns
+    -------
+    dict
+        ``compression`` and ``compression_opts`` from ``COMPRESSION`` plus
+        ``allow_plugin_filters=True`` if ``compress``, otherwise empty.
+    """
+    if not compress:
+        return {}
+    return {**COMPRESSION, "allow_plugin_filters": True}
+
+
+def compress_1d(
     data: np.ndarray | LazyConcatenation,
-) -> np.ndarray | GenericDataChunkIterator:
-    """Wraps a lazy 1-D array so that it is never computed as a whole when written.
+    compress: bool,
+    deferred_writes: list | None = None,
+) -> np.ndarray | GenericDataChunkIterator | H5DataIO:
+    """Wraps a 1-D array so that it is written chunked and compressed, or defers it.
 
     Parameters
     ----------
     data : np.ndarray or LazyConcatenation, shape (n_samples,)
-        Timestamps or sample counts.
+        Timestamps or sample counts. A lazy array is never computed as a whole.
+    compress : bool
+        Whether the dataset is to be compressed.
+    deferred_writes : list, optional
+        If given and the array is compressed, the dataset is created empty and
+        ``(H5DataIO, data)`` is appended to this list, for the caller to fill
+        as described in ``chunked_data_io``. By default None: the data is
+        written with the rest of the file, compressed on one thread.
 
     Returns
     -------
-    np.ndarray or GenericDataChunkIterator
-        An array unchanged, which is written as one contiguous block, or an
-        iterator over a lazy array, which is written chunked. An empty lazy
-        array is returned as an array, because HDF5 cannot chunk it.
+    np.ndarray, GenericDataChunkIterator or H5DataIO
+        ``data`` wrapped for a compressed write if ``compress``; with
+        ``deferred_writes``, the description of the empty compressed dataset,
+        without ``data``. Otherwise an array unchanged, which is written as one
+        contiguous block, or an iterator over a lazy array, which is written
+        chunked. An empty ``data`` is returned as an array, because HDF5 cannot
+        chunk it.
     """
-    if not isinstance(data, LazyConcatenation):
-        return data
     if len(data) == 0:
         return np.asarray(data)
-    # pynwb would write it as one array, computing every value at once
-    return _BlockIterator(
-        data,
-        chunk_shape=(min(len(data), DEFAULT_CHUNK_1D),),
-        buffer_gb=ARRAY_BUFFER_BYTES / 1e9,
-    )
+    chunks = (min(len(data), DEFAULT_CHUNK_1D),)
+    if compress and deferred_writes is not None:
+        return _deferred_data_io(data, data.shape, chunks, deferred_writes)
+    if isinstance(data, LazyConcatenation):
+        # pynwb would write it as one array, computing every value at once
+        data = _BlockIterator(
+            data, chunk_shape=chunks, buffer_gb=ARRAY_BUFFER_BYTES / 1e9
+        )
+    if not compress:
+        return data
+    return H5DataIO(data, chunks=chunks, **compression_kwargs(True))
 
 
 class _BlockIterator(GenericDataChunkIterator):
@@ -89,6 +129,70 @@ class _BlockIterator(GenericDataChunkIterator):
 
     def _get_dtype(self) -> np.dtype:
         return self._data.dtype
+
+
+def _deferred_data_io(
+    source, shape: tuple[int, ...], chunks: tuple[int, ...], deferred_writes: list
+) -> H5DataIO:
+    """Describes an empty compressed dataset and queues ``source`` to fill it.
+
+    Parameters
+    ----------
+    source : np.ndarray, LazyConcatenation or RecFileDataChunkIterator
+        The data the dataset is filled with after the file is written.
+    shape : tuple[int, ...]
+        Shape of the dataset, the full shape of ``source``.
+    chunks : tuple[int, ...]
+        HDF5 chunk shape of the dataset.
+    deferred_writes : list
+        ``(H5DataIO, source)`` is appended to it.
+
+    Returns
+    -------
+    H5DataIO
+        The description of the empty dataset.
+    """
+    data_io = H5DataIO(
+        shape=shape, dtype=source.dtype, chunks=chunks, **compression_kwargs(True)
+    )
+    deferred_writes.append((data_io, source))
+    return data_io
+
+
+def chunked_data_io(
+    rec_dci: "RecFileDataChunkIterator",
+    chunks: tuple[int, int],
+    compress: bool,
+    deferred_writes: list | None = None,
+) -> H5DataIO:
+    """Wraps an iterator's data so that it is written chunked.
+
+    Parameters
+    ----------
+    rec_dci : RecFileDataChunkIterator
+        Source of the data, shape (n_time, n_channels).
+    chunks : tuple[int, int]
+        HDF5 chunk shape of the dataset.
+    compress : bool
+        Whether the dataset is to be compressed.
+    deferred_writes : list, optional
+        If given and ``compress``, the dataset is created empty and
+        ``(H5DataIO, rec_dci)`` is appended to this list. After the file is
+        written, the caller must fill the dataset with
+        ``parallel_compression.write_compressed_chunks(data_io.dataset, rec_dci)``
+        while the file is still open. By default None: the data is written
+        with the rest of the file, compressed on one thread.
+
+    Returns
+    -------
+    H5DataIO
+        The wrapped data, or the description of the empty dataset.
+    """
+    if compress and deferred_writes is not None:
+        return _deferred_data_io(
+            rec_dci, tuple(rec_dci.maxshape), chunks, deferred_writes
+        )
+    return H5DataIO(rec_dci, chunks=chunks, **compression_kwargs(compress))
 
 
 # rows each thread reads and scales at a time
@@ -338,7 +442,8 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         if isinstance(timestamps, LazyConcatenation):
             self.timestamps = timestamps
         elif timestamps is not None:
-            # float64 seconds, as computed below and required by NWB
+            # float64 seconds, as computed below and required by NWB; a
+            # compressed dataset written later is created with this type
             self.timestamps = np.asarray(timestamps, dtype=np.float64)
         elif self.neo_io[0].sysClock_byte:  # use this if have sysClock
             for neo_io in self.neo_io:
@@ -574,7 +679,9 @@ def add_raw_ephys(
     recfile: list[str],
     electrode_row_indices: list[int],
     metadata: dict = None,
+    compress: bool = True,
     n_read_threads: int | None = None,
+    deferred_writes: list | None = None,
     packet_clocks: list[PacketClock] | None = None,
 ) -> None:
     """Adds the raw ephys data to a NWB file. Must be called after add_electrode_groups
@@ -589,9 +696,16 @@ def add_raw_ephys(
         which electrodes to add to table
     metadata : dict, optional
         metadata dictionary, useed only for conversion if not in rec, by default None
+    compress : bool, optional
+        Whether to compress the data and timestamps with ``COMPRESSION``, by
+        default True.
     n_read_threads : int, optional
         number of threads that read and scale the data, at least 1. By default the
         number of CPUs this process may run on, capped at 8.
+    deferred_writes : list, optional
+        If given and ``compress``, the data and the timestamps are not written
+        with the rest of the file; an ``(H5DataIO, source)`` pair for each is
+        appended. See ``chunked_data_io``. By default None.
     packet_clocks : list[PacketClock], optional
         `packet_clocks` of another iterator over the same files. By default the
         timestamps and system clock are read from the files.
@@ -628,21 +742,21 @@ def add_raw_ephys(
 
     # (16384, 32) chunks of dtype int16 (2 bytes) is 1 MB, which is recommended
     # by studies by the NWB team.
-    # could also add compression here. zstd/blosc-zstd are recommended by the NWB team, but
-    # they require the hdf5plugin library to be installed. gzip is available by default.
-    data_data_io = H5DataIO(
+    data_data_io = chunked_data_io(
         rec_dci,
         chunks=(
             DEFAULT_CHUNK_TIME_DIM,
             min(rec_dci.n_channel, DEFAULT_CHUNK_MAX_CHANNEL_DIM),
         ),
+        compress=compress,
+        deferred_writes=deferred_writes,
     )
 
     # do we want to pull the timestamps from the rec file? or is there another source?
     eseries = ElectricalSeries(
         name="e-series",
         data=data_data_io,
-        timestamps=written_in_blocks(rec_dci.timestamps),
+        timestamps=compress_1d(rec_dci.timestamps, compress, deferred_writes),
         electrodes=electrode_table_region,  # TODO
         conversion=VOLTS_PER_MICROVOLT,
         offset=0.0,  # TODO
