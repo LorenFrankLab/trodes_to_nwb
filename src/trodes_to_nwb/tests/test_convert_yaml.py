@@ -6,6 +6,7 @@ from datetime import datetime
 from hdmf.common.table import DynamicTable, VectorData
 from ndx_franklab_novela import CameraDevice, Probe, Shank, ShanksElectrode
 from pynwb.file import ProcessingModule, Subject
+import pytest
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import add_associated_video_files
@@ -63,6 +64,63 @@ def test_camera_creation():
     assert cameras[name].model.name == "model1"
     assert cameras[name].lens == "lens1"
     assert cameras[name].model.manufacturer == "Allied Vision"
+
+
+@pytest.mark.parametrize(
+    "camera_name, expected",
+    [
+        # PvAPI: "<model> (<UniqueId>)"; the UniqueId is not the label serial
+        ("Manta G-158C (5099802)", ("Manta G-158C", None)),
+        # Vimba: "Allied Vision <modelName> <serialNumber>"; the model name's
+        # order code is dropped so the model matches PvAPI's for the same camera
+        (
+            "Allied Vision Manta G-158C (E0022756) 50-0503429241",
+            ("Manta G-158C", "50-0503429241"),
+        ),
+        # Vimba when the serial number could not be read: trailing space,
+        # stripped when the settings line is read
+        ("Allied Vision Manta G-158C (E0022756)", ("Manta G-158C", None)),
+        # Vimba model name without an order code
+        ("Allied Vision Mako G-030B 50-0536900000", ("Mako G-030B", "50-0536900000")),
+        # webcam: "<description> (<device id>)"; not parsed
+        ("FaceTime HD Camera (0x8020000005ac8514)", (None, None)),
+    ],
+)
+def test_parse_trodes_camera_name(camera_name, expected):
+    assert convert_yaml.parse_trodes_camera_name(camera_name) == expected
+
+
+@pytest.mark.parametrize(
+    "trodes_name, serial_number",
+    [
+        ("Allied Vision Manta G-158C (E0022756) 50-0503429241", "50-0503429241"),
+        # PvAPI: the UniqueId is not stored as the serial number
+        ("Manta G-158C (5099802)", None),
+    ],
+)
+def test_camera_creation_with_trodes_camera_names(trodes_name, serial_number, caplog):
+    metadata_path = data_path / "20230622_sample_metadata.yml"
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    nwb_file = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+    trodes_path = "/data/20250101_rat_01_s1.1.videoTimeStamps"
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        convert_yaml.add_cameras(nwb_file, metadata, {0: (trodes_name, trodes_path)})
+
+    camera = nwb_file.devices["camera_device 0"]
+    assert camera.model.name == "Manta G-158C"
+    assert camera.model.manufacturer == "Allied Vision"
+    assert camera.serial_number == serial_number
+    assert trodes_name in camera.description
+    # YAML model was overridden; the warning names the file
+    assert len(caplog.records) == 1
+    assert "'model1'" in caplog.records[0].getMessage()
+    assert trodes_path in caplog.records[0].getMessage()
+
+    # camera 1 has no Trodes camera name: YAML values only
+    camera = nwb_file.devices["camera_device 1"]
+    assert camera.model.name == metadata["cameras"][1]["model"]
+    assert camera.serial_number is None
+    assert camera.description is None
 
 
 def test_acq_device_creation():
