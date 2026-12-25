@@ -342,12 +342,15 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         # trodes
         assert all(neo_io.block_count() == 1 for neo_io in self.neo_io)
         assert all(neo_io.segment_count(0) == 1 for neo_io in self.neo_io)
-        assert all(
-            neo_io.signal_streams_count() == 4 - behavior_only for neo_io in self.neo_io
-        ), (
-            "Unexpected number of signal streams. "
-            + "Confirm whether behavior_only is set correctly for this recording"
-        )
+        for neo_io in self.neo_io:
+            if neo_io.signal_streams_count() != 4 - behavior_only:
+                streams = ", ".join(s["id"] for s in neo_io.header["signal_streams"])
+                raise ValueError(
+                    f"{neo_io.filename}: the recording has the streams {streams}. It "
+                    "needs the digital inputs of the controller, the digital and the "
+                    "analog channels of the ECU, and, unless behavior_only is set, "
+                    "the ephys (trodes)."
+                )
 
         self.block_index = 0
         self.seg_index = 0

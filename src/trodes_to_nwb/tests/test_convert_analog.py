@@ -64,8 +64,7 @@ def write_short_rec(
 ) -> Path:
     """Write the first packets of the sample recording, with an edited header.
 
-    `header_edits` are (old, new) pairs of bytes of equal length, so that the
-    packets stay where they are. Each `old` is in the header once.
+    `header_edits` are (old, new) pairs of bytes. Each `old` is in the header once.
     `accelerometer_factor` multiplies the accelerometer's values.
     """
     header_size = None
@@ -76,7 +75,6 @@ def write_short_rec(
         rec.seek(0)
         header = rec.read(header_size)
     for old, new in header_edits:
-        assert len(old) == len(new)
         assert header.count(old) == 1
         header = header.replace(old, new)
     packets = np.array(open_rec(REC_FILES[0])._raw_memmap[:n_packets])
@@ -87,6 +85,18 @@ def write_short_rec(
     packets[is_accelerometer, 36:42] = values.view(np.uint8)
     path.write_bytes(header + packets.tobytes())
     return path
+
+
+def channel_tag(name: str) -> bytes:
+    """The line of a channel in the header of the sample recording."""
+    with open(REC_FILES[0], "rb") as rec:
+        header = rec.read(200_000)
+    return re.search(rb'<Channel [^>]*id="%s"[^>]*/>' % name.encode(), header)[0]
+
+
+def without_channels(*names: str) -> list[tuple[bytes, bytes]]:
+    """The header edits that remove some channels."""
+    return [(channel_tag(name), b"") for name in names]
 
 
 def channel_columns(series: pynwb.TimeSeries) -> dict[str, np.ndarray]:
@@ -511,6 +521,15 @@ def test_recording_without_ecu_raises(monkeypatch):
     monkeypatch.setattr(convert_rec_header, "read_header", lambda path: root)
     with pytest.raises(ValueError, match=r"no_ecu\.rec.*no ECU device"):
         add_analog_data(make_nwbfile(), ["no_ecu.rec"])
+
+
+def test_ecu_without_analog_channels_raises(tmp_path):
+    rec = write_short_rec(
+        tmp_path / "no_analog.rec",
+        header_edits=without_channels(*ECU_INPUTS, *ECU_OUTPUTS),
+    )
+    with pytest.raises(ValueError, match=r"no_analog\.rec.*analog channels"):
+        add_analog_data(make_nwbfile(), [rec])
 
 
 def write_combined_analog(path: Path, compress: bool) -> Path:

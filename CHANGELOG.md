@@ -40,7 +40,7 @@
 - The gyroscope is stored as raw counts with the unit `N/A`, because its scale depends on the headstage model and is not confirmed by SpikeGadgets. The description of the series names the scale measured on lab recordings. The other series have no known scale either #19
 - The headstage sensors and the controller input hold only the values that were sent (about 100 to 2000 per second for the headstage, depending on its model), with their own timestamps, not each value repeated for every packet. A headstage may read a sensor more often than the sensor makes a new value, and then most samples repeat the one before. A sensor that sends nothing (switched off) is left out with a warning #19
 - Channel names from older Trodes files, without `Headstage_` or `ECU_`, are recognized #19
-- Raise an error naming the file for a `.rec` without an ECU, and for a sensor whose axes are not sent in the same packets #19
+- Raise an error naming the file for a `.rec` without an ECU or without analog channels in it, and for a sensor whose axes are not sent in the same packets #19
 - `update_analog_data` still updates files with the old array, and raises an error on files with the new series #19
 
 ### Optogenetics

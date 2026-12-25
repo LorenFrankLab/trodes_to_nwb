@@ -29,7 +29,7 @@ def _get_ecu_analog_channel_ids(rec_file_path: str) -> list[str]:
     Raises
     ------
     ValueError
-        If the header has no ECU device.
+        If the header has no ECU device, or the ECU has no analog channels.
     """
     root = convert_rec_header.read_header(rec_file_path)
     hconf = root.find("HardwareConfiguration")
@@ -43,11 +43,17 @@ def _get_ecu_analog_channel_ids(rec_file_path: str) -> list[str]:
             f"{rec_file_path}: the rec header has no ECU device; analog conversion "
             "requires one."
         )
-    return [
+    channel_ids = [
         channel.attrib["id"]
         for channel in ecu_conf
         if channel.attrib["dataType"] == "analog"
     ]
+    if not channel_ids:
+        raise ValueError(
+            f"{rec_file_path}: the ECU in the rec header has no analog channels; analog "
+            "conversion requires them."
+        )
+    return channel_ids
 
 
 @dataclass(frozen=True)
@@ -383,8 +389,8 @@ def add_analog_data(
     Raises
     ------
     ValueError
-        If the header has no ECU, or the axes of a sensor are not sent in the same
-        packets.
+        If the header has no ECU with analog channels, or the axes of a sensor are
+        not sent in the same packets.
     """
     # the ids of the ECU analog channels, from the first rec file header
     ecu_channels = _categorize_sensor_channels(
