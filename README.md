@@ -44,7 +44,7 @@ Developers should install from source.
 
 1. Place your files in a folder. Subfolders are okay. The files with the following extensions should be in your directory:
     + `.rec`: binary file containing the ephys recording, accelerometer, gyroscope, magnetometer, DIO data, header
-    + `.videoPositionTracking`:  trodes tracked position (optional)
+    + `.videoPositionTracking`:  trodes tracked position (optional; requires the matching `.cameraHWSync`)
     + `.h264`: video file
     + `.cameraHWSync`: position timestamps
     + `.stateScriptLog`: state script controls the experimenter parameters
@@ -53,9 +53,13 @@ Developers should install from source.
 
     (_Note: By default, Trodes saves video-related files (`.h264`, `videoPositionTracking`, `cameraHWSync`) slightly different from this format as `{date}_{animal}_{epoch}_{tag}.{camera number}.{extension}`. This is accepted by this conversion package, and used to match camera to position tracking in epochs with mulitple cameras_)
 
+    (_An epoch recorded across several `.rec` files keeps one epoch number with a different tag per file, e.g. `20230622_randy_02_r1a.rec` and `20230622_randy_02_r1b.rec`, and each part's video-related files carry that part's tag. This is a lab renaming convention: Trodes itself names the parts of a split file `<base>.part2.rec`, `<base>.part3.rec`, and so on. Position is converted for every part, each timed by its own `.cameraHWSync`, and joined in time order into the epoch's position series. This is supported for PTP recordings only for now; without PTP the position of such an epoch is left out with a warning._)
+
 2. Create a metadata yaml file for each recording session. We **HIGHLY** recommend using the [NWB YAML Creator](https://lorenfranklab.github.io/rec_to_nwb_yaml_creator/) to create the metadata yaml file to ensure compatability and correct format. You can also see this [example metadata yaml file](src/trodes_to_nwb/tests/test_data/20230622_sample_metadata.yml).
 
     The metadata yaml file should be named `{date}_{animal}_metadata.yml` where date is in the `YYYYMMDD` format and placed in the same directory as the `.rec` files.
+
+    A relative `path` in the metadata's `associated_files` is resolved against the folder of the metadata yaml file. Every listed associated file must exist.
 
     Here is an example valid directory structure:
 
@@ -108,5 +112,9 @@ Developers should install from source.
     + `convert_video`: Converts the .h264 video file to .mp4. This requires `ffmpeg` to be installed on your system.
     + `n_workers`: Number of workers to use for parallel processing. Defaults to 1.
     + `query_expression`: A query expression to select which files to convert. For example, if you have several animals in your folder, you could write `"animal == 'sample'"` to select only the sample animal. Defaults to `None` which converts all files in the directory.
+
+    `create_nwbs` raises an error if `path` does not exist or no files match `query_expression`. Each session's inputs are checked when that session is converted, before its `.rec` files are read: the conversion raises an error if the session has no `.rec` file, if an epoch has position or video files but no `.rec` file and a `.rec` beside them has the same epoch and tag but a different date or animal (a misnamed `.rec`), if the session does not have exactly one metadata yaml file, if more than one `.cameraHWSync` file matches a video or `.videoPositionTracking` file, or if an associated file or a video that the metadata lists is missing. Sessions converted before the failing one keep their NWB files.
+
+    An epoch with camera files but no `.rec` file (a camera run without the recording) has no interval or time base for its frames, so its camera files are not converted, including videos listed in the metadata's `associated_video_files`. A `.videoPositionTracking` file or listed video without a matching `.cameraHWSync` file has no times, so it is not converted either, and position is converted from one `.videoPositionTracking` file per epoch. The rest of the session is converted, and the skipped files are listed, with the reason, in the NWB file's `processing/skipped_inputs/skipped_files` table and in a warning.
 
     For complete example code of the conversion, see the [tutorial notebook](notebooks/conversion_tutorial.ipynb)

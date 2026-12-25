@@ -110,7 +110,8 @@ def get_file_info(path: Path) -> pd.DataFrame:
                 for ext in VALID_FILE_EXTENSIONS
             ]
         )
-        .sort_values(by=["date", "animal", "epoch", "tag_index"])
+        # by tag last: the parts r1a and r1b of an epoch have the same tag_index
+        .sort_values(by=["date", "animal", "epoch", "tag_index", "tag"])
         .dropna(how="all")
         .astype({"date": int, "epoch": int, "tag_index": int})
     )
