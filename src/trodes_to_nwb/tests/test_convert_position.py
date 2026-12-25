@@ -1248,6 +1248,18 @@ def test_ptp_empty_camera_file_video(ptp_session, tmp_path):
     assert camera_timing[_camera_file(session_df)].first_frame_after_pause is None
 
 
+@pytest.mark.parametrize("videos", [{}, {"associated_video_files": None}])
+def test_ptp_camera_timing_without_listed_videos(ptp_session, videos):
+    """Metadata that lists no videos: the position camera files are timed."""
+    session_df, metadata, _ = ptp_session
+    _, rec_clock = _ptp_nwbfile(ptp_session)
+    metadata = {k: v for k, v in metadata.items() if k != "associated_video_files"}
+    camera_timing = get_camera_timing(metadata | videos, session_df, rec_clock)
+    assert list(camera_timing) == [
+        _camera_file(session_df, epoch) for epoch in SAMPLE_HW_SYNC
+    ]
+
+
 def test_ptp_strict_mode_raises_on_session_timing(ptp_session, tmp_path):
     """Strict mode checks the session's camera timing, before anything is
     added: one camera file is not on PTP time."""
