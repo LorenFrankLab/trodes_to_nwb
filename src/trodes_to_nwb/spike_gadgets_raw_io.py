@@ -1164,7 +1164,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
             return list(self.multiplexed_channel_xml.keys())
         for ch_name in channel_names:
             if ch_name not in self.multiplexed_channel_xml:
-                raise ValueError(f"Channel name '{ch_name}' not found in file.")
+                raise ValueError(
+                    f"{self.filename}: channel name '{ch_name}' not found in file."
+                )
         return list(channel_names)
 
     def _multiplexed_byte_offsets(self, channel_name: str) -> tuple[int, int, int]:

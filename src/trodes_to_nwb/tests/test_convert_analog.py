@@ -106,6 +106,9 @@ def without_channels(*names: str) -> list[tuple[bytes, bytes]]:
     return [(channel_tag(name), b"") for name in names]
 
 
+SENSORS = [
+    f"Headstage_{kind}{axis}" for kind in ("Accel", "Gyro", "Mag") for axis in "XYZ"
+]
 # 120 values of the accelerometer: enough to find its scale
 ENOUGH_PACKETS = 36_000
 
@@ -426,6 +429,70 @@ def test_gyroscope_of_an_unknown_headstage_has_no_single_scale(tmp_path, files):
     assert "opposite" not in description
 
 
+@pytest.mark.parametrize("missing", [0, 1])
+def test_file_without_the_sensors_is_named(tmp_path, caplog, missing):
+    """Its header does not list them; the other file's values are kept."""
+    recs = [
+        write_short_rec(
+            tmp_path / f"{i}.rec",
+            ENOUGH_PACKETS,
+            without_channels(*SENSORS) if i == missing else (),
+        )
+        for i in range(2)
+    ]
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        nwbfile = add_recs(recs)
+    for sensor, axes in AXES.items():
+        packets, values, _ = decode_multiplexed_independently(recs[1 - missing], axes)
+        series = nwbfile.acquisition[sensor]
+        np.testing.assert_array_equal(series.data, values)
+        first = 0 if missing == 1 else ENOUGH_PACKETS
+        np.testing.assert_allclose(series.timestamps, (first + packets) / 30_000)
+        assert f"No values in {missing}.rec" in series.comments
+        assert any(
+            sensor in r.getMessage() and f"no values in {missing}.rec" in r.getMessage()
+            for r in caplog.records
+        )
+    assert nwbfile.acquisition["accelerometer"].unit == "m/s^2"
+
+
+@pytest.mark.parametrize("bare", [0, 1])
+def test_files_that_name_the_sensors_differently(tmp_path, caplog, bare):
+    """Trodes versions write "Headstage_AccelX" or "AccelX" for the same channel."""
+    edits = [
+        (channel_tag(name), channel_tag(name).replace(b"Headstage_", b""))
+        for name in SENSORS
+    ]
+    recs = [
+        write_short_rec(
+            tmp_path / f"{i}.rec", ENOUGH_PACKETS, edits if i == bare else ()
+        )
+        for i in range(2)
+    ]
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        nwbfile = add_recs(recs)
+    for sensor, axes in AXES.items():
+        _, values, _ = decode_multiplexed_independently(recs[1 - bare], axes)
+        # both files hold the same packets
+        np.testing.assert_array_equal(
+            nwbfile.acquisition[sensor].data, np.tile(values, (2, 1))
+        )
+        assert nwbfile.acquisition[sensor].comments == "no comments"
+    assert "no values in" not in caplog.text
+
+
+def test_file_with_some_axes_of_a_sensor_raises(tmp_path):
+    recs = [
+        write_short_rec(tmp_path / "whole.rec"),
+        write_short_rec(
+            tmp_path / "two_axes.rec",
+            header_edits=without_channels("Headstage_AccelZ"),
+        ),
+    ]
+    with pytest.raises(ValueError, match=r"two_axes\.rec.*Headstage_AccelZ"):
+        add_recs(recs)
+
+
 def test_sensor_that_sends_nothing_is_left_out(tmp_path, caplog):
     """The magnetometer of the sample recording is switched off."""
     nwbfile = make_nwbfile()
@@ -487,6 +554,26 @@ def test_unknown_channels_are_stored_as_other(tmp_path, caplog):
     assert nwbfile.acquisition["other"].unit == "N/A"
     assert nwbfile.acquisition["analog_input"].description.endswith("ECU_Ain7")
     assert "ECU_Odd8" in caplog.text
+
+
+def test_unknown_channels_of_both_devices_are_two_series(tmp_path):
+    """The ECU's have a value in every packet, the headstage's in some."""
+    rec = write_short_rec(
+        tmp_path / "unknown.rec",
+        header_edits=[
+            (b'"22" id="ECU_Ain8"', b'"22" id="ECU_Odd8"'),
+            # it sends nothing in the sample recording; give it the accelerometer's flag
+            (
+                b'id="Controller_Ain1" interleavedDataIDBit="5"',
+                b'id="Controller_Odd1" interleavedDataIDBit="3"',
+            ),
+        ],
+    )
+    nwbfile = add_recs([rec])
+    assert nwbfile.acquisition["other"].description.endswith(": ECU_Odd8")
+    multiplexed = nwbfile.acquisition["other_multiplexed"]
+    assert multiplexed.description.endswith(": Controller_Odd1")
+    assert len(multiplexed.data) == 10
 
 
 def test_axes_sent_in_different_packets_raise(tmp_path):

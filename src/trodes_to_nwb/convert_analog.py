@@ -132,6 +132,7 @@ GYRO_DPS_PER_COUNT = {
 # bare ``AccelX`` ids that Trodes uses internally (the ``headstageSensor`` device).
 # Likewise the ECU patterns accept both ``ECU_Ain1`` and the bare ``Ain1`` ids
 # written by older Trodes versions.
+HEADSTAGE_PREFIX = "Headstage_"
 SENSOR_TYPE_CONFIG: dict[str, SensorConfig] = {
     "accelerometer": SensorConfig(
         conversion=1.0,  # raw counts, unless ``_accelerometer_scale`` finds the scale
@@ -404,11 +405,13 @@ def add_analog_data(
       the controller's analog input are sent in some packets only. Only the values
       that were sent are stored, with the times of the packets that carry them. A
       sensor that sends nothing, because it is switched off, is left out with a
-      warning. The headstage sends its sensors about 100 to 2000 times
+      warning. If that is so in some files only, a warning and the ``comments`` of
+      the series name them. The headstage sends its sensors about 100 to 2000 times
       per second, depending on the model, and may read a sensor more often than the
       sensor makes a new value. Then most samples repeat the one before.
 
-    Channels of no known kind go to a series ``other``, with a warning.
+    Channels of no known kind go to a series ``other`` (of the ECU) or
+    ``other_multiplexed`` (sent in some packets only), with a warning.
 
     Parameters
     ----------
@@ -441,7 +444,7 @@ def add_analog_data(
     ------
     ValueError
         If the header has no ECU with analog channels, or the axes of a sensor are
-        not sent in the same packets.
+        not sent in the same packets or not all in a file that has some of them.
     """
     # the ids of the ECU analog channels, from the first rec file header
     ecu_channels = _categorize_sensor_channels(
@@ -511,19 +514,37 @@ def _add_multiplexed_series(
     # the first packet of each reader among those of the session
     first_packets = np.cumsum([0, *rec_dci.n_time[:-1]])
 
+    # Trodes versions name a headstage channel with or without the prefix
+    def short(name: str) -> str:
+        return name.removeprefix(HEADSTAGE_PREFIX)
+
+    reader_names = [
+        {short(name): name for name in reader.multiplexed_channel_xml}
+        for reader in readers
+    ]
+    # the channels of all files, named as in the first file that has them
+    session_names: dict[str, str] = {}
+    for names in reader_names:
+        for key, name in names.items():
+            session_names.setdefault(key, name)
+
+    def read(reader, names: dict[str, str], channel_names: list[str]):
+        if not any(short(name) in names for name in channel_names):
+            return np.empty(0, int), np.empty((0, len(channel_names)), np.int16)
+        return reader.get_sent_multiplexed_values(
+            [names.get(short(name), name) for name in channel_names]
+        )
+
     models = {file: _headstage_model(file) for file in map(str, rec_file_path)}
     accelerometer_scales: dict[str, float | None] = {}
-    channels = _categorize_sensor_channels(list(readers[0].multiplexed_channel_xml))
+    channels = _categorize_sensor_channels(list(session_names.values()))
+    if "other" in channels:
+        channels["other_multiplexed"] = channels.pop("other")  # not that of the ECU
     # each reader goes through its packets once, for its first sensor
     with ThreadPoolExecutor(rec_dci.n_read_threads) as pool:
         for sensor_type, channel_names in channels.items():
             sent = list(
-                pool.map(
-                    lambda reader, names=channel_names: (
-                        reader.get_sent_multiplexed_values(names)
-                    ),
-                    readers,
-                )
+                pool.map(read, readers, reader_names, [channel_names] * len(readers))
             )
             packets = np.concatenate(
                 [first + rows for first, (rows, _) in zip(first_packets, sent)]
@@ -543,6 +564,15 @@ def _add_multiplexed_series(
                     "times of the packets do not."
                 )
             comments = []
+            files_with_values = {
+                file for file, (rows, _) in zip(reader_files, sent) if len(rows)
+            }
+            missing = ", ".join(
+                Path(file).name for file in models if file not in files_with_values
+            )
+            if missing:
+                logger.warning(f"The {sensor_type} has no values in {missing}.")
+                comments.append(f"No values in {missing}.")
             values = [values for _, values in sent]
             config = None
             # the accelerometer comes first, as in SENSOR_TYPE_CONFIG
