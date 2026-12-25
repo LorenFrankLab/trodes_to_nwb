@@ -410,7 +410,14 @@ def _create_nwb(
         session_df=session_df,
         neo_io=rec_dci.neo_io,
     )
-    add_optogenetic_epochs(nwb_file, metadata, fs_gui_dir)
+    add_optogenetic_epochs(
+        nwb_file,
+        metadata,
+        fs_gui_dir,
+        sampling_rate=float(
+            rec_header.find("HardwareConfiguration").get("samplingRate")
+        ),
+    )
     logger.info("ADDING POSITION")
     # add position
     ptp_enabled = False if disable_ptp else detect_ptp_from_header(rec_header)

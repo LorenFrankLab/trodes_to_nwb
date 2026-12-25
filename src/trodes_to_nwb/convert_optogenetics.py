@@ -29,6 +29,26 @@ from ndx_optogenetics import (
 )
 from pynwb import NWBFile
 
+# Values of the optional filter columns for an epoch that does not use the filter
+UNUSED_FILTER_VALUES = {
+    "speed_filter_on": False,
+    "speed_filter_threshold_in_cm_per_s": np.nan,
+    "speed_filter_on_above_threshold": False,
+    "spatial_filter_on": False,
+    "spatial_filter_lockout_period_in_samples": -1,
+    "spatial_filter_cameras": [],
+    "spatial_filter_cameras_cm_per_pixel": [],
+    # no regions: `add_optogenetic_epochs` pads it to the shape of the other epochs
+    "spatial_filter_region_node_coordinates_in_pixels": np.empty((0, 0, 2), dtype=int),
+}
+
+# Fill value for unused (x, y) entries of
+# `spatial_filter_region_node_coordinates_in_pixels`, which pads regions with
+# fewer nodes (and epochs with fewer regions) up to a common shape. The column
+# is integer-typed, so NaN cannot be stored; the ndx-franklab-novela spec
+# documents (-1, -1) as the padding value.
+NODE_COORDINATE_PADDING_VALUE = -1
+
 
 def add_optogenetics(nwbfile: NWBFile, metadata: dict, device_metadata: list[dict]):
     """
@@ -337,6 +357,7 @@ def add_optogenetic_epochs(
     nwbfile: NWBFile,
     metadata: dict,
     file_dir: str,
+    sampling_rate: float,
 ):
     """
     Add optogenetic epochs to the NWB file.
@@ -354,6 +375,9 @@ def add_optogenetic_epochs(
         Metadata containing information about the optogenetic epochs.
     file_dir : str
         Directory containing the fs_gui yamls named in the metadata.
+    sampling_rate : float
+        Sampling rate (Hz) of the recording, for the lockout periods: fs_gui gives
+        them in ms, and the table has them in samples.
     """
     logger = logging.getLogger("convert")
     opto_epochs_metadata = metadata.get("fs_gui_yamls", [])
@@ -396,38 +420,28 @@ def add_optogenetic_epochs(
             fs_gui_metadata=fs_gui_metadata,
             nwbfile=nwbfile,
             file_dir=file_dir,
+            sampling_rate=sampling_rate,
         )
         rows.extend(new_rows)
 
+    # every row needs the same columns: mark filters as off where only other rows
+    # use them
+    for column, value in UNUSED_FILTER_VALUES.items():
+        if any(column in row for row in rows):
+            for row in rows:
+                row.setdefault(column, value)
+
     # ensure spatial geometry nodes have same shape in each row
-    max_shape = [0, 0, 0]  # n_regions, n_nodes, 2 (x,y)
-    for row in rows:
-        nodes = row.get("spatial_filter_region_node_coordinates_in_pixels", None)
-        if nodes is not None:
-            max_shape = [
-                max(max_shape[0], nodes.shape[0]),
-                max(max_shape[1], nodes.shape[1]),
-                max(max_shape[2], nodes.shape[2]),
-            ]
-    if max_shape != [0, 0, 0]:
+    column = "spatial_filter_region_node_coordinates_in_pixels"
+    if rows and column in rows[0]:
+        # (n_regions, n_nodes, 2)
+        max_shape = np.max([row[column].shape for row in rows], axis=0)
         for row in rows:
-            nodes = row.get("spatial_filter_region_node_coordinates_in_pixels", None)
-            if nodes is None:
-                row["spatial_filter_region_node_coordinates_in_pixels"] = (
-                    np.ones(max_shape) * np.nan
-                )
-            else:
-                nodes = np.pad(
-                    nodes,
-                    (
-                        (0, max_shape[0] - nodes.shape[0]),
-                        (0, max_shape[1] - nodes.shape[1]),
-                        (0, max_shape[2] - nodes.shape[2]),
-                    ),
-                    mode="constant",
-                    constant_values=np.nan,
-                )
-                row["spatial_filter_region_node_coordinates_in_pixels"] = nodes
+            row[column] = np.pad(
+                row[column],
+                [(0, n) for n in max_shape - row[column].shape],
+                constant_values=NODE_COORDINATE_PADDING_VALUE,
+            )
 
     for row in rows:
         opto_epochs_table.add_row(**row)
@@ -439,6 +453,7 @@ def compile_opto_entries(
     fs_gui_metadata: dict,
     nwbfile: NWBFile,
     file_dir: str,
+    sampling_rate: float,
 ) -> list[dict]:
     """
     Compile an entry for the optogenetic epochs table.
@@ -451,6 +466,9 @@ def compile_opto_entries(
         The NWB file to which the optogenetic epochs will be added.
     file_dir : str
         Directory containing the fs_gui yamls named in the metadata.
+    sampling_rate : float
+        Sampling rate (Hz) of the recording, for the lockout periods: fs_gui gives
+        them in ms, and the table has them in samples.
 
     Returns
     -------
@@ -461,6 +479,9 @@ def compile_opto_entries(
     ------
     FileNotFoundError
         If the fs_gui yaml is not in ``file_dir``; the message names the directory.
+    ValueError
+        If the fs_gui yaml does not have exactly one stimulation action, or the
+        action has no ``lockout_time``.
     """
     # load the fs_gui yaml
     fs_gui_path = Path(file_dir) / fs_gui_metadata["name"]
@@ -486,6 +507,12 @@ def compile_opto_entries(
     if len(opto_metadata) > 1:
         raise ValueError(f"More than one opto metadata found in {fs_gui_path}")
     opto_metadata = opto_metadata[0]
+
+    if opto_metadata.get("lockout_time") is None:
+        raise ValueError(
+            f"The stimulation action in {fs_gui_path} has no lockout_time (ms)"
+        )
+    lockout_in_samples = round(opto_metadata["lockout_time"] * sampling_rate / 1000)
 
     epoch_df = nwbfile.epochs.to_dataframe()
 
@@ -533,9 +560,11 @@ def compile_opto_entries(
             "ripple_filter_lockout_period_in_samples": -1,
             "theta_filter_on": False,
             "theta_filter_lockout_period_in_samples": -1,
-            "theta_filter_phase_in_deg": -1,
+            "theta_filter_phase_in_deg": np.nan,
             "theta_filter_reference_ntrode": -1,
         }
+        condition_ids = get_condition_ids(opto_metadata.get("condition_id", None))
+        condition_ids.extend(get_condition_ids(opto_metadata.get("filter_id", None)))
         if "trigger_id" in opto_metadata:
             trigger_id = opto_metadata["trigger_id"]["data"]["value"]
             trigger_metadata = protocol_metadata[trigger_id]
@@ -548,28 +577,30 @@ def compile_opto_entries(
                 trigger_dict["ripple_filter_threshold_sd"] = trigger_metadata[
                     "sd_threshold"
                 ]
-                trigger_dict["ripple_filter_lockout_period_in_samples"] = opto_metadata[
-                    "lockout_time"
-                ]
+                trigger_dict["ripple_filter_lockout_period_in_samples"] = (
+                    lockout_in_samples
+                )
             # theta trigger
             elif "theta" in trigger_metadata["type_id"]:
                 trigger_dict["theta_filter_on"] = True
-                trigger_dict["theta_filter_lockout_period_in_samples"] = opto_metadata[
-                    "lockout_time"
-                ]
+                trigger_dict["theta_filter_lockout_period_in_samples"] = (
+                    lockout_in_samples
+                )
                 trigger_dict["theta_filter_phase_in_deg"] = trigger_metadata[
                     "theta_filter_degrees"
                 ]
                 trigger_dict["theta_filter_reference_ntrode"] = trigger_metadata[
                     "reference_ntrode"
                 ]
+            # any other filter (e.g. the animal is in a zone) is recorded in the same
+            # columns whether it is the trigger or a condition
+            else:
+                condition_ids.insert(0, trigger_id)
         else:
             print("WARNING: Trigger info can not be pulled from statescript")
 
         # conditions for trigger activation (can be multiple)
         condition_dict = {}
-        condition_ids = get_condition_ids(opto_metadata.get("condition_id", None))
-        condition_ids.extend(get_condition_ids(opto_metadata.get("filter_id", None)))
         geometry_filter_metadata_list = []
         for condition_id in condition_ids:
             condition_metadata = protocol_metadata[condition_id]
@@ -588,10 +619,22 @@ def compile_opto_entries(
                 condition_dict["speed_filter_on_above_threshold"] = condition_metadata[
                     "threshold_above"
                 ]
+
+            else:
+                logging.getLogger("convert").warning(
+                    f"{fs_gui_path}: the stimulation depends on a "
+                    f"{condition_metadata['type_id']!r}, which cannot be recorded; "
+                    f"epoch {epoch} is written without it"
+                )
+
         # the script's own folder: the metadata may give its full path
         geometry_dict = compile_geometry_filters(
             geometry_filter_metadata_list, fs_gui_path.parent
         )
+        if geometry_dict:
+            geometry_dict["spatial_filter_lockout_period_in_samples"] = (
+                lockout_in_samples
+            )
 
         # add camera information if speed or spatial filter is on
         if "speed_filter_on" in condition_dict or "spatial_filter_on" in geometry_dict:
@@ -655,30 +698,44 @@ def compile_geometry_filters(
     if len(geometry_filter_metadata_list) == 0:
         return {}
 
-    geometry_dict = {"spatial_filter_on": True}
-    geometry_file_path = geometry_filter_metadata_list[0]["trackgeometry"]["filename"]
-    target_zones = [
-        x["trackgeometry"]["zone_id"] for x in geometry_filter_metadata_list
-    ]
-    geometry_zones_info = get_geometry_zones_info(
-        geometry_file_path, target_zones, file_dir
+    # the trigger's zone can also be a condition: one region per zone
+    filters = {
+        (x["trackgeometry"]["filename"], x["trackgeometry"]["zone_id"]): x
+        for x in geometry_filter_metadata_list
+    }
+    zones_info = {
+        filename: get_geometry_zones_info(
+            filename,
+            [zone_id for name, zone_id in filters if name == filename],
+            file_dir,
+        )
+        for filename in dict.fromkeys(filename for filename, _ in filters)
+    }
+
+    regions = []
+    for (filename, zone_id), filter_metadata in filters.items():
+        zone = zones_info[filename][zone_id]
+        regions.append(
+            np.column_stack(
+                (
+                    np.array(zone["nodes_x"]) * filter_metadata["cameraWidth"],
+                    np.array(zone["nodes_y"]) * filter_metadata["cameraHeight"],
+                )
+            )
+        )
+
+    node_data = np.full(
+        (len(regions), max(len(nodes) for nodes in regions), 2),
+        NODE_COORDINATE_PADDING_VALUE,
+        dtype=int,
     )
+    for region_data, nodes in zip(node_data, regions):
+        region_data[: len(nodes)] = nodes
 
-    n_nodes = [len(data["nodes_x"]) for data in geometry_zones_info.values()]
-    max_nodes = max(n_nodes)
-
-    node_data = -1 * np.ones((len(geometry_zones_info), max_nodes, 2))
-    n_pixels_x = geometry_filter_metadata_list[0]["cameraWidth"]
-    n_pixels_y = geometry_filter_metadata_list[0]["cameraHeight"]
-    for i, zone_id in enumerate(target_zones):
-        nodes_x = np.array(geometry_zones_info[zone_id]["nodes_x"])
-        nodes_y = np.array(geometry_zones_info[zone_id]["nodes_y"])
-        node_data[i, : len(nodes_x), 0] = nodes_x * n_pixels_x
-        node_data[i, : len(nodes_y), 1] = nodes_y * n_pixels_y
-
-    geometry_dict["spatial_filter_region_node_coordinates_in_pixels"] = node_data
-
-    return geometry_dict
+    return {
+        "spatial_filter_on": True,
+        "spatial_filter_region_node_coordinates_in_pixels": node_data,
+    }
 
 
 def _find_geometry_file(geometry_file_path: str, script_dir: Path) -> Path:
@@ -746,6 +803,9 @@ def get_geometry_zones_info(geometry_file_path, target_zones, file_dir):
 
     Returns:
     - A dictionary with zone IDs as keys and their respective node relative coordinates.
+
+    Raises:
+    - ValueError: if the file lacks a zone or its nodes.
     """
     zones = {i: {} for i in target_zones}
     geometry_file_path = _find_geometry_file(geometry_file_path, Path(file_dir))
@@ -768,6 +828,12 @@ def get_geometry_zones_info(geometry_file_path, target_zones, file_dir):
                 zones[zone_id]["nodes_y"] = nodes_y
                 continue
 
+    missing = [zone_id for zone_id, nodes in zones.items() if len(nodes) < 2]
+    if missing:
+        raise ValueError(
+            f"Zone ids {missing} of the fs_gui yaml are not in the track geometry file "
+            f"{geometry_file_path}, or have no nodes_x or nodes_y there"
+        )
     return zones
 
 
