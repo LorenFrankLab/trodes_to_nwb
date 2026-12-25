@@ -61,8 +61,9 @@ class _StopConversion(Exception):
 
 def test_disable_ptp_reaches_position_and_video(tmp_path, monkeypatch):
     """disable_ptp=True on a PTP recording: position and video are both timed
-    without PTP, from the .rec samples, and the camera clock is not checked."""
+    without PTP, and the camera clock is not checked."""
     calls = {}
+    timing = {}
 
     def record_position(*args, **kwargs):
         calls["position"] = kwargs
@@ -71,19 +72,17 @@ def test_disable_ptp_reaches_position_and_video(tmp_path, monkeypatch):
         calls["video"] = kwargs
         raise _StopConversion
 
-    def no_check(*args, ptp, **kwargs):
-        # (without camera DIO, it lists the cameras as untimed)
+    def record_timing(*args, ptp, **kwargs):
         assert not ptp, "the PTP camera check ran with disable_ptp=True"
-        return {}
+        return timing
 
     monkeypatch.setattr(convert, "add_position", record_position)
     monkeypatch.setattr(convert, "add_associated_video_files", record_video)
-    monkeypatch.setattr(convert, "get_camera_timing", no_check)
+    monkeypatch.setattr(convert, "get_camera_timing", record_timing)
     with pytest.raises(_StopConversion):
         _convert_sample(tmp_path, disable_ptp=True)
     for kwargs in (calls["position"], calls["video"]):
-        assert kwargs["ptp_enabled"] is False
-        assert len(kwargs["rec_dci_timestamps"]) == len(kwargs["sample_count"])
+        assert kwargs["camera_timing"] is timing
 
 
 def test_parallel_conversion_passes_ptp_options(tmp_path, monkeypatch):
