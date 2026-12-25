@@ -4,60 +4,34 @@
 
 ### Release Notes
 
+- The raw ephys, analog and sample count data and their timestamps are now compressed with Blosc2 by default. Reading these datasets needs the Blosc2 filter: Python readers such as Spyglass must `import hdf5plugin`, and command line tools such as `nwbinspector`, `dandi validate` and `dandi upload` need `HDF5_PLUGIN_PATH` set (see the README). Pass `create_nwbs(..., compress=False)` for files that any HDF5 reader can open.
+
 ### General
 
 - Update conversions for use of `pynwb>=3.1` #153, #155
 - Add method to rectify nwb converted with incorrect trodes config #166
+- Optogenetic epochs and non-PTP position now find an epoch's row of the
+  epochs table by the epoch number in its tag, not by its position. Sessions
+  whose epochs are not numbered 1..N (epoch 0, an epoch removed from the
+  folder, or an epoch with no `.rec` file) previously got another epoch's
+  times, or failed with an `IndexError`. An epoch with no row now raises a
+  `ValueError` naming the epoch and the file it came from. #222
 - Pin `ndx_ophys_devices<0.4`: 0.4.0 removed `FiberInsertion`, which `convert_optogenetics` imports (migration tracked in #214) #212
-
-### Analog / headstage sensors
-
-- **Breaking:** analog data is now written as separate `TimeSeries` carrying
-  physical units in `nwbfile.acquisition` (one per sensor type:
-  `accelerometer`, `gyroscope`, `magnetometer`, `analog_input`, `analog_output`,
-  and `other` for unrecognized channels), replacing the single combined
-  `processing["analog"]["analog"]["analog"]` stream. Spyglass (0.6.0 and
-  earlier) reads `SensorData` only from that old stream, so it ingests no sensor
-  data from files with this layout until Spyglass supports it.
-  Headstage accelerometer
-  and gyroscope data now carry physical units in SI (`m/s^2`, `rad/s`, the NWB
-  convention) via each `TimeSeries.conversion` factor; the native sensor scale
-  (±2 g, ±2000 deg/s) is noted in each stream's description. Stored values are
-  raw int16 and `ts.data[:]` returns raw counts — multiply by `ts.conversion`
-  to get the SI value. Magnetometer, ECU `analog_input`/`analog_output`,
-  `controller_analog_input` and `other` streams have no calibrated conversion
-  and use `unit="N/A"` (raw counts, conversion 1.0), as the DIO streams do. #19
-- Headstage IMU channel names are matched with or without the `Headstage_`
-  prefix, so both modern (`Headstage_AccelX`) and bare Trodes (`AccelX`,
-  `GyroX`, `MagX`) channel ids categorize correctly. ECU analog channels are
-  matched with or without the `ECU_` prefix (`ECU_Ain1` and the bare `Ain1`
-  of older Trodes files). ECU analog *output* channels (`ECU_Aout*`/`Aout*`)
-  are recognized as `analog_output` instead of being warned as `other`.
-- **Headstage IMU stored at its transmission rate.** The headstage transmits
-  the multiplexed IMU sensors at ~100 Hz, and the `.rec` stream expands them to
-  the acquisition rate by sample-and-hold. They are now decimated to the
-  transmitting packets using the per-packet update flags and stored with
-  explicit `timestamps`. The flags mark transmissions, not fresh sensor
-  readings: the IMU samples slightly slower (~98.3 Hz on the test data), so
-  about 1.7% of stored samples (one every 57-58) exactly repeat the previous
-  one on all axes. These repeats are kept. All axes of a sensor must share one
-  update schedule (`interleavedDataIDByte`/`Bit`), and so one timestamps
-  vector; if they do not, conversion raises a `ValueError` naming the file, as
-  it does if a sensor's timestamps are not strictly increasing. A sensor that
-  never updates (disabled) is omitted with a warning. ECU analog inputs, which
-  are genuinely continuous, remain at the full acquisition rate and lazy/chunked.
-- Reading the continuous ECU analog streams no longer materializes the
-  whole-file sample-and-held multiplexed array (a memory regression): the ECU
-  acquisition path reads only the physical ECU columns, gated by a new
-  `include_multiplexed` flag on `RecFileDataChunkIterator` (the legacy combined
-  layout used by `update_analog_data` keeps `include_multiplexed=True`).
-- Recordings with no ECU device are not supported; `add_analog_data` raises a
-  `ValueError` naming the file.
-
-  Migration: code that read `nwbfile.processing["analog"]["analog"]["analog"]`
-  must instead read the relevant `nwbfile.acquisition[...]` stream. Note IMU
-  streams are now ~100 Hz with their own `timestamps`, not the acquisition rate.
-  Existing files in the old layout can still be repaired with `update_analog_data`.
+- Compress the raw ephys, analog and sample count data and their timestamps with Blosc2 (zstd level 6, bit shuffle) by default (see Release Notes); adds the `hdf5plugin` dependency (#21) #296
+- Read e-series samples from the `.rec` about five times faster (a full conversion about 2.5 times faster; analog slightly faster), with identical output: one copy from the `.rec` per read, scaling in place, and write buffers aligned with the HDF5 chunks #245
+- Raise an error naming the file and channel when a `.rec` header places an analog channel's bytes outside its device, or gives two analog channels the same byte, instead of reading samples from the wrong bytes or failing with an unrelated NumPy error #245
+- Read and scale the e-series samples with several threads (by default up to 8; set with `create_nwbs(n_read_threads=...)`), with identical output #301
+- Decode the multiplexed analog channels (headstage sensors, `Controller_Ain1`) several times faster and with less memory, with identical conversion output: each `.rec` is scanned once for the packets that carry a new value. `get_analogsignal_multiplexed` takes `i_start` and `i_stop`, and accepts a list of channel names #244
+- Fix a piece of a split `.rec` asked for some of its multiplexed channels starting each channel from another channel's previous state; the conversion asks for all channels and is not affected #244
+- Fix reads with `interpolate_dropped_packets=True` that came back one packet short when the read ended on a filled-in packet, and open-ended reads that raised `TypeError` #217
+- Read all DIO channels in one pass over each `.rec` instead of one pass per channel, with identical output #247
+- Compress the raw ephys, analog and sample count data and their timestamps with several threads (8 at most) while the next part of the recording is read, so that a compressed conversion takes about as long as an uncompressed one; the data reads back identical to data written through the filter. The `.nwb` is written under a hidden name (`.<name>.nwb.<id>.partial`) and gets its own name when it is complete: a conversion that fails or is killed leaves no incomplete `.nwb`, and an earlier one as it was. `RecFileDataChunkIterator` stores timestamps it is given as float64, so compressed timestamps keep the NWB type. Adds the `blosc2` dependency #303
+- Read the DIO channels of the `.rec` files at the same time (up to 8 threads), without fitting each `.rec` to the system clock again, with identical output #305
+- Read the analog data with several threads too (`n_read_threads` now sets both, and `update_analog_data` takes it as well) and without one extra copy of each buffer, with identical output #306
+- Read the packet timestamps and system clock of the `.rec` files with the same threads (`create_nwbs(n_read_threads=...)`), with identical output #307
+- No longer hold the time, sample count and system clock of every packet in memory. The packet counter goes up by one per packet almost everywhere, so only the packets where it does not are kept, and times and sample counts are computed for the packets that are read or written. The fit to the system clock is now exact, which moves timestamps by less than a microsecond. With `compress=False` the timestamps and sample counts are stored in chunks instead of one block. `RecFileDataChunkIterator.timestamps` and the result of `add_sample_count` are indexed like arrays, but computed when read #47
+- Count the times of a `.rec` without a system clock from the start of the file. In files of more than 30 min they started again every 30 min #308
+- Unwrap the uint32 Trodes timestamp counter, so that timestamps stay correct past its wrap after 39.8 h, also for a `.rec` read in parts and for one without a system clock. Each wrap is recorded in the description of the `sample_count` series, with the file, packet and time, and in a warning. Corrupt counter values are not taken for wraps. After a pause of more than half the time in which the counter wraps (19.9 h at 30 kHz), the system clock tells how often it wrapped; without one, pauses that add up to less than 39.6 h are measured right #169
 
 ### Optogenetics
 

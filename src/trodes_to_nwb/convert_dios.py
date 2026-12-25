@@ -3,13 +3,17 @@ from Trodes .rec files into NWB TimeSeries within a BehavioralEvents container.
 """
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from pynwb import NWBFile, TimeSeries
 from pynwb.behavior import BehavioralEvents
 
 from .convert_rec_header import read_header
-from .spike_gadgets_raw_io import SpikeGadgetsRawIO
+from .spike_gadgets_raw_io import PacketClock, SpikeGadgetsRawIO
+
+# most .rec files add_dios reads at the same time, one per thread
+MAX_READ_THREADS = 8
 
 
 def _get_digital_channel_input_map(recfile: str) -> dict[str, str | None]:
@@ -70,8 +74,15 @@ def _get_channel_name_map(metadata: dict) -> dict[str, dict]:
     return channel_name_map
 
 
-def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
+def add_dios(
+    nwbfile: NWBFile,
+    recfile: list[str],
+    metadata: dict,
+    packet_clocks: list[PacketClock] | None = None,
+) -> None:
     """Adds DIO event information and data to nwb file.
+
+    The rec files are read at the same time, by up to `MAX_READ_THREADS` threads.
 
     Parameters
     ----------
@@ -81,6 +92,10 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
         List of paths to rec files.
     metadata : dict
         Metadata from the yaml generator.
+    packet_clocks : list[PacketClock], optional
+        `RecFileDataChunkIterator.packet_clocks` for the files in `recfile`, so
+        that their clock is not read again. If they hold the packet headers, the
+        files themselves are not read.
     """
 
     # TODO remove redundancy with convert_ephys.py
@@ -88,6 +103,10 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
         SpikeGadgetsRawIO(filename=file) for file in recfile
     ]  # get all streams for all files
     [neo_io.parse_header() for neo_io in neo_io]
+    if packet_clocks is not None:
+        for io, clock in zip(neo_io, packet_clocks, strict=True):
+            io.load_packet_clock(clock)
+            io.read_from_headers()
 
     # Make a processing module for behavior and add to the nwbfile
     if "behavior" not in nwbfile.processing:
@@ -115,30 +134,29 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
             prefix = "ECU_"
             break
 
-    all_timestamps = [[] for _ in channel_name_map]
-    all_state_changes = [[] for _ in channel_name_map]
-    # Loop through io objects and get timestamps and state changes for each channel
-    for io in neo_io:
-        for i, channel_name in enumerate(channel_name_map):
-            timestamps, state_changes = io.get_digitalsignal(
-                stream_name, prefix + channel_name
-            )
-            all_timestamps[i].append(timestamps)
-            all_state_changes[i].append(state_changes)
-    for channel_name, state_changes, timestamps in zip(
-        channel_name_map, all_state_changes, all_timestamps, strict=True
+    channel_ids = [prefix + channel_name for channel_name in channel_name_map]
+
+    def read_file(io: SpikeGadgetsRawIO) -> list[tuple[np.ndarray, np.ndarray]]:
+        return io.get_digitalsignals(stream_name, channel_ids)
+
+    # Get timestamps and state changes for each channel from every io object
+    with ThreadPoolExecutor(MAX_READ_THREADS) as pool:
+        files_digital_signals = list(pool.map(read_file, neo_io))
+    # each channel's (times, states) from every file, in file order
+    for channel_name, channel_signals in zip(
+        channel_name_map, zip(*files_digital_signals), strict=True
     ):
-        timestamps = np.concatenate(timestamps)
-        state_changes = np.concatenate(state_changes)
-        assert isinstance(timestamps[0], np.float64)
-        assert isinstance(timestamps, np.ndarray)
+        change_times = np.concatenate([times for times, _ in channel_signals])
+        state_changes = np.concatenate([states for _, states in channel_signals])
+        assert isinstance(change_times[0], np.float64)
+        assert isinstance(change_times, np.ndarray)
         # Describe the channel by its specific hardware id (#116) and its
         # direction from the header `input` flag -- 1 = digital input, 0 = digital
         # output -- giving both the verbatim attribute and a human gloss (#117).
         full_channel_id = prefix + channel_name
         input_flag = channel_input_map.get(full_channel_id)
         if input_flag is None:
-            # The channel resolved for data extraction (get_digitalsignal above
+            # The channel resolved for data extraction (get_digitalsignals above
             # would have raised otherwise) but the header carries no `input`
             # attribute, so we can't state the direction -- keep the id and warn
             # rather than silently omitting it.
@@ -157,7 +175,7 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
             description=description,
             data=state_changes,
             unit="N/A",
-            timestamps=timestamps,  # TODO adjust timestamps
+            timestamps=change_times,  # TODO adjust timestamps
         )
         beh_events.add_timeseries(ts)
 

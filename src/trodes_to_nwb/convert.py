@@ -6,6 +6,9 @@ and final NWB file writing and validation.
 """
 
 import logging
+import os
+import uuid
+import warnings
 from pathlib import Path
 
 import nwbinspector
@@ -39,6 +42,7 @@ from trodes_to_nwb.convert_yaml import (
     load_metadata,
 )
 from trodes_to_nwb.data_scanner import get_file_info
+from trodes_to_nwb.parallel_compression import fill_deferred_writes
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 NANOSECONDS_PER_SECOND = 1e9
@@ -196,6 +200,8 @@ def create_nwbs(
     query_expression: str | None = None,
     disable_ptp: bool = False,
     behavior_only: bool = False,
+    n_read_threads: int | None = None,
+    compress: bool = True,
 ):
     """
     Convert SpikeGadgets data to NWB format.
@@ -227,6 +233,19 @@ def create_nwbs(
     behavior_only : bool, optional
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
+    n_read_threads : int, optional
+        Number of threads that read each session's timestamps, and that read and
+        scale its e-series data and then its analog data, at least 1. By default
+        the number of CPUs this process may run on, capped at 8. With ``n_workers > 1`` each worker
+        converts up to 20 sessions at once, each with its own read threads, so a
+        smaller value keeps the total number of threads near the number of CPUs.
+    compress : bool, optional
+        Whether to compress the raw ephys, analog and sample count data and their
+        timestamps (Blosc2, zstd level 6, bit shuffle), by default True. This
+        typically about halves the file. Reading the compressed datasets needs
+        the Blosc2 filter (``import hdf5plugin``, or ``HDF5_PLUGIN_PATH`` for
+        tools outside Python); the rest of the file can be read without it.
+        Set to False to write the uncompressed layout that needs no plugin.
 
     """
 
@@ -258,6 +277,8 @@ def create_nwbs(
                     fs_gui_dir,
                     disable_ptp,
                     behavior_only=behavior_only,
+                    compress=compress,
+                    n_read_threads=n_read_threads,
                 )
                 return True
             except Exception as e:
@@ -288,6 +309,8 @@ def create_nwbs(
                 fs_gui_dir,
                 disable_ptp,
                 behavior_only=behavior_only,
+                compress=compress,
+                n_read_threads=n_read_threads,
             )
 
 
@@ -302,6 +325,8 @@ def _create_nwb(
     fs_gui_dir: str = "",
     disable_ptp: bool = False,
     behavior_only: bool = False,
+    n_read_threads: int | None = None,
+    compress: bool = True,
 ):
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
@@ -318,6 +343,9 @@ def _create_nwb(
         interpolate_dropped_packets=False,
         stream_id="ECU_analog" if behavior_only else "trodes",
         behavior_only=behavior_only,
+        n_read_threads=n_read_threads,
+        # the DIO and analog data are taken from these, not from the files
+        keep_packet_headers=True,
     )
     rec_dci_timestamps = (
         rec_dci.timestamps
@@ -369,6 +397,10 @@ def _create_nwb(
     )
     add_optogenetics(nwb_file, metadata, device_metadata)
 
+    # the compressed e-series, analog and sample count data and timestamps:
+    # written after the rest of the file, with their chunks compressed by
+    # several threads
+    deferred_writes = []
     if not behavior_only:
         add_electrode_groups(
             nwb_file, metadata, device_metadata, hw_channel_map, ref_electrode_map
@@ -383,18 +415,33 @@ def _create_nwb(
             rec_filepaths,
             map_row_ephys_data_to_row_electrodes_table,
             metadata,
+            compress=compress,
+            n_read_threads=n_read_threads,
+            deferred_writes=deferred_writes,
+            packet_clocks=rec_dci.packet_clocks,
         )
     logger.info("ADDING DIO DATA")
-    add_dios(nwb_file, rec_filepaths, metadata)
+    add_dios(
+        nwb_file,
+        rec_filepaths,
+        metadata,
+        packet_clocks=rec_dci.packet_clocks,
+    )
     logger.info("ADDING ANALOG DATA")
     add_analog_data(
         nwb_file,
         rec_filepaths,
         timestamps=rec_dci_timestamps,
         behavior_only=behavior_only,
+        compress=compress,
+        deferred_writes=deferred_writes,
+        n_read_threads=n_read_threads,
+        packet_clocks=rec_dci.packet_clocks,
     )
     logger.info("ADDING SAMPLE COUNTS")
-    add_sample_count(nwb_file, rec_dci)
+    trodes_sample = add_sample_count(
+        nwb_file, rec_dci, compress=compress, deferred_writes=deferred_writes
+    )
     logger.info("ADDING EPOCHS")
     add_epochs(
         nwbfile=nwb_file,
@@ -418,16 +465,35 @@ def _create_nwb(
             session_df,
             ptp_enabled=ptp_enabled,
             rec_dci_timestamps=rec_dci_timestamps,
-            sample_count=nwb_file.processing["sample_count"]
-            .data_interfaces["sample_count"]
-            .data,
+            sample_count=trodes_sample,
         )
 
     # write file
     output_path = Path(f"{output_dir}/{session[1]}{session[0]}.nwb")
     logger.info(f"WRITING: {output_path}")
-    with NWBHDF5IO(output_path, "w") as io:
-        io.write(nwb_file)
+    if output_path.exists() and not os.access(output_path, os.W_OK):
+        raise PermissionError(f"{output_path} exists and is write-protected")
+    # The datasets filled after the write exist at full size from the start, so an
+    # incomplete file would open as a complete NWB file and read zeros where they
+    # were not filled. It only gets the output file's name when it is complete,
+    # so that no incomplete file has that name even if this process is killed.
+    temp_path = output_path.with_name(
+        f".{output_path.name}.{uuid.uuid4().hex[:8]}.partial"
+    )
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message=r".*does not end in '\.nwb'", category=UserWarning
+            )
+            io = NWBHDF5IO(temp_path, "w")
+        with io:
+            io.write(nwb_file)
+            fill_deferred_writes(deferred_writes, logger)
+        os.replace(temp_path, output_path)
+    except BaseException:
+        logger.exception(f"The write failed; removing the incomplete {temp_path}")
+        temp_path.unlink(missing_ok=True)
+        raise
 
     # run NWB Inspector to validate file for best practices before upload to DANDI
     logger.info("RUNNING NWB INSPECTOR")

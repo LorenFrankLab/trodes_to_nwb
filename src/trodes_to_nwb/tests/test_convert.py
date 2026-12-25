@@ -1,11 +1,24 @@
+import inspect
 import os
-from pathlib import Path
 import shutil
-from unittest.mock import MagicMock, patch
+from pathlib import Path
+from unittest.mock import patch
 
+import h5py
+import hdf5plugin
 import numpy as np
+import pytest
 from pynwb import NWBHDF5IO
 
+from unittest.mock import MagicMock
+
+from trodes_to_nwb import (
+    convert,
+    convert_analog,
+    convert_ephys,
+    parallel_compression,
+    spike_gadgets_raw_io,
+)
 from trodes_to_nwb.convert import (
     check_file_timing,
     create_nwbs,
@@ -13,7 +26,16 @@ from trodes_to_nwb.convert import (
     setup_logger,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.packet_times import CounterRuns
+from trodes_to_nwb.spike_gadgets_raw_io import PacketHeaders, SpikeGadgetsRawIO
+from trodes_to_nwb.tests.utils import (
+    LARGE_DATASETS,
+    NOT_THE_DEFAULT_THREADS,
+    StopAfterIterator,
+    data_path,
+    hdf5_filters,
+    stop_after_iterator,
+)
 
 MICROVOLTS_PER_VOLT = 1e6
 
@@ -52,25 +74,71 @@ def test_get_included_device_metadata_paths():
     assert all(probe.exists() for probe in probes)
 
 
-def test_convert_full():
-    device_metadata = get_included_device_metadata_paths()
+def convert_sample_session(output_dir: Path, compress: bool = True) -> Path:
+    """Convert the sample session, writing the NWB file and videos to ``output_dir``.
 
-    video_directory = data_path / "temp_video_directory_full_convert"
-    if not os.path.exists(video_directory):
-        os.makedirs(video_directory)
-
+    Returns the path of the NWB file.
+    """
     exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
     create_nwbs(
         path=data_path,
-        device_metadata_paths=device_metadata,
-        output_dir=str(data_path),
+        device_metadata_paths=get_included_device_metadata_paths(),
+        output_dir=str(output_dir),
+        video_directory=str(output_dir),
         n_workers=1,
         query_expression=f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'",
         fs_gui_dir=data_path,
+        compress=compress,
     )
+    return output_dir / "sample20230622.nwb"
 
-    output_file_path = data_path / "sample20230622.nwb"
+
+@pytest.fixture(scope="module")
+def sample_nwb_files(tmp_path_factory) -> dict[bool, Path]:
+    """The sample session converted with (True) and without (False) compression."""
+    return {
+        compress: convert_sample_session(
+            tmp_path_factory.mktemp(f"compress_{compress}"), compress
+        )
+        for compress in (True, False)
+    }
+
+
+@pytest.mark.parametrize("compress", [True, False])
+def test_convert_full(sample_nwb_files, compress):
+    check_sample_nwb_file(sample_nwb_files[compress], compress)
+
+
+def test_compressed_conversion_stores_the_uncompressed_data(sample_nwb_files):
+    """Every large dataset, filled after the file is written, holds all its data."""
+    with (
+        h5py.File(sample_nwb_files[True], "r") as compressed,
+        h5py.File(sample_nwb_files[False], "r") as uncompressed,
+    ):
+        for name in LARGE_DATASETS:
+            np.testing.assert_array_equal(
+                compressed[name][:], uncompressed[name][:], err_msg=name
+            )
+
+
+def check_sample_nwb_file(output_file_path: Path, compress: bool) -> None:
+    """Check a conversion of the sample session against the rec_to_nwb file."""
     assert output_file_path.exists()
+
+    with h5py.File(output_file_path, "r") as file:
+        for name in LARGE_DATASETS:
+            filters = hdf5_filters(file[name])
+            if compress:
+                # Blosc2 options 4 to 6: level 6, bit shuffle (2), zstd (5)
+                assert list(filters) == [hdf5plugin.BLOSC2_ID], name
+                assert filters[hdf5plugin.BLOSC2_ID][4:7] == (6, 2, 5), name
+            else:
+                assert filters == {}, name
+        # the analog series is timed by the same clock as the e-series
+        np.testing.assert_array_equal(
+            file["processing/analog/analog/analog/timestamps"][:],
+            file["acquisition/e-series/timestamps"][:],
+        )
 
     rec_to_nwb_file = data_path / "minirec20230622_.nwb"
     with NWBHDF5IO(output_file_path) as io:
@@ -80,18 +148,95 @@ def test_convert_full():
             # run nwb comparison
             compare_nwbfiles(nwbfile, old_nwbfile)
 
-    output_report_path = data_path / "sample20230622_nwbinspector_report.txt"
+    output_report_path = (
+        output_file_path.parent / "sample20230622_nwbinspector_report.txt"
+    )
     assert os.path.isfile(output_report_path)
 
-    # cleanup
-    os.remove(output_file_path)
-    os.remove(output_report_path)
-    shutil.rmtree(video_directory)
+
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+def test_failed_write_keeps_an_earlier_output_file(tmp_path, mocker, caplog, error):
+    """An incomplete file never has the output file's name, and is removed.
+
+    It would open as a complete NWB file and read zeros where the datasets were
+    not filled. The log names the dataset that failed and holds the traceback.
+    """
+    output_path = tmp_path / "sample20230622.nwb"
+    output_path.write_bytes(b"an earlier conversion")
+    write_compressed_chunks = parallel_compression.write_compressed_chunks
+    filled = []
+
+    def failing_write_compressed_chunks(dataset, data):
+        # what is left if the process is killed now
+        assert output_path.read_bytes() == b"an earlier conversion"
+        if len(filled) == 2:
+            raise error("the .rec file could not be read")
+        write_compressed_chunks(dataset, data)
+        filled.append(dataset.name)
+
+    mocker.patch(
+        "trodes_to_nwb.parallel_compression.write_compressed_chunks",
+        failing_write_compressed_chunks,
+    )
+
+    with pytest.raises(error, match="the .rec file could not be read"):
+        convert_sample_session(tmp_path)
+
+    # the failure came after some datasets were filled
+    assert len(filled) == 2
+    assert output_path.read_bytes() == b"an earlier conversion"
+    assert not list(tmp_path.glob(".*.partial"))
+    messages = [record.getMessage() for record in caplog.records]
+    fills = [message for message in messages if message.startswith("FILLING")]
+    # the e-series data and timestamps, then the analog data, which failed
+    assert fills[-1] == "FILLING /processing/analog/analog/analog/data"
+    assert len(fills) == 3
+    failure = caplog.records[-1]
+    assert "The write failed" in failure.getMessage()
+    assert failure.exc_info[0] is error
 
 
-def test_convert_full_partial_iterators():
+def test_failed_open_keeps_existing_output_file(tmp_path):
+    """A file the conversion cannot open for writing is left as it was."""
+    existing = tmp_path / "sample20230622.nwb"
+    existing.write_bytes(b"an earlier conversion")
+    existing.chmod(0o444)
+
+    with pytest.raises(PermissionError):
+        convert_sample_session(tmp_path)
+
+    assert existing.read_bytes() == b"an earlier conversion"
+
+
+def test_convert_full_partial_iterators(tmp_path):
     with patch("trodes_to_nwb.convert_ephys.MAXIMUM_ITERATOR_SIZE", new=5000):
-        test_convert_full()
+        check_sample_nwb_file(convert_sample_session(tmp_path), compress=True)
+
+
+@pytest.mark.parametrize("module", [convert, convert_ephys, convert_analog])
+def test_create_nwbs_passes_n_read_threads_to_the_iterators(
+    tmp_path, monkeypatch, module
+):
+    """The session, e-series and analog iterators get the count given to create_nwbs."""
+    stop_after_iterator(monkeypatch, module)
+    # the conversion log is written to the working directory
+    monkeypatch.chdir(tmp_path)
+
+    exclude_reconfig_yaml = str(data_path / "20230622_sample_metadataProbeReconfig.yml")
+    with pytest.raises(StopAfterIterator) as stopped:
+        create_nwbs(
+            path=data_path,
+            device_metadata_paths=get_included_device_metadata_paths(),
+            output_dir=str(tmp_path),
+            video_directory=str(tmp_path),
+            fs_gui_dir=data_path,
+            n_workers=1,
+            query_expression=(
+                f"animal == 'sample' and full_path != '{exclude_reconfig_yaml}'"
+            ),
+            n_read_threads=NOT_THE_DEFAULT_THREADS,
+        )
+    assert stopped.value.args == (NOT_THE_DEFAULT_THREADS,)
 
 
 def test_convert_full_with_inspector_error(mocker):
@@ -138,7 +283,6 @@ def check_module_entries(test, reference):
     todo = [
         "camera_sample_frame_counts",
         # "video_files",
-        "analog",  # moved from processing to per-sensor acquisition TimeSeries
     ]  # TODO: known missing entries
     for entry in reference:
         if entry in todo:
@@ -204,57 +348,40 @@ def compare_nwbfiles(nwbfile, old_nwbfile, truncated_size=False):
         atol=1.0 / 30000,
     )
 
-    # check analog data. Analog now lives as per-sensor TimeSeries in
-    # acquisition; the rec_to_nwb reference still stores a single combined
-    # processing["analog"] stream. ECU analog inputs stay at the full acquisition
-    # rate and must match the reference channel-for-channel. Headstage IMU sensors
-    # are decimated to their ~100 Hz transmissions, so they are checked separately
-    # (presence + units), not against the 30 kHz held reference.
-    old_analog = old_nwbfile.processing["analog"]["analog"]["analog"]
+    # check analog data
+    # get index mapping of channels
+    id_order = nwbfile.processing["analog"]["analog"]["analog"].description.split(
+        "   "
+    )[:-1]
+    old_id_order = old_nwbfile.processing["analog"]["analog"][
+        "analog"
+    ].description.split("   ")[:-1]
+    # TODO check that all the same channels are present
     if (
-        old_analog.data.size > 0
+        old_nwbfile.processing["analog"]["analog"]["analog"].data.size > 0
     ):  # analog data not included in all old files. Shouldn't fail because we include it now
-        imu_names = {"accelerometer", "gyroscope", "magnetometer"}
-        # full-rate ECU streams: recombine raw int16 columns by channel name.
-        # Skip the ephys series and the decimated IMU (different timebases); analog
-        # streams encode their channel list in the description as "<desc>: a, b, c".
-        new_by_channel = {}
-        for name, ts in nwbfile.acquisition.items():
-            if name == "e-series" or name in imu_names or ": " not in ts.description:
-                continue
-            channel_names = ts.description.split(": ", 1)[1].split(", ")
-            for col, channel in enumerate(channel_names):
-                new_by_channel[channel] = ts.data[:, col]
+        # compare analog data on channels present in rec conversion
+        if "timestamps" in old_id_order:
+            old_id_order.remove("timestamps")
+        index_order = [id_order.index(id) for id in old_id_order]
 
-        old_full_order = old_analog.description.split("   ")[:-1]
-        ecu_channels = [
-            ch for ch in old_full_order if ch != "timestamps" and ch in new_by_channel
-        ]
-        assert ecu_channels  # at least the ECU analog inputs are present
-        analog_size = len(new_by_channel[ecu_channels[0]])
-        assert (analog_size == old_analog.data.shape[0]) or truncated_size
-        # raw int16 values match the reference, per ECU channel, across all timepoints
-        for old_col, channel in enumerate(old_full_order):
-            if channel in new_by_channel:
-                assert (
-                    new_by_channel[channel][:analog_size]
-                    == old_analog.data[:analog_size, old_col]
-                ).all()
-
-        # headstage IMU sensors decimated to their transmissions carry SI units. Tie
-        # presence to the reference so a regression that drops a sensor entirely
-        # fails here rather than passing vacuously.
-        if any(c.startswith("Headstage_Accel") for c in old_full_order):
-            assert "accelerometer" in nwbfile.acquisition
-            accel = nwbfile.acquisition["accelerometer"]
-            assert accel.unit == "m/s^2"
-            assert np.isclose(accel.conversion, 0.000061 * 9.80665)
-            assert accel.data.shape[0] < analog_size  # decimated, not held full-rate
-        if any(c.startswith("Headstage_Gyro") for c in old_full_order):
-            assert "gyroscope" in nwbfile.acquisition
-            gyro = nwbfile.acquisition["gyroscope"]
-            assert gyro.unit == "rad/s"
-            assert np.isclose(gyro.conversion, 0.061 * np.pi / 180)
+        assert (
+            nwbfile.processing["analog"]["analog"]["analog"].data.shape[0]
+            == old_nwbfile.processing["analog"]["analog"]["analog"].data.shape[0]
+        ) or truncated_size
+        analog_size = nwbfile.processing["analog"]["analog"]["analog"].data.shape[0]
+        # compare matching for first timepoint
+        assert (
+            nwbfile.processing["analog"]["analog"]["analog"].data[0, :][index_order]
+            == old_nwbfile.processing["analog"]["analog"]["analog"].data[0, :]
+        ).all()
+        # compare one channel across all timepoints
+        assert (
+            nwbfile.processing["analog"]["analog"]["analog"].data[:, index_order[0]]
+            == old_nwbfile.processing["analog"]["analog"]["analog"].data[
+                :analog_size, 0
+            ]
+        ).all()
 
     # compare dio data
     for dio_name in old_nwbfile.processing["behavior"]["behavioral_events"].time_series:
@@ -430,3 +557,59 @@ def test_check_file_timing_parses_header():
         MockRawIO.return_value = mock_io
         check_file_timing(["file.rec"], logger=setup_logger("test", "test.log"))
         mock_io.parse_header.assert_called_once()
+
+
+@pytest.mark.parametrize("max_iterator_size", [5000, 10**9])
+def test_conversion_reads_packet_headers_once(tmp_path, monkeypatch, max_iterator_size):
+    """Apart from the e-series data, a conversion goes through each .rec once.
+
+    It never holds the time or the sample count of every packet either.
+    """
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", max_iterator_size)
+    monkeypatch.chdir(tmp_path)
+    for_each_block = spike_gadgets_raw_io._for_each_block
+    packets_read = []
+
+    def recording_for_each_block(read_block, n_packets, n_threads):
+        packets_read.append(n_packets)
+        for_each_block(read_block, n_packets, n_threads)
+
+    monkeypatch.setattr(
+        spike_gadgets_raw_io, "_for_each_block", recording_for_each_block
+    )
+    sources = {"get_digitalsignals": set(), "_multiplexed_updates": set()}
+    for name, seen in sources.items():
+        method = getattr(SpikeGadgetsRawIO, name)
+
+        def recording_method(self, *args, _method=method, _seen=seen, **kwargs):
+            _seen.add(type(self._raw_memmap))
+            return _method(self, *args, **kwargs)
+
+        monkeypatch.setattr(SpikeGadgetsRawIO, name, recording_method)
+    # write the timestamps in pieces that are small next to the sample session
+    monkeypatch.setattr(parallel_compression, "ARRAY_BUFFER_BYTES", 2**20)
+    read_counter = CounterRuns.__getitem__
+    counter_reads = []
+
+    def recording_read_counter(self, rows):
+        values = read_counter(self, rows)
+        counter_reads.append(len(values))
+        return values
+
+    monkeypatch.setattr(CounterRuns, "__getitem__", recording_read_counter)
+
+    nwb_path = convert_sample_session(tmp_path)
+
+    assert max(counter_reads) <= 2 * convert_ephys.DEFAULT_CHUNK_1D
+    with NWBHDF5IO(nwb_path) as io:
+        n_packets = len(io.read().processing["sample_count"]["sample_count"].data)
+    # the checks of the start and end of each epoch read single packets
+    assert sum(n for n in packets_read if n > 1) == n_packets
+    assert sources == {name: {PacketHeaders} for name in sources}
+
+
+def test_new_options_of_create_nwbs_are_added_at_the_end():
+    """n_read_threads came first (#314), so calls that pass it by position still
+    work after compress was added."""
+    names = list(inspect.signature(create_nwbs).parameters)
+    assert names[-2:] == ["n_read_threads", "compress"]

@@ -107,6 +107,19 @@ Developers should install from source.
     + `device_metadata_paths`: By default, several common probe device types configurations are included in the package. If you are using a probe that is not included, you can provide a path to a yaml file with the probe metadata. See this [example probe metadata yaml file](src/trodes_to_nwb/device_metadata/probe_metadata/128c-4s6mm6cm-15um-26um-sl.yml) for an example.
     + `convert_video`: Converts the .h264 video file to .mp4. This requires `ffmpeg` to be installed on your system.
     + `n_workers`: Number of workers to use for parallel processing. Defaults to 1.
+    + `n_read_threads`: Number of threads that read the timestamps and the raw ephys data, and then the analog data, of each session. Defaults to the number of CPUs available, up to 8. With `n_workers` above 1, each worker converts up to 20 sessions at once, so set this lower to keep the total number of threads near the number of CPUs.
     + `query_expression`: A query expression to select which files to convert. For example, if you have several animals in your folder, you could write `"animal == 'sample'"` to select only the sample animal. Defaults to `None` which converts all files in the directory.
+    + `compress`: Compresses the raw ephys, analog and sample count data and their timestamps. Defaults to `True`. See [Reading the NWB files](#reading-the-nwb-files).
 
     For complete example code of the conversion, see the [tutorial notebook](notebooks/conversion_tutorial.ipynb)
+
+## Reading the NWB files
+
+By default the large datasets (raw ephys, analog, sample count and their timestamps) are compressed with Blosc2 (zstd level 6, bit shuffle). This is lossless and typically shrinks the file to about half or less (one 128-channel session went from 54.1 GB to 20.5 GB); the ratio depends on the data. The compression filter is not built into HDF5, so a reader has to load it before it reads the data:
+
++ In Python, install [`hdf5plugin`](https://pypi.org/project/hdf5plugin/) and `import hdf5plugin` before opening the file with `pynwb`, `h5py` or SpikeInterface. `hdf5plugin` is installed with `trodes_to_nwb`.
++ For command line tools such as `nwbinspector`, `dandi validate` or `dandi upload`, and for programs outside Python such as MATLAB or `h5dump`, set `HDF5_PLUGIN_PATH` to the folder printed by `python -c "import hdf5plugin; print(hdf5plugin.PLUGIN_PATH)"`, run with the Python of an environment where `hdf5plugin` is installed.
+
+Without the filter, opening the file and reading the metadata still works, but reading a compressed dataset fails with an `OSError` such as `Can't synchronously read data (can't open directory ...)` or `Can't synchronously read data (can't find plugin ...)`.
+
+Pass `compress=False` to `create_nwbs` to write the uncompressed layout, which any HDF5 reader can open.
