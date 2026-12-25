@@ -74,7 +74,8 @@ def test_check_camera_timing_clean(caplog):
     assert "nwb_max_abs_difference" not in result
 
 
-def test_check_camera_timing_late_lock(late_lock_folder, tmp_path):
+@pytest.mark.parametrize("video_path", ["processing/video_files/video", "acquisition"])
+def test_check_camera_timing_late_lock(late_lock_folder, tmp_path, video_path):
     """A camera clock in 1970 for the first 50 frames: partial fallback. An
     NWB file whose video has the camera clock times (what conversion wrote
     before the check) differs by decades for that camera only."""
@@ -83,7 +84,11 @@ def test_check_camera_timing_late_lock(late_lock_folder, tmp_path):
         for epoch, hw_sync in SAMPLE_HW_SYNC.items():
             hw_ns, _ = _camera_data(late_lock_folder / hw_sync)
             video = f"20230622_sample_0{epoch}_a1.1.h264"
-            nwb_file[f"processing/video_files/video/{video}/timestamps"] = hw_ns / 1e9
+            series = nwb_file.create_group(f"{video_path}/{video}")
+            series["timestamps"] = hw_ns / 1e9
+            series.attrs["neurodata_type"] = "ImageSeries"
+        # not a video
+        nwb_file["acquisition/e-series/timestamps"] = np.arange(3.0)
     result = check_camera_timing(late_lock_folder, SAMPLE, nwb_path=nwb_path)
     late, good = result.iloc[0], result.iloc[1]
     assert (late.action, late.reason) == ("partial_fallback", "clock_1970")

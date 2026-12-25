@@ -46,15 +46,21 @@ NWB_DIFFERENCE_COLUMNS = ["nwb_max_abs_difference", "nwb_max_abs_difference_vide
 def _stored_video_timestamps(nwb_path: Path) -> dict[str, np.ndarray]:
     """Video timestamps of a converted NWB file, keyed by video series name.
 
+    Videos are in the video_files processing module or, as ImageSeries, in
+    acquisition.
+
     Read with h5py, not pynwb: an NWB file written with newer versions of its
     extensions than the ones installed cannot be read with pynwb, and only
     the timestamps are needed.
     """
     with h5py.File(nwb_path, "r") as nwb_file:
-        videos = nwb_file.get("processing/video_files/video")
-        if videos is None:
-            return {}
-        return {name: videos[name]["timestamps"][:] for name in videos}
+        videos = dict(nwb_file.get("processing/video_files/video", {}))
+        videos |= {
+            name: series
+            for name, series in nwb_file.get("acquisition", {}).items()
+            if series.attrs.get("neurodata_type") == "ImageSeries"
+        }
+        return {name: series["timestamps"][:] for name, series in videos.items()}
 
 
 def _rec_clock(rec_filepaths: list[str]) -> RecClock:
