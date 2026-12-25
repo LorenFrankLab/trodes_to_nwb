@@ -3,12 +3,18 @@ import os
 import shutil
 from datetime import datetime
 
+import numpy as np
 from hdmf.common.table import DynamicTable, VectorData
 from ndx_franklab_novela import CameraDevice, Probe, Shank, ShanksElectrode
 from pynwb.file import ProcessingModule, Subject
 
 from trodes_to_nwb import convert, convert_rec_header, convert_yaml
-from trodes_to_nwb.convert_position import add_associated_video_files
+from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
+from trodes_to_nwb.convert_position import (
+    RecClock,
+    add_associated_video_files,
+    get_camera_timing,
+)
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
 from trodes_to_nwb.tests.utils import data_path
@@ -376,9 +382,24 @@ def test_add_associated_video_files():
     if not os.path.exists(video_directory):
         os.makedirs(video_directory)
 
+    # the sample is PTP: the camera clock check needs the .rec clock
+    rec_dci = RecFileDataChunkIterator(
+        session_df[session_df.file_extension == ".rec"].full_path.to_list(),
+        interpolate_dropped_packets=False,
+        stream_id="trodes",
+    )
+    sample_count = np.concatenate(
+        [neo_io.get_analogsignal_timestamps(0, None) for neo_io in rec_dci.neo_io]
+    )
+    rec_clock = RecClock(rec_dci.neo_io, sample_count, rec_dci.timestamps)
+
     # Call the function to be tested
     add_associated_video_files(
-        nwbfile, metadata, session_df, video_directory=str(video_directory)
+        nwbfile,
+        metadata,
+        session_df,
+        video_directory=str(video_directory),
+        camera_timing=get_camera_timing(metadata, session_df, rec_clock),
     )
     assert "video_files" in nwbfile.processing
     assert "video" in nwbfile.processing["video_files"].data_interfaces
