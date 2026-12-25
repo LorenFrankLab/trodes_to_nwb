@@ -35,6 +35,8 @@
 - Compute the timestamps and sample counts in small pieces when they are written or read, with identical output: the large arrays they took before could stall a machine whose memory is full of cached files #310
 - Find the DIO changes and the values of the multiplexed analog channels with several threads per `.rec` (`create_nwbs(n_read_threads=...)`), with identical output. The DIO of the `.rec` files is read one file after the other #310
 - Read the e-series, analog and time data to write with several threads (`create_nwbs(n_read_threads=...)`) in pieces of 16 MB, and compress each piece as soon as it is read, with identical output #310
+- Videos are copied or converted to a temporary file and renamed when complete, so an interrupted run no longer leaves a partial video under the final name. An existing video is reused only if it is complete (same size as the source for a copy, same frame count for an mp4) and each reuse is logged. One that is smaller, has fewer frames or cannot be read is replaced, with a warning; one that is larger or has more frames than its source is kept, and the conversion raises #230
+- Copy the videos while the rest of the session is converted, up to four at a time, instead of one by one before it. A copy that fails still stops the conversion, and a conversion that fails stops the copies. The `.nwb` gets its name after the last copy #312
 
 ### Optogenetics
 

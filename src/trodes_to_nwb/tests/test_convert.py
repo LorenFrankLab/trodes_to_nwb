@@ -1,6 +1,9 @@
 import inspect
 import os
 import shutil
+import subprocess
+import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,6 +19,7 @@ from trodes_to_nwb import (
     convert,
     convert_analog,
     convert_ephys,
+    convert_position,
     parallel_compression,
     spike_gadgets_raw_io,
 )
@@ -25,6 +29,7 @@ from trodes_to_nwb.convert import (
     get_included_device_metadata_paths,
     setup_logger,
 )
+from trodes_to_nwb.convert_position import VideoCopies
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.packet_times import CounterRuns
 from trodes_to_nwb.spike_gadgets_raw_io import PacketHeaders, SpikeGadgetsRawIO
@@ -110,6 +115,15 @@ def test_convert_full(sample_nwb_files, compress):
     check_sample_nwb_file(sample_nwb_files[compress], compress)
 
 
+def test_videos_are_copied(sample_nwb_files):
+    directory = sample_nwb_files[True].parent
+    copies = {path.name: path.read_bytes() for path in directory.glob("*.h264")}
+    assert set(copies) == {f"20230622_sample_0{epoch}_a1.1.h264" for epoch in (1, 2)}
+    for name, data in copies.items():
+        assert data == (data_path / name).read_bytes()
+    assert not list(directory.glob(".*"))  # partial files
+
+
 def test_compressed_conversion_stores_the_uncompressed_data(sample_nwb_files):
     """Every large dataset, filled after the file is written, holds all its data."""
     with (
@@ -193,7 +207,7 @@ def test_failed_write_keeps_an_earlier_output_file(tmp_path, mocker, caplog, err
     assert fills[-1] == "FILLING /processing/analog/analog/analog/data"
     assert len(fills) == 3
     failure = caplog.records[-1]
-    assert "The write failed" in failure.getMessage()
+    assert "The conversion failed" in failure.getMessage()
     assert failure.exc_info[0] is error
 
 
@@ -627,6 +641,113 @@ def test_conversion_reads_packet_headers_once(tmp_path, monkeypatch, max_iterato
     # the checks of the start and end of each epoch read single packets
     assert sum(n for n in packets_read if n > 1) == n_packets
     assert sources == {name: {PacketHeaders} for name in sources}
+
+
+@pytest.fixture
+def slow_copies(monkeypatch, tmp_path):
+    """Every video becomes a pipe that is closed after 30 s, so its copy takes as long."""
+    start = VideoCopies.start
+    writers = []
+
+    def start_slow(self, file, video_directory):
+        pipe = tmp_path / "pipes" / Path(file).name
+        pipe.parent.mkdir(exist_ok=True)
+        os.mkfifo(pipe)
+        writers.append(subprocess.Popen(["sh", "-c", 'exec sleep 30 > "$0"', pipe]))
+        start(self, str(pipe), video_directory)
+
+    monkeypatch.setattr(VideoCopies, "start", start_slow)
+    yield
+    for writer in writers:
+        writer.kill()
+        writer.wait()
+
+
+@pytest.mark.usefixtures("slow_copies")
+def test_conversion_does_not_wait_for_videos_until_the_end(monkeypatch, tmp_path):
+    """And one that fails stops the copies at once, and leaves no partial files."""
+    seen = []
+
+    def fail(self):
+        seen.extend(copy.running() for copy in self._copies)
+        raise RuntimeError("the end is reached")
+
+    monkeypatch.setattr(VideoCopies, "wait", fail)
+    output = tmp_path / "output"
+    output.mkdir()
+    with pytest.raises(RuntimeError, match="the end is reached"):
+        convert_sample_session(output)
+    assert seen == [True, True]
+    assert list(output.iterdir()) == []
+
+
+def test_failed_video_copy_stops_the_conversion_before_the_write(
+    monkeypatch, tmp_path, mocker
+):
+    start = VideoCopies.start
+    monkeypatch.setattr(
+        VideoCopies,
+        "start",
+        lambda self, file, directory: start(self, file + ".missing", directory),
+    )
+    write = mocker.spy(convert.NWBHDF5IO, "write")
+
+    with pytest.raises(subprocess.CalledProcessError):
+        convert_sample_session(tmp_path)
+    assert not write.called
+    assert not list(tmp_path.glob("*.nwb"))
+
+
+def test_nwb_file_gets_its_name_after_the_last_video_copy(
+    monkeypatch, tmp_path, mocker
+):
+    """A copy that fails once the NWB file is filled stops the conversion.
+
+    Until then an earlier file has the output name, also if the process is killed.
+    """
+    output_path = tmp_path / "sample20230622.nwb"
+    output_path.write_bytes(b"an earlier conversion")
+    is_filled = threading.Event()
+    wait = VideoCopies.wait
+
+    def copy_that_fails_late(file, video_directory, stop):
+        assert is_filled.wait(timeout=60)
+        time.sleep(0.2)  # so that the conversion has to wait for it
+        assert output_path.read_bytes() == b"an earlier conversion"
+        raise OSError("the video could not be copied")
+
+    def recording_wait(self):
+        is_filled.set()
+        wait(self)
+
+    monkeypatch.setattr(
+        convert_position, "copy_video_to_directory", copy_that_fails_late
+    )
+    monkeypatch.setattr(VideoCopies, "wait", recording_wait)
+    inspect = mocker.patch("trodes_to_nwb.convert._inspect_nwb")
+
+    with pytest.raises(OSError, match="the video could not be copied"):
+        convert_sample_session(tmp_path)
+
+    assert output_path.read_bytes() == b"an earlier conversion"
+    assert not list(tmp_path.glob(".*.partial"))
+    inspect.assert_not_called()
+
+
+def test_video_directory_that_cannot_be_written_stops_at_once(tmp_path):
+    """Not after the .rec files have been read."""
+    with VideoCopies() as copies, pytest.raises(PermissionError, match="missing"):
+        copies.start("a.h264", str(tmp_path / "missing"))
+
+
+def test_leaving_video_copies_waits_for_them_and_raises(monkeypatch, tmp_path):
+    def failing_copy(file, video_directory, stop):
+        time.sleep(0.2)
+        raise OSError("the video could not be copied")
+
+    monkeypatch.setattr(convert_position, "copy_video_to_directory", failing_copy)
+    with pytest.raises(OSError, match="could not be copied"), VideoCopies() as copies:
+        copies.start("a.h264", str(tmp_path))
 
 
 def test_new_options_of_create_nwbs_are_added_at_the_end():

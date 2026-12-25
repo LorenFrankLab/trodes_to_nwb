@@ -1,5 +1,9 @@
+import logging
 import os
 from datetime import datetime, timezone
+import shutil
+import signal
+import subprocess
 
 import numpy as np
 import pandas as pd
@@ -7,10 +11,17 @@ import pytest
 from pynwb import NWBHDF5IO, NWBFile, TimeSeries
 from pynwb.behavior import BehavioralEvents, Position
 
-from trodes_to_nwb import convert, convert_rec_header, convert_yaml
+from trodes_to_nwb import (
+    convert,
+    convert_position,
+    convert_rec_header,
+    convert_yaml,
+)
 from trodes_to_nwb.convert_position import (
     add_position,
     convert_datafile_to_pandas,
+    convert_h264_to_mp4,
+    copy_video_to_directory,
     correct_timestamps_for_camera_to_mcu_lag,
     detect_repeat_timestamps,
     detect_trodes_time_repeats_or_frame_jumps,
@@ -507,3 +518,134 @@ def test_add_position_non_ptp_epoch_missing_from_epochs_table_raises(non_ptp_pre
     """Position files for an epoch that add_epochs skipped (no .rec file)."""
     with pytest.raises(ValueError, match=r"Epoch 1 .*20211027_ginny_01_s1"):
         add_position_non_ptp_renumbered(non_ptp_prep, {1: 1, 2: 2}, table_epochs=[2])
+
+
+H264_PATH = data_path / "20230622_sample_01_a1.1.h264"
+
+
+def test_copy_video_to_directory_replaces_stale_and_reuses_complete(tmp_path, caplog):
+    target = tmp_path / H264_PATH.name
+    target.touch()  # 0-byte file left by an interrupted run
+
+    with caplog.at_level(logging.INFO, logger="convert"):
+        assert copy_video_to_directory(str(H264_PATH), str(tmp_path)) == str(target)
+    assert "Replacing it" in caplog.text
+    assert target.read_bytes() == H264_PATH.read_bytes()
+    assert [path.name for path in tmp_path.iterdir()] == [target.name]
+
+    caplog.clear()
+    inode = target.stat().st_ino
+    with caplog.at_level(logging.INFO, logger="convert"):
+        assert copy_video_to_directory(str(H264_PATH), str(tmp_path)) == str(target)
+    assert target.stat().st_ino == inode  # reused, not rewritten
+    assert f"Video file {target} already exists" in caplog.text
+    assert "Reusing it" in caplog.text
+
+
+def test_copy_video_to_directory_keeps_a_larger_existing_video(tmp_path):
+    """An interrupted copy is smaller than its source. A larger file is another
+    video, or the source was cut short and this is the only good copy."""
+    source = tmp_path / "source" / "a.h264"
+    source.parent.mkdir()
+    source.write_bytes(H264_PATH.read_bytes()[:1000])
+    target = tmp_path / "a.h264"
+    target.write_bytes(H264_PATH.read_bytes())
+
+    with pytest.raises(FileExistsError, match=r"a\.h264.* is larger .*1000 bytes"):
+        copy_video_to_directory(str(source), str(tmp_path))
+
+    assert target.read_bytes() == H264_PATH.read_bytes()
+
+
+def test_partial_files_of_a_stopped_copy_are_reported(tmp_path, caplog):
+    """A killed process leaves its hidden partial file, which can be large. It
+    is not removed, as another conversion may be writing it."""
+    left = tmp_path / f".{H264_PATH.name}.0123abcd.partial"
+    left.write_bytes(b"12345")
+    (tmp_path / ".another.h264.0123abcd.partial").touch()
+
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        copy_video_to_directory(str(H264_PATH), str(tmp_path))
+
+    assert len(caplog.messages) == 1
+    assert f"{left} (5 bytes)" in caplog.messages[0]
+    assert left.exists()
+
+
+def test_interrupted_copy_stops_the_copy_command(tmp_path, mocker):
+    """As by Ctrl-C while the video is copied, which can take many minutes."""
+
+    class Interrupt:
+        def is_set(self):
+            raise KeyboardInterrupt
+
+    source = tmp_path / "a.h264"
+    os.mkfifo(source)  # nothing writes to it, so that its copy never ends
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    popen = mocker.spy(subprocess, "Popen")
+
+    with pytest.raises(KeyboardInterrupt):
+        copy_video_to_directory(str(source), str(videos), stop=Interrupt())
+
+    assert popen.spy_return.returncode == -signal.SIGKILL
+    assert list(videos.iterdir()) == []
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe not on PATH",
+)
+def test_convert_h264_to_mp4_replaces_stale_and_reuses_complete(tmp_path, caplog):
+    target = tmp_path / "20230622_sample_01_a1.1.mp4"
+    target.touch()  # 0-byte file left by an interrupted run
+
+    with caplog.at_level(logging.INFO, logger="convert"):
+        assert convert_h264_to_mp4(str(H264_PATH), str(tmp_path)) == str(target)
+    assert "Replacing it" in caplog.text
+    # 270 frames in the source h264 (ffprobe -count_packets)
+    assert convert_position._count_video_frames(target) == 270
+    assert [path.name for path in tmp_path.iterdir()] == [target.name]
+
+    caplog.clear()
+    inode = target.stat().st_ino
+    with caplog.at_level(logging.INFO, logger="convert"):
+        assert convert_h264_to_mp4(str(H264_PATH), str(tmp_path)) == str(target)
+    assert target.stat().st_ino == inode  # reused, not rewritten
+    assert f"Video file {target} already exists" in caplog.text
+    assert "Reusing it" in caplog.text
+
+
+def _fake_frame_counts(monkeypatch, counts):
+    monkeypatch.setattr(
+        convert_position, "_count_video_frames", lambda path: counts[path.parent.name]
+    )
+
+
+@pytest.mark.parametrize("n_source", [5, None])
+def test_convert_h264_to_mp4_keeps_an_existing_video_with_more_frames(
+    tmp_path, monkeypatch, n_source
+):
+    """The source has fewer frames, or they cannot be counted."""
+    (tmp_path / "source").mkdir()
+    (tmp_path / "videos").mkdir()
+    (tmp_path / "source" / "a.h264").touch()
+    target = tmp_path / "videos" / "a.mp4"
+    target.write_bytes(b"a longer video")
+    _fake_frame_counts(monkeypatch, {"source": n_source, "videos": 10})
+
+    with pytest.raises(FileExistsError, match=r"a\.mp4 already exists with 10 frames"):
+        convert_h264_to_mp4(str(tmp_path / "source" / "a.h264"), target.parent)
+
+    assert target.read_bytes() == b"a longer video"
+
+
+def test_convert_h264_to_mp4_keeps_an_mp4_that_is_its_own_source(tmp_path, monkeypatch):
+    """The video directory is the data folder, and ffprobe cannot read the file."""
+    source = tmp_path / "a.mp4"
+    source.write_bytes(b"video")
+    _fake_frame_counts(monkeypatch, {tmp_path.name: None})
+
+    assert convert_h264_to_mp4(str(source), str(tmp_path)) == str(source)
+
+    assert source.read_bytes() == b"video"

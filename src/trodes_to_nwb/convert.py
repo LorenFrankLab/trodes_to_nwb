@@ -7,7 +7,6 @@ and final NWB file writing and validation.
 
 import logging
 import os
-import uuid
 import warnings
 from pathlib import Path
 
@@ -22,7 +21,12 @@ from trodes_to_nwb.convert_dios import add_dios
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator, add_raw_ephys
 from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_optogenetics import add_optogenetic_epochs, add_optogenetics
-from trodes_to_nwb.convert_position import add_associated_video_files, add_position
+from trodes_to_nwb.convert_position import (
+    VideoCopies,
+    add_associated_video_files,
+    add_position,
+    written_when_complete,
+)
 from trodes_to_nwb.convert_rec_header import (
     add_header_device,
     detect_ptp_from_header,
@@ -239,6 +243,7 @@ def create_nwbs(
         CPUs this process may run on, capped at 8. With ``n_workers > 1`` each worker
         converts up to 20 sessions at once, each with its own read threads, so a
         smaller value keeps the total number of threads near the number of CPUs.
+        Each session also copies up to four videos at the same time.
     compress : bool, optional
         Whether to compress the raw ephys, analog and sample count data and their
         timestamps (Blosc2, zstd level 6, bit shuffle), by default True. This
@@ -314,7 +319,13 @@ def create_nwbs(
             )
 
 
-def _create_nwb(
+def _create_nwb(*args, **kwargs) -> Path:
+    """Converts a session, see `_convert_session` for the parameters."""
+    with VideoCopies() as video_copies:
+        return _convert_session(*args, video_copies=video_copies, **kwargs)
+
+
+def _convert_session(
     session: tuple[str, str, str],
     session_df: pd.DataFrame,
     header_reconfig_path: Path | None = None,
@@ -327,7 +338,9 @@ def _create_nwb(
     behavior_only: bool = False,
     n_read_threads: int | None = None,
     compress: bool = True,
-):
+    *,
+    video_copies: VideoCopies,
+) -> Path:
     # create loggers
     logger = setup_logger("convert", f"{session[1]}{session[0]}_convert.log")
 
@@ -393,7 +406,13 @@ def _create_nwb(
     add_associated_files(nwb_file, metadata)
     add_header_device(nwb_file, rec_header)
     add_associated_video_files(
-        nwb_file, metadata, session_df, video_directory, convert_video
+        nwb_file,
+        metadata,
+        session_df,
+        video_directory,
+        convert_video,
+        # copied while the rest of the session is read
+        video_copies=video_copies,
     )
     add_optogenetics(nwb_file, metadata, device_metadata)
 
@@ -469,6 +488,7 @@ def _create_nwb(
             sample_count=trodes_sample,
         )
 
+    video_copies.raise_if_failed()  # before the long part of the conversion
     # write file
     output_path = Path(f"{output_dir}/{session[1]}{session[0]}.nwb")
     logger.info(f"WRITING: {output_path}")
@@ -477,23 +497,22 @@ def _create_nwb(
     # The datasets filled after the write exist at full size from the start, so an
     # incomplete file would open as a complete NWB file and read zeros where they
     # were not filled. It only gets the output file's name when it is complete,
-    # so that no incomplete file has that name even if this process is killed.
-    temp_path = output_path.with_name(
-        f".{output_path.name}.{uuid.uuid4().hex[:8]}.partial"
-    )
+    # with its videos, so that no incomplete file has that name even if this
+    # process is killed.
     try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore", message=r".*does not end in '\.nwb'", category=UserWarning
-            )
-            io = NWBHDF5IO(temp_path, "w")
-        with io:
-            io.write(nwb_file)
-            fill_deferred_writes(deferred_writes, logger, n_read_threads)
-        os.replace(temp_path, output_path)
+        with written_when_complete(output_path) as temp_path:
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message=r".*does not end in '\.nwb'", category=UserWarning
+                )
+                io = NWBHDF5IO(temp_path, "w")
+            with io:
+                io.write(nwb_file)
+                fill_deferred_writes(deferred_writes, logger, n_read_threads)
+            logger.info("WAITING FOR VIDEO COPIES")
+            video_copies.wait()
     except BaseException:
-        logger.exception(f"The write failed; removing the incomplete {temp_path}")
-        temp_path.unlink(missing_ok=True)
+        logger.exception(f"The conversion failed; {output_path} was not written")
         raise
 
     # run NWB Inspector to validate file for best practices before upload to DANDI
