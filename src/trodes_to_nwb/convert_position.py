@@ -70,6 +70,7 @@ FALLBACK_REASONS = (
     "outside_rec",
     "counter_restart",
     "late_arrival",
+    "no_camera_dio",
 )
 # Consecutive frames whose times are more than this many frame intervals apart
 # have a gap between them (the camera made no frames): a fallback row ends at it,
@@ -130,7 +131,8 @@ UNEXPECTED_CAMERA_TIMING = (
     "This is unexpected; please report it as an issue at "
     "https://github.com/LorenFrankLab/trodes_to_nwb/issues with this message. "
     "As a last resort only, disable_ptp=True converts the whole session "
-    "without PTP, aligning all its cameras with the camera DIO ticks."
+    "without PTP, aligning all its cameras with the camera DIO ticks (without a "
+    "camera DIO channel, they get no times)."
 )
 
 
@@ -2185,7 +2187,7 @@ def _dejittered_offsets(
 
 
 class CameraTiming(NamedTuple):
-    """Times of a PTP camera file's frames and which came from the .rec clock.
+    """Times of a camera file's frames and which came from the .rec clock.
 
     Attributes
     ----------
@@ -2211,9 +2213,9 @@ class CameraTiming(NamedTuple):
         ``"none"`` (every checked frame on PTP time), ``"partial_fallback"``
         (frames not on PTP time get their fitted arrival time plus the
         latency), ``"untimed"`` (no frame has a time: too few frames on PTP
-        time to estimate the latency, or every frame in 1970 without an
-        arrival time; the file's position is not written, nor its video
-        added) or
+        time to estimate the latency, every frame in 1970 without an
+        arrival time, or no PTP and no camera DIO channel; the file's position
+        is not written, nor its video added) or
         ``"not_checked"`` (no frame has a .rec arrival time: the epoch has no
         .rec file or the .rec counter restarts within it; the camera clock is
         used unchecked). Unchecked frames of a checked file are only in
@@ -2240,11 +2242,11 @@ class CameraTiming(NamedTuple):
     frame_timestamps: np.ndarray
     fallback_runs: pd.DataFrame
     action: str
-    n_bad: int
-    fallback_seconds: float
-    n_stretches: int
-    first_frame_after_pause: int | None
-    offset_warning: str
+    n_bad: int = 0
+    fallback_seconds: float = 0.0
+    n_stretches: int = 0
+    first_frame_after_pause: int | None = None
+    offset_warning: str = ""
 
     @property
     def has_fallback(self) -> bool:
@@ -2264,7 +2266,7 @@ class CameraTiming(NamedTuple):
     @property
     def has_untimed_frames(self) -> bool:
         """Whether any frame has no time (the video series is not written)."""
-        return bool(np.isnan(self.frame_timestamps).any())
+        return self.is_untimed or bool(np.isnan(self.frame_timestamps).any())
 
 
 _FALLBACK_RUN_COLUMNS = [
@@ -2882,20 +2884,31 @@ def camera_timing_message(
     name = Path(camera_filepath).name
     runs = camera_timing.fallback_runs
     sentences = []
-    if camera_timing.is_untimed and camera_timing.n_bad:
-        sentences.append(
-            f"camera clock not on PTP time for {camera_timing.n_bad} frames, and "
-            f"fewer than {MIN_PTP_GOOD_FRAMES} frames on PTP time to measure the "
-            "camera's latency, so its frames cannot be timed to within 1 ms (by "
-            "arrival at the recording computer they would be 40-100 ms late): "
-            "its position is not written, and its video file is copied but not "
-            "added to the NWB file."
+    if camera_timing.is_untimed:
+        cannot_time = (
+            "so its frames cannot be timed to within 1 ms (by arrival at the "
+            "recording computer they would be 40-100 ms late)"
         )
-    elif camera_timing.is_untimed:
+        if set(runs.reason) == {"no_camera_dio"}:
+            why = (
+                "no PTP, and no camera DIO channel ('camera ticks' in the "
+                "metadata's behavioral_events) to align the camera with, "
+                f"{cannot_time}"
+            )
+        elif camera_timing.n_bad:
+            why = (
+                f"camera clock not on PTP time for {camera_timing.n_bad} frames, "
+                f"and fewer than {MIN_PTP_GOOD_FRAMES} frames on PTP time to "
+                f"measure the camera's latency, {cannot_time}"
+            )
+        else:
+            why = (
+                "camera clock in 1970 (not PTP time), and no .rec arrival time to "
+                "time the frames from"
+            )
         sentences.append(
-            "camera clock in 1970 (not PTP time), and no .rec arrival time to "
-            "time the frames from: its position is not written, and its video "
-            "file is copied but not added to the NWB file."
+            f"{why}: its position is not written, and its video file is copied "
+            "but not added to the NWB file."
         )
     elif camera_timing.has_fallback:
         # one latency per camera clock segment
@@ -3059,7 +3072,12 @@ def add_camera_timing_fallback_intervals(
             "restarts, where a camera clock that is behind would look the same, "
             "also keep their camera clock times ('ptp_unchecked'), unless the "
             "camera clock itself steps after them or they are "
-            f"{MAX_LATENESS_S:g} s late or more: then the clock was wrong."
+            f"{MAX_LATENESS_S:g} s late or more: then the clock was wrong. "
+            "In a recording without PTP and without a camera DIO "
+            "channel, no camera's frames can be timed to within 1 ms: each "
+            "camera file is one 'untimed' row with reason 'no_camera_dio', "
+            "spanning its epoch's .rec file(s), and its position and video are "
+            "not in this file."
         ),
     )
     table.add_column(
@@ -3077,7 +3095,9 @@ def add_camera_timing_fallback_intervals(
             "'counter_restart' = the .rec counter restarts within a .rec file, "
             "so frames cannot be matched to packets; 'late_arrival' = the frames "
             "arrived late just before or after the camera stopped or restarted, "
-            "which does not show that the camera clock was wrong"
+            "which does not show that the camera clock was wrong; 'no_camera_dio' = "
+            "recording without PTP and without a camera DIO channel ('camera "
+            "ticks') to align the camera with"
         ),
     )
     table.add_column(
@@ -3087,9 +3107,9 @@ def add_camera_timing_fallback_intervals(
             "through their arrival times (see the table description) plus this "
             "camera's latency (column latency), "
             f"{REC_TIME_PLUS_LATENCY_ACCURACY}; 'untimed' = not at all "
-            "(too few frames on PTP time to estimate the latency, or in 1970 "
-            "without a .rec arrival time); 'ptp_unchecked' = the camera clock, "
-            "unchecked"
+            "(too few frames on PTP time to estimate the latency, in 1970 "
+            "without a .rec arrival time, or without PTP or camera DIO); "
+            "'ptp_unchecked' = the camera clock, unchecked"
         ),
     )
     table.add_column(
@@ -3105,6 +3125,65 @@ def add_camera_timing_fallback_intervals(
         # (the check for ragged values scans the whole table for each row)
         table.add_row(**run, check_ragged=False)
     nwb_file.add_time_intervals(table)
+
+
+def _epoch_span(rec_clock: RecClock, epoch_slice: slice | None) -> tuple[float, float]:
+    """NWB time (seconds) of an epoch's first and last .rec packet.
+
+    NaN if the epoch has no .rec file (``epoch_slice`` is None).
+    """
+    if epoch_slice is None:
+        return np.nan, np.nan
+    return tuple(
+        rec_clock.nwb_time(np.array([epoch_slice.start, epoch_slice.stop - 1]))
+    )
+
+
+def _get_no_camera_dio_timing(
+    camera_filepath: Path | str, n_frames: int, *, epoch_span: tuple[float, float]
+) -> CameraTiming:
+    """Timing of a camera file without PTP or a camera DIO channel: none.
+
+    By their arrival at the recording computer, its frames would be 40-100 ms
+    late.
+
+    Parameters
+    ----------
+    camera_filepath : Path or str
+        The .cameraHWSync file, named in the warning.
+    n_frames : int
+        Number of frames in the file.
+    epoch_span : tuple[float, float]
+        NWB time (seconds) of the epoch's first and last .rec packet
+        (:func:`_epoch_span`).
+
+    Returns
+    -------
+    CameraTiming
+        Action ``"untimed"`` with one row (also for a file without frames) of
+        reason ``"no_camera_dio"``, logged as a warning.
+    """
+    start_time, stop_time = epoch_span
+    camera_timing = CameraTiming(
+        frame_timestamps=np.full(n_frames, np.nan),
+        fallback_runs=pd.DataFrame(
+            {
+                "start_frame": 0,
+                "stop_frame": n_frames - 1,
+                "start_time": start_time,
+                "stop_time": stop_time,
+                "reason": "no_camera_dio",
+                "method": "untimed",
+                "latency": np.nan,
+            },
+            index=[0],
+        ),
+        action="untimed",
+    )
+    logging.getLogger("convert").warning(
+        camera_timing_message(camera_filepath, camera_timing)
+    )
+    return camera_timing
 
 
 def _get_camera_timing(
@@ -3148,19 +3227,11 @@ def _get_camera_timing(
             frame_timestamps=hw_timestamps,
             fallback_runs=pd.DataFrame(columns=_FALLBACK_RUN_COLUMNS),
             action="none",
-            n_bad=0,
-            fallback_seconds=0.0,
-            n_stretches=0,
-            first_frame_after_pause=None,
-            offset_warning="",
         )
     pos_timestamps = np.asarray(camera_data["PosTimestamp"]).reshape(-1)
     frame_count = _frame_count(camera_data)
-    summary, unchecked_reason, epoch_span = None, "outside_rec", (np.nan, np.nan)
+    summary, unchecked_reason = None, "outside_rec"
     if epoch_slice is not None:
-        epoch_span = tuple(
-            rec_clock.nwb_time(np.array([epoch_slice.start, epoch_slice.stop - 1]))
-        )
         try:
             summary = compute_ptp_offsets(
                 hw_timestamps,
@@ -3179,7 +3250,7 @@ def _get_camera_timing(
         camera_filepath,
         summary,
         hw_timestamps,
-        epoch_span=epoch_span,
+        epoch_span=_epoch_span(rec_clock, epoch_slice),
         unchecked_reason=unchecked_reason,
     )
 
@@ -3210,8 +3281,8 @@ def raise_on_ptp_mismatch(camera_timing: dict[str, CameraTiming]) -> None:
             "on_ptp_mismatch='fallback' (the default) they would be timed as "
             f"follows:\n{listing}\nConvert with on_ptp_mismatch='fallback' to "
             "use these times, or with disable_ptp=True to align all cameras "
-            "with the camera DIO ticks instead of PTP time. No files were "
-            "written."
+            "with the camera DIO ticks instead of PTP time (without a camera "
+            "DIO channel, they get no times). No files were written."
         )
 
 
@@ -3342,6 +3413,8 @@ def get_camera_timing(
     session_df: pd.DataFrame,
     rec_clock: RecClock,
     offset_window: tuple[float, float] = DEFAULT_PTP_OFFSET_WINDOW_S,
+    *,
+    ptp: bool = True,
 ) -> dict[str, CameraTiming]:
     """Check and time every frame of the session's PTP camera files.
 
@@ -3350,7 +3423,9 @@ def get_camera_timing(
     clock of its epoch (see :func:`compute_ptp_offsets`): frames whose camera
     clock is on PTP time keep it; the others are timed from the .rec clock
     (see :func:`_get_ptp_frame_timestamps`). Position and video then use
-    these times.
+    these times. Without PTP (``ptp=False``, for a session without a camera
+    DIO channel to align its cameras with), no frame is timed: the cameras'
+    position is not written, and their video files are copied but not added.
 
     Parameters
     ----------
@@ -3364,7 +3439,9 @@ def get_camera_timing(
         ``RecClock(rec_dci.neo_io, sample_count, rec_dci.timestamps)``.
     offset_window : tuple[float, float], optional
         Valid ``(min, max)`` PTP camera time minus .rec time, in seconds, by
-        default ``DEFAULT_PTP_OFFSET_WINDOW_S``.
+        default ``DEFAULT_PTP_OFFSET_WINDOW_S``. Only used with PTP.
+    ptp : bool, optional
+        Whether the cameras are PTP cameras, by default True.
 
     Returns
     -------
@@ -3389,15 +3466,25 @@ def get_camera_timing(
     def add_timing(camera_filepath: str, epoch: int) -> None:
         if camera_filepath not in camera_timing:
             rec_filepaths = _get_epoch_filepaths(session_df, epoch, ".rec")
-            camera_timing[camera_filepath] = _get_camera_timing(
-                camera_filepath,
-                read_trodes_datafile(camera_filepath)["data"],
-                rec_clock=rec_clock,
-                epoch_slice=(
-                    rec_clock.epoch_slice(rec_filepaths) if rec_filepaths else None
-                ),
-                offset_window=offset_window,
+            epoch_slice = (
+                rec_clock.epoch_slice(rec_filepaths) if rec_filepaths else None
             )
+            camera_data = read_trodes_datafile(camera_filepath)["data"]
+            if ptp:
+                timing = _get_camera_timing(
+                    camera_filepath,
+                    camera_data,
+                    rec_clock=rec_clock,
+                    epoch_slice=epoch_slice,
+                    offset_window=offset_window,
+                )
+            else:
+                timing = _get_no_camera_dio_timing(
+                    camera_filepath,
+                    len(camera_data),
+                    epoch_span=_epoch_span(rec_clock, epoch_slice),
+                )
+            camera_timing[camera_filepath] = timing
 
     for epoch in session_df.epoch.unique():
         filepaths = _get_position_filepaths(session_df, epoch)
@@ -3412,7 +3499,7 @@ def get_camera_timing(
 def _get_file_camera_timing(
     camera_timing: dict[str, CameraTiming] | None, camera_filepath: Path | str
 ) -> CameraTiming:
-    """The timing of a PTP camera file from :func:`get_camera_timing`.
+    """The timing of a camera file from :func:`get_camera_timing`.
 
     Raises
     ------
@@ -3422,7 +3509,7 @@ def _get_file_camera_timing(
     timing = (camera_timing or {}).get(str(camera_filepath))
     if timing is None:
         raise ValueError(
-            f"No PTP camera timing for {camera_filepath}: compute it with "
+            f"No camera timing for {camera_filepath}: compute it with "
             "get_camera_timing() and pass it as camera_timing"
         )
     return timing
@@ -3552,6 +3639,31 @@ def get_position_timestamps(
         )
 
 
+def _camera_dio_names(nwb_file: NWBFile) -> list[str]:
+    """Names of the camera DIO channels: those that contain "camera ticks"."""
+    return [
+        name
+        for name in nwb_file.processing["behavior"]["behavioral_events"].time_series
+        if "camera ticks" in name
+    ]
+
+
+def has_camera_dio(nwb_file: NWBFile) -> bool:
+    """Whether the NWB file has a camera DIO channel ("camera ticks" in its name).
+
+    Parameters
+    ----------
+    nwb_file : NWBFile
+        The NWBFile, with its DIO channels added.
+
+    Returns
+    -------
+    bool
+        True if any DIO channel's name contains "camera ticks".
+    """
+    return bool(_camera_dio_names(nwb_file))
+
+
 def find_camera_dio_channel_per_epoch(
     nwb_file: NWBFile, epoch_start: float, epoch_end: float
 ):
@@ -3581,11 +3693,7 @@ def find_camera_dio_channel_per_epoch(
     KeyError
         If the 'behavior' processing module or 'behavioral_events' interface is missing.
     """
-    dio_camera_list = [
-        key
-        for key in nwb_file.processing["behavior"]["behavioral_events"].time_series
-        if "camera ticks" in key
-    ]
+    dio_camera_list = _camera_dio_names(nwb_file)
     if not dio_camera_list:
         raise ValueError(
             "No camera dio channel found by name. Check metadata YAML. Name must contain 'camera ticks'"
@@ -3785,14 +3893,17 @@ def add_position(
     sample_count : np.ndarray, shape (n_samples,)
         The trodes sample count. Required without PTP.
     camera_timing : dict[str, CameraTiming], optional
-        Timing of the session's PTP camera files, keyed by .cameraHWSync path
-        (:func:`get_camera_timing`). Required with PTP.
+        Timing of the session's camera files, keyed by .cameraHWSync path
+        (:func:`get_camera_timing`). Required with PTP, and without PTP if the
+        session has no camera DIO channel ("camera ticks"): its cameras are
+        then untimed (``ptp=False``).
 
     Raises
     ------
     ValueError
-        With PTP, if ``camera_timing`` has no timing for a position camera
-        file or there is no timing pause (see :func:`get_position_timestamps`).
+        With PTP or without camera DIO, if ``camera_timing`` has no timing for
+        a position camera file, or with PTP if there is no timing pause (see
+        :func:`get_position_timestamps`).
 
     Notes
     -----
@@ -3841,7 +3952,8 @@ def add_position(
         raise ValueError(
             "add_epochs() must be run before add_position() for non-ptp data"
         )
-    if not ptp_enabled:
+    use_camera_dio = not ptp_enabled and has_camera_dio(nwb_file)
+    if use_camera_dio:
         epoch_df = nwb_file.epochs.to_dataframe()
 
     for epoch in session_df.epoch.unique():
@@ -3857,7 +3969,11 @@ def add_position(
 
         # restrict dio camera timestamps to the current epoch
         timing = epoch_interval = dio_camera_timestamps_epoch = None
-        if ptp_enabled:
+        if use_camera_dio:
+            epoch_interval, dio_camera_timestamps_epoch = (
+                _get_epoch_interval_and_camera_dio(nwb_file, epoch_df, epoch)
+            )
+        else:
             timing = _get_file_camera_timing(
                 camera_timing, position_timestamps_filepath
             )
@@ -3867,10 +3983,6 @@ def add_position(
                     f"times (see {_FALLBACK_TABLE_PATH})"
                 )
                 continue
-        else:
-            epoch_interval, dio_camera_timestamps_epoch = (
-                _get_epoch_interval_and_camera_dio(nwb_file, epoch_df, epoch)
-            )
 
         position_df = get_position_timestamps(
             position_timestamps_filepath,
@@ -4047,11 +4159,13 @@ def add_associated_video_files(
     Without PTP, video timestamps come from :func:`get_video_timestamps_no_ptp`,
     which maps the camera clock onto system time with a linear fit to the
     frames aligned as the non-PTP position timestamps are. Non-PTP sessions
-    therefore need the epochs and camera DIO channels added first. With PTP,
+    therefore need the epochs and DIO channels added first. With PTP, or
+    without PTP if the session has no camera DIO channel ("camera ticks"),
     they are the same per-frame times as the position, from ``camera_timing``
     (:func:`get_camera_timing`); a video whose camera file has frames
-    without times (``CameraTiming.has_untimed_frames``) is copied or
-    converted but not added. All timing is
+    without times (``CameraTiming.has_untimed_frames``, e.g. every camera
+    without PTP or camera DIO) is copied or converted but not added. All
+    timing is
     found before any video is copied or converted.
 
     Parameters
@@ -4076,24 +4190,25 @@ def add_associated_video_files(
     sample_count : np.ndarray, shape (n_samples,), optional
         Trodes sample count of each rec sample. Only used if PTP is not enabled.
     camera_timing : dict[str, CameraTiming], optional
-        Timing of the session's PTP camera files, keyed by .cameraHWSync path
-        (:func:`get_camera_timing`). Required with PTP.
+        Timing of the session's camera files, keyed by .cameraHWSync path
+        (:func:`get_camera_timing`). Required with PTP or without camera DIO.
 
     Raises
     ------
     FileNotFoundError
         If a video file cannot be found in session_df.
     ValueError
-        If no .cameraHWSync file matches a video, if (without PTP) a video
-        cannot be placed in time (see :func:`get_video_timestamps_no_ptp`),
-        or, with PTP, if ``camera_timing`` has no timing for a video's camera
-        file.
+        If no .cameraHWSync file matches a video, if (with camera DIO
+        ticks) a video cannot be placed in time (see
+        :func:`get_video_timestamps_no_ptp`), or, with PTP or without camera
+        DIO, if ``camera_timing`` has no timing for a video's camera file.
     """
     if not ptp_enabled and not nwb_file.epochs:
         raise ValueError(
             "add_epochs() must be run before add_associated_video_files() for "
             "non-ptp data"
         )
+    use_camera_dio = not ptp_enabled and has_camera_dio(nwb_file)
     # find every video and its timing before copying or converting any
     videos = []
     for video_metadata in metadata["associated_video_files"]:
@@ -4103,7 +4218,7 @@ def add_associated_video_files(
         )
         # get the timestamps
         timing = None
-        if not ptp_enabled:
+        if use_camera_dio:
             video_timestamps = get_video_timestamps_no_ptp(
                 video_timestamps_filepath,
                 nwb_file,

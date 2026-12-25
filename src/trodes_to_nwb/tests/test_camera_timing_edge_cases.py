@@ -71,8 +71,10 @@ def test_disable_ptp_reaches_position_and_video(tmp_path, monkeypatch):
         calls["video"] = kwargs
         raise _StopConversion
 
-    def no_check(*args, **kwargs):
-        raise AssertionError("the PTP camera check ran with disable_ptp=True")
+    def no_check(*args, ptp, **kwargs):
+        # (without camera DIO, it lists the cameras as untimed)
+        assert not ptp, "the PTP camera check ran with disable_ptp=True"
+        return {}
 
     monkeypatch.setattr(convert, "add_position", record_position)
     monkeypatch.setattr(convert, "add_associated_video_files", record_video)
