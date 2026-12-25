@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import shutil
 
+import pandas as pd
+
 yaml_path = Path(__file__).resolve().parent / "test_data"
 
 data_path = os.environ.get("DOWNLOAD_DIR", None)
@@ -21,3 +23,19 @@ else:
     data_path = yaml_path
 
 del yaml_path
+
+
+def session_file_info(dates, animal="rat"):
+    """Fake ``get_file_info`` table: one ``.rec`` file per ``(date, animal)`` session."""
+    n = len(dates)
+    return pd.DataFrame(
+        {
+            "date": list(dates),
+            "animal": [animal] * n,
+            "epoch": [1] * n,
+            "tag": ["a1"] * n,
+            "tag_index": [1] * n,
+            "file_extension": [".rec"] * n,
+            "full_path": [f"{d}.rec" for d in dates],
+        }
+    )
