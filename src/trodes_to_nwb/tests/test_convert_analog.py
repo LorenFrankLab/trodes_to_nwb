@@ -1,9 +1,11 @@
 import os
+import re
 import shutil
 
 import h5py
 import numpy as np
 import pynwb
+import pytest
 
 from trodes_to_nwb import convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_analog import (
@@ -12,7 +14,7 @@ from trodes_to_nwb.convert_analog import (
     update_analog_data,
 )
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import copy_rec_with_header, data_path
 
 
 def test_add_analog_data():
@@ -170,3 +172,77 @@ def test_selection_of_multiplexed_data():
             )
         )
         assert data.shape[1] == expected
+
+
+TWO_RECS = [
+    data_path / "20230622_sample_01_a1.rec",
+    data_path / "20230622_sample_02_a1.rec",
+]
+
+
+def convert_analog(rec_files):
+    """The combined analog series, and its data by channel name."""
+    metadata, _ = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml", []
+    )
+    nwbfile = convert_yaml.initialize_nwb(
+        metadata, convert_rec_header.read_header(rec_files[0])
+    )
+    add_analog_data(nwbfile, rec_files)
+    series = nwbfile.processing["analog"]["analog"]["analog"]
+    data = np.concatenate([chunk.data for chunk in series.data.data])
+    names = series.description.split()
+    assert data.shape == (len(series.timestamps), len(names))
+    return series, dict(zip(names, data.T))
+
+
+@pytest.mark.parametrize("renamed_file", [0, 1])
+def test_analog_channel_names_differ_between_files(renamed_file, tmp_path):
+    _, expected = convert_analog(TWO_RECS)
+
+    rec_files = list(TWO_RECS)
+    rec_files[renamed_file] = copy_rec_with_header(
+        TWO_RECS[renamed_file],
+        tmp_path / "renamed.rec",
+        lambda header: header.replace(b'"ECU_A', b'"A').replace(b'"Headstage_', b'"'),
+    )
+    series, data = convert_analog(rec_files)
+
+    assert series.comments == "no comments"
+    if renamed_file == 0:  # the first file's names are used
+        expected = {
+            re.sub("^(ECU|Headstage)_", "", name): values
+            for name, values in expected.items()
+        }
+    assert list(data) == list(expected)
+    for name, values in data.items():
+        np.testing.assert_array_equal(values, expected[name], err_msg=name)
+
+
+@pytest.mark.parametrize("short_file", [0, 1])
+def test_analog_sensor_channel_missing_in_one_file(short_file, tmp_path, caplog):
+    _, expected = convert_analog(TWO_RECS)
+    missing = "Headstage_AccelY"
+    split = len(convert_analog(TWO_RECS[:1])[0].timestamps)
+    in_short_file = slice(None, split) if short_file == 0 else slice(split, None)
+    assert np.any(expected[missing][in_short_file])
+
+    rec_files = list(TWO_RECS)
+    rec_files[short_file] = copy_rec_with_header(
+        TWO_RECS[short_file],
+        tmp_path / "short.rec",
+        lambda header: re.sub(
+            rb'<Channel [^>]*id="Headstage_AccelY"[^>]*/>', b"", header
+        ),
+    )
+    with caplog.at_level("WARNING", logger="convert"):
+        series, data = convert_analog(rec_files)
+
+    expected[missing] = expected[missing].copy()
+    expected[missing][in_short_file] = 0
+    assert set(data) == set(expected)
+    for name, values in data.items():
+        np.testing.assert_array_equal(values, expected[name], err_msg=name)
+    note = "No values in short.rec (stored as 0): Headstage_AccelY."
+    assert series.comments == note
+    assert note in caplog.text

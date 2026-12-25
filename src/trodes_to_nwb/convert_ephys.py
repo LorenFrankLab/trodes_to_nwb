@@ -33,6 +33,11 @@ DEFAULT_CHUNK_TIME_DIM = 16384
 DEFAULT_CHUNK_MAX_CHANNEL_DIM = 32
 
 
+def _without_headstage(channel_name: str) -> str:
+    """Workspaces name the same sensor channel "Headstage_AccelX" or "AccelX"."""
+    return channel_name.removeprefix("Headstage_")
+
+
 class RecFileDataChunkIterator(GenericDataChunkIterator):
     """Data chunk iterator for SpikeGadgets rec files."""
 
@@ -141,9 +146,26 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         self.n_channel = self.neo_io[0].signal_channels_count(
             stream_index=self.stream_index
         )
-        self.n_multiplexed_channel = 0
+        # The headstage and controller channels of all files. The key has no
+        # "Headstage_", the value is the name in the first file with the channel.
+        multiplexed_channels = {}
+        # names of the channels that a file does not have, by file
+        self.missing_multiplexed_channels = {}
         if self.is_analog:
-            self.n_multiplexed_channel += len(self.neo_io[0].multiplexed_channel_xml)
+            for neo_io in self.neo_io:
+                for name in neo_io.multiplexed_channel_xml:
+                    multiplexed_channels.setdefault(_without_headstage(name), name)
+            for neo_io in self.neo_io:
+                in_file = set(map(_without_headstage, neo_io.multiplexed_channel_xml))
+                missing = [
+                    name
+                    for key, name in multiplexed_channels.items()
+                    if key not in in_file
+                ]
+                if missing:
+                    self.missing_multiplexed_channels[neo_io.filename] = missing
+        self.multiplexed_channels = list(multiplexed_channels.values())
+        self.n_multiplexed_channel = len(self.multiplexed_channels)
 
         # order that the hw channels are in within the nwb table
         if nwb_hw_channel_order is None:
@@ -274,8 +296,15 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             # find the stream where this piece of slice begins
             io_stream = np.argmin(i >= file_start_ind) - 1
             # get the data from that stream
+            neo_io = self.neo_io[io_stream]
+            ids_in_file = channel_ids
+            if self.is_analog:
+                ids_in_file = [
+                    neo_io.get_channel_name_in_file(self.stream_id, channel_id)
+                    for channel_id in channel_ids
+                ]
             data.append(
-                self.neo_io[io_stream].get_analogsignal_chunk(
+                neo_io.get_analogsignal_chunk(
                     block_index=self.block_index,
                     seg_index=self.seg_index,
                     i_start=int(i - file_start_ind[io_stream]),
@@ -287,9 +316,11 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                     )
                     + 1,
                     stream_index=self.stream_index,
-                    channel_ids=channel_ids,
+                    channel_ids=ids_in_file,
                 )
             )
+            if self.is_analog:
+                data[-1] = self._match_multiplexed_columns(neo_io, data[-1])
             i += min(
                 self.n_time[io_stream]
                 - (i - file_start_ind[io_stream]),  # if added up to the end of stream
@@ -302,8 +333,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             self.neo_io[0].header["signal_streams"][self.stream_index]["id"]
             == "ECU_analog"
         ) and self.is_analog:
-            multiplex_keys = self.neo_io[0].multiplexed_channel_xml.keys()
-            n_multiplex = len(multiplex_keys)
+            n_multiplex = self.n_multiplexed_channel
             n_analog = (
                 self.n_channel
             )  # number of non-multiplexed channels in the dataset
@@ -326,6 +356,35 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             data = data[:, return_indices]
 
         return data
+
+    def _match_multiplexed_columns(
+        self, neo_io: SpikeGadgetsRawIO, data: np.ndarray
+    ) -> np.ndarray:
+        """Give the data of a file one column for each of `multiplexed_channels`.
+
+        Parameters
+        ----------
+        neo_io : SpikeGadgetsRawIO
+            The file.
+        data : np.ndarray, shape (n_time, n_ecu_channels + n_channels_in_file)
+            Analog data of the file, with the file's multiplexed channels last.
+
+        Returns
+        -------
+        np.ndarray, shape (n_time, n_ecu_channels + n_multiplexed_channel)
+            The data, with 0 for channels that the file does not have.
+        """
+        in_file = list(map(_without_headstage, neo_io.multiplexed_channel_xml))
+        wanted = list(map(_without_headstage, self.multiplexed_channels))
+        if in_file == wanted:
+            return data
+        n_ecu = data.shape[1] - len(in_file)
+        matched = np.zeros((len(data), n_ecu + len(wanted)), dtype=data.dtype)
+        matched[:, :n_ecu] = data[:, :n_ecu]
+        for column, name in enumerate(wanted):
+            if name in in_file:
+                matched[:, n_ecu + column] = data[:, n_ecu + in_file.index(name)]
+        return matched
 
     def _get_maxshape(self) -> tuple[int, int]:
         """Get the maximum shape of the data array.

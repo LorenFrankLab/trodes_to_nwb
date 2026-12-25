@@ -1,5 +1,7 @@
 """Module for handling the conversion of ECU analog and headstage sensor data streams from Trodes .rec files to NWB format."""
 
+import logging
+from pathlib import Path
 from xml.etree import ElementTree
 
 import h5py
@@ -70,7 +72,21 @@ def add_analog_data(
     )
 
     # add headstage channel IDs to the list of analog channel IDs
-    analog_channel_ids.extend(rec_dci.neo_io[0].multiplexed_channel_xml.keys())
+    analog_channel_ids.extend(rec_dci.multiplexed_channels)
+
+    files_by_missing_channels = {}
+    for file, names in rec_dci.missing_multiplexed_channels.items():
+        files_by_missing_channels.setdefault(", ".join(names), []).append(
+            Path(file).name
+        )
+    comments = " ".join(
+        f"No values in {', '.join(files)} (stored as 0): {names}."
+        for names, files in files_by_missing_channels.items()
+    )
+    if comments:
+        logging.getLogger("convert").warning(
+            "The .rec files have different analog channels. %s", comments
+        )
 
     # (16384, 32) chunks of dtype int16 (2 bytes) is 1 MB, which is recommended
     # by studies by the NWB team.
@@ -98,6 +114,7 @@ def add_analog_data(
             data=data_data_io,
             timestamps=rec_dci.timestamps,
             unit="-1",
+            comments=comments or "no comments",
         )
     )
     # add it to the nwb file
