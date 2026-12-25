@@ -136,7 +136,7 @@ def check_sample_nwb_file(output_file_path: Path, compress: bool) -> None:
                 assert filters == {}, name
         # the analog series is timed by the same clock as the e-series
         np.testing.assert_array_equal(
-            file["processing/analog/analog/analog/timestamps"][:],
+            file["acquisition/analog_input/timestamps"][:],
             file["acquisition/e-series/timestamps"][:],
         )
 
@@ -189,7 +189,7 @@ def test_failed_write_keeps_an_earlier_output_file(tmp_path, mocker, caplog, err
     messages = [record.getMessage() for record in caplog.records]
     fills = [message for message in messages if message.startswith("FILLING")]
     # the e-series data and timestamps, then the analog data, which failed
-    assert fills[-1] == "FILLING /processing/analog/analog/analog/data"
+    assert fills[-1] == "FILLING /acquisition/analog_input/data"
     assert len(fills) == 3
     failure = caplog.records[-1]
     assert "The write failed" in failure.getMessage()
@@ -283,6 +283,7 @@ def check_module_entries(test, reference):
     todo = [
         "camera_sample_frame_counts",
         # "video_files",
+        "analog",  # now a series per kind of sensor in acquisition
     ]  # TODO: known missing entries
     for entry in reference:
         if entry in todo:
@@ -348,40 +349,24 @@ def compare_nwbfiles(nwbfile, old_nwbfile, truncated_size=False):
         atol=1.0 / 30000,
     )
 
-    # check analog data
-    # get index mapping of channels
-    id_order = nwbfile.processing["analog"]["analog"]["analog"].description.split(
-        "   "
-    )[:-1]
-    old_id_order = old_nwbfile.processing["analog"]["analog"][
-        "analog"
-    ].description.split("   ")[:-1]
-    # TODO check that all the same channels are present
-    if (
-        old_nwbfile.processing["analog"]["analog"]["analog"].data.size > 0
-    ):  # analog data not included in all old files. Shouldn't fail because we include it now
-        # compare analog data on channels present in rec conversion
-        if "timestamps" in old_id_order:
-            old_id_order.remove("timestamps")
-        index_order = [id_order.index(id) for id in old_id_order]
-
-        assert (
-            nwbfile.processing["analog"]["analog"]["analog"].data.shape[0]
-            == old_nwbfile.processing["analog"]["analog"]["analog"].data.shape[0]
-        ) or truncated_size
-        analog_size = nwbfile.processing["analog"]["analog"]["analog"].data.shape[0]
-        # compare matching for first timepoint
-        assert (
-            nwbfile.processing["analog"]["analog"]["analog"].data[0, :][index_order]
-            == old_nwbfile.processing["analog"]["analog"]["analog"].data[0, :]
-        ).all()
-        # compare one channel across all timepoints
-        assert (
-            nwbfile.processing["analog"]["analog"]["analog"].data[:, index_order[0]]
-            == old_nwbfile.processing["analog"]["analog"]["analog"].data[
-                :analog_size, 0
-            ]
-        ).all()
+    # check analog data: each ECU channel, at the full rate, against its column of
+    # the one array of the old file
+    old_analog = old_nwbfile.processing["analog"]["analog"]["analog"]
+    old_names = old_analog.description.split("   ")[:-1]
+    for name in ("analog_input", "analog_output"):
+        series = nwbfile.acquisition[name]
+        analog_size = series.data.shape[0]
+        assert analog_size == ephys_size or truncated_size
+        for column, channel in enumerate(series.description.split(": ")[1].split(", ")):
+            # analog data is not in all old files
+            if old_analog.data.size > 0:
+                np.testing.assert_array_equal(
+                    series.data[:, column],
+                    old_analog.data[:analog_size, old_names.index(channel)],
+                )
+    # the headstage sensors, with only the values that were sent
+    for name in ("accelerometer", "gyroscope"):
+        assert 0 < nwbfile.acquisition[name].data.shape[0] < analog_size / 100
 
     # compare dio data
     for dio_name in old_nwbfile.processing["behavior"]["behavioral_events"].time_series:

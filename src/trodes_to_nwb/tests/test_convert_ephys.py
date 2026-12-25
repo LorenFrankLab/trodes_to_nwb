@@ -174,8 +174,9 @@ def test_deferred_compressed_write_matches_the_filter_write(
         deferred, compress=True, deferred_writes=deferred_writes
     )
 
-    # the data and the timestamps of the e-series, analog and sample count
-    assert n_deferred == len(LARGE_DATASETS) == 6
+    # the data and the timestamps of the e-series, analog and sample count; the
+    # two analog series share their timestamps
+    assert n_deferred == len(LARGE_DATASETS) == 7
     with h5py.File(deferred, "r") as fd, h5py.File(through_filter, "r") as ff:
         for name in LARGE_DATASETS:
             assert fd[name].shape == ff[name].shape, name

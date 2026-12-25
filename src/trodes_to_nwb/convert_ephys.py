@@ -245,6 +245,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         n_read_threads: int | None = None,
         packet_clocks: list[PacketClock] | None = None,
         keep_packet_headers: bool = False,
+        include_multiplexed: bool = True,
         **kwargs,
     ):
         """
@@ -281,6 +282,9 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         keep_packet_headers : bool, optional
             Whether to keep the packet headers in `packet_clocks`, for readers of
             the digital and analog inputs, by default False.
+        include_multiplexed : bool, optional
+            with `is_analog`, whether the multiplexed channels (headstage sensors)
+            follow the channels of `nwb_hw_channel_order`, by default True.
         kwargs : dict
             additional arguments to pass to GenericDataChunkIterator. Unless
             `chunk_mb` or `chunk_shape` is given, `chunk_shape` defaults to
@@ -312,6 +316,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
                 filename=file,
                 interpolate_dropped_packets=interpolate_dropped_packets,
                 n_read_threads=self.n_read_threads,
+                append_multiplexed=include_multiplexed,
             )
             for file in rec_file_path
         ]  # get all streams for all files
@@ -386,7 +391,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             stream_index=self.stream_index
         )
         self.n_multiplexed_channel = 0
-        if self.is_analog:
+        if self.is_analog and include_multiplexed:
             self.n_multiplexed_channel += len(self.neo_io[0].multiplexed_channel_xml)
 
         # order that the hw channels are in within the nwb table
@@ -397,10 +402,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         else:
             self.nwb_hw_channel_order = nwb_hw_channel_order
 
-        if (
-            self.stream_id == "trodes"
-            and len(self.nwb_hw_channel_order) < self.n_channel
-        ):
+        if len(self.nwb_hw_channel_order) < self.n_channel:
             self.n_channel = len(self.nwb_hw_channel_order)
         """split excessively large iterators into smaller ones
         """
@@ -550,12 +552,8 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
 
         data = data[0] if len(data) == 1 else np.concatenate(data)
         # Handle the appended multiplex data
-        if (
-            self.neo_io[0].header["signal_streams"][self.stream_index]["id"]
-            == "ECU_analog"
-        ) and self.is_analog:
-            multiplex_keys = self.neo_io[0].multiplexed_channel_xml.keys()
-            n_multiplex = len(multiplex_keys)
+        if self.n_multiplexed_channel > 0:
+            n_multiplex = self.n_multiplexed_channel
             n_analog = (
                 self.n_channel
             )  # number of non-multiplexed channels in the dataset
@@ -589,8 +587,8 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
 
         The rows are read and scaled a block at a time, by up to
         `self.n_read_threads` threads when there is more than one block (with
-        `is_analog`, on the first read of a file, the first block is read first,
-        alone). The values equal
+        multiplexed channels, on the first read of a file, the first block is read
+        first, alone). The values equal
         ``(raw * conversion).astype("int16")`` for the whole range.
 
         Parameters
@@ -609,8 +607,8 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
         -------
         np.ndarray, shape (n_rows, len(channel_ids) + n_multiplexed_channel)
             The scaled data as int16, with n_rows = min(i_stop, rows in the
-            file) - i_start. With `is_analog`, the multiplexed channels follow
-            the requested ones and are scaled too.
+            file) - i_start. The multiplexed channels, if any, follow the
+            requested ones and are scaled too.
         """
         neo_io = self.neo_io[io_stream]
         i_stop = min(i_stop, self.n_time[io_stream])
@@ -645,7 +643,7 @@ class RecFileDataChunkIterator(GenericDataChunkIterator):
             for block_start in block_starts:
                 read_block(block_start)
         else:
-            if self.is_analog and io_stream not in self._files_read:
+            if self.n_multiplexed_channel > 0 and io_stream not in self._files_read:
                 # The first read from a reader goes through the whole file for
                 # its multiplexed channels and keeps the result. Read one block
                 # before starting the threads, so that they do not each do that.

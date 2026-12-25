@@ -252,6 +252,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         selected_streams: list[str] | str | None = None,
         interpolate_dropped_packets: bool = False,
         n_read_threads: int = 1,
+        append_multiplexed: bool = True,
     ):
         """
         Initializes the SpikeGadgetsRawIO class for reading SpikeGadgets .rec files.
@@ -267,6 +268,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
             If True, enables interpolation for dropped packets in analog data. Default is False.
         n_read_threads : int, optional
             Number of threads that read the packet timestamps and the system clock. Default is 1.
+        append_multiplexed : bool, optional
+            Whether reads of the ECU_analog stream return every multiplexed channel
+            after the requested ones. Default is True.
         """
         BaseRawIO.__init__(self)
         self.n_read_threads = n_read_threads
@@ -277,6 +281,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
         self.filename = filename
         self.selected_streams = selected_streams
         self.interpolate_dropped_packets = interpolate_dropped_packets
+        self.append_multiplexed = append_multiplexed
         self._multiplexed_update_cache = None
 
     def _source_name(self) -> str:
@@ -817,7 +822,8 @@ class SpikeGadgetsRawIO(BaseRawIO):
         np.ndarray of int16, shape (n_samples, n_requested + n_multiplexed)
             The raw samples, with columns in the requested order. For the
             ECU_analog stream every multiplexed channel is appended after the
-            requested ones; n_multiplexed is 0 for other streams.
+            requested ones, unless the reader was made with
+            `append_multiplexed=False`; n_multiplexed is 0 for other streams.
         """
         stream_id = self.header["signal_streams"][stream_index]["id"]
         if stream_id.endswith("_digital"):
@@ -846,7 +852,7 @@ class SpikeGadgetsRawIO(BaseRawIO):
             self._raw_memmap[i_start:i_stop], byte_columns, axis=1
         ).view("<i2")
 
-        if stream_id == "ECU_analog":
+        if stream_id == "ECU_analog" and self.append_multiplexed:
             # automatically include the interleaved analog signals:
             analog_multiplexed_data = self.get_analogsignal_multiplexed(
                 i_start=i_start, i_stop=i_stop
@@ -1111,6 +1117,44 @@ class SpikeGadgetsRawIO(BaseRawIO):
             self._multiplexed_packet_values(decode_start, channel_names),
             decode_start=decode_start,
         )
+
+    def get_sent_multiplexed_values(
+        self, channel_names: list[str]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Returns only the values that were sent for some multiplexed channels.
+
+        Unlike `get_analogsignal_multiplexed`, which repeats each value until the
+        next one, and starts with the bytes of the first packet.
+
+        Parameters
+        ----------
+        channel_names : list of str
+            Channels that are sent in the same packets, such as the axes of one
+            sensor.
+
+        Returns
+        -------
+        packets : np.ndarray, shape (n_sent,)
+            The packets that carry a value for the channels, in order. Empty if
+            none does, as for a sensor that is switched off.
+        values : np.ndarray, shape (n_sent, n_channels)
+            The int16 values in those packets, one column per name.
+
+        Raises
+        ------
+        ValueError
+            If a channel is not found in the file, or the channels are not all sent
+            in the same packets.
+        """
+        channel_names = self._check_multiplexed_channel_names(channel_names)
+        updates = [self._multiplexed_updates()[name] for name in channel_names]
+        packets = updates[0][0]
+        if not all(np.array_equal(packets, other) for other, _ in updates[1:]):
+            raise ValueError(
+                f"{self.filename}: the channels {', '.join(channel_names)} are not "
+                "all sent in the same packets"
+            )
+        return packets, np.stack([values for _, values in updates], axis=1)
 
     def _check_multiplexed_channel_names(
         self, channel_names: list[str] | None
@@ -1621,6 +1665,7 @@ class SpikeGadgetsRawIOPartial(SpikeGadgetsRawIO):
         self.filename = full_io.filename
         self.selected_streams = full_io.selected_streams
         self.interpolate_dropped_packets = full_io.interpolate_dropped_packets
+        self.append_multiplexed = full_io.append_multiplexed
 
         # define some key information
         self.interpolate_index = None

@@ -30,8 +30,9 @@ del yaml_path
 LARGE_DATASETS = [
     "acquisition/e-series/data",
     "acquisition/e-series/timestamps",
-    "processing/analog/analog/analog/data",
-    "processing/analog/analog/analog/timestamps",
+    "acquisition/analog_input/data",
+    "acquisition/analog_input/timestamps",
+    "acquisition/analog_output/data",
     "processing/sample_count/sample_count/data",
     "processing/sample_count/sample_count/timestamps",
 ]

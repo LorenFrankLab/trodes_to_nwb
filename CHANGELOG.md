@@ -33,6 +33,15 @@
 - Count the times of a `.rec` without a system clock from the start of the file. In files of more than 30 min they started again every 30 min #308
 - Unwrap the uint32 Trodes timestamp counter, so that timestamps stay correct past its wrap after 39.8 h, also for a `.rec` read in parts and for one without a system clock. Each wrap is recorded in the description of the `sample_count` series, with the file, packet and time, and in a warning. Corrupt counter values are not taken for wraps. After a pause of more than half the time in which the counter wraps (19.9 h at 30 kHz), the system clock tells how often it wrapped; without one, pauses that add up to less than 39.6 h are measured right #169
 
+### Analog / headstage sensors
+
+- **Breaking:** the analog data are stored as one series per kind of sensor in `nwbfile.acquisition` (`accelerometer`, `gyroscope`, `magnetometer`, `analog_input`, `analog_output`, `controller_analog_input`, and `other` for unknown channels, with a warning), not as one array in `processing["analog"]["analog"]["analog"]`. Code that read the old array must read these series. Spyglass (0.6.0 and earlier) reads `SensorData` only from the old place, so it ingests no sensor data from the new files until it supports them #19
+- The accelerometer has the unit `m/s^2` and the gyroscope `rad/s`. The data are still the raw int16 counts: multiply by the series' `conversion`. The other series have no known scale, and the unit `N/A` #19
+- The headstage sensors and the controller input hold only the values that were sent (about 100 per second for the headstage), with their own timestamps, not each value repeated for every packet. The sensors are slightly slower than their transmission, so about 1.7% of the samples repeat the one before. A sensor that sends nothing (switched off) is left out with a warning #19
+- Channel names from older Trodes files, without `Headstage_` or `ECU_`, are recognized #19
+- Raise an error naming the file for a `.rec` without an ECU, and for a sensor whose axes are not sent in the same packets #19
+- `update_analog_data` still updates files with the old array, and raises an error on files with the new series #19
+
 ### Optogenetics
 
 - fix hfpy write error when different number of spatial node regions between epochs #135
