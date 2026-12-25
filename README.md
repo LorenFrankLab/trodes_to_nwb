@@ -104,6 +104,17 @@ Developers should install from source.
 
     Note the following optional arguments:
     + `header_reconfig_path`: If you want to change the header information, you can provide a path to a yaml file with the new header information. See this [example header reconfig yaml file](src/trodes_to_nwb/tests/test_data/reconfig_probeDevice.trodesconf). For example, this can be important for data recorded from non-tetrode devices.
+
+      To generate this file instead of deleting groupings by hand in the Trodes GUI, use `write_reconfig_trodesconf`. Each inner list of `ntrode_groups` names the source ntrode ids to merge, in order, into one ntrode (e.g. one per probe shank):
+
+      ```python
+      from trodes_to_nwb.convert_rec_header import group_ntrodes_uniformly, write_reconfig_trodesconf
+
+      # 32 tetrodes -> 4 shanks of 8 tetrodes; or pass explicit groups such as [[1, 2], [3], ...]
+      write_reconfig_trodesconf("20230622_sample_01_a1.rec", "reconfig.trodesconf", group_ntrodes_uniformly(32, 8))
+      ```
+
+      A single-ntrode group keeps its id. Merged ntrodes take the lowest ids not kept by a single-ntrode group (1..N when every group is merged), so key the metadata YAML's `ntrode_electrode_group_channel_map` on those ids.
     + `device_metadata_paths`: By default, several common probe device types configurations are included in the package. If you are using a probe that is not included, you can provide a path to a yaml file with the probe metadata. See this [example probe metadata yaml file](src/trodes_to_nwb/device_metadata/probe_metadata/128c-4s6mm6cm-15um-26um-sl.yml) for an example.
     + `convert_video`: Converts the .h264 video file to .mp4. This requires `ffmpeg` to be installed on your system.
     + `n_workers`: Number of workers to use for parallel processing. Defaults to 1.
