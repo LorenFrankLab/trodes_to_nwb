@@ -20,6 +20,7 @@ import numpy as np
 ANALOG_PATH = "processing/analog/analog/analog"
 DIO_PATH = "processing/behavior/behavioral_events"
 VIDEO_PATH = "processing/video_files/video"
+ACQUISITION_PATH = "acquisition"  # may hold videos too, next to other series
 POSITION_PATH = "processing/behavior/position"
 ESERIES_TIMESTAMPS_PATH = "acquisition/e-series/timestamps"
 SAMPLE_COUNT_TIMESTAMPS_PATH = "processing/sample_count/sample_count/timestamps"
@@ -167,6 +168,10 @@ def _recording_timestamps(nwb: h5py.File) -> h5py.Dataset | None:
     return None
 
 
+def _is_image_series(series: h5py.Group) -> bool:
+    return series.attrs.get("neurodata_type") == "ImageSeries"
+
+
 def _check_camera_epoch_time(nwb: h5py.File) -> list[NwbDefect]:
     """#221, #263: video or position timestamps on the camera's own clock (around 1970),
     not Unix time."""
@@ -178,12 +183,17 @@ def _check_camera_epoch_time(nwb: h5py.File) -> list[NwbDefect]:
     ):
         return []
     defects = []
-    for issue, location in (("#221", VIDEO_PATH), ("#263", POSITION_PATH)):
+    for issue, location in (
+        ("#221", VIDEO_PATH),
+        ("#221", ACQUISITION_PATH),
+        ("#263", POSITION_PATH),
+    ):
         # a camera can lose PTP partway through a file, so look at every frame
         series_timestamps = {
             name: series["timestamps"][:]
             for name, series in nwb.get(location, {}).items()
             if "timestamps" in series
+            and (location != ACQUISITION_PATH or _is_image_series(series))
         }
         on_camera_clock = [
             name

@@ -66,6 +66,7 @@ def _write_nwb(
     names=ANALOG_NAMES,
     dio=None,
     video=None,
+    acquisition_video=None,
     position=None,
     ts=None,
     has_ephys=True,
@@ -87,6 +88,10 @@ def _write_nwb(
             group.attrs["description"] = f"{channel}, input=0 (digital output)"
         for name, t in (video or {}).items():
             f[f"{cn.VIDEO_PATH}/{name}/timestamps"] = t
+        for name, t in (acquisition_video or {}).items():
+            group = f.create_group(f"acquisition/{name}")
+            group["timestamps"] = t
+            group.attrs["neurodata_type"] = "ImageSeries"
         for name, t in (position or {}).items():
             f[f"{cn.POSITION_PATH}/{name}/timestamps"] = t
     return path
@@ -166,8 +171,12 @@ def test_identical_dio_not_reported_without_changes_or_known_pair(tmp_path):
 @pytest.mark.parametrize("has_ephys", [True, False], ids=["ephys", "behavior_only"])
 @pytest.mark.parametrize(
     ("argument", "location", "issue"),
-    [("video", cn.VIDEO_PATH, "#221"), ("position", cn.POSITION_PATH, "#263")],
-    ids=["video", "position"],
+    [
+        ("video", cn.VIDEO_PATH, "#221"),
+        ("acquisition_video", "acquisition", "#221"),
+        ("position", cn.POSITION_PATH, "#263"),
+    ],
+    ids=["video", "acquisition_video", "position"],
 )
 def test_series_on_camera_clock_is_reported(
     tmp_path, argument, location, issue, has_ephys
