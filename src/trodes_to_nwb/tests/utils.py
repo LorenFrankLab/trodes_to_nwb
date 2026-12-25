@@ -21,3 +21,10 @@ else:
     data_path = yaml_path
 
 del yaml_path
+
+
+def copy_rec_with_header(source: Path, target: Path, edit_header) -> Path:
+    """Copy a rec file, with its header (as bytes) changed by `edit_header`."""
+    header, end, packets = source.read_bytes().partition(b"</Configuration>")
+    target.write_bytes(edit_header(header) + end + packets)
+    return target
