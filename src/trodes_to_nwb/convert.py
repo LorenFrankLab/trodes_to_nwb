@@ -234,9 +234,9 @@ def create_nwbs(
         Flag to indicate only behaviorsl data (no ephys) was collected in the rec
         files, by default False.
     n_read_threads : int, optional
-        Number of threads that read each session's timestamps, and that read and
-        scale its e-series data and then its analog data, at least 1. By default
-        the number of CPUs this process may run on, capped at 8. With ``n_workers > 1`` each worker
+        Number of threads that read each session's timestamps, DIO, e-series data
+        and analog data, one after the other, at least 1. By default the number of
+        CPUs this process may run on, capped at 8. With ``n_workers > 1`` each worker
         converts up to 20 sessions at once, each with its own read threads, so a
         smaller value keeps the total number of threads near the number of CPUs.
     compress : bool, optional
@@ -426,6 +426,7 @@ def _create_nwb(
         rec_filepaths,
         metadata,
         packet_clocks=rec_dci.packet_clocks,
+        n_read_threads=n_read_threads,
     )
     logger.info("ADDING ANALOG DATA")
     add_analog_data(
@@ -488,7 +489,7 @@ def _create_nwb(
             io = NWBHDF5IO(temp_path, "w")
         with io:
             io.write(nwb_file)
-            fill_deferred_writes(deferred_writes, logger)
+            fill_deferred_writes(deferred_writes, logger, n_read_threads)
         os.replace(temp_path, output_path)
     except BaseException:
         logger.exception(f"The write failed; removing the incomplete {temp_path}")

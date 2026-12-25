@@ -1,5 +1,7 @@
 """Check the DIO read against the packet bytes, decoded one channel at a time."""
 
+import threading
+
 import numpy as np
 import pytest
 
@@ -190,11 +192,13 @@ class CountingPackets:
         self.shape = packets.shape
         self.rows_read = 0
         self.bytes_read = 0
+        self._lock = threading.Lock()
 
     def __getitem__(self, index):
         rows = self.packets[index]
-        self.rows_read += rows.shape[0] if rows.ndim == 2 else 1
-        self.bytes_read += rows.nbytes
+        with self._lock:
+            self.rows_read += rows.shape[0] if rows.ndim == 2 else 1
+            self.bytes_read += rows.nbytes
         return rows
 
 
@@ -204,9 +208,9 @@ SYNTHETIC_CHANNELS = {"a": (1, 0), "b": (1, 7), "c": (1, 3), "d": (3, 5)}
 SYNTHETIC_BYTES_PER_PACKET = 3
 
 
-def synthetic_io(packets) -> SpikeGadgetsRawIO:
+def synthetic_io(packets, n_read_threads: int = 1) -> SpikeGadgetsRawIO:
     """A reader over in-memory packets, timed by packet index."""
-    io = SpikeGadgetsRawIO(filename="synthetic.rec")
+    io = SpikeGadgetsRawIO(filename="synthetic.rec", n_read_threads=n_read_threads)
     io._raw_memmap = packets
     io.sysClock_byte = False
     io.packet_times = lambda rows: rows.astype(np.float64)
@@ -236,13 +240,16 @@ def synthetic_packets() -> np.ndarray:
     return packets
 
 
+@pytest.mark.parametrize("n_read_threads", [1, 4])
 @pytest.mark.parametrize("block_packets", [1, 7, 64, 2**20])
-def test_synthetic_packets_match_packet_bytes(monkeypatch, block_packets):
+def test_synthetic_packets_match_packet_bytes(
+    monkeypatch, block_packets, n_read_threads
+):
     # blocks smaller than the data, so that changes fall on block edges
     monkeypatch.setattr(spike_gadgets_raw_io, "DIGITAL_BLOCK_PACKETS", block_packets)
     packets = synthetic_packets()
     counting = CountingPackets(packets)
-    io = synthetic_io(counting)
+    io = synthetic_io(counting, n_read_threads)
 
     signals = io.get_digitalsignals("digital", list(SYNTHETIC_CHANNELS))
 
@@ -250,9 +257,11 @@ def test_synthetic_packets_match_packet_bytes(monkeypatch, block_packets):
         signals, SYNTHETIC_CHANNELS.values(), packets, np.arange(500, dtype=float)
     )
     assert min(lengths) > 10
-    # every channel comes from one read of the packets, of the span of channel bytes
-    assert counting.rows_read == 500
-    assert counting.bytes_read == 500 * SYNTHETIC_BYTES_PER_PACKET
+    # every channel comes from one read of the packets, of the span of channel
+    # bytes; each block but the first also reads the packet before it
+    rows_read = 500 + len(range(block_packets, 500, block_packets))
+    assert counting.rows_read == rows_read
+    assert counting.bytes_read == rows_read * SYNTHETIC_BYTES_PER_PACKET
 
 
 @pytest.mark.parametrize("block_packets", [7, 64, 2**20])
@@ -274,8 +283,31 @@ def test_synthetic_packets_with_inserted_packets(monkeypatch, block_packets):
         filled,
         np.arange(filled.shape[0], dtype=float),
     )
-    assert counting.rows_read == filled.shape[0]
-    assert counting.bytes_read == filled.shape[0] * SYNTHETIC_BYTES_PER_PACKET
+    n_filled = filled.shape[0]
+    rows_read = n_filled + len(range(block_packets, n_filled, block_packets))
+    assert counting.rows_read == rows_read
+    assert counting.bytes_read == rows_read * SYNTHETIC_BYTES_PER_PACKET
+
+
+def test_requested_threads_read_blocks_at_the_same_time(monkeypatch):
+    monkeypatch.setattr(spike_gadgets_raw_io, "DIGITAL_BLOCK_PACKETS", 100)
+    packets = synthetic_packets()
+    # passes only when two of the four blocks after the first are read at once
+    together = threading.Barrier(2, timeout=5)
+
+    class WaitingPackets(CountingPackets):
+        def __getitem__(self, index):
+            if index[0].start > 0:
+                together.wait()
+            return super().__getitem__(index)
+
+    io = synthetic_io(WaitingPackets(packets), n_read_threads=2)
+
+    signals = io.get_digitalsignals("digital", list(SYNTHETIC_CHANNELS))
+
+    assert_signals_match_packets(
+        signals, SYNTHETIC_CHANNELS.values(), packets, np.arange(500, dtype=float)
+    )
 
 
 def test_no_channels_read_nothing():
@@ -301,3 +333,26 @@ def test_only_the_times_of_changes_are_computed(raw_io, monkeypatch):
     signals = raw_io.get_digitalsignals("ECU_digital", channel_ids)
 
     assert n_computed == [len(times) for times, _ in signals]
+
+
+def test_a_file_without_packets_raises(tmp_path):
+    """Its channels have no state to start from, so none is returned as empty."""
+    header = REC_FILE.read_bytes()[: 2**20].split(b"</Configuration>")[0]
+    path = tmp_path / "empty.rec"
+    path.write_bytes(header + b"</Configuration>\n")
+    io = open_rec(path)
+    stream_id, channels = next(iter(header_digital_channels(REC_FILE).items()))
+    with pytest.raises(ValueError, match=r"empty\.rec has no packets"):
+        io.get_digitalsignals(stream_id, list(channels))
+
+
+@pytest.mark.parametrize("n_threads", [1, 3])
+def test_a_block_that_cannot_be_read_raises(n_threads):
+    """Its changes would otherwise be missing without notice."""
+
+    def read_block(rows: slice) -> None:
+        if rows.start == 20:
+            raise OSError("cannot be read")
+
+    with pytest.raises(OSError, match="cannot be read"):
+        spike_gadgets_raw_io.map_blocks(read_block, 45, 10, n_threads)

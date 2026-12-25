@@ -178,7 +178,7 @@ def test_array_chunks_read_back_through_the_filter(
     # the timestamps one takes several buffers
     monkeypatch.setattr(
         parallel_compression,
-        "ARRAY_BUFFER_BYTES",
+        "MAX_BUFFER_BYTES",
         chunks_per_buffer * int(np.prod(chunks)) * np.dtype(dtype).itemsize,
     )
     data = random_walk(shape, dtype)
@@ -205,18 +205,17 @@ def test_array_is_compressed_a_buffer_at_a_time(tmp_path, monkeypatch):
         parallel_compression, "_compress_chunk", counting_compress_chunk
     )
     # a buffer of two chunks
-    monkeypatch.setattr(parallel_compression, "ARRAY_BUFFER_BYTES", 2 * 1024 * 8)
-    data = random_walk((6 * 1024,), "float64")
+    monkeypatch.setattr(parallel_compression, "MAX_BUFFER_BYTES", 2 * 1024 * 8)
+    data = random_walk((12 * 1024,), "float64")
     with h5py.File(tmp_path / "direct.h5", "w") as file:
         dataset = empty_blosc2_dataset(file, data.shape, data.dtype, (1024,))
-        write_compressed_chunks(dataset, data)
+        write_compressed_chunks(dataset, data, n_read_threads=1)
 
-    # the chunks of a buffer are compressed only after the buffers before it
-    # are stored, so compressed chunks do not pile up in memory
-    assert len(stored_at_compress) == 6
-    # the first chunk of a buffer may be stored before its second is compressed
-    for chunk, n_stored in enumerate(sorted(stored_at_compress)):
-        assert n_stored >= chunk // 2 * 2, stored_at_compress
+    # one thread reads, at most two buffers ahead of the store, so compressed
+    # chunks do not pile up in memory
+    assert len(stored_at_compress) == 12
+    for buffer_index, n_stored in enumerate(sorted(stored_at_compress)[::2]):
+        assert n_stored >= 2 * (buffer_index - 1), stored_at_compress
 
 
 @pytest.mark.parametrize("dtype", ["int16", "int32"])
@@ -322,11 +321,47 @@ def test_data_is_read_once_in_whole_rows_of_chunks(tmp_path):
         write_compressed_chunks(dataset, iterator)
 
         np.testing.assert_array_equal(dataset[:], data)
-    assert iterator.selections == [
+    # threads read them, in any order
+    assert sorted(iterator.selections, key=lambda rows: rows[0].start) == [
         (slice(0, 2048), slice(0, 20)),
         (slice(2048, 4096), slice(0, 20)),
         (slice(4096, 5420), slice(0, 20)),
     ]
+
+
+def test_large_iterator_buffers_are_read_in_pieces(tmp_path, monkeypatch):
+    monkeypatch.setattr(parallel_compression, "MAX_BUFFER_BYTES", 2 * 256 * 4 * 2)
+    data = random_walk((8 * 256, 4))
+    iterator = ArrayIterator(data, chunk_shape=(256, 4), buffer_shape=data.shape)
+    with h5py.File(tmp_path / "direct.h5", "w") as file:
+        dataset = empty_blosc2_dataset(file, data.shape, data.dtype, (256, 4))
+        write_compressed_chunks(dataset, iterator)
+
+        np.testing.assert_array_equal(dataset[:], data)
+    starts = sorted(rows.start for rows, _ in iterator.selections)
+    assert starts == [0, 512, 1024, 1536]
+
+
+def test_requested_threads_read_at_the_same_time(tmp_path):
+    n_read_threads = 3
+    together = threading.Barrier(n_read_threads, timeout=5)
+    threads = set()
+
+    class WaitingIterator(ArrayIterator):
+        def _get_data(self, selection: tuple[slice, slice]) -> np.ndarray:
+            threads.add(threading.current_thread())
+            # passes only when n_read_threads threads are reading at once
+            together.wait()
+            return super()._get_data(selection)
+
+    data = random_walk((6 * 256, 4))
+    iterator = WaitingIterator(data, chunk_shape=(256, 4), buffer_shape=(256, 4))
+    with h5py.File(tmp_path / "direct.h5", "w") as file:
+        dataset = empty_blosc2_dataset(file, data.shape, data.dtype, (256, 4))
+        write_compressed_chunks(dataset, iterator, n_read_threads=n_read_threads)
+
+        np.testing.assert_array_equal(dataset[:], data)
+    assert len(threads) == n_read_threads
 
 
 def test_next_buffer_is_read_while_the_current_one_is_compressed(tmp_path, monkeypatch):
@@ -353,18 +388,21 @@ def test_next_buffer_is_read_while_the_current_one_is_compressed(tmp_path, monke
     iterator = SignallingIterator(data, chunk_shape=(256, 4), buffer_shape=(256, 4))
     with h5py.File(tmp_path / "direct.h5", "w") as file:
         dataset = empty_blosc2_dataset(file, data.shape, data.dtype, (256, 4))
-        write_compressed_chunks(dataset, iterator, n_threads=1)
+        # one reader, which has to go on to the next buffer by itself
+        write_compressed_chunks(dataset, iterator, n_threads=1, n_read_threads=1)
 
         np.testing.assert_array_equal(dataset[:], data)
     assert waits == [True]
 
 
-def test_only_one_buffer_is_read_ahead(tmp_path, monkeypatch):
-    chunks_stored_at_read = []
+def test_two_buffers_per_reading_thread_are_in_memory(tmp_path, monkeypatch):
+    n_read_threads = 2
+    chunks_stored_at_read = {}
 
     class CountingIterator(ArrayIterator):
         def _get_data(self, selection: tuple[slice, slice]) -> np.ndarray:
-            chunks_stored_at_read.append(self.dataset.id.get_num_chunks())
+            buffer_index = selection[0].start // 256
+            chunks_stored_at_read[buffer_index] = self.dataset.id.get_num_chunks()
             return super()._get_data(selection)
 
     compress_chunk = parallel_compression._compress_chunk
@@ -375,19 +413,20 @@ def test_only_one_buffer_is_read_ahead(tmp_path, monkeypatch):
         return compress_chunk(*args)
 
     monkeypatch.setattr(parallel_compression, "_compress_chunk", slow_compress_chunk)
-    data = random_walk((6 * 256, 8))
+    data = random_walk((12 * 256, 8))
     # two chunks across, so a buffer holds two chunks
     iterator = CountingIterator(data, chunk_shape=(256, 4), buffer_shape=(256, 8))
     with h5py.File(tmp_path / "direct.h5", "w") as file:
         iterator.dataset = empty_blosc2_dataset(file, data.shape, data.dtype, (256, 4))
-        write_compressed_chunks(iterator.dataset, iterator)
+        write_compressed_chunks(
+            iterator.dataset, iterator, n_read_threads=n_read_threads
+        )
 
         np.testing.assert_array_equal(iterator.dataset[:], data)
-    assert len(chunks_stored_at_read) == 6
-    # a buffer is read only once the buffer two before it is stored, so at most
-    # two are in memory
-    for buffer_index, n_stored in enumerate(chunks_stored_at_read[2:], start=2):
-        assert n_stored >= 2 * (buffer_index - 1), chunks_stored_at_read
+    assert len(chunks_stored_at_read) == 12
+    # a buffer is read only once the buffer four before it is stored
+    for buffer_index, n_stored in chunks_stored_at_read.items():
+        assert n_stored >= 2 * (buffer_index - 3), chunks_stored_at_read
 
 
 def test_a_read_that_fails_after_the_first_buffer_raises(tmp_path):
@@ -614,3 +653,24 @@ def test_array_that_does_not_fit_the_dataset_raises(tmp_path, data, message):
             write_compressed_chunks(dataset, data)
 
         assert dataset.id.get_num_chunks() == 0
+
+
+def test_default_thread_counts_are_the_cpus_the_process_may_use(tmp_path, monkeypatch):
+    """Under taskset or SLURM a process may use fewer CPUs than the machine has."""
+    monkeypatch.setattr(
+        parallel_compression.os, "sched_getaffinity", lambda pid: {0, 1}, raising=False
+    )
+    n_workers = []
+
+    class CountingPool(parallel_compression.ThreadPoolExecutor):
+        def __init__(self, max_workers):
+            n_workers.append(max_workers)
+            super().__init__(max_workers)
+
+    monkeypatch.setattr(parallel_compression, "ThreadPoolExecutor", CountingPool)
+    data = random_walk((300, 4))
+    with h5py.File(tmp_path / "out.h5", "w") as file:
+        dataset = empty_blosc2_dataset(file, data.shape, data.dtype, (100, 4))
+        write_compressed_chunks(dataset, data)
+        np.testing.assert_array_equal(dataset[:], data)
+    assert n_workers == [2, 2]

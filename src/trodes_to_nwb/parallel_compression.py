@@ -8,8 +8,8 @@ array, or a plain Blosc2 super-chunk for a 1-D dataset), so the datasets are
 read back through that filter like any other.
 """
 
-from concurrent.futures import ThreadPoolExecutor
-from functools import partial
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 import logging
 import os
 
@@ -26,9 +26,39 @@ from .packet_times import LazyConcatenation
 # blocks of this size
 MAX_BLOCK_BYTES = 2**19
 MAX_COMPRESSION_THREADS = 8
-# rows of an in-memory array are compressed this many bytes at a time, which
-# bounds the compressed chunks that wait to be stored
-ARRAY_BUFFER_BYTES = 2**27
+# measured on a 64-core machine, 128 channels read from the page cache: 16 and
+# 32 threads were no faster than 8
+MAX_READ_THREADS = 8
+# most bytes read at a time. Small enough for the C library to use the memory of
+# one buffer again for the next: new memory for larger ones can stall a machine
+# whose memory is full of cached files.
+MAX_BUFFER_BYTES = 2**24
+# Most rows read at a time from an iterator. With few columns more fit in
+# MAX_BUFFER_BYTES, and RecFileDataChunkIterator would read them with more threads
+# for each thread that reads here.
+MAX_BUFFER_ROWS = 2**16
+
+
+def _available_cpus() -> int:
+    """The CPUs this process may run on (taskset, SLURM), where the OS reports them."""
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
+def read_thread_count(n_read_threads: int | None) -> int:
+    """Returns the number of threads to read with, by default one per CPU, at most 8.
+
+    Raises
+    ------
+    ValueError
+        If fewer than one thread is asked for.
+    """
+    if n_read_threads is None:
+        return min(MAX_READ_THREADS, _available_cpus())
+    if n_read_threads < 1:
+        raise ValueError(f"n_read_threads must be at least 1, got {n_read_threads}")
+    return n_read_threads
 
 
 def _blosc2_cparams(dataset: h5py.Dataset) -> blosc2.CParams:
@@ -156,15 +186,16 @@ def write_compressed_chunks(
     dataset: h5py.Dataset,
     data: GenericDataChunkIterator | np.ndarray | LazyConcatenation,
     n_threads: int | None = None,
+    n_read_threads: int | None = None,
 ) -> None:
     """Fills an empty Blosc2-compressed dataset with an iterator's or array's data.
 
     The data is taken a buffer of whole chunks along the first dimension at a
-    time. The chunks of a buffer are compressed by a thread pool and stored in
-    order, while another thread reads the next buffer. Two buffers are in
-    memory at a time, and the compressed chunks of the current one wait there
-    until they are stored. The dataset reads back the same as one written
-    through the filter.
+    time. Several threads each read a buffer, other threads compress the chunks
+    of the buffers that have been read, and the calling thread stores them in
+    order. At most two buffers per reading thread are in memory, raw or
+    compressed. The dataset reads back the same as one written through the
+    filter.
 
     Parameters
     ----------
@@ -174,11 +205,14 @@ def write_compressed_chunks(
     data : GenericDataChunkIterator, np.ndarray or LazyConcatenation
         The data, with the dataset's shape and dtype. It is read in whole
         rows, every column at once: as many whole chunks along the first
-        dimension as fit in the iterator's buffer size in bytes (for an array,
-        ``ARRAY_BUFFER_BYTES``), and at least one.
+        dimension as fit in ``MAX_BUFFER_BYTES``, and at least one; from an
+        iterator at most ``MAX_BUFFER_ROWS`` rows, and no more bytes than its
+        buffer size. Several threads read from it at the same time.
     n_threads : int, optional
-        Number of threads that compress, by default the number of CPUs, at
-        most ``MAX_COMPRESSION_THREADS``.
+        Number of threads that compress, by default one per CPU this process
+        may run on, at most ``MAX_COMPRESSION_THREADS``.
+    n_read_threads : int, optional
+        Number of threads that read, see :func:`read_thread_count`.
 
     Raises
     ------
@@ -190,15 +224,20 @@ def write_compressed_chunks(
     n_rows, *row_shape = dataset.shape
     all_of_a_row = tuple(slice(0, n) for n in row_shape)
     itemsize = dataset.dtype.itemsize
+    row_bytes = int(np.prod(row_shape)) * itemsize
     if isinstance(data, GenericDataChunkIterator):
         data_shape = tuple(data.maxshape)
-        buffer_bytes = int(np.prod(data.buffer_shape)) * itemsize
+        buffer_bytes = min(
+            int(np.prod(data.buffer_shape)) * itemsize,
+            MAX_BUFFER_BYTES,
+            MAX_BUFFER_ROWS * row_bytes,
+        )
 
         def read_rows(start: int, stop: int) -> np.ndarray:
             return data._get_data((slice(start, stop), *all_of_a_row))
 
     else:
-        data_shape, buffer_bytes = data.shape, ARRAY_BUFFER_BYTES
+        data_shape, buffer_bytes = data.shape, MAX_BUFFER_BYTES
 
         def read_rows(start: int, stop: int) -> np.ndarray:
             return data[start:stop]
@@ -209,14 +248,14 @@ def write_compressed_chunks(
             f"but the data to write into it has shape {data_shape}."
         )
     if n_threads is None:
-        n_threads = min(MAX_COMPRESSION_THREADS, os.cpu_count() or 1)
+        n_threads = min(MAX_COMPRESSION_THREADS, _available_cpus())
+    n_read_threads = read_thread_count(n_read_threads)
 
     chunk_shape = dataset.chunks
     chunk_rows = chunk_shape[0]
     block_rows = _block_rows(chunk_shape, itemsize)
     cparams.blocksize = block_rows * int(np.prod(chunk_shape[1:])) * itemsize
     # as many whole chunks along the first dimension as fit in one buffer
-    row_bytes = int(np.prod(row_shape)) * itemsize
     buffer_rows = chunk_rows * max(1, buffer_bytes // (chunk_rows * row_bytes))
 
     def read(start: int) -> np.ndarray:
@@ -245,30 +284,41 @@ def write_compressed_chunks(
             chunk = full_chunk
         return _compress_chunk(np.ascontiguousarray(chunk), cparams, block_rows)
 
-    starts = range(0, n_rows, buffer_rows)
-    with releasing_gil():
-        with ThreadPoolExecutor(n_threads) as pool, ThreadPoolExecutor(1) as reader:
-            next_buffer = reader.submit(read, starts[0])
-            for index, start in enumerate(starts):
-                buffer = next_buffer.result()
-                if index + 1 < len(starts):
-                    # read the next buffer while this one is compressed
-                    next_buffer = reader.submit(read, starts[index + 1])
-                # the chunks of the buffer's rows, clipped at the dataset's edge
-                selections = list(
-                    dataset.iter_chunks(
-                        (slice(start, start + len(buffer)), *all_of_a_row)
-                    )
-                )
-                frames = pool.map(partial(compress, buffer, start), selections)
-                # raises here if a chunk failed to compress
-                for selection, frame in zip(selections, frames, strict=True):
-                    offset = tuple(dimension.start for dimension in selection)
-                    dataset.id.write_direct_chunk(offset, frame)
+    def read_and_compress(start: int) -> list[tuple[tuple[int, ...], Future]]:
+        """Reads a buffer and hands its chunks to the threads that compress."""
+        buffer = read(start)
+        # the chunks of the buffer's rows, clipped at the dataset's edge
+        selections = dataset.iter_chunks(
+            (slice(start, start + len(buffer)), *all_of_a_row)
+        )
+        return [
+            (
+                tuple(dimension.start for dimension in selection),
+                pool.submit(compress, buffer, start, selection),
+            )
+            for selection in selections
+        ]
+
+    waiting = deque(range(0, n_rows, buffer_rows))
+    buffers = deque()
+    # the readers end first: they hand work to the pool
+    with (
+        releasing_gil(),
+        ThreadPoolExecutor(n_threads) as pool,
+        ThreadPoolExecutor(n_read_threads) as readers,
+    ):
+        while waiting or buffers:
+            while waiting and len(buffers) < 2 * n_read_threads:
+                buffers.append(readers.submit(read_and_compress, waiting.popleft()))
+            # result() raises here if a read failed or a chunk failed to compress
+            for offset, frame in buffers.popleft().result():
+                dataset.id.write_direct_chunk(offset, frame.result())
 
 
 def fill_deferred_writes(
-    deferred_writes: list, logger: logging.Logger | None = None
+    deferred_writes: list,
+    logger: logging.Logger | None = None,
+    n_read_threads: int | None = None,
 ) -> None:
     """Fills the datasets that were created empty with their data.
 
@@ -283,6 +333,8 @@ def fill_deferred_writes(
         datasets must be written and still open.
     logger : logging.Logger, optional
         Logs the name of each dataset before it is filled.
+    n_read_threads : int, optional
+        Number of threads that read the data, see ``write_compressed_chunks``.
     """
     # first in, first out: the order the datasets were added to the file
     deferred_writes.reverse()
@@ -290,4 +342,4 @@ def fill_deferred_writes(
         data_io, data = deferred_writes.pop()
         if logger is not None:
             logger.info(f"FILLING {data_io.dataset.name}")
-        write_compressed_chunks(data_io.dataset, data)
+        write_compressed_chunks(data_io.dataset, data, n_read_threads=n_read_threads)

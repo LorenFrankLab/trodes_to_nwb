@@ -107,7 +107,7 @@ Developers should install from source.
     + `device_metadata_paths`: By default, several common probe device types configurations are included in the package. If you are using a probe that is not included, you can provide a path to a yaml file with the probe metadata. See this [example probe metadata yaml file](src/trodes_to_nwb/device_metadata/probe_metadata/128c-4s6mm6cm-15um-26um-sl.yml) for an example.
     + `convert_video`: Converts the .h264 video file to .mp4. This requires `ffmpeg` to be installed on your system.
     + `n_workers`: Number of workers to use for parallel processing. Defaults to 1.
-    + `n_read_threads`: Number of threads that read the timestamps and the raw ephys data, and then the analog data, of each session. Defaults to the number of CPUs available, up to 8. With `n_workers` above 1, each worker converts up to 20 sessions at once, so set this lower to keep the total number of threads near the number of CPUs.
+    + `n_read_threads`: Number of threads that read the timestamps, DIO, raw ephys data and analog data of each session, one after the other. Defaults to the number of CPUs available, up to 8. With `n_workers` above 1, each worker converts up to 20 sessions at once, so set this lower to keep the total number of threads near the number of CPUs.
     + `query_expression`: A query expression to select which files to convert. For example, if you have several animals in your folder, you could write `"animal == 'sample'"` to select only the sample animal. Defaults to `None` which converts all files in the directory.
     + `compress`: Compresses the raw ephys, analog and sample count data and their timestamps. Defaults to `True`. See [Reading the NWB files](#reading-the-nwb-files).
 

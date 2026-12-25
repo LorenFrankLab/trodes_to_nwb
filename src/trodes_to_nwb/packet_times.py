@@ -417,6 +417,12 @@ def join_clock_blocks(
     return counter, sums, sums + added_sums
 
 
+# Rows computed at a time. With fewer, the threads that compress the values wait
+# more often for Python's lock; with many more, the arrays are large enough for
+# NumPy to ask for huge pages, which can stall a machine with little free memory.
+COMPUTED_ROWS = 2**17
+
+
 class LazyConcatenation:
     """A 1-D array made of parts whose values are computed when they are read.
 
@@ -491,10 +497,11 @@ class LazyConcatenation:
         for read, first, last in zip(
             self._read_parts, self._edges[:-1], self._edges[1:], strict=True
         ):
-            part_start, part_stop = max(start, first), min(stop, last)
-            if part_start < part_stop:
-                values[part_start - start : part_stop - start] = read(
-                    slice(part_start - first, part_stop - first)
+            part_stop = min(stop, last)
+            for row in range(max(start, first), part_stop, COMPUTED_ROWS):
+                row_stop = min(row + COMPUTED_ROWS, part_stop)
+                values[row - start : row_stop - start] = read(
+                    slice(row - first, row_stop - first)
                 )
         return values
 

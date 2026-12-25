@@ -5,7 +5,8 @@ from pathlib import Path
 import shutil
 from types import ModuleType
 
-from trodes_to_nwb.convert_ephys import COMPRESSION, MAX_READ_THREADS
+from trodes_to_nwb.convert_ephys import COMPRESSION
+from trodes_to_nwb.parallel_compression import MAX_READ_THREADS
 from trodes_to_nwb.spike_gadgets_raw_io import SpikeGadgetsRawIO
 
 yaml_path = Path(__file__).resolve().parent / "test_data"
