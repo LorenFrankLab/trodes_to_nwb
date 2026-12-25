@@ -1156,16 +1156,23 @@ class RecClock:
         The session's .rec readers in packet order (``rec_dci.neo_io``).
     sample_count : np.ndarray, shape (n_packets,)
         Trodes timestamp of each packet of the session, in the same order.
-    rec_dci_timestamps : np.ndarray, shape (n_packets,)
-        The converter's timestamp (seconds) of each packet, used as the host
-        clock only for recordings without SysClock.
+    rec_dci_timestamps : np.ndarray, shape (n_packets,), optional
+        The converter's timestamp (seconds) of each packet: the NWB time
+        (:meth:`nwb_time`, NaN if not given), and the host clock for recordings
+        without SysClock, which require it.
+
+    Raises
+    ------
+    ValueError
+        If ``sample_count`` does not have one value per packet, or a .rec file
+        has no SysClock and ``rec_dci_timestamps`` is not given.
     """
 
     def __init__(
         self,
         neo_io: list,
         sample_count: np.ndarray,
-        rec_dci_timestamps: np.ndarray,
+        rec_dci_timestamps: np.ndarray | None = None,
     ):
         self.sample_count = sample_count
         self._neo_io = neo_io
@@ -1179,6 +1186,10 @@ class RecClock:
                 ".rec packets"
             )
         self.has_sys_clock = all(io.sysClock_byte for io in neo_io)
+        if not self.has_sys_clock and rec_dci_timestamps is None:
+            raise ValueError(
+                "rec_dci_timestamps is required for .rec files without SysClock"
+            )
 
     def epoch_slice(self, rec_filepaths: list[str]) -> slice:
         """Packets of an epoch's .rec files.
@@ -1284,9 +1295,13 @@ class RecClock:
         np.ndarray, shape (n,)
             The converter's timestamps (seconds) of the packets: SysClock
             regressed on the Trodes counter, or without SysClock the counter
-            at the header sampling rate.
+            at the header sampling rate. NaN if the clock was made without
+            them.
         """
-        return self._timestamps[np.asarray(packet_ind)]
+        packet_ind = np.asarray(packet_ind)
+        if self._timestamps is None:
+            return np.full(len(packet_ind), np.nan)
+        return self._timestamps[packet_ind]
 
 
 def _arrival_times(
@@ -2235,6 +2250,13 @@ class CameraTiming(NamedTuple):
     offset_warning : str
         Sentences on a camera clock that is suspect although it is within the
         window (:func:`_offset_warning`), or "". The frame times are kept.
+    latency : float
+        Median de-jittered offset (seconds; see :class:`PTPOffsetSummary`) of
+        the comparable frames on PTP time; NaN if there are none.
+    max_abs_offset : float
+        Largest absolute de-jittered offset (seconds; see
+        :class:`PTPOffsetSummary`) over all frames; NaN if the frames were not
+        checked (no frame, or ``"not_checked"``).
     """
 
     frame_timestamps: np.ndarray
@@ -2245,6 +2267,8 @@ class CameraTiming(NamedTuple):
     n_stretches: int
     first_frame_after_pause: int | None
     offset_warning: str
+    latency: float = np.nan
+    max_abs_offset: float = np.nan
 
     @property
     def has_fallback(self) -> bool:
@@ -2814,6 +2838,12 @@ def _get_ptp_frame_timestamps(
         offset_warning=(
             "" if is_untimed.all() else _offset_warning(summary, is_good, hw_timestamps)
         ),
+        latency=(
+            float(np.median(summary.offset_s[is_good])) if is_good.any() else np.nan
+        ),
+        max_abs_offset=(
+            np.nan if is_unchecked.all() else float(np.nanmax(np.abs(summary.offset_s)))
+        ),
     )
     if camera_timing.needs_report:
         logger.warning(camera_timing_message(camera_filepath, camera_timing))
@@ -3337,6 +3367,25 @@ def _get_video_filepaths(
     return video_path, video_timestamps_filepaths[0]
 
 
+def _time_camera_file(
+    camera_filepath: str,
+    session_df: pd.DataFrame,
+    epoch: int,
+    rec_clock: RecClock | None,
+    offset_window: tuple[float, float],
+) -> CameraTiming:
+    """Read a PTP camera file and time it against its epoch's .rec files
+    (:func:`_get_camera_timing`). ``rec_clock`` is only used if there are any."""
+    rec_filepaths = _get_epoch_filepaths(session_df, epoch, ".rec")
+    return _get_camera_timing(
+        camera_filepath,
+        read_trodes_datafile(camera_filepath)["data"],
+        rec_clock=rec_clock,
+        epoch_slice=rec_clock.epoch_slice(rec_filepaths) if rec_filepaths else None,
+        offset_window=offset_window,
+    )
+
+
 def get_camera_timing(
     metadata: dict[str, Any],
     session_df: pd.DataFrame,
@@ -3388,15 +3437,8 @@ def get_camera_timing(
 
     def add_timing(camera_filepath: str, epoch: int) -> None:
         if camera_filepath not in camera_timing:
-            rec_filepaths = _get_epoch_filepaths(session_df, epoch, ".rec")
-            camera_timing[camera_filepath] = _get_camera_timing(
-                camera_filepath,
-                read_trodes_datafile(camera_filepath)["data"],
-                rec_clock=rec_clock,
-                epoch_slice=(
-                    rec_clock.epoch_slice(rec_filepaths) if rec_filepaths else None
-                ),
-                offset_window=offset_window,
+            camera_timing[camera_filepath] = _time_camera_file(
+                camera_filepath, session_df, epoch, rec_clock, offset_window
             )
 
     for epoch in session_df.epoch.unique():
@@ -3510,27 +3552,30 @@ def get_position_timestamps(
     ]
 
     # Get position tracking information
-    try:
-        position_tracking = pd.DataFrame(
-            convert_datafile_to_pandas(read_trodes_datafile(position_tracking_filepath))
-        ).set_index("time")
-        is_repeat_timestamp = detect_repeat_timestamps(position_tracking.index)
-        position_tracking = position_tracking.iloc[~is_repeat_timestamp]
+    if position_tracking_filepath is not None:
+        try:
+            position_tracking = pd.DataFrame(
+                convert_datafile_to_pandas(
+                    read_trodes_datafile(position_tracking_filepath)
+                )
+            ).set_index("time")
+            is_repeat_timestamp = detect_repeat_timestamps(position_tracking.index)
+            position_tracking = position_tracking.iloc[~is_repeat_timestamp]
 
-        # Match the camera frames to the position tracking
-        # Number of video frames can be different from online tracking because
-        # online tracking can be started or stopped before video is stopped.
-        # Additionally, for offline tracking, frames can be skipped if the
-        # frame is labeled as bad.
-        video_timestamps = pd.merge(
-            video_timestamps,
-            position_tracking,
-            right_index=True,
-            left_index=True,
-            how="left",
-        )
-    except (FileNotFoundError, TypeError):
-        pass
+            # Match the camera frames to the position tracking
+            # Number of video frames can be different from online tracking because
+            # online tracking can be started or stopped before video is stopped.
+            # Additionally, for offline tracking, frames can be skipped if the
+            # frame is labeled as bad.
+            video_timestamps = pd.merge(
+                video_timestamps,
+                position_tracking,
+                right_index=True,
+                left_index=True,
+                how="left",
+            )
+        except (FileNotFoundError, TypeError):
+            pass
 
     if ptp_enabled:
         # position and video both use these times

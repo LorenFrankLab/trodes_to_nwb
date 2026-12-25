@@ -881,6 +881,14 @@ def _to_1970(hw_ns, pos):
     _shift_to_1970(hw_ns, slice(None))
 
 
+def _remove_pause(hw_ns, pos):
+    """Epoch 1 without its timing pause: arrival times continue at the frame rate;
+    the camera clock moves with them, so it stays on PTP time."""
+    shift = pos[FIRST] - pos[FIRST - 1] - (pos[FIRST - 1] - pos[FIRST - 2])
+    pos[FIRST:] -= shift
+    hw_ns[FIRST:] -= np.uint64(int(shift) * 10**9 // 30_000)
+
+
 def _plus_2_s(hw_ns, pos):
     hw_ns += 2 * 10**9
 
@@ -1597,14 +1605,7 @@ def test_ptp_no_timing_pause_raises(ptp_session, tmp_path):
     session_df, metadata, _ = ptp_session
     nwbfile, rec_clock = _ptp_nwbfile(ptp_session)
 
-    def remove_pause(hw_ns, pos):
-        # arrival times continue at the frame rate across the pause; the camera
-        # clock moves with them, so it stays on PTP time
-        shift = pos[FIRST] - pos[FIRST - 1] - (pos[FIRST - 1] - pos[FIRST - 2])
-        pos[FIRST:] -= shift
-        hw_ns[FIRST:] -= np.uint64(int(shift) * 10**9 // 30_000)
-
-    session_df = _perturbed_session(session_df, tmp_path, remove_pause)
+    session_df = _perturbed_session(session_df, tmp_path, _remove_pause)
     with pytest.raises(
         ValueError, match=f"{SAMPLE_HW_SYNC[1]}: no acquisition timing pause"
     ):
