@@ -59,11 +59,14 @@ def write_nwbfile(nwbfile: NWBFile, path: Path, deferred_writes=()) -> Path:
     return path
 
 
-def write_short_rec(path: Path, n_packets=3000, header_edits=()) -> Path:
+def write_short_rec(
+    path: Path, n_packets=3000, header_edits=(), accelerometer_factor=1
+) -> Path:
     """Write the first packets of the sample recording, with an edited header.
 
     `header_edits` are (old, new) pairs of bytes of equal length, so that the
     packets stay where they are. Each `old` is in the header once.
+    `accelerometer_factor` multiplies the accelerometer's values.
     """
     header_size = None
     with open(REC_FILES[0], "rb") as rec:
@@ -76,7 +79,12 @@ def write_short_rec(path: Path, n_packets=3000, header_edits=()) -> Path:
         assert len(old) == len(new)
         assert header.count(old) == 1
         header = header.replace(old, new)
-    packets = np.ascontiguousarray(open_rec(REC_FILES[0])._raw_memmap[:n_packets])
+    packets = np.array(open_rec(REC_FILES[0])._raw_memmap[:n_packets])
+    # the sensors share the bytes 36-41; bit 3 of byte 34 marks the accelerometer
+    is_accelerometer = (packets[:, 34] >> 3) & 1 == 1
+    values = packets[is_accelerometer, 36:42].copy().view("<i2")
+    values = np.round(values * accelerometer_factor).astype("<i2")
+    packets[is_accelerometer, 36:42] = values.view(np.uint8)
     path.write_bytes(header + packets.tobytes())
     return path
 
@@ -223,23 +231,107 @@ def test_sensors_match_independent_decode(monkeypatch, max_iterator_size):
         assert series.data.dtype == np.int16
         np.testing.assert_array_equal(series.data, values)
         np.testing.assert_array_equal(series.timestamps, packet_times[indices])
-        # about 100 Hz, not the 30 kHz of the packets
+        # this headstage sends 100 times per second, not at the 30 kHz of the packets
         assert 90 < 1 / np.median(np.diff(series.timestamps)) < 110
 
 
 def test_series_units():
-    """The headstage sensors have SI units; the ECU channels are raw counts."""
+    """Only the accelerometer has a known scale; the others are raw counts."""
     nwbfile = make_nwbfile()
     add_analog_data(nwbfile, REC_FILES[:1])
-    accelerometer, gyroscope = (nwbfile.acquisition[name] for name in AXES)
-    assert accelerometer.unit == "m/s^2"
-    assert accelerometer.conversion == pytest.approx(0.000061 * 9.80665)
-    assert gyroscope.unit == "rad/s"
-    assert gyroscope.conversion == pytest.approx(0.061 * np.pi / 180)
-    for name in ("analog_input", "analog_output"):
+    assert nwbfile.acquisition["accelerometer"].unit == "m/s^2"
+    for name in ("gyroscope", "analog_input", "analog_output"):
         # as the DIO series
         assert nwbfile.acquisition[name].unit == "N/A"
         assert nwbfile.acquisition[name].conversion == 1.0
+
+
+@pytest.mark.parametrize(
+    "accelerometer_factor, g_per_count", [(1, 0.000061), (1 / 64, 1 / 256)]
+)
+def test_accelerometer_scale_is_the_one_that_makes_gravity_1_g(
+    tmp_path, accelerometer_factor, g_per_count
+):
+    """Older headstages send 256 counts per g, newer ones 16384."""
+    rec = write_short_rec(
+        tmp_path / "scaled.rec", accelerometer_factor=accelerometer_factor
+    )
+    nwbfile = make_nwbfile()
+    add_analog_data(nwbfile, [rec])
+    accelerometer = nwbfile.acquisition["accelerometer"]
+    assert accelerometer.unit == "m/s^2"
+    assert accelerometer.conversion == pytest.approx(g_per_count * 9.80665)
+    size = np.linalg.norm(accelerometer.data * accelerometer.conversion, axis=1)
+    assert np.median(size) == pytest.approx(9.80665, rel=0.25)
+    # the data stay as they were sent
+    _, values, _ = decode_multiplexed_independently(rec, AXES["accelerometer"])
+    np.testing.assert_array_equal(accelerometer.data, values)
+
+
+@pytest.mark.parametrize(
+    "factors", [(1 / 8,), (0,), (1, 1 / 64)], ids=["neither", "zeros", "files differ"]
+)
+def test_accelerometer_without_a_clear_scale_is_raw_counts(tmp_path, caplog, factors):
+    recs = [
+        write_short_rec(tmp_path / f"{i}.rec", accelerometer_factor=factor)
+        for i, factor in enumerate(factors)
+    ]
+    nwbfile = make_nwbfile()
+    with caplog.at_level(logging.WARNING, logger="convert"):
+        add_analog_data(nwbfile, recs, timestamps=np.arange(3000 * len(recs)) / 30_000)
+    accelerometer = nwbfile.acquisition["accelerometer"]
+    assert (accelerometer.unit, accelerometer.conversion) == ("N/A", 1.0)
+    assert "raw counts" in accelerometer.description
+    (message,) = [r.getMessage() for r in caplog.records if "scale" in r.getMessage()]
+    assert "accelerometer" in message
+
+
+@pytest.mark.parametrize(
+    "serial, accelerometer_factor, measured, not_measured",
+    [
+        ("01504", 1, "0.0153 deg/s", "0.070"),
+        ("01203", 1, "0.070 deg/s", "0.0153"),
+        ("01803", 1, "0.070 deg/s", "0.0153"),
+        # an older headstage has no model code, but 256 counts per g
+        ("00000", 1 / 64, "0.070 deg/s", "0.0153"),
+    ],
+)
+def test_gyroscope_description_has_the_measured_scale(
+    tmp_path, serial, accelerometer_factor, measured, not_measured
+):
+    """An unconfirmed scale is for people to read, not for tools to apply."""
+    rec = write_short_rec(
+        tmp_path / "gyroscope.rec",
+        header_edits=[(b'"01504 00126"', f'"{serial} 00126"'.encode())],
+        accelerometer_factor=accelerometer_factor,
+    )
+    nwbfile = make_nwbfile()
+    add_analog_data(nwbfile, [rec])
+    gyroscope = nwbfile.acquisition["gyroscope"]
+    assert (gyroscope.unit, gyroscope.conversion) == ("N/A", 1.0)
+    assert measured in gyroscope.description
+    assert not_measured not in gyroscope.description
+    assert "not confirmed by SpikeGadgets" in gyroscope.description
+    older = accelerometer_factor != 1
+    assert ("opposite" in gyroscope.description) == older
+    assert list(channel_columns(gyroscope)) == AXES["gyroscope"]
+
+
+@pytest.mark.parametrize("serials", [("00000",), ("00801",), ("01504", "01203")])
+def test_gyroscope_of_an_unknown_headstage_has_no_single_scale(tmp_path, serials):
+    """A code that is missing or was not measured, or files that differ."""
+    recs = [
+        write_short_rec(
+            tmp_path / f"{i}.rec",
+            header_edits=[(b'"01504 00126"', f'"{serial} 00126"'.encode())],
+        )
+        for i, serial in enumerate(serials)
+    ]
+    nwbfile = make_nwbfile()
+    add_analog_data(nwbfile, recs, timestamps=np.arange(3000 * len(recs)) / 30_000)
+    description = nwbfile.acquisition["gyroscope"].description
+    assert "0.0153" in description and "0.070" in description
+    assert "differs between headstage models" in description
 
 
 def test_sensor_that_sends_nothing_is_left_out(tmp_path, caplog):
@@ -637,14 +729,6 @@ def test_categorize_no_other_when_all_known():
 
 def test_sensor_config_conversion_unit_consistency():
     # IMU stored in SI units (NWB convention): conversion maps raw int16 -> SI
-    assert SENSOR_TYPE_CONFIG["accelerometer"].unit == "m/s^2"
-    assert SENSOR_TYPE_CONFIG["accelerometer"].conversion == pytest.approx(
-        0.000061 * 9.80665
-    )
-    assert SENSOR_TYPE_CONFIG["gyroscope"].unit == "rad/s"
-    assert SENSOR_TYPE_CONFIG["gyroscope"].conversion == pytest.approx(
-        0.061 * np.pi / 180
-    )
     for sensor_type, config in SENSOR_TYPE_CONFIG.items():
         assert config.pattern is not None, f"{sensor_type} must have a pattern"
         re.compile(config.pattern)  # raises re.error if invalid
