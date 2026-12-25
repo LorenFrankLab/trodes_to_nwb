@@ -877,6 +877,31 @@ class SpikeGadgetsRawIO(BaseRawIO):
             )
         return analog_multiplexed_data[padding:]
 
+    def get_channel_name_in_file(self, stream_id: str, channel_name: str) -> str:
+        """Find the name that this file has for an ECU channel.
+
+        Workspaces name the same channel with or without "ECU_" ("ECU_Din1" or
+        "Din1"), and the files of a session can come from different workspaces.
+
+        Parameters
+        ----------
+        stream_id : str
+            The ID of the channel's stream.
+        channel_name : str
+            The name of the channel, with or without "ECU_".
+
+        Returns
+        -------
+        str
+            The name in this file, or `channel_name` if the file has neither.
+        """
+        names = self._mask_channels_ids[stream_id]
+        if channel_name not in names:
+            for name in names:
+                if name.removeprefix("ECU_") == channel_name.removeprefix("ECU_"):
+                    return name
+        return channel_name
+
     def get_digitalsignal(
         self, stream_id: int, channel_id: int
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -906,8 +931,9 @@ class SpikeGadgetsRawIO(BaseRawIO):
         i_stop = None
 
         channel_index = -1
+        name_in_file = self.get_channel_name_in_file(stream_id, channel_id)
         for i, chan_id in enumerate(self._mask_channels_ids[stream_id]):
-            if chan_id == channel_id:
+            if chan_id == name_in_file:
                 channel_index = i
                 break
         assert (

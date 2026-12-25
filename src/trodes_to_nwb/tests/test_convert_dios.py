@@ -2,11 +2,12 @@ import os
 
 import numpy as np
 import pynwb
+import pytest
 
 from trodes_to_nwb import convert_yaml
 from trodes_to_nwb.convert_dios import add_dios
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import copy_rec_with_header, data_path
 
 
 def test_add_dios_single_rec():
@@ -138,3 +139,36 @@ def test_add_dios_description_and_unit():
     # "no comments" when the field is absent (the common case in real metadata)
     assert events["Light_1"].comments == "Indicator for reward delivery"
     assert events["Light_2"].comments == "no comments"
+
+
+@pytest.mark.parametrize("renamed_file", [0, 1])
+def test_add_dios_channel_names_differ_between_files(renamed_file, tmp_path):
+    # workspaces name an ECU channel "ECU_Din1" or "Din1", also within a session
+    metadata, _ = convert_yaml.load_metadata(
+        data_path / "20230622_sample_metadata.yml", []
+    )
+    recfile = [
+        data_path / "20230622_sample_01_a1.rec",
+        data_path / "20230622_sample_02_a1.rec",
+    ]
+
+    def convert(recfile):
+        nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
+        add_dios(nwbfile, recfile, metadata)
+        return nwbfile.processing["behavior"]["behavioral_events"].time_series
+
+    expected = convert(recfile)
+    recfile[renamed_file] = copy_rec_with_header(
+        recfile[renamed_file],
+        tmp_path / "renamed.rec",
+        lambda header: header.replace(b'"ECU_D', b'"D'),
+    )
+    events = convert(recfile)
+
+    assert set(events) == set(expected) == {"Poke_1", "Light_1", "Light_2"}
+    for name, event in events.items():
+        np.testing.assert_array_equal(event.data, expected[name].data)
+        np.testing.assert_array_equal(event.timestamps, expected[name].timestamps)
+    # the description has the name in the first file
+    prefix = "" if renamed_file == 0 else "ECU_"
+    assert events["Light_1"].description == f"{prefix}Din1, input=1 (digital input)"
