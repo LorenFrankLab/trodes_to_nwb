@@ -24,7 +24,7 @@ from trodes_to_nwb.convert_position import (
     wrapped_digitize,
 )
 from trodes_to_nwb.data_scanner import get_file_info
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import TETRODE_PROBE_PATHS, data_path
 
 
 def test_wrapped_digitize():
@@ -204,16 +204,15 @@ def test_correct_timestamps_for_camera_to_mcu_lag():
 
 
 def test_add_position(prior_position=False):
-    probe_metadata = [data_path / "tetrode_12.5.yml"]
-
     # make session_df
     path_df = get_file_info(data_path)
     session_df = path_df[(path_df.animal == "sample")]
 
     # get metadata
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    probe_metadata = [data_path / "tetrode_12.5.yml"]
-    metadata, probe_metadata = convert_yaml.load_metadata(metadata_path, probe_metadata)
+    metadata, probe_metadata = convert_yaml.load_metadata(
+        metadata_path, TETRODE_PROBE_PATHS
+    )
     rec_file = session_df[
         (session_df.epoch == 1) & (session_df.file_extension == ".rec")
     ].full_path.to_list()[0]
@@ -306,9 +305,11 @@ def test_add_position_non_ptp():
     # make session_df
     path_df = get_file_info(data_path)
     session_df = path_df[(path_df.animal == "ginny")]
-    # get metadata
+    # get metadata. This non-PTP fixture predates the current schema and is
+    # missing a required `name`, so load it with strict=False: this test
+    # exercises position handling, not metadata validation.
     metadata_path = data_path / "nonptp_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [], strict=False)
     # load the prepped non-ptp nwbfile
     with NWBHDF5IO(data_path / "non_ptp_prep.nwb", "a", load_namespaces=True) as io:
         nwbfile = io.read()

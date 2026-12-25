@@ -908,13 +908,17 @@ def find_camera_dio_channel_per_epoch(
     Raises
     ------
     ValueError
-        If no suitable camera DIO channel is found (either missing, multiple with insufficient ticks, or none with "camera ticks").
+        If no suitable camera DIO channel is found (either missing, multiple with insufficient ticks, or none with "camera ticks"), including when the file has no 'behavioral_events' interface.
     KeyError
-        If the 'behavior' processing module or 'behavioral_events' interface is missing.
+        If the 'behavior' processing module is missing.
     """
+    # no behavioral_events if the metadata lists no DIO channel
+    behavioral_events = nwb_file.processing["behavior"].data_interfaces.get(
+        "behavioral_events"
+    )
     dio_camera_list = [
         key
-        for key in nwb_file.processing["behavior"]["behavioral_events"].time_series
+        for key in (behavioral_events.time_series if behavioral_events else {})
         if "camera ticks" in key
     ]
     if not dio_camera_list:
@@ -994,12 +998,6 @@ def add_position(
             name="behavior", description="Contains all behavior-related data"
         )
 
-    if "position" not in nwb_file.processing["behavior"].data_interfaces:
-        position = Position(name="position")
-        nwb_file.processing["behavior"].add(position)
-    else:
-        position = nwb_file.processing["behavior"]["position"]
-
     # get epoch data to seperate dio timestamps into epochs
     if (not ptp_enabled) and (not len(nwb_file.epochs)):
         raise ValueError(
@@ -1069,7 +1067,12 @@ def add_position(
                     key for key in position_df.columns.tolist() if key in valid_keys
                 ]
                 if len(key_set) > 0:
-                    position.create_spatial_series(
+                    # created with its first series: an empty Position is not
+                    # valid NWB (it needs a SpatialSeries)
+                    behavior = nwb_file.processing["behavior"]
+                    if "position" not in behavior.data_interfaces:
+                        behavior.add(Position(name="position"))
+                    behavior["position"].create_spatial_series(
                         name=f"led_{led_number}_series_{epoch}",
                         description=", ".join(["xloc", "yloc"]),
                         data=np.asarray(position_df[key_set]),

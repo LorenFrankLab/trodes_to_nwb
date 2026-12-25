@@ -6,14 +6,13 @@ import pynwb
 from trodes_to_nwb import convert_yaml
 from trodes_to_nwb.convert_dios import add_dios
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import TETRODE_PROBE_PATHS, data_path
 
 
 def test_add_dios_single_rec():
     # load metadata yml and make nwb file
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    probe_metadata = [data_path / "tetrode_12.5.yml"]
-    metadata, _ = convert_yaml.load_metadata(metadata_path, probe_metadata)
+    metadata, _ = convert_yaml.load_metadata(metadata_path, TETRODE_PROBE_PATHS)
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
 
     recfile = [data_path / "20230622_sample_01_a1.rec"]
@@ -66,8 +65,7 @@ def test_add_dios_single_rec():
 def test_add_dios_two_epoch():
     # load metadata yml and make nwb file
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    probe_metadata = [data_path / "tetrode_12.5.yml"]
-    metadata, _ = convert_yaml.load_metadata(metadata_path, probe_metadata)
+    metadata, _ = convert_yaml.load_metadata(metadata_path, TETRODE_PROBE_PATHS)
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
 
     recfile = [
@@ -124,7 +122,7 @@ def test_add_dios_description_and_unit():
     # #116/#117: each DIO description carries the specific header channel id and
     # the input flag with its meaning, and the unit is "N/A".
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(metadata_path, TETRODE_PROBE_PATHS)
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
 
     add_dios(nwbfile, [data_path / "20230622_sample_01_a1.rec"], metadata)

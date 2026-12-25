@@ -161,5 +161,8 @@ def add_dios(nwbfile: NWBFile, recfile: list[str], metadata: dict) -> None:
         )
         beh_events.add_timeseries(ts)
 
-    # Add the BehavioralEvents object to the file
-    nwbfile.processing["behavior"].add(beh_events)
+    # Add the BehavioralEvents object to the file, unless the metadata lists no
+    # DIO channel: an empty BehavioralEvents is not valid NWB (it needs a
+    # TimeSeries)
+    if beh_events.time_series:
+        nwbfile.processing["behavior"].add(beh_events)

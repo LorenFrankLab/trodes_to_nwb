@@ -149,8 +149,9 @@ def build_electrodes_from_config(
     Assumes each ``hwChan`` value is unique across the electrodes table; this is
     the invariant the whole remap relies on and it is enforced here.
     """
+    # The electrode-table correction does not need schema-valid metadata.
     metadata, probe_metadata = convert_yaml.load_metadata(
-        metadata_path, probe_metadata_paths
+        metadata_path, probe_metadata_paths, strict=False
     )
 
     rec_header = convert_rec_header.read_header(trodesconf_path)

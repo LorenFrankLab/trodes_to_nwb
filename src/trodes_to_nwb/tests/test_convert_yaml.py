@@ -3,6 +3,8 @@ import os
 import shutil
 from datetime import datetime
 
+import pytest
+import yaml
 from hdmf.common.table import DynamicTable, VectorData
 from ndx_franklab_novela import CameraDevice, Probe, Shank, ShanksElectrode
 from pynwb.file import ProcessingModule, Subject
@@ -11,12 +13,89 @@ from trodes_to_nwb import convert, convert_rec_header, convert_yaml
 from trodes_to_nwb.convert_position import add_associated_video_files
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import TETRODE_PROBE_PATHS, data_path
+
+
+def test_load_metadata_strict_raises_on_invalid(tmp_path):
+    # schema-invalid metadata: has a (null) subject so validate() doesn't itself
+    # KeyError, but is missing required top-level fields (lab, institution, ...)
+    bad = tmp_path / "20230101_bad_metadata.yml"
+    bad.write_text("subject:\nexperimenter_name:\n- Last\n- First\n")
+    with pytest.raises(ValueError, match="failed validation") as excinfo:
+        convert_yaml.load_metadata(str(bad), [], strict=True)
+    # every error is listed with its location
+    message = str(excinfo.value)
+    assert str(bad) in message
+    assert "  - $: 'lab' is a required property" in message
+    assert "  - $: 'institution' is a required property" in message
+
+
+@pytest.fixture
+def custom_probe_files(tmp_path):
+    """The sample metadata and tetrode probe yml, renamed to a probe type that
+    is not shipped with trodes_to_nwb (not in the schema's device_type enum)."""
+    metadata_path = tmp_path / "20230622_sample_metadata.yml"
+    metadata_path.write_text(
+        (data_path / "20230622_sample_metadata.yml")
+        .read_text()
+        .replace("device_type: tetrode_12.5", "device_type: custom_tetrode")
+    )
+    probe_path = tmp_path / "custom_tetrode.yml"
+    probe_path.write_text(
+        (data_path / "tetrode_12.5.yml")
+        .read_text()
+        .replace("probe_type: tetrode_12.5", "probe_type: custom_tetrode")
+    )
+    return metadata_path, probe_path
+
+
+def test_load_metadata_strict_accepts_custom_probe(custom_probe_files):
+    # A probe yml passed through device_metadata_paths makes its probe_type a
+    # valid device_type, even though the schema's enum does not list it.
+    metadata_path, probe_path = custom_probe_files
+    metadata, device_metadata = convert_yaml.load_metadata(
+        metadata_path, [probe_path], strict=True
+    )
+    assert {group["device_type"] for group in metadata["electrode_groups"]} == {
+        "custom_tetrode"
+    }
+    assert device_metadata[0]["probe_type"] == "custom_tetrode"
+
+
+def test_load_metadata_strict_raises_on_unknown_device_type(custom_probe_files):
+    metadata_path, _ = custom_probe_files
+    with pytest.raises(ValueError, match="matches no loaded probe metadata") as exc:
+        convert_yaml.load_metadata(metadata_path, TETRODE_PROBE_PATHS, strict=True)
+    message = str(exc.value)
+    assert str(metadata_path) in message
+    assert "  - electrode group 0: device_type 'custom_tetrode'" in message
+    assert "Available probe types: ['tetrode_12.5']" in message
+
+
+def test_load_metadata_non_strict_logs_unknown_device_type(custom_probe_files, caplog):
+    metadata_path, _ = custom_probe_files
+    with caplog.at_level(logging.ERROR, logger="convert"):
+        metadata, _ = convert_yaml.load_metadata(metadata_path, [], strict=False)
+    assert metadata["electrode_groups"][0]["device_type"] == "custom_tetrode"
+    assert "matches no loaded probe metadata" in caplog.text
+    assert "electrode group 0: device_type 'custom_tetrode'" in caplog.text
+
+
+def test_load_metadata_without_electrode_groups_needs_no_probes(tmp_path):
+    # e.g. a behavior-only session: no electrode groups, no probe metadata.
+    with open(data_path / "20230622_sample_metadata.yml") as stream:
+        sample = yaml.safe_load(stream)
+    sample["electrode_groups"] = []
+    sample["ntrode_electrode_group_channel_map"] = []
+    metadata_path = tmp_path / "20230622_sample_metadata.yml"
+    metadata_path.write_text(yaml.safe_dump(sample))
+    metadata, _ = convert_yaml.load_metadata(metadata_path, [], strict=True)
+    assert metadata["electrode_groups"] == []
 
 
 def test_initial_nwb_creation():
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(metadata_path, TETRODE_PROBE_PATHS)
     nwb_file = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     # check that things were added in
     assert nwb_file.experimenter == ["lastname, firstname", "lastname2, firstname2"]
@@ -37,7 +116,7 @@ def test_initial_nwb_creation():
 
 def test_subject_creation():
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(metadata_path, TETRODE_PROBE_PATHS)
     nwb_file = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     convert_yaml.add_subject(nwb_file, metadata)
     subject = nwb_file.subject
@@ -53,7 +132,7 @@ def test_subject_creation():
 
 def test_camera_creation():
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(metadata_path, TETRODE_PROBE_PATHS)
     nwb_file = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     convert_yaml.add_cameras(nwb_file, metadata)
     cameras = nwb_file.devices
@@ -67,7 +146,7 @@ def test_camera_creation():
 
 def test_acq_device_creation():
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(metadata_path, TETRODE_PROBE_PATHS)
     nwb_file = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     convert_yaml.add_acquisition_devices(nwb_file, metadata)
     devices = nwb_file.devices
@@ -81,8 +160,9 @@ def test_acq_device_creation():
 def test_electrode_creation():
     # load metadata yml and make nwb file
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    probe_metadata = [data_path / "tetrode_12.5.yml"]
-    metadata, probe_metadata = convert_yaml.load_metadata(metadata_path, probe_metadata)
+    metadata, probe_metadata = convert_yaml.load_metadata(
+        metadata_path, TETRODE_PROBE_PATHS
+    )
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
 
     # create the hw_channel map using rec data
@@ -238,8 +318,9 @@ def test_electrode_creation_reconfigured():
 
 def test_no_reference_electrode():
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    probe_metadata = [data_path / "tetrode_12.5.yml"]
-    metadata, probe_metadata = convert_yaml.load_metadata(metadata_path, probe_metadata)
+    metadata, probe_metadata = convert_yaml.load_metadata(
+        metadata_path, TETRODE_PROBE_PATHS
+    )
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
 
     # create the hw_channel map using rec data
@@ -264,7 +345,7 @@ def test_no_reference_electrode():
 def test_add_tasks():
     # Set up test data
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(metadata_path, TETRODE_PROBE_PATHS)
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
 
     # Call the function to be tested
@@ -318,7 +399,7 @@ def test_add_associated_files(capsys):
     logger = convert.setup_logger("convert", "testing.log")
     # Set up test data
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(metadata_path, TETRODE_PROBE_PATHS)
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     # Change path of files to be relative to this directory
     for assoc_meta in metadata["associated_files"]:
@@ -363,7 +444,7 @@ def test_add_associated_files(capsys):
 def test_add_associated_video_files():
     # Set up test data
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(metadata_path, TETRODE_PROBE_PATHS)
     nwbfile = convert_yaml.initialize_nwb(metadata, default_test_xml_tree())
     convert_yaml.add_cameras(nwbfile, metadata)
 

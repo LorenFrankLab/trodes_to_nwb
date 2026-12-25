@@ -12,13 +12,13 @@ from trodes_to_nwb.convert_analog import (
     update_analog_data,
 )
 from trodes_to_nwb.convert_ephys import RecFileDataChunkIterator
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import TETRODE_PROBE_PATHS, data_path
 
 
 def test_add_analog_data():
     # load metadata yml and make nwb file
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(metadata_path, TETRODE_PROBE_PATHS)
     rec_file = data_path / "20230622_sample_01_a1.rec"
     rec_to_nwb_file = data_path / "20230622_155936.nwb"  # comparison file
     rec_header = convert_rec_header.read_header(rec_file)
@@ -88,7 +88,7 @@ def test_update_analog_data():
     ]
 
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = convert_yaml.load_metadata(metadata_path, [])
+    metadata, _ = convert_yaml.load_metadata(metadata_path, TETRODE_PROBE_PATHS)
     rec_header = convert_rec_header.read_header(rec_files[0])
 
     # make file with data

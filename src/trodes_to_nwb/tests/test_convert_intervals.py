@@ -8,14 +8,14 @@ from trodes_to_nwb.convert_intervals import add_epochs, add_sample_count
 from trodes_to_nwb.convert_yaml import initialize_nwb, load_metadata
 from trodes_to_nwb.data_scanner import get_file_info
 from trodes_to_nwb.tests.test_convert_rec_header import default_test_xml_tree
-from trodes_to_nwb.tests.utils import data_path
+from trodes_to_nwb.tests.utils import TETRODE_PROBE_PATHS, data_path
 
 NANOSECONDS_PER_SECOND = 1e9
 
 
 def test_add_epochs():
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = load_metadata(metadata_path, [])
+    metadata, _ = load_metadata(metadata_path, TETRODE_PROBE_PATHS)
     nwbfile = initialize_nwb(metadata, default_test_xml_tree())
     file_info = get_file_info(data_path)
     file_info = file_info[file_info.animal == "sample"]
@@ -42,7 +42,7 @@ def test_add_epochs():
 
 def test_add_sample_count():
     metadata_path = data_path / "20230622_sample_metadata.yml"
-    metadata, _ = load_metadata(metadata_path, [])
+    metadata, _ = load_metadata(metadata_path, TETRODE_PROBE_PATHS)
     nwbfile = initialize_nwb(metadata, default_test_xml_tree())
     recfile = [
         data_path / "20230622_sample_01_a1.rec",

@@ -33,6 +33,7 @@ from trodes_to_nwb import __version__
 def load_metadata(
     metadata_path: str,
     device_metadata_paths: list[str],
+    strict: bool = True,
 ) -> tuple[dict, list[dict]]:
     """Loads metadata files as dictionaries.
 
@@ -43,11 +44,24 @@ def load_metadata(
     device_metadata_paths : list[str]
         List of paths to yaml files with information on standard devices (e.g. probes,
         optical fibers, viruses).
+    strict : bool, optional
+        If True (default), raise a ``ValueError`` when the metadata fails schema
+        validation or an electrode group's ``device_type`` matches no loaded
+        probe metadata, so the conversion stops before building a file from
+        invalid metadata. If False, log these errors and continue (the previous
+        behavior), which is useful for debugging.
 
     Returns
     -------
     tuple[dict, list[dict]]
         The yaml generator metadata and list of device metadatas.
+
+    Raises
+    ------
+    ValueError
+        If ``strict`` is True and the metadata fails schema validation, or an
+        electrode group's ``device_type`` is not the ``probe_type`` of any file
+        in ``device_metadata_paths``.
     """
     metadata = None
     with open(metadata_path) as stream:
@@ -57,12 +71,23 @@ def load_metadata(
         metadata_errors,
     ) = trodes_to_nwb.metadata_validation.validate(metadata)
     if not is_metadata_valid:
-        logger = logging.getLogger("convert")
-        logger.exception("".join(metadata_errors))
+        message = (
+            f"Metadata file {metadata_path} failed validation against "
+            f"nwb_schema.json with {len(metadata_errors)} error(s):\n"
+            + "\n".join(f"  - {error}" for error in metadata_errors)
+        )
+        if strict:
+            raise ValueError(message)
+        logging.getLogger("convert").error(message)
     device_metadata = []
     for path in device_metadata_paths:
         with open(path) as stream:
             device_metadata.append(yaml.safe_load(stream))
+    message = _check_device_types(metadata, device_metadata, metadata_path)
+    if message is not None:
+        if strict:
+            raise ValueError(message)
+        logging.getLogger("convert").error(message)
     if metadata["associated_files"] is not None:
         for file in metadata["associated_files"]:
             file["task_epochs"] = [file["task_epochs"]]
@@ -70,6 +95,55 @@ def load_metadata(
         for file in metadata["associated_video_files"]:
             file["task_epochs"] = [file["task_epochs"]]
     return metadata, device_metadata
+
+
+def _check_device_types(
+    metadata: dict, device_metadata: list[dict], metadata_path: str
+) -> str | None:
+    """Check that each electrode group's ``device_type`` has probe metadata.
+
+    The metadata schema does not enforce this (see
+    ``metadata_validation.validate``), because the available probes are the
+    loaded device metadata: the shipped probes plus any the user passes in
+    ``device_metadata_paths``.
+
+    Parameters
+    ----------
+    metadata : dict
+        Metadata from the yaml generator.
+    device_metadata : list[dict]
+        The loaded device metadata; probes are the entries with a ``probe_type``.
+    metadata_path : str
+        Path of the metadata file, named in the message.
+
+    Returns
+    -------
+    str or None
+        A message listing each electrode group whose ``device_type`` is not the
+        ``probe_type`` of any loaded device metadata, or None if there are none.
+    """
+    probe_types = sorted(
+        device["probe_type"] for device in device_metadata if "probe_type" in device
+    )
+    unknown = [
+        group
+        for group in metadata.get("electrode_groups") or []
+        if group.get("device_type") not in probe_types
+    ]
+    if not unknown:
+        return None
+    return (
+        f"Metadata file {metadata_path} has {len(unknown)} electrode group(s) "
+        "whose device_type matches no loaded probe metadata:\n"
+        + "\n".join(
+            f"  - electrode group {group.get('id')}: "
+            f"device_type {group.get('device_type')!r}"
+            for group in unknown
+        )
+        + f"\nAvailable probe types: {probe_types}. For a probe not shipped with "
+        "trodes_to_nwb, pass a probe yml with a matching probe_type in "
+        "device_metadata_paths."
+    )
 
 
 def initialize_nwb(metadata: dict, first_epoch_config: ElementTree) -> NWBFile:
