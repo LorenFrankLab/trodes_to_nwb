@@ -131,7 +131,7 @@ GYRO_DPS_PER_COUNT = {
 # The IMU patterns accept both the modern ``Headstage_AccelX`` channel ids and the
 # bare ``AccelX`` ids that Trodes uses internally (the ``headstageSensor`` device).
 # Likewise the ECU patterns accept both ``ECU_Ain1`` and the bare ``Ain1`` ids
-# written by older Trodes versions.
+# of other workspace files.
 HEADSTAGE_PREFIX = "Headstage_"
 SENSOR_TYPE_CONFIG: dict[str, SensorConfig] = {
     "accelerometer": SensorConfig(
@@ -514,7 +514,7 @@ def _add_multiplexed_series(
     # the first packet of each reader among those of the session
     first_packets = np.cumsum([0, *rec_dci.n_time[:-1]])
 
-    # Trodes versions name a headstage channel with or without the prefix
+    # workspace files name a headstage channel with or without the prefix
     def short(name: str) -> str:
         return name.removeprefix(HEADSTAGE_PREFIX)
 

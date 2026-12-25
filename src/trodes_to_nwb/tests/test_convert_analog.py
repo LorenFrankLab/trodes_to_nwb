@@ -458,7 +458,7 @@ def test_file_without_the_sensors_is_named(tmp_path, caplog, missing):
 
 @pytest.mark.parametrize("bare", [0, 1])
 def test_files_that_name_the_sensors_differently(tmp_path, caplog, bare):
-    """Trodes versions write "Headstage_AccelX" or "AccelX" for the same channel."""
+    """Workspaces write "Headstage_AccelX" or "AccelX" for the same channel."""
     edits = [
         (channel_tag(name), channel_tag(name).replace(b"Headstage_", b""))
         for name in SENSORS
