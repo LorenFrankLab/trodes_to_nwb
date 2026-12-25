@@ -3376,7 +3376,8 @@ def get_camera_timing(
     Parameters
     ----------
     metadata : dict
-        The session's metadata, with ``associated_video_files``.
+        The session's metadata. Videos listed in ``associated_video_files``
+        (which may be missing) are timed too.
     session_df : pd.DataFrame
         The session's files.
     rec_clock : RecClock
@@ -3423,7 +3424,7 @@ def get_camera_timing(
         filepaths = _get_position_filepaths(session_df, epoch)
         if filepaths is not None:
             add_timing(filepaths[1], epoch)
-    for video_metadata in metadata["associated_video_files"]:
+    for video_metadata in metadata.get("associated_video_files") or []:
         _, video_timestamps_filepath = _get_video_filepaths(video_metadata, session_df)
         add_timing(video_timestamps_filepath, video_metadata["task_epochs"][0])
     return camera_timing
