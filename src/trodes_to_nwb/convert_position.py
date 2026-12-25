@@ -839,8 +839,9 @@ def _get_position_timestamps_ptp(
 ) -> pd.DataFrame:
     """
     Processes video timestamps using PTP logic. Sets index to the frame times
-    (seconds) and removes initial frames before the timing pause and frames
-    without times.
+    (seconds), removes initial frames before the timing pause and frames
+    without times, and trims leading/trailing video frames that have no
+    matching position tracking.
 
     Parameters
     ----------
@@ -913,6 +914,26 @@ def _get_position_timestamps_ptp(
         logger.warning(
             "Less than 2 timestamps remain after PTP pause removal; cannot estimate frame rate."
         )
+
+    # Video frames with no matching position tracking arrive from the upstream
+    # left-merge as NaN in every position column (tracking columns are integers,
+    # so NaN can only come from the merge). Tracking can start after or stop
+    # before the camera, so trim only the leading and trailing runs of unmatched
+    # frames. Interior unmatched frames (e.g. offline tracking skipping frames
+    # labeled bad) are kept as NaN rows, as in the non-PTP path.
+    position_columns = [
+        c for c in ("xloc", "yloc", "xloc2", "yloc2") if c in video_timestamps.columns
+    ]
+    matched = np.flatnonzero(video_timestamps[position_columns].notna().any(axis=1))
+    if len(matched):
+        n_leading, n_trailing = matched[0], len(video_timestamps) - 1 - matched[-1]
+        if n_leading or n_trailing:
+            logger.warning(
+                f"Trimming {n_leading} leading and {n_trailing} trailing PTP video "
+                "frame(s) with no matching position tracking from "
+                f"{camera_filepath}."
+            )
+        video_timestamps = video_timestamps.iloc[matched[0] : matched[-1] + 1]
 
     return video_timestamps
 
