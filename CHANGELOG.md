@@ -33,6 +33,16 @@
 - Count the times of a `.rec` without a system clock from the start of the file. In files of more than 30 min they started again every 30 min #308
 - Unwrap the uint32 Trodes timestamp counter, so that timestamps stay correct past its wrap after 39.8 h, also for a `.rec` read in parts and for one without a system clock. Each wrap is recorded in the description of the `sample_count` series, with the file, packet and time, and in a warning. Corrupt counter values are not taken for wraps. After a pause of more than half the time in which the counter wraps (19.9 h at 30 kHz), the system clock tells how often it wrapped; without one, pauses that add up to less than 39.6 h are measured right #169
 
+### Analog / headstage sensors
+
+- **Breaking:** the analog data are stored as one series per kind of sensor in `nwbfile.acquisition` (`accelerometer`, `gyroscope`, `magnetometer`, `analog_input`, `analog_output`, `controller_analog_input`, and `other` or `other_multiplexed` for unknown channels, with a warning), not as one array in `processing["analog"]["analog"]["analog"]`. Code that read the old array must read these series. Spyglass (0.6.0 and earlier) reads `SensorData` only from the old place, so it ingests no sensor data from the new files until it supports them #19
+- The accelerometer has the unit `m/s^2`. The data are still the raw int16 counts: multiply by the series' `conversion`. Headstages have one of two scales (16384 or 256 counts per g), and the one for which gravity is about 1 g in the data of every file is used. If neither fits, or the files differ, the series has raw counts and the unit `N/A`, with a warning and the reason in its `comments` #19
+- The gyroscope is stored as raw counts with the unit `N/A`, because its scale depends on the headstage model and is not confirmed by SpikeGadgets. The description of the series names the standard scale closest to the one measured on lab recordings. The other series have no known scale either #19
+- The headstage sensors and the controller input hold only the values that were sent (about 100 to 2000 per second for the headstage, depending on its model), with their own timestamps, not each value repeated for every packet. A headstage may read a sensor more often than the sensor makes a new value, and then most samples repeat the one before. A sensor that sends nothing (switched off) is left out with a warning. If only some files of a session have no values, a warning and the `comments` of the series name them. Files that name a channel with and without `Headstage_` are read as one sensor #19
+- Channel names from older Trodes files, without `Headstage_` or `ECU_`, are recognized #19
+- Raise an error naming the file for a `.rec` without an ECU or without analog channels in it, and for a sensor whose axes are not sent in the same packets #19
+- `update_analog_data` still updates files with the old array, and raises an error on files with the new series #19
+
 ### Optogenetics
 
 - fix hfpy write error when different number of spatial node regions between epochs #135

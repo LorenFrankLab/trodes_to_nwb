@@ -406,3 +406,43 @@ def test_readers_scan_their_files_at_the_same_time():
             second.join()
     assert finished_while_waiting
     np.testing.assert_array_equal(results["waiting"], results["other"])
+
+
+@pytest.mark.parametrize("block_packets", [7, 10**6])
+@pytest.mark.parametrize(
+    "names", [["second_id_byte"], ["always_sent"], ["shared_a", "shared_a"]]
+)
+def test_sent_values_are_those_of_the_flagged_packets(
+    monkeypatch, block_packets, names
+):
+    """Only the packets that carry a new value, the first packet included."""
+    monkeypatch.setattr(
+        spike_gadgets_raw_io, "MULTIPLEXED_BLOCK_PACKETS", block_packets
+    )
+    packets = synthetic_packets(500, seed=1)
+    packets[0, :2] = 0x01, 0x88  # the first packet carries values too
+    positions = [SYNTHETIC_CHANNELS[name] for name in names]
+    _, id_byte, id_bit = positions[0]
+    sent = [i for i, p in enumerate(packets) if (int(p[id_byte]) >> id_bit) & 1]
+
+    rows, values = synthetic_io(packets).get_sent_multiplexed_values(names)
+
+    np.testing.assert_array_equal(rows, sent)
+    assert values.dtype == np.int16
+    np.testing.assert_array_equal(
+        values, [packet_values(packets[i], positions) for i in sent]
+    )
+
+
+def test_sent_values_of_a_channel_that_is_never_sent():
+    io = synthetic_io(synthetic_packets(500, seed=1))
+    rows, values = io.get_sent_multiplexed_values(["never_sent", "never_sent"])
+    assert (rows.shape, values.shape) == ((0,), (0, 2))
+
+
+def test_sent_values_need_channels_sent_together():
+    io = synthetic_io(synthetic_packets(500, seed=1))
+    with pytest.raises(ValueError, match=r"synthetic\.rec.*shared_a.*shared_b"):
+        io.get_sent_multiplexed_values(["shared_a", "shared_b"])
+    with pytest.raises(ValueError, match="'not_a_channel' not found"):
+        io.get_sent_multiplexed_values(["not_a_channel"])
