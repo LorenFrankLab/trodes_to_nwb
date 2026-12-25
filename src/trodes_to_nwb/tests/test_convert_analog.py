@@ -60,12 +60,13 @@ def write_nwbfile(nwbfile: NWBFile, path: Path, deferred_writes=()) -> Path:
 
 
 def write_short_rec(
-    path: Path, n_packets=3000, header_edits=(), accelerometer_factor=1
+    path: Path, n_packets=3000, header_edits=(), edit_accelerometer=None
 ) -> Path:
     """Write the first packets of the sample recording, with an edited header.
 
     `header_edits` are (old, new) pairs of bytes. Each `old` is in the header once.
-    `accelerometer_factor` multiplies the accelerometer's values.
+    `edit_accelerometer` gets the accelerometer's values, shape (n_packets / 300, 3),
+    and returns those to write.
     """
     header_size = None
     with open(REC_FILES[0], "rb") as rec:
@@ -80,11 +81,17 @@ def write_short_rec(
     packets = np.array(open_rec(REC_FILES[0])._raw_memmap[:n_packets])
     # the sensors share the bytes 36-41; bit 3 of byte 34 marks the accelerometer
     is_accelerometer = (packets[:, 34] >> 3) & 1 == 1
-    values = packets[is_accelerometer, 36:42].copy().view("<i2")
-    values = np.round(values * accelerometer_factor).astype("<i2")
-    packets[is_accelerometer, 36:42] = values.view(np.uint8)
+    if edit_accelerometer is not None:
+        values = packets[is_accelerometer, 36:42].copy().view("<i2")
+        values = np.round(edit_accelerometer(values)).astype("<i2")
+        packets[is_accelerometer, 36:42] = values.view(np.uint8)
     path.write_bytes(header + packets.tobytes())
     return path
+
+
+def model_code(code: str) -> tuple[bytes, bytes]:
+    """The header edit that gives the headstage another model code."""
+    return b'"01504 00126"', f'"{code} 00126"'.encode()
 
 
 def channel_tag(name: str) -> bytes:
@@ -97,6 +104,18 @@ def channel_tag(name: str) -> bytes:
 def without_channels(*names: str) -> list[tuple[bytes, bytes]]:
     """The header edits that remove some channels."""
     return [(channel_tag(name), b"") for name in names]
+
+
+# 120 values of the accelerometer: enough to find its scale
+ENOUGH_PACKETS = 36_000
+
+
+def add_recs(recs: list[Path]) -> NWBFile:
+    """Convert recordings that follow each other without a pause."""
+    n_packets = sum(len(open_rec(rec)._raw_memmap) for rec in recs)
+    nwbfile = make_nwbfile()
+    add_analog_data(nwbfile, recs, timestamps=np.arange(n_packets) / 30_000)
+    return nwbfile
 
 
 def channel_columns(series: pynwb.TimeSeries) -> dict[str, np.ndarray]:
@@ -256,19 +275,22 @@ def test_series_units():
         assert nwbfile.acquisition[name].conversion == 1.0
 
 
+def older(values):
+    """The values as an older headstage sends them, 256 counts per g."""
+    return values / 64
+
+
 @pytest.mark.parametrize(
-    "accelerometer_factor, g_per_count", [(1, 0.000061), (1 / 64, 1 / 256)]
+    "edit, code, g_per_count", [(None, "01504", 0.000061), (older, "00000", 1 / 256)]
 )
 def test_accelerometer_scale_is_the_one_that_makes_gravity_1_g(
-    tmp_path, accelerometer_factor, g_per_count
+    tmp_path, edit, code, g_per_count
 ):
     """Older headstages send 256 counts per g, newer ones 16384."""
     rec = write_short_rec(
-        tmp_path / "scaled.rec", accelerometer_factor=accelerometer_factor
+        tmp_path / "scaled.rec", ENOUGH_PACKETS, [model_code(code)], edit
     )
-    nwbfile = make_nwbfile()
-    add_analog_data(nwbfile, [rec])
-    accelerometer = nwbfile.acquisition["accelerometer"]
+    accelerometer = add_recs([rec]).acquisition["accelerometer"]
     assert accelerometer.unit == "m/s^2"
     assert accelerometer.conversion == pytest.approx(g_per_count * 9.80665)
     size = np.linalg.norm(accelerometer.data * accelerometer.conversion, axis=1)
@@ -278,70 +300,130 @@ def test_accelerometer_scale_is_the_one_that_makes_gravity_1_g(
     np.testing.assert_array_equal(accelerometer.data, values)
 
 
-@pytest.mark.parametrize(
-    "factors", [(1 / 8,), (0,), (1, 1 / 64)], ids=["neither", "zeros", "files differ"]
-)
-def test_accelerometer_without_a_clear_scale_is_raw_counts(tmp_path, caplog, factors):
+def test_accelerometer_scale_ignores_strong_movement_and_very_short_files(tmp_path):
+    """A quarter of the values at the limit, and a file with 10 values."""
+
+    def shaken(values):
+        values = values.copy()
+        values[::4] = 32767
+        return values
+
     recs = [
-        write_short_rec(tmp_path / f"{i}.rec", accelerometer_factor=factor)
-        for i, factor in enumerate(factors)
+        write_short_rec(
+            tmp_path / "long.rec", ENOUGH_PACKETS, edit_accelerometer=shaken
+        ),
+        write_short_rec(tmp_path / "tail.rec", edit_accelerometer=older),
     ]
-    nwbfile = make_nwbfile()
+    accelerometer = add_recs(recs).acquisition["accelerometer"]
+    assert accelerometer.conversion == pytest.approx(0.000061 * 9.80665)
+
+
+def noise(values):
+    """Values without gravity, of the size that an older headstage would send."""
+    return np.random.default_rng(0).normal(scale=170, size=values.shape)
+
+
+@pytest.mark.parametrize(
+    "files, named",
+    [
+        # (packets, edit of the accelerometer, model code) of each file
+        ([(ENOUGH_PACKETS, lambda values: values / 2, "01504")], "0.rec"),
+        ([(ENOUGH_PACKETS, lambda values: values * 0, "01504")], "0.rec"),
+        ([(ENOUGH_PACKETS, noise, "-1")], "0.rec"),
+        ([(ENOUGH_PACKETS, older, "01504")], "0.rec"),
+        ([(3000, None, "01504")], "fewer than 100"),
+        (
+            [(ENOUGH_PACKETS, None, "01504"), (ENOUGH_PACKETS, older, "00000")],
+            "1.rec",
+        ),
+        (
+            [(ENOUGH_PACKETS, None, "01504"), (ENOUGH_PACKETS, noise, "01504")],
+            "no known scale in 1.rec",
+        ),
+    ],
+    ids=[
+        "half of gravity",
+        "zeros",
+        "noise",
+        "older scale of a newer model",
+        "too few values",
+        "files differ",
+        "one file is noise",
+    ],
+)
+def test_accelerometer_without_a_clear_scale_is_raw_counts(
+    tmp_path, caplog, files, named
+):
+    recs = [
+        write_short_rec(tmp_path / f"{i}.rec", n_packets, [model_code(code)], edit)
+        for i, (n_packets, edit, code) in enumerate(files)
+    ]
     with caplog.at_level(logging.WARNING, logger="convert"):
-        add_analog_data(nwbfile, recs, timestamps=np.arange(3000 * len(recs)) / 30_000)
-    accelerometer = nwbfile.acquisition["accelerometer"]
+        accelerometer = add_recs(recs).acquisition["accelerometer"]
     assert (accelerometer.unit, accelerometer.conversion) == ("N/A", 1.0)
     assert "raw counts" in accelerometer.description
     (message,) = [r.getMessage() for r in caplog.records if "scale" in r.getMessage()]
     assert "accelerometer" in message
+    assert named in message
+    # and in the file, for those who do not see the log
+    assert named in accelerometer.comments
+
+
+def test_accelerometer_scale_is_judged_for_a_whole_file(tmp_path, monkeypatch):
+    """Not for the parts in which a long file is read."""
+    rec = write_short_rec(tmp_path / "long.rec", ENOUGH_PACKETS)
+    monkeypatch.setattr(convert_ephys, "MAXIMUM_ITERATOR_SIZE", 5000)
+    assert add_recs([rec]).acquisition["accelerometer"].unit == "m/s^2"
 
 
 @pytest.mark.parametrize(
-    "serial, accelerometer_factor, measured, not_measured",
+    "codes, edit, scale, other_scale",
     [
-        ("01504", 1, "0.0153 deg/s", "0.070"),
-        ("01203", 1, "0.070 deg/s", "0.0153"),
-        ("01803", 1, "0.070 deg/s", "0.0153"),
+        (["01504"], None, "0.0153 deg/s", "0.070"),
+        (["01505"], None, "0.0153 deg/s", "0.070"),
+        (["01203"], None, "0.070 deg/s", "0.0153"),
+        (["01803"], None, "0.070 deg/s", "0.0153"),
         # an older headstage has no model code, but 256 counts per g
-        ("00000", 1 / 64, "0.070 deg/s", "0.0153"),
+        (["00000"], older, "0.070 deg/s", "0.0153"),
+        # some files of a session do not name the headstage
+        (["-1", "01505", "00000"], None, "0.0153 deg/s", "0.070"),
     ],
 )
-def test_gyroscope_description_has_the_measured_scale(
-    tmp_path, serial, accelerometer_factor, measured, not_measured
-):
+def test_gyroscope_description_has_the_scale(tmp_path, codes, edit, scale, other_scale):
     """An unconfirmed scale is for people to read, not for tools to apply."""
-    rec = write_short_rec(
-        tmp_path / "gyroscope.rec",
-        header_edits=[(b'"01504 00126"', f'"{serial} 00126"'.encode())],
-        accelerometer_factor=accelerometer_factor,
-    )
-    nwbfile = make_nwbfile()
-    add_analog_data(nwbfile, [rec])
-    gyroscope = nwbfile.acquisition["gyroscope"]
+    recs = [
+        write_short_rec(tmp_path / f"{i}.rec", ENOUGH_PACKETS, [model_code(code)], edit)
+        for i, code in enumerate(codes)
+    ]
+    gyroscope = add_recs(recs).acquisition["gyroscope"]
     assert (gyroscope.unit, gyroscope.conversion) == ("N/A", 1.0)
-    assert measured in gyroscope.description
-    assert not_measured not in gyroscope.description
+    assert scale in gyroscope.description
+    assert other_scale not in gyroscope.description
     assert "not confirmed by SpikeGadgets" in gyroscope.description
-    older = accelerometer_factor != 1
-    assert ("opposite" in gyroscope.description) == older
+    assert ("opposite" in gyroscope.description) == (edit is older)
     assert list(channel_columns(gyroscope)) == AXES["gyroscope"]
 
 
-@pytest.mark.parametrize("serials", [("00000",), ("00801",), ("01504", "01203")])
-def test_gyroscope_of_an_unknown_headstage_has_no_single_scale(tmp_path, serials):
+@pytest.mark.parametrize(
+    "files",
+    [
+        [("00000", None)],
+        [("00801", None)],
+        [("01504", None), ("01203", None)],
+        [("01504", None), ("00000", older)],
+        [("00000", None), ("00000", older)],
+    ],
+)
+def test_gyroscope_of_an_unknown_headstage_has_no_single_scale(tmp_path, files):
     """A code that is missing or was not measured, or files that differ."""
     recs = [
-        write_short_rec(
-            tmp_path / f"{i}.rec",
-            header_edits=[(b'"01504 00126"', f'"{serial} 00126"'.encode())],
-        )
-        for i, serial in enumerate(serials)
+        write_short_rec(tmp_path / f"{i}.rec", ENOUGH_PACKETS, [model_code(code)], edit)
+        for i, (code, edit) in enumerate(files)
     ]
-    nwbfile = make_nwbfile()
-    add_analog_data(nwbfile, recs, timestamps=np.arange(3000 * len(recs)) / 30_000)
-    description = nwbfile.acquisition["gyroscope"].description
+    description = add_recs(recs).acquisition["gyroscope"].description
     assert "0.0153" in description and "0.070" in description
     assert "differs between headstage models" in description
+    assert "opposite" not in description
 
 
 def test_sensor_that_sends_nothing_is_left_out(tmp_path, caplog):
@@ -440,8 +522,10 @@ def test_sensor_times_that_go_back_are_kept_with_a_warning(tmp_path, caplog):
     np.testing.assert_array_equal(
         accelerometer.timestamps, np.tile(timestamps[packets], 2)
     )
-    (message,) = [r.getMessage() for r in caplog.records if "accel" in r.getMessage()]
-    assert "do not increase at 1 of the 20 samples" in message
+    assert (
+        "The times of the accelerometer do not increase at 1 of the 20 samples"
+        in caplog.text
+    )
 
 
 def test_sensors_are_decoded_only_once_and_not_for_the_ecu(tmp_path, monkeypatch):
@@ -746,8 +830,7 @@ def test_categorize_no_other_when_all_known():
     assert "other" not in groups
 
 
-def test_sensor_config_conversion_unit_consistency():
-    # IMU stored in SI units (NWB convention): conversion maps raw int16 -> SI
+def test_sensor_config_patterns_are_valid():
     for sensor_type, config in SENSOR_TYPE_CONFIG.items():
         assert config.pattern is not None, f"{sensor_type} must have a pattern"
         re.compile(config.pattern)  # raises re.error if invalid

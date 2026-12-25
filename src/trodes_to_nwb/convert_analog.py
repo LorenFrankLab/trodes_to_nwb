@@ -4,6 +4,7 @@ import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from pathlib import Path
 from xml.etree import ElementTree
 
 import h5py
@@ -88,21 +89,31 @@ STANDARD_GRAVITY_M_S2 = 9.80665  # standard gravity, m/s^2 (CODATA / ISO 80000)
 # second is that of older 128-channel headstages (10-bit values). The header does not
 # tell which one applies, and Trodes' display chooses by the headstage firmware, which
 # is wrong for lab recordings with firmware 3.11 to 3.18. The size of gravity in the
-# data does: see ``_accelerometer_scale``.
+# data does: see ``_accelerometer_scale``. The older headstages name no model.
 ACCEL_G_PER_COUNT = 0.000061
 OLDER_ACCEL_G_PER_COUNT = 1 / 256
 # An accelerometer that measures between 1/1.5 and 1.5 g most of the time has the right
 # scale; the two scales are a factor of 64 apart.
 GRAVITY_TOLERANCE = 1.5
+# The size of the acceleration is also steady: its median deviation from the median is
+# a small part of the median. Lab recordings have up to 0.17, or more than 0.4 if their
+# sensor data are only noise.
+GRAVITY_MAX_VARIATION = 0.2
+# Files with fewer values do not take part: one second at the slowest rate, 100 per s.
+MIN_GRAVITY_SAMPLES = 100
 
-# The gyroscope scale, in deg/s per count, by the model code of the headstage (the first
-# number of the header's ``headstageSerial``; Trodes lists the codes in
-# ``HeadstageSettings::getProductType``). Measured on lab recordings, by comparing the
-# rotation with the change of the direction of gravity. SpikeGadgets has not confirmed
-# them, and the 0.061 of the Neuropixels manual differs, so they are only written in the
-# description of the series, whose data are raw counts.
+# The first number of the header's ``headstageSerial`` is the model code of the
+# headstage (Trodes lists the codes in ``HeadstageSettings::getProductType``). These
+# stand for a headstage that was not read or that reported no code.
+NO_MODEL_CODES = ("", "-1", "00000", "65535")
+
+# The gyroscope scale, in deg/s per count, by the model code of the headstage: the
+# standard scale of such sensors closest to the one measured on lab recordings, by
+# comparing the rotation with the change of the direction of gravity. SpikeGadgets has
+# not confirmed them, and the 0.061 of the Neuropixels manual differs, so they are only
+# written in the description of the series, whose data are raw counts.
 OLDER_GYRO_DPS_PER_COUNT = "0.070"
-MEASURED_GYRO_DPS_PER_COUNT = {
+GYRO_DPS_PER_COUNT = {
     "01203": "0.070",  # HH256
     "01504": "0.0153",  # Modular Stacking Headstage
     "01505": "0.0153",  # Modular Stacking Headstage
@@ -129,7 +140,7 @@ SENSOR_TYPE_CONFIG: dict[str, SensorConfig] = {
         pattern=r"(?:Headstage_)?Accel[XYZ]$",
     ),
     "gyroscope": SensorConfig(
-        conversion=1.0,  # raw counts; see ``MEASURED_GYRO_DPS_PER_COUNT``
+        conversion=1.0,  # raw counts; see ``GYRO_DPS_PER_COUNT``
         unit="N/A",
         description="Headstage gyroscope",
         pattern=r"(?:Headstage_)?Gyro[XYZ]$",
@@ -202,93 +213,133 @@ def _categorize_sensor_channels(channel_names: list[str]) -> dict[str, list[str]
     return categorized
 
 
-def _accelerometer_scale(values: list[np.ndarray]) -> float | None:
-    """Finds the accelerometer's scale from the size of gravity in its data.
+def _headstage_model(rec_file_path: str) -> str | None:
+    """The model code of the headstage in the header, None if it names none."""
+    code = (
+        convert_rec_header.read_header(rec_file_path)
+        .find("GlobalConfiguration")
+        .attrib.get("headstageSerial", "")
+        .split(" ")[0]
+    )
+    return None if code in NO_MODEL_CODES else code
+
+
+def _accelerometer_scale(sizes: np.ndarray, model: str | None) -> float | None:
+    """Finds the accelerometer's scale from the size of gravity in one file.
 
     Parameters
     ----------
-    values : list[np.ndarray], each of shape (n_samples, 3)
-        The raw counts of each part of the session.
+    sizes : np.ndarray, shape (n_samples,)
+        The size of the acceleration, in counts.
+    model : str or None
+        The model code of the headstage, None if the header names none.
 
     Returns
     -------
     float or None
-        The scale in g per count for which the median size of the acceleration is
-        about 1 g. None if there is no such scale, or the parts have different ones.
+        The scale in g per count for which the median size is about 1 g. None if no
+        scale does that, if the size varies as gravity does not, or if the scale is
+        that of the older headstages but the header names a newer one.
     """
-    sizes = [
-        np.median(np.linalg.norm(v.astype(float), axis=1)) for v in values if len(v)
-    ]
-    scales = {
-        scale
-        for size in sizes
-        for scale in (ACCEL_G_PER_COUNT, OLDER_ACCEL_G_PER_COUNT)
-        if 1 / GRAVITY_TOLERANCE < size * scale < GRAVITY_TOLERANCE
-    }
-    return scales.pop() if len(scales) == 1 else None
+    median = np.median(sizes)
+    if np.median(np.abs(sizes - median)) > GRAVITY_MAX_VARIATION * median:
+        return None
+    for scale in (ACCEL_G_PER_COUNT, OLDER_ACCEL_G_PER_COUNT):
+        if 1 / GRAVITY_TOLERANCE < median * scale < GRAVITY_TOLERANCE:
+            is_older = scale == OLDER_ACCEL_G_PER_COUNT
+            return None if is_older and model is not None else scale
+    return None
 
 
-def _accelerometer_config(scale: float | None) -> SensorConfig:
-    """The accelerometer's scale (g per count) and unit, or raw counts for None."""
-    config = SENSOR_TYPE_CONFIG["accelerometer"]
-    if scale is None:
-        logging.getLogger("convert").warning(
-            "The accelerometer does not measure about 1 g, the size of gravity, with "
-            "one known scale; it is stored as raw counts without a unit."
-        )
-        return replace(
-            config,
-            description=f"{config.description}, raw counts, because gravity is not "
-            "about 1 g in them with one known scale",
-        )
-    return replace(
-        config,
-        conversion=scale * STANDARD_GRAVITY_M_S2,
-        unit="m/s^2",
-        description=f"{config.description}, +/-2 g full scale ({scale:.6f} g per "
-        "count, the known scale for which gravity is about 1 g in the data)",
-    )
-
-
-def _gyroscope_config(rec_file_path: list[str], older_headstage: bool) -> SensorConfig:
-    """The gyroscope as raw counts, with its measured scale in the description.
+def _accelerometer_config(
+    scales: dict[str, float | None],
+) -> tuple[SensorConfig, str | None]:
+    """The accelerometer's scale and unit, or raw counts if the scale is not clear.
 
     Parameters
     ----------
-    rec_file_path : list[str]
-        The session's .rec files, whose headers name the model of the headstage.
-    older_headstage : bool
-        Whether the accelerometer has the scale of the older headstages, whose headers
-        name no model.
+    scales : dict[str, float or None]
+        The scale of each file with enough values, in g per count, by file path.
+        None for a file without a known scale.
+
+    Returns
+    -------
+    config : SensorConfig
+    problem : str or None
+        Why the values are raw counts, None if they have a unit.
     """
-    models = {
-        convert_rec_header.read_header(path)
-        .find("GlobalConfiguration")
-        .attrib.get("headstageSerial", "")
-        .split(" ")[0]
-        for path in rec_file_path
-    }
-    if older_headstage:
-        scale = OLDER_GYRO_DPS_PER_COUNT
-    else:
-        scale = (
-            MEASURED_GYRO_DPS_PER_COUNT.get(models.pop()) if len(models) == 1 else None
+    config = SENSOR_TYPE_CONFIG["accelerometer"]
+    if len(set(scales.values())) == 1 and None not in scales.values():
+        (scale,) = set(scales.values())
+        return (
+            replace(
+                config,
+                conversion=scale * STANDARD_GRAVITY_M_S2,
+                unit="m/s^2",
+                description=f"{config.description}, +/-2 g full scale ({scale:.6f} g "
+                "per count, the known scale for which gravity is about 1 g in the "
+                "data)",
+            ),
+            None,
         )
-    text = (
-        f"about {scale} deg/s per count for this headstage"
-        if scale
-        else "it differs between headstage models (about 0.0153 deg/s per count for the "
-        "Modular Stacking Headstage and 0.070 for the others that were measured), and "
-        "the model of this one is unknown or was not measured"
+    files = {}
+    for file, scale in scales.items():
+        files.setdefault(scale, []).append(Path(file).name)
+    found = "; ".join(
+        f"{f'{scale:.6f} g per count' if scale else 'no known scale'} in "
+        + ", ".join(names)
+        for scale, names in files.items()
     )
-    if older_headstage:
-        text += ". Its X and Y axes point opposite to those of the accelerometer"
+    problem = "The accelerometer is stored as raw counts without a unit, because " + (
+        f"gravity does not give one known scale for the session ({found})."
+        if files
+        else f"every file has fewer than {MIN_GRAVITY_SAMPLES} values, too few to find "
+        "its scale."
+    )
+    logging.getLogger("convert").warning(problem)
+    description = f"{config.description}, raw counts without a known scale"
+    return replace(config, description=description), problem
+
+
+def _gyroscope_config(
+    models: set[str | None], accelerometer_scales: set[float | None]
+) -> SensorConfig:
+    """The gyroscope as raw counts, with the likely scale in the description.
+
+    Parameters
+    ----------
+    models : set[str or None]
+        The model codes of the headstage in the session's files. Files that name none
+        are taken to have the same headstage as the others.
+    accelerometer_scales : set[float or None]
+        The accelerometer's scales in the session's files. That of the older
+        headstages identifies them, because their headers name no model.
+    """
+    scales = {GYRO_DPS_PER_COUNT.get(model) for model in models - {None}}
+    older = OLDER_ACCEL_G_PER_COUNT in accelerometer_scales
+    if older:
+        scales.add(OLDER_GYRO_DPS_PER_COUNT)
+    if older and ACCEL_G_PER_COUNT in accelerometer_scales:
+        scales.add(None)  # two headstages, of which one may be unknown
+    scale = scales.pop() if len(scales) == 1 else None
+    if scale is None:
+        text = (
+            "It differs between headstage models (about 0.0153 deg/s per count for the "
+            "Modular Stacking Headstage and 0.070 for the others that were measured), "
+            "and the model of this one is unknown or was not measured"
+        )
+    else:
+        text = (
+            f"For this headstage it is probably {scale} deg/s per count, the standard "
+            "scale closest to the one measured on lab recordings"
+        )
+        if older:
+            text += ". Its X and Y axes point opposite to those of the accelerometer"
     config = SENSOR_TYPE_CONFIG["gyroscope"]
     return replace(
         config,
-        description=f"{config.description}, raw counts. Scale measured on lab "
-        f"recordings, not confirmed by SpikeGadgets, so not applied here - {text}. "
-        "Channels",
+        description=f"{config.description}, raw counts. The scale is not confirmed by "
+        f"SpikeGadgets, so it is not applied here. {text}. Channels",
     )
 
 
@@ -303,14 +354,14 @@ def _sensor_series(
     Parameters
     ----------
     sensor_type : str
-        A name in ``SENSOR_TYPE_CONFIG``, or "other" for channels of unknown kind,
-        which are also logged.
+        A name in ``SENSOR_TYPE_CONFIG``, or another name for channels of unknown
+        kind, which are also logged.
     channel_names : list[str]
         The channels, in column order.
     config : SensorConfig, optional
         The scale, unit and description, by default those in ``SENSOR_TYPE_CONFIG``.
     **kwargs
-        ``data`` and ``timestamps`` of the ``TimeSeries``.
+        ``data``, ``timestamps`` and other arguments of the ``TimeSeries``.
     """
     if config is None:
         config = SENSOR_TYPE_CONFIG.get(sensor_type, _OTHER_CONFIG)
@@ -343,9 +394,9 @@ def add_analog_data(
 
     The values are stored as the raw int16 counts. ``TimeSeries.conversion`` gives
     the factor to the series' unit. Only the accelerometer has one (m/s^2): the scale
-    for which it measures gravity as about 1 g. Without a clear scale it is stored
-    without a unit, with a warning. The gyroscope's scale depends on the headstage and
-    is not confirmed by SpikeGadgets, so its description names the measured scale.
+    for which it measures gravity as about 1 g, in every file. Without a clear scale
+    it is stored without a unit, with a warning. The gyroscope's scale depends on the
+    headstage and is not confirmed by SpikeGadgets, so its description names it.
 
     - **ECU analog channels** (``analog_input``, ``analog_output``) have a value in
       every packet. They are read from the .rec files when the file is written.
@@ -353,9 +404,9 @@ def add_analog_data(
       the controller's analog input are sent in some packets only. Only the values
       that were sent are stored, with the times of the packets that carry them. A
       sensor that sends nothing, because it is switched off, is left out with a
-      warning. The headstage sends its sensors about 100 to 2000 times per second,
-      depending on the model, and may read a sensor more often than the sensor makes
-      a new value. Then most samples repeat the one before.
+      warning. The headstage sends its sensors about 100 to 2000 times
+      per second, depending on the model, and may read a sensor more often than the
+      sensor makes a new value. Then most samples repeat the one before.
 
     Channels of no known kind go to a series ``other``, with a warning.
 
@@ -455,10 +506,14 @@ def _add_multiplexed_series(
     """
     logger = logging.getLogger("convert")
     readers = rec_dci.neo_io
+    # the file of each reader (a long file has several)
+    reader_files = [str(reader.filename) for reader in readers]
     # the first packet of each reader among those of the session
     first_packets = np.cumsum([0, *rec_dci.n_time[:-1]])
+
+    models = {file: _headstage_model(file) for file in map(str, rec_file_path)}
+    accelerometer_scales: dict[str, float | None] = {}
     channels = _categorize_sensor_channels(list(readers[0].multiplexed_channel_xml))
-    accelerometer_scale = None
     # each reader goes through its packets once, for its first sensor
     with ThreadPoolExecutor(rec_dci.n_read_threads) as pool:
         for sensor_type, channel_names in channels.items():
@@ -487,16 +542,25 @@ def _add_multiplexed_series(
                     f"{n_not_increasing} of the {len(times)} samples, because the "
                     "times of the packets do not."
                 )
+            comments = []
             values = [values for _, values in sent]
             config = None
             # the accelerometer comes first, as in SENSOR_TYPE_CONFIG
             if sensor_type == "accelerometer":
-                accelerometer_scale = _accelerometer_scale(values)
-                config = _accelerometer_config(accelerometer_scale)
+                sizes: dict[str, list[np.ndarray]] = {file: [] for file in models}
+                for file, part in zip(reader_files, values):
+                    sizes[file].append(np.linalg.norm(part.astype(np.float32), axis=1))
+                accelerometer_scales = {
+                    file: _accelerometer_scale(np.concatenate(parts), models[file])
+                    for file, parts in sizes.items()
+                    if sum(map(len, parts)) >= MIN_GRAVITY_SAMPLES
+                }
+                config, problem = _accelerometer_config(accelerometer_scales)
+                if problem:
+                    comments.append(problem)
             elif sensor_type == "gyroscope":
                 config = _gyroscope_config(
-                    rec_file_path,
-                    older_headstage=accelerometer_scale == OLDER_ACCEL_G_PER_COUNT,
+                    set(models.values()), set(accelerometer_scales.values())
                 )
             nwbfile.add_acquisition(
                 _sensor_series(
@@ -505,6 +569,7 @@ def _add_multiplexed_series(
                     config,
                     data=np.concatenate(values),
                     timestamps=times,
+                    comments=" ".join(comments) or "no comments",
                 )
             )
 
