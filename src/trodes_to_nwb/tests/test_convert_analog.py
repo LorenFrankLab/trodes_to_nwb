@@ -322,15 +322,24 @@ def test_axes_sent_in_different_packets_raise(tmp_path):
         add_analog_data(nwbfile, [rec])
 
 
-def test_sensor_times_that_go_back_raise(tmp_path):
+def test_sensor_times_that_go_back_are_kept_with_a_warning(tmp_path, caplog):
+    """As for the ephys: converting again cannot mend the recording's clock."""
     recs = [write_short_rec(tmp_path / f"{name}.rec") for name in "ab"]
     # the clock of the second file starts again below the end of the first
     timestamps = np.tile(np.arange(3000) / 30_000, 2)
+    nwbfile = make_nwbfile()
     with (
+        caplog.at_level(logging.WARNING, logger="convert"),
         pytest.warns(UserWarning, match="not sequential"),
-        pytest.raises(ValueError, match=r"b\.rec.*accelerometer.*strictly increasing"),
     ):
-        add_analog_data(make_nwbfile(), recs, timestamps=timestamps)
+        add_analog_data(nwbfile, recs, timestamps=timestamps)
+    packets, _, _ = decode_multiplexed_independently(recs[0], AXES["accelerometer"])
+    accelerometer = nwbfile.acquisition["accelerometer"]
+    np.testing.assert_array_equal(
+        accelerometer.timestamps, np.tile(timestamps[packets], 2)
+    )
+    (message,) = [r.getMessage() for r in caplog.records if "accel" in r.getMessage()]
+    assert "do not increase at 1 of the 20 samples" in message
 
 
 def test_sensors_are_decoded_only_once_and_not_for_the_ecu(tmp_path, monkeypatch):

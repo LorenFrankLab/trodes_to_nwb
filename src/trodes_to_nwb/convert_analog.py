@@ -354,10 +354,12 @@ def _add_multiplexed_series(nwbfile: NWBFile, rec_dci: RecFileDataChunkIterator)
                 )
                 continue
             times = rec_dci.timestamps[packets]
-            if np.any(np.diff(times) <= 0):
-                raise ValueError(
-                    f"{', '.join(str(r.filename) for r in readers)}: the times of the "
-                    f"{sensor_type} are not strictly increasing"
+            n_not_increasing = np.count_nonzero(np.diff(times) <= 0)
+            if n_not_increasing:
+                logger.warning(
+                    f"The times of the {sensor_type} do not increase at "
+                    f"{n_not_increasing} of the {len(times)} samples, because the "
+                    "times of the packets do not."
                 )
             nwbfile.add_acquisition(
                 _sensor_series(
